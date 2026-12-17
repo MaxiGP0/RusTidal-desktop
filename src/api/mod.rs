@@ -773,14 +773,21 @@ pub(crate) fn parse_next_page(resp: &Value, relationship: Option<&str>) -> Optio
     non_empty_string(resp.pointer("/meta/nextCursor")).map(NextPage::Cursor)
 }
 
-/// `PT5M10S` → 310, `PT1M2.5S` → 62 (fractional units are parsed, then the
-/// total is truncated to whole seconds). Clamped to `u32::MAX` so absurd
+/// `PT5M10S` → 310, `PT1M2.5S` → 62, `PT2.05M` → 123. Components are scaled
+/// with exact integer decimal arithmetic and truncated to whole seconds only
+/// once at the end (no binary floating point). Clamped to `u32::MAX` so absurd
 /// inputs never overflow.
 pub(crate) fn parse_iso_duration(raw: &str) -> u32 {
+    // Fractional digits beyond this are truncated: they can only shrink the
+    // value and 18 digits is far beyond anything Tidal emits.
+    const MAX_FRACTION_DIGITS: usize = 18;
+
     let trimmed = raw.trim();
     let body = trimmed.strip_prefix('P').unwrap_or(trimmed);
     let body = body.strip_prefix('T').unwrap_or(body);
-    let mut total = 0.0_f64;
+
+    // (whole, fraction numerator, fraction digit count, multiplier in seconds)
+    let mut components: Vec<(u128, u128, usize, u128)> = Vec::new();
     let mut digits = String::new();
     let mut fraction_digits = String::new();
     let mut after_point = false;
@@ -788,25 +795,34 @@ pub(crate) fn parse_iso_duration(raw: &str) -> u32 {
         match ch {
             '0'..='9' => {
                 if after_point {
-                    fraction_digits.push(ch);
+                    if fraction_digits.len() < MAX_FRACTION_DIGITS {
+                        fraction_digits.push(ch);
+                    }
                 } else {
                     digits.push(ch);
                 }
             }
-            '.' | ',' => after_point = true,
+            '.' | ',' => {
+                if !after_point {
+                    after_point = true;
+                }
+            }
             'H' | 'M' | 'S' => {
                 let multiplier = match ch {
-                    'H' => 3600.0,
-                    'M' => 60.0,
-                    _ => 1.0,
+                    'H' => 3600,
+                    'M' => 60,
+                    _ => 1,
                 };
-                let whole = digits.parse::<f64>().unwrap_or(0.0);
-                let fraction = if fraction_digits.is_empty() {
-                    0.0
+                let whole = digits.parse::<u128>().unwrap_or(0);
+                let (fraction, fraction_len) = if fraction_digits.is_empty() {
+                    (0, 0)
                 } else {
-                    format!("0.{fraction_digits}").parse::<f64>().unwrap_or(0.0)
+                    (
+                        fraction_digits.parse::<u128>().unwrap_or(0),
+                        fraction_digits.len(),
+                    )
                 };
-                total += (whole + fraction) * multiplier;
+                components.push((whole, fraction, fraction_len, multiplier));
                 digits.clear();
                 fraction_digits.clear();
                 after_point = false;
@@ -819,10 +835,20 @@ pub(crate) fn parse_iso_duration(raw: &str) -> u32 {
             _ => {}
         }
     }
-    if !total.is_finite() || total <= 0.0 {
+    let Some(max_fraction_len) = components.iter().map(|component| component.2).max() else {
         return 0;
+    };
+    let scale = 10_u128.saturating_pow(max_fraction_len as u32);
+    let mut total_scaled = 0_u128;
+    for (whole, fraction, fraction_len, multiplier) in components {
+        let fraction_scale = 10_u128.saturating_pow((max_fraction_len - fraction_len) as u32);
+        let component_scaled = whole
+            .saturating_mul(scale)
+            .saturating_add(fraction.saturating_mul(fraction_scale));
+        total_scaled = total_scaled.saturating_add(component_scaled.saturating_mul(multiplier));
     }
-    total.floor().min(f64::from(u32::MAX)) as u32
+    let seconds = total_scaled / scale;
+    u32::try_from(seconds).unwrap_or(u32::MAX)
 }
 
 /// Duration from track attributes: ISO-8601 strings (`PT3M58S`) or plain
@@ -2297,6 +2323,14 @@ mod tests {
             "fractional seconds must not be concatenated into the whole part"
         );
         assert_eq!(parse_iso_duration("PT0.5S"), 0);
+        assert_eq!(
+            parse_iso_duration("PT2.05M"),
+            123,
+            "exact decimal scaling must not lose a second to binary floating point"
+        );
+        assert_eq!(parse_iso_duration("PT2M3S"), 123);
+        assert_eq!(parse_iso_duration("PT1.5M"), 90);
+        assert_eq!(parse_iso_duration("PT1.5H"), 5400);
         assert_eq!(parse_iso_duration("PT1H2M3.9S"), 3723);
         assert_eq!(parse_iso_duration("PT5M"), 300);
         assert_eq!(parse_iso_duration("PT45S"), 45);
@@ -2307,5 +2341,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parse_track_duration(&attrs), 62);
+        let attrs = serde_json::from_value::<serde_json::Map<String, Value>>(
+            json!({"duration": "PT2.05M"}),
+        )
+        .unwrap();
+        assert_eq!(parse_track_duration(&attrs), 123);
     }
 }

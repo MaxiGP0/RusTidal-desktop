@@ -65,10 +65,10 @@ pub(super) fn parse_track_relationship_items(resp: &Value) -> Vec<Track> {
     tracks
 }
 
-/// Converts a parsed next-page reference into the string returned in
-/// [`PlaylistPage::next`]. Server links are normalized to a leading slash so
-/// callers can tell them apart from opaque cursors; cursor-only responses are
-/// synthesised into the relationship link the caller sends back next.
+/// Converts a parsed next-page reference into the continuation link returned in
+/// [`PlaylistPage::next`]. Server links are normalized to a leading slash and
+/// cursor-only responses are wrapped as playlist relationship links, so every
+/// returned value is a link the caller passes back unchanged.
 fn playlist_page_next(resp: &Value, uuid_hint: Option<&str>) -> Option<String> {
     match parse_next_page(resp, Some("items"))? {
         NextPage::Link(link) => {
@@ -293,25 +293,20 @@ impl ApiClient {
         Ok(parse_playlist(&resp, uuid))
     }
 
+    /// Fetches one page of a playlist's tracks.
+    ///
+    /// `next` must be `None` for the first page, or the exact value previously
+    /// returned in [`PlaylistPage::next`] passed back unchanged. It is always
+    /// treated as a continuation link (cursor-only responses are already
+    /// wrapped as playlist relationship links by the parser); raw cursors are
+    /// never accepted in this argument.
     pub async fn get_playlist_tracks(
         &self,
         uuid: &str,
         next: Option<&str>,
     ) -> Result<PlaylistPage, ApiError> {
         let resp: Value = match next {
-            Some(next) if next.starts_with("http") || next.starts_with('/') => {
-                self.get_openapi_link(next, Some("items.artists")).await?
-            }
-            Some(cursor) => {
-                self.get_openapi(
-                    &format!("/playlists/{uuid}/relationships/items"),
-                    &[
-                        ("include", "items.artists".to_owned()),
-                        ("page[cursor]", cursor.to_owned()),
-                    ],
-                )
-                .await?
-            }
+            Some(next) => self.get_openapi_link(next, Some("items.artists")).await?,
             None => {
                 self.get_openapi(
                     &format!("/playlists/{uuid}"),
@@ -846,7 +841,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn playlist_page_normalizes_relative_links_and_keeps_raw_cursor_input() {
+    async fn playlist_page_next_values_are_followed_unchanged() {
         let server = MockServer::start().await;
         const FIRST: &str = r#"{
           "data": {
@@ -869,10 +864,25 @@ mod tests {
             { "id": "431291039", "type": "tracks", "attributes": { "title": "Followed Next Link", "duration": "PT2M" } }
           ]
         }"#;
-        const RAW_CURSOR_PAGE: &str = r#"{
-          "data": [ { "id": "431291040", "type": "tracks", "meta": { "itemId": "r-3" } } ],
+        const FIRST_CURSOR_ONLY: &str = r#"{
+          "data": {
+            "id": "uuid-4", "type": "playlists",
+            "attributes": { "numberOfItems": 2 },
+            "relationships": {
+              "items": {
+                "data": [ { "id": "431291040", "type": "tracks", "meta": { "itemId": "c-1" } } ],
+                "links": { "meta": { "nextCursor": "cur/1+=" } }
+              }
+            }
+          },
           "included": [
-            { "id": "431291040", "type": "tracks", "attributes": { "title": "Raw Cursor Track", "duration": "PT3M" } }
+            { "id": "431291040", "type": "tracks", "attributes": { "title": "Cursor Only First Track", "duration": "PT1M" } }
+          ]
+        }"#;
+        const CURSOR_ONLY_NEXT: &str = r#"{
+          "data": [ { "id": "431291041", "type": "tracks", "meta": { "itemId": "c-2" } } ],
+          "included": [
+            { "id": "431291041", "type": "tracks", "attributes": { "title": "Cursor Only Second Track", "duration": "PT2M" } }
           ]
         }"#;
         Mock::given(method("GET"))
@@ -894,16 +904,27 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/v2/playlists/uuid-3/relationships/items"))
+            .and(path("/v2/playlists/uuid-4"))
             .and(query_param("countryCode", "US"))
             .and(query_param("include", "items.artists"))
-            .and(query_param("page[cursor]", "raw-cursor"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(RAW_CURSOR_PAGE)))
+            .and(query_param("include", "coverArt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(FIRST_CURSOR_ONLY)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists/uuid-4/relationships/items"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("include", "items.artists"))
+            .and(query_param("page[cursor]", "cur/1+="))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(CURSOR_ONLY_NEXT)))
             .expect(1)
             .mount(&server)
             .await;
 
         let (client, _rx) = test_client(&server);
+
+        // (a1) Relative server links are normalized and followed unchanged.
         let first = client
             .get_playlist_tracks("uuid-3", None)
             .await
@@ -913,21 +934,114 @@ mod tests {
             Some("/playlists/uuid-3/relationships/items?page%5Bcursor%5D=rel-1&countryCode=US"),
             "server paths without a leading slash are normalized before being returned"
         );
-
         let second = client
             .get_playlist_tracks("uuid-3", first.next.as_deref())
             .await
-            .expect("normalized link must be followed as a link, not as a cursor");
+            .expect("normalized link must be followed unchanged");
         assert_eq!(second.tracks.len(), 1);
         assert_eq!(second.tracks[0].title, "Followed Next Link");
         assert_eq!(second.tracks[0].playlist_item_id.as_deref(), Some("r-2"));
 
-        let raw = client
-            .get_playlist_tracks("uuid-3", Some("raw-cursor"))
+        // (a2) Cursor-only responses are wrapped as playlist relationship links
+        // and that value is followed unchanged.
+        let first_cursor = client
+            .get_playlist_tracks("uuid-4", None)
             .await
-            .expect("raw opaque cursor input keeps working");
-        assert_eq!(raw.tracks.len(), 1);
-        assert_eq!(raw.tracks[0].title, "Raw Cursor Track");
-        assert_eq!(raw.tracks[0].playlist_item_id.as_deref(), Some("r-3"));
+            .expect("first cursor-only page");
+        assert_eq!(
+            first_cursor.next.as_deref(),
+            Some("/playlists/uuid-4/relationships/items?page%5Bcursor%5D=cur%2F1%2B%3D"),
+            "cursor-only next is returned as a playlist relationship link"
+        );
+        let second_cursor = client
+            .get_playlist_tracks("uuid-4", first_cursor.next.as_deref())
+            .await
+            .expect("wrapped cursor link must be followed unchanged");
+        assert_eq!(second_cursor.tracks.len(), 1);
+        assert_eq!(second_cursor.tracks[0].title, "Cursor Only Second Track");
+        assert_eq!(
+            second_cursor.tracks[0].playlist_item_id.as_deref(),
+            Some("c-2")
+        );
+        let cursor_requests =
+            requests_to(&server, "/v2/playlists/uuid-4/relationships/items").await;
+        assert_eq!(cursor_requests.len(), 1);
+        assert_eq!(
+            query_pairs(&cursor_requests[0]),
+            vec![
+                ("page[cursor]".to_owned(), "cur/1+=".to_owned()),
+                ("include".to_owned(), "items.artists".to_owned()),
+                ("countryCode".to_owned(), "US".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_page_foreign_next_link_is_rejected_without_sending_bearer() {
+        let server = MockServer::start().await;
+        let foreign = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+            .mount(&foreign)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let foreign_next = format!(
+            "{}/v2/playlists/uuid-3/relationships/items?page%5Bcursor%5D=c1",
+            foreign.uri()
+        );
+        let err = client
+            .get_playlist_tracks("uuid-3", Some(&foreign_next))
+            .await
+            .expect_err("foreign-origin next link must be rejected");
+        assert!(
+            matches!(&err, ApiError::Transport(message) if message.contains("origin")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            foreign
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "foreign origin must never receive the bearer token"
+        );
+        assert!(
+            recorded(&server).await.is_empty(),
+            "rejected next link must not trigger auth or API requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_tracks_next_is_always_a_continuation_link() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/legacy-cursor"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("include", "items.artists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let page = client
+            .get_playlist_tracks("uuid-3", Some("legacy-cursor"))
+            .await
+            .expect("next is handled as a continuation link only");
+        assert!(page.tracks.is_empty());
+        assert!(page.next.is_none());
+        let link_requests = requests_to(&server, "/v2/legacy-cursor").await;
+        assert_eq!(link_requests.len(), 1);
+        assert!(
+            query_values(&link_requests[0], "page[cursor]").is_empty(),
+            "next must never be reinterpreted as a raw page[cursor]"
+        );
+        assert!(
+            requests_to(&server, "/v2/playlists/uuid-3/relationships/items")
+                .await
+                .is_empty(),
+            "no cursor request is sent for the playlist relationship path"
+        );
     }
 }
