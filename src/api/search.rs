@@ -16,7 +16,34 @@ struct SearchEnvelope<'a> {
     total: Option<u32>,
 }
 
-fn search_envelope<'a>(resp: &'a Value, kind: &str) -> SearchEnvelope<'a> {
+/// Path component of the continuation link the caller passed to reach the
+/// current page (e.g. `/searchResults/{id}/relationships/albums`). Cursor-only
+/// responses reuse it so the search id and result category are preserved.
+fn continuation_path(next: Option<&str>) -> Option<String> {
+    let next = next?.trim();
+    if next.is_empty() {
+        return None;
+    }
+    let without_query = next.split(['?', '#']).next().unwrap_or(next);
+    if without_query.starts_with('/') {
+        return Some(without_query.to_owned());
+    }
+    if let Some((_, rest)) = without_query.split_once("://")
+        && let Some(index) = rest.find('/')
+    {
+        return Some(rest[index..].to_owned());
+    }
+    if without_query.contains('/') {
+        return Some(format!("/{without_query}"));
+    }
+    None
+}
+
+fn search_envelope<'a>(
+    resp: &'a Value,
+    kind: &str,
+    fallback_path: Option<&str>,
+) -> SearchEnvelope<'a> {
     let Some(data) = resp.get("data").and_then(Value::as_array) else {
         return SearchEnvelope {
             refs: Vec::new(),
@@ -50,8 +77,10 @@ fn search_envelope<'a>(resp: &'a Value, kind: &str) -> SearchEnvelope<'a> {
         let refs = data.iter().collect();
         let next = non_empty_string(resp.pointer("/links/next")).or_else(|| {
             let cursor = non_empty_string(resp.pointer("/links/meta/nextCursor"))?;
+            let path = fallback_path?;
+            let separator = if path.contains('?') { '&' } else { '?' };
             Some(format!(
-                "/searchResults?page%5Bcursor%5D={}",
+                "{path}{separator}page%5Bcursor%5D={}",
                 encode_query_value(&cursor)
             ))
         });
@@ -63,8 +92,8 @@ fn search_envelope<'a>(resp: &'a Value, kind: &str) -> SearchEnvelope<'a> {
     }
 }
 
-fn parse_search_tracks_page(resp: &Value) -> SearchPage<Track> {
-    let env = search_envelope(resp, "tracks");
+fn parse_search_tracks_page(resp: &Value, fallback_path: Option<&str>) -> SearchPage<Track> {
+    let env = search_envelope(resp, "tracks", fallback_path);
     let track_map = build_included_map(resp, "tracks");
     let artist_map = build_artist_map(resp);
     let mut items = Vec::new();
@@ -86,8 +115,8 @@ fn parse_search_tracks_page(resp: &Value) -> SearchPage<Track> {
     }
 }
 
-fn parse_search_albums_page(resp: &Value) -> SearchPage<Album> {
-    let env = search_envelope(resp, "albums");
+fn parse_search_albums_page(resp: &Value, fallback_path: Option<&str>) -> SearchPage<Album> {
+    let env = search_envelope(resp, "albums", fallback_path);
     let album_map = build_included_map(resp, "albums");
     let artist_map = build_artist_map(resp);
     let artwork_map = build_included_map(resp, "artworks");
@@ -110,8 +139,8 @@ fn parse_search_albums_page(resp: &Value) -> SearchPage<Album> {
     }
 }
 
-fn parse_search_artists_page(resp: &Value) -> SearchPage<Artist> {
-    let env = search_envelope(resp, "artists");
+fn parse_search_artists_page(resp: &Value, fallback_path: Option<&str>) -> SearchPage<Artist> {
+    let env = search_envelope(resp, "artists", fallback_path);
     let artist_map = build_included_map(resp, "artists");
     let artwork_map = build_included_map(resp, "artworks");
     let mut items = Vec::new();
@@ -143,8 +172,8 @@ fn parse_search_artists_page(resp: &Value) -> SearchPage<Artist> {
     }
 }
 
-fn parse_search_playlists_page(resp: &Value) -> SearchPage<Playlist> {
-    let env = search_envelope(resp, "playlists");
+fn parse_search_playlists_page(resp: &Value, fallback_path: Option<&str>) -> SearchPage<Playlist> {
+    let env = search_envelope(resp, "playlists", fallback_path);
     let playlist_map = build_included_map(resp, "playlists");
     let artwork_map = build_included_map(resp, "artworks");
     let mut items = Vec::new();
@@ -212,8 +241,9 @@ impl ApiClient {
         query: &str,
         next: Option<&str>,
     ) -> Result<SearchPage<Track>, ApiError> {
+        let fallback = continuation_path(next);
         let resp = self.search_request(query, next, "tracks.artists").await?;
-        Ok(parse_search_tracks_page(&resp))
+        Ok(parse_search_tracks_page(&resp, fallback.as_deref()))
     }
 
     pub async fn search_albums(
@@ -221,8 +251,9 @@ impl ApiClient {
         query: &str,
         next: Option<&str>,
     ) -> Result<SearchPage<Album>, ApiError> {
+        let fallback = continuation_path(next);
         let resp = self.search_request(query, next, "albums.artists").await?;
-        Ok(parse_search_albums_page(&resp))
+        Ok(parse_search_albums_page(&resp, fallback.as_deref()))
     }
 
     pub async fn search_artists(
@@ -230,10 +261,11 @@ impl ApiClient {
         query: &str,
         next: Option<&str>,
     ) -> Result<SearchPage<Artist>, ApiError> {
+        let fallback = continuation_path(next);
         let resp = self
             .search_request(query, next, "artists.profileArt")
             .await?;
-        Ok(parse_search_artists_page(&resp))
+        Ok(parse_search_artists_page(&resp, fallback.as_deref()))
     }
 
     pub async fn search_playlists(
@@ -241,8 +273,9 @@ impl ApiClient {
         query: &str,
         next: Option<&str>,
     ) -> Result<SearchPage<Playlist>, ApiError> {
+        let fallback = continuation_path(next);
         let resp = self.search_request(query, next, "playlists").await?;
-        Ok(parse_search_playlists_page(&resp))
+        Ok(parse_search_playlists_page(&resp, fallback.as_deref()))
     }
 }
 
@@ -592,6 +625,92 @@ mod tests {
                 ("page[cursor]".to_owned(), "3nI1Esi".to_owned()),
                 ("include".to_owned(), "albums.artists".to_owned()),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn search_cursor_only_continuations_keep_relationship_path() {
+        let server = MockServer::start().await;
+        const INITIAL: &str = r#"{
+          "data": [{
+            "id": "2Lem3lJg", "type": "searchResults",
+            "attributes": { "totalNumberOfResults": 5 },
+            "relationships": { "albums": {
+              "data": [ {"id": "20115556", "type": "albums"} ],
+              "links": { "meta": { "nextCursor": "cur/1+=" } }
+            } }
+          }],
+          "included": [
+            {"id": "20115556", "type": "albums",
+             "attributes": {"title": "Random Access Memories", "numberOfItems": 13},
+             "relationships": {"artists": {"data": [{"id": "8847", "type": "artists"}]}}},
+            {"id": "8847", "type": "artists", "attributes": {"name": "Daft Punk"}}
+          ]
+        }"#;
+        const NEXT: &str = r#"{
+          "data": [ {"id": "60258234", "type": "albums"} ],
+          "links": { "meta": { "nextCursor": "next/2" } },
+          "included": [
+            {"id": "60258234", "type": "albums",
+             "attributes": {"title": "Discovery", "numberOfItems": 14},
+             "relationships": {"artists": {"data": [{"id": "8847", "type": "artists"}]}}},
+            {"id": "8847", "type": "artists", "attributes": {"name": "Daft Punk"}}
+          ]
+        }"#;
+        Mock::given(method("GET"))
+            .and(path("/v2/searchResults"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("filter[query]", "daft punk"))
+            .and(query_param("include", "albums.artists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(INITIAL)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/searchResults/2Lem3lJg/relationships/albums"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("page[cursor]", "cur/1+="))
+            .and(query_param("include", "albums.artists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(NEXT)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+
+        let first = client
+            .search_albums("daft punk", None)
+            .await
+            .expect("initial search page");
+        assert_eq!(first.total, Some(5));
+        assert_eq!(
+            first.next.as_deref(),
+            Some("/searchResults/2Lem3lJg/relationships/albums?page%5Bcursor%5D=cur%2F1%2B%3D"),
+            "cursor-only initial response keeps the relationship route"
+        );
+
+        let second = client
+            .search_albums("daft punk", first.next.as_deref())
+            .await
+            .expect("cursor page");
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].title, "Discovery");
+        assert_eq!(
+            second.next.as_deref(),
+            Some("/searchResults/2Lem3lJg/relationships/albums?page%5Bcursor%5D=next%2F2"),
+            "cursor-only relationship page keeps search id and category instead of falling back to /searchResults"
+        );
+
+        assert_eq!(
+            requests_to(&server, "/v2/searchResults").await.len(),
+            1,
+            "the initial /searchResults route is not called again without filter[query]"
+        );
+        assert_eq!(
+            requests_to(&server, "/v2/searchResults/2Lem3lJg/relationships/albums")
+                .await
+                .len(),
+            1
         );
     }
 }

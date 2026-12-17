@@ -42,39 +42,52 @@ fn mix_from_playlist(
     })
 }
 
+/// Returns the collection item refs in server order: the documented collection
+/// envelope (`data.relationships.items.data`) first, then the flat `data` array.
+fn mix_item_refs(resp: &Value) -> Vec<&Value> {
+    resp.get("data")
+        .and_then(|data| {
+            data.pointer("/relationships/items/data")
+                .and_then(Value::as_array)
+                .or_else(|| data.as_array())
+        })
+        .map(|refs| refs.iter().collect())
+        .unwrap_or_default()
+}
+
+/// One strict total-order key for the fallback: numbered titles first (by
+/// number), then unnumbered titles, with title and id as tie-breakers.
+fn mix_sort_key(mix: &Playlist) -> (u8, u32, &str, &str) {
+    let trailing_number = mix
+        .title
+        .split_whitespace()
+        .last()
+        .and_then(|word| word.parse::<u32>().ok());
+    match trailing_number {
+        Some(number) => (0, number, mix.title.as_str(), mix.uuid.as_str()),
+        None => (1, 0, mix.title.as_str(), mix.uuid.as_str()),
+    }
+}
+
 /// `data` carries the order and `included` the objects. Falls back to every
-/// included playlist sorted by trailing number/title when `data` is empty.
+/// included playlist (sorted by [`mix_sort_key`]) only when the response has no
+/// item references at all.
 fn parse_mixes(resp: &Value) -> Vec<Playlist> {
     let playlist_map = build_included_map(resp, "playlists");
     let artwork_map = build_included_map(resp, "artworks");
-    let mut playlists: Vec<Playlist> = resp
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|data| {
-            data.iter()
-                .filter_map(|item_ref| item_ref.get("id").and_then(Value::as_str))
-                .filter_map(|id| playlist_map.get(id))
-                .filter_map(|obj| mix_from_playlist(obj, &artwork_map))
-                .collect()
-        })
-        .unwrap_or_default();
-    if playlists.is_empty() {
+    let item_refs = mix_item_refs(resp);
+    let mut playlists: Vec<Playlist> = item_refs
+        .iter()
+        .filter_map(|item_ref| item_ref.get("id").and_then(Value::as_str))
+        .filter_map(|id| playlist_map.get(id))
+        .filter_map(|obj| mix_from_playlist(obj, &artwork_map))
+        .collect();
+    if item_refs.is_empty() {
         playlists = playlist_map
             .values()
             .filter_map(|obj| mix_from_playlist(obj, &artwork_map))
             .collect();
-        playlists.sort_by(|a, b| {
-            let trailing_number = |title: &str| {
-                title
-                    .split_whitespace()
-                    .last()
-                    .and_then(|word| word.parse::<u32>().ok())
-            };
-            match (trailing_number(&a.title), trailing_number(&b.title)) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                _ => a.title.cmp(&b.title),
-            }
-        });
+        playlists.sort_by(|a, b| mix_sort_key(a).cmp(&mix_sort_key(b)));
     }
     playlists
 }
@@ -305,6 +318,74 @@ mod tests {
                 .map(|mix| mix.title.as_str())
                 .collect::<Vec<_>>(),
             ["Daily Mix 1", "Daily Mix 2", "Daily Mix 10"]
+        );
+    }
+
+    #[tokio::test]
+    async fn mixes_follow_collection_items_relationship_order() {
+        let server = MockServer::start().await;
+        const RELATIONSHIP_SHAPE: &str = r#"{
+          "data": {
+            "id": "me", "type": "userDailyMixes",
+            "relationships": { "items": { "data": [
+              { "id": "m2", "type": "playlists" },
+              { "id": "m1", "type": "playlists" }
+            ] } }
+          },
+          "included": [
+            { "id": "m1", "type": "playlists", "attributes": { "name": "Daily Mix 1", "numberOfItems": 20, "playlistType": "MIX" } },
+            { "id": "m2", "type": "playlists", "attributes": { "name": "Daily Mix 2", "numberOfItems": 20, "playlistType": "MIX" } }
+          ]
+        }"#;
+        Mock::given(method("GET"))
+            .and(path("/v2/userDailyMixes/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(RELATIONSHIP_SHAPE)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let mixes = client.get_daily_mixes().await.expect("daily mixes");
+        assert_eq!(
+            mixes
+                .iter()
+                .map(|mix| mix.uuid.as_str())
+                .collect::<Vec<_>>(),
+            ["m2", "m1"],
+            "collection items relationship order wins over the sorted fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn mixes_fallback_sort_is_a_total_order() {
+        let server = MockServer::start().await;
+        const FALLBACK: &str = r#"{
+          "data": [],
+          "included": [
+            { "id": "mlive", "type": "playlists", "attributes": { "name": "Mix 10 Live" } },
+            { "id": "m10", "type": "playlists", "attributes": { "name": "Mix 10" } },
+            { "id": "mb", "type": "playlists", "attributes": { "name": "Daily Mix 1" } },
+            { "id": "m2", "type": "playlists", "attributes": { "name": "Mix 2" } },
+            { "id": "malpha", "type": "playlists", "attributes": { "name": "Alpha Mix" } },
+            { "id": "ma", "type": "playlists", "attributes": { "name": "Daily Mix 1" } }
+          ]
+        }"#;
+        Mock::given(method("GET"))
+            .and(path("/v2/userDiscoveryMixes/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(FALLBACK)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let mixes = client.get_discovery_mixes().await.expect("mixes fallback");
+        assert_eq!(
+            mixes
+                .iter()
+                .map(|mix| mix.uuid.as_str())
+                .collect::<Vec<_>>(),
+            ["ma", "mb", "m2", "m10", "malpha", "mlive"],
+            "numbered mixes sort numerically first, then unnumbered by title, with id tie-break"
         );
     }
 

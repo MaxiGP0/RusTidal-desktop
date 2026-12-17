@@ -40,7 +40,7 @@ fn parse_favorite_albums_page(resp: &Value) -> (Vec<Album>, Option<NextPage>) {
     (albums, parse_next_page(resp, Some("items")))
 }
 
-/// Parses `GET /albums/{id}?include=coverArt` into `(album, cover_url)`.
+/// Parses `GET /albums/{id}?include=coverArt,artists` into `(album, cover_url)`.
 fn parse_album_details(resp: &Value, fallback_id: u64) -> (Album, Option<String>) {
     let data = resp.get("data").filter(|data| data.is_object());
     let album_id = data
@@ -72,6 +72,9 @@ fn parse_album_tracks_page(resp: &Value, album_id: u64) -> (Vec<Track>, Option<N
     let mut tracks = Vec::new();
     if let Some(refs) = resp.get("data").and_then(Value::as_array) {
         for item_ref in refs {
+            if !is_resource_type(item_ref, "tracks") {
+                continue;
+            }
             let Some(id) = item_ref.get("id").and_then(Value::as_str) else {
                 continue;
             };
@@ -81,6 +84,17 @@ fn parse_album_tracks_page(resp: &Value, album_id: u64) -> (Vec<Track>, Option<N
             let Some(mut track) = build_track(id, track_obj, &artist_map) else {
                 continue;
             };
+            // Album item refs carry trackNumber/volumeNumber in `meta`; prefer
+            // those over the included track's attributes and keep attributes as
+            // the fallback.
+            if let Some(track_number) = value_u32(item_ref.pointer("/meta/trackNumber")) {
+                track.track_number = Some(track_number);
+            }
+            if let Some(volume_number) = value_u32(item_ref.pointer("/meta/volumeNumber"))
+                .or_else(|| value_u32(item_ref.pointer("/meta/discNumber")))
+            {
+                track.disc_number = Some(volume_number);
+            }
             let album_title = track
                 .album
                 .as_ref()
@@ -126,7 +140,7 @@ impl ApiClient {
         let resp: Value = self
             .get_openapi(
                 &format!("/albums/{album_id}"),
-                &[("include", "coverArt".to_owned())],
+                &[("include", "coverArt,artists".to_owned())],
             )
             .await?;
         Ok(parse_album_details(&resp, album_id))
@@ -175,8 +189,8 @@ mod tests {
           } },
         { "id": "191871116", "type": "albums",
           "attributes": {
-            "title": "Random Access Memories (R.A.M)", "numberOfItems": 4,
-            "releaseDate": "2021-07-22", "albumType": "EP",
+            "title": "Random Access Memories (R.A.M)", "numberOfTrackItems": 4,
+            "numberOfItems": 5, "releaseDate": "2021-07-22", "albumType": "EP",
             "mediaTags": ["LOSSLESS"]
           },
           "relationships": {
@@ -260,14 +274,15 @@ mod tests {
 
     const ALBUM_TRACKS: &str = r#"{
       "data": [
-        { "id": "431291038", "type": "tracks" },
-        { "id": "431291039", "type": "tracks" }
+        { "id": "431291038", "type": "videos", "meta": { "trackNumber": 9, "volumeNumber": 9 } },
+        { "id": "431291038", "type": "tracks", "meta": { "trackNumber": 1, "volumeNumber": 1 } },
+        { "id": "431291039", "type": "tracks", "meta": { "trackNumber": 2, "volumeNumber": 2 } },
+        { "id": "431291040", "type": "tracks" }
       ],
       "included": [
         { "id": "431291038", "type": "tracks",
           "attributes": {
             "title": "One More Time", "duration": "PT5M20S",
-            "trackNumber": 1, "discNumber": 1,
             "mediaTags": ["HIRES_LOSSLESS", "LOSSLESS"],
             "album": { "title": "Discovery" }
           },
@@ -277,12 +292,21 @@ mod tests {
         { "id": "431291039", "type": "tracks",
           "attributes": {
             "title": "Aerodynamic", "duration": "PT3M27S",
-            "trackNumber": 2, "volumeNumber": 2,
+            "trackNumber": 9, "volumeNumber": 9,
             "mediaTags": ["LOSSLESS"]
           },
           "relationships": { "artists": { "data": [
             { "id": "8847", "type": "artists" },
             { "id": "555", "type": "artists" }
+          ] } } },
+        { "id": "431291040", "type": "tracks",
+          "attributes": {
+            "title": "Digital Love", "duration": "PT5M1S",
+            "trackNumber": 3, "discNumber": 1,
+            "mediaTags": ["LOSSLESS"]
+          },
+          "relationships": { "artists": { "data": [
+            { "id": "8847", "type": "artists" }
           ] } } },
         { "id": "8847", "type": "artists", "attributes": { "name": "Daft Punk" } },
         { "id": "555", "type": "artists", "attributes": { "name": "Romanthony" } },
@@ -343,7 +367,11 @@ mod tests {
 
         let second = &albums[1];
         assert_eq!(second.title, "Random Access Memories (R.A.M)");
-        assert_eq!(second.number_of_tracks, Some(4), "numberOfItems fallback");
+        assert_eq!(
+            second.number_of_tracks,
+            Some(4),
+            "numberOfTrackItems wins over numberOfItems"
+        );
         assert_eq!(second.album_type.as_deref(), Some("EP"));
         assert_eq!(second.artist_name(), "Lambda Musique");
         assert_eq!(second.quality_badge(), Some("HI-FI"));
@@ -355,7 +383,11 @@ mod tests {
 
         let third = &albums[2];
         assert_eq!(third.title, "Discovery");
-        assert_eq!(third.number_of_tracks, Some(14));
+        assert_eq!(
+            third.number_of_tracks,
+            Some(14),
+            "numberOfItems fallback when no track count is present"
+        );
         assert_eq!(third.added_at.as_deref(), Some("2026-01-05T09:00:00.000Z"));
         assert_eq!(third.quality_badge(), Some("HI-FI"));
         assert_eq!(
@@ -375,7 +407,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/albums/55"))
             .and(query_param("countryCode", "US"))
-            .and(query_param("include", "coverArt"))
+            .and(query_param("include", "coverArt,artists"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(ALBUM_DETAILS)))
             .expect(1)
             .mount(&server)
@@ -411,13 +443,21 @@ mod tests {
             .get_album_tracks(55)
             .await
             .expect("album tracks should parse");
-        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks.len(), 3, "video item references are skipped");
         assert_eq!(tracks[0].id, 431291038);
         assert_eq!(tracks[0].title, "One More Time");
         assert_eq!(tracks[0].duration, 320);
         assert_eq!(tracks[0].artist_names(), "Daft Punk");
-        assert_eq!(tracks[0].track_number, Some(1));
-        assert_eq!(tracks[0].disc_number, Some(1));
+        assert_eq!(
+            tracks[0].track_number,
+            Some(1),
+            "trackNumber comes from the album item meta"
+        );
+        assert_eq!(
+            tracks[0].disc_number,
+            Some(1),
+            "volumeNumber comes from the album item meta"
+        );
         assert_eq!(tracks[0].album_id(), Some(55));
         assert_eq!(tracks[0].album_title(), "Discovery");
         assert_eq!(tracks[0].quality_badge(), Some("MAX"));
@@ -427,11 +467,31 @@ mod tests {
         assert_eq!(tracks[1].title, "Aerodynamic");
         assert_eq!(tracks[1].duration, 207);
         assert_eq!(tracks[1].artist_names(), "Daft Punk, Romanthony");
-        assert_eq!(tracks[1].track_number, Some(2));
-        assert_eq!(tracks[1].disc_number, Some(2), "volumeNumber fallback");
+        assert_eq!(
+            tracks[1].track_number,
+            Some(2),
+            "relationship meta wins over track attributes"
+        );
+        assert_eq!(
+            tracks[1].disc_number,
+            Some(2),
+            "relationship volumeNumber wins over track attributes"
+        );
         assert_eq!(tracks[1].album_id(), Some(55));
         assert_eq!(tracks[1].album_title(), "Discovery");
         assert_eq!(tracks[1].quality_badge(), Some("HI-FI"));
+
+        assert_eq!(tracks[2].id, 431291040);
+        assert_eq!(tracks[2].title, "Digital Love");
+        assert_eq!(tracks[2].duration, 301);
+        assert_eq!(
+            tracks[2].track_number,
+            Some(3),
+            "track attributes remain the fallback when meta has no numbers"
+        );
+        assert_eq!(tracks[2].disc_number, Some(1));
+        assert_eq!(tracks[2].album_id(), Some(55));
+        assert_eq!(tracks[2].quality_badge(), Some("HI-FI"));
 
         let detail_requests = requests_to(&server, "/v2/albums/55").await;
         assert_eq!(detail_requests.len(), 1);
@@ -439,7 +499,7 @@ mod tests {
             query_pairs(&detail_requests[0]),
             vec![
                 ("countryCode".to_owned(), "US".to_owned()),
-                ("include".to_owned(), "coverArt".to_owned()),
+                ("include".to_owned(), "coverArt,artists".to_owned()),
             ]
         );
         let track_requests = requests_to(&server, "/v2/albums/55/relationships/items").await;

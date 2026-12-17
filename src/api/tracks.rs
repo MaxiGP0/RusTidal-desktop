@@ -123,8 +123,8 @@ fn parse_lyrics(resp: &Value) -> LyricsResponse {
     };
     let lyrics = attrs
         .get("text")
-        .or_else(|| attrs.get("lyrics"))
         .and_then(Value::as_str)
+        .or_else(|| attrs.get("lyrics").and_then(Value::as_str))
         .map(str::to_owned);
     let subtitles = attrs
         .get("lrcText")
@@ -441,16 +441,54 @@ mod tests {
             .await;
 
         let (client, _rx) = test_client(&server);
-        let tracks = client
+        let err = client
             .get_favorite_tracks()
             .await
-            .expect("repeated cursor must stop the loop");
-        assert_eq!(tracks.len(), 2, "initial page + one cursor page");
+            .expect_err("a pagination loop must not be reported as a complete result");
+        match err {
+            ApiError::Api { status, message } => {
+                assert_eq!(status, 508, "{message}");
+                assert!(message.contains("pagination loop"), "{message}");
+            }
+            other => panic!("expected Api 508 pagination loop, got {other:?}"),
+        }
         assert_eq!(
             requests_to(&server, "/v2/userCollectionTracks/me")
                 .await
                 .len(),
-            2
+            2,
+            "the repeated cursor page must be detected before fetching it again"
+        );
+    }
+
+    #[test]
+    fn lyrics_text_null_falls_back_to_lyrics_alias() {
+        let parsed = parse_lyrics(&json!({
+            "included": [{
+                "type": "lyrics",
+                "attributes": {
+                    "text": null,
+                    "lyrics": "Alias plain lyrics",
+                    "subtitles": "[00:01.00] Alias timed lyrics"
+                }
+            }]
+        }));
+        assert_eq!(parsed.lyrics.as_deref(), Some("Alias plain lyrics"));
+        assert_eq!(
+            parsed.subtitles.as_deref(),
+            Some("[00:01.00] Alias timed lyrics")
+        );
+
+        let preferred = parse_lyrics(&json!({
+            "included": [{
+                "type": "lyrics",
+                "attributes": { "text": "Primary text", "lyrics": "Alias text" }
+            }]
+        }));
+        assert_eq!(
+            preferred.lyrics.as_deref(),
+            Some("Primary text"),
+            "a non-null text string keeps precedence over the lyrics alias"
         );
     }
 

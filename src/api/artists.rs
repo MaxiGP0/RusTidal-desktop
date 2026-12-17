@@ -169,13 +169,13 @@ impl ApiClient {
     ) -> Result<Vec<Album>, ApiError> {
         let params = [
             ("locale", "en-US".to_owned()),
-            ("include", "albums.coverArt".to_owned()),
+            ("include", "albums.coverArt,albums.artists".to_owned()),
         ];
         let albums = self
             .fetch_openapi_all(
                 &format!("/artists/{artist_id}/relationships/albums"),
                 &params,
-                Some("albums.coverArt"),
+                Some("albums.coverArt,albums.artists"),
                 parse_artist_albums_page,
             )
             .await?;
@@ -481,7 +481,7 @@ mod tests {
             .and(path("/v2/artists/77/relationships/albums"))
             .and(query_param("countryCode", "US"))
             .and(query_param("locale", "en-US"))
-            .and(query_param("include", "albums.coverArt"))
+            .and(query_param("include", "albums.coverArt,albums.artists"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(ARTIST_ALBUMS)))
             .expect(3)
             .mount(&server)
@@ -538,7 +538,10 @@ mod tests {
             vec![
                 ("countryCode".to_owned(), "US".to_owned()),
                 ("locale".to_owned(), "en-US".to_owned()),
-                ("include".to_owned(), "albums.coverArt".to_owned()),
+                (
+                    "include".to_owned(),
+                    "albums.coverArt,albums.artists".to_owned()
+                ),
             ]
         );
     }

@@ -4,37 +4,77 @@ use serde_json::Value;
 
 use super::*;
 
-/// Parses a radio response: the station is a playlist (in `included`, or
-/// directly in `data` when the endpoint returns it as the primary resource)
-/// whose `relationships.items.data` lists the tracks in play order.
-fn parse_radio_response(resp: &Value) -> Vec<Track> {
+/// Resolves the radio station playlist and returns its item refs.
+///
+/// The station is either the playlist object in `data` itself (direct case) or
+/// the included playlist matching the primary reference in `data` (a playlist
+/// reference object or an array of references) by both type and id, never by
+/// its position in `included`. Falls back to the first included playlist only
+/// when `data` carries no usable primary reference.
+fn radio_playlist_refs(resp: &Value) -> Vec<&Value> {
     let included = resp.get("included").and_then(Value::as_array);
-    let playlist_obj = included.and_then(|items| {
-        items
-            .iter()
-            .find(|item| item.get("type").and_then(Value::as_str) == Some("playlists"))
+    let data = resp.get("data");
+    let direct_playlist = data.filter(|data| {
+        data.is_object()
+            && is_resource_type(data, "playlists")
+            && data
+                .pointer("/relationships/items/data")
+                .and_then(Value::as_array)
+                .is_some()
     });
-    let refs: Vec<&Value> = playlist_obj
+    let primary_id = data.and_then(|data| {
+        if let Some(refs) = data.as_array() {
+            refs.iter().find_map(|reference| {
+                if is_resource_type(reference, "playlists") {
+                    reference.get("id").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+        } else if is_resource_type(data, "playlists") {
+            data.get("id").and_then(Value::as_str)
+        } else {
+            None
+        }
+    });
+    let included_playlist = included.and_then(|items| match primary_id {
+        Some(id) => items.iter().find(|item| {
+            is_resource_type(item, "playlists")
+                && item.get("id").and_then(Value::as_str) == Some(id)
+        }),
+        None => items
+            .iter()
+            .find(|item| is_resource_type(item, "playlists")),
+    });
+    let playlist_obj = direct_playlist.or(included_playlist);
+    playlist_obj
         .and_then(|playlist| {
             playlist
                 .pointer("/relationships/items/data")
                 .and_then(Value::as_array)
         })
         .or_else(|| {
-            resp.get("data")
-                .filter(|data| data.is_object())
-                .and_then(|data| {
-                    data.pointer("/relationships/items/data")
-                        .and_then(Value::as_array)
-                })
+            data.filter(|data| data.is_object()).and_then(|data| {
+                data.pointer("/relationships/items/data")
+                    .and_then(Value::as_array)
+            })
         })
         .map(|refs| refs.iter().collect())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Parses a radio response: the station playlist's `relationships.items.data`
+/// lists the tracks in play order.
+fn parse_radio_response(resp: &Value) -> Vec<Track> {
+    let refs = radio_playlist_refs(resp);
     let track_map = build_included_map(resp, "tracks");
     let artist_map = build_artist_map(resp);
     let album_map = build_included_map(resp, "albums");
     let mut tracks = Vec::new();
     for item_ref in refs {
+        if !is_resource_type(item_ref, "tracks") {
+            continue;
+        }
         let Some(id) = item_ref.get("id").and_then(Value::as_str) else {
             continue;
         };
@@ -99,6 +139,7 @@ mod tests {
       "included": [
         { "id": "radio-track-123", "type": "playlists",
           "relationships": { "items": { "data": [
+            { "id": "431291038", "type": "videos" },
             { "id": "431291038", "type": "tracks" },
             { "id": "431291039", "type": "tracks" }
           ] } } },
@@ -240,5 +281,55 @@ mod tests {
         // Tolerant of missing/null included.
         assert!(parse_radio_response(&json!({"included": null})).is_empty());
         assert!(parse_radio_response(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn radio_resolves_playlist_from_primary_reference_by_type_and_id() {
+        let referenced = json!({
+            "data": [ { "id": "station-a", "type": "playlists" } ],
+            "included": [
+                { "id": "station-b", "type": "playlists",
+                  "relationships": { "items": { "data": [
+                      { "id": "2", "type": "tracks" }
+                  ] } } },
+                { "id": "station-a", "type": "playlists",
+                  "relationships": { "items": { "data": [
+                      { "id": "1", "type": "tracks" }
+                  ] } } },
+                { "id": "1", "type": "tracks",
+                  "attributes": { "title": "Right Station", "duration": "PT1M" } },
+                { "id": "2", "type": "tracks",
+                  "attributes": { "title": "Wrong Station", "duration": "PT1M" } }
+            ]
+        });
+        let tracks = parse_radio_response(&referenced);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(
+            tracks[0].title, "Right Station",
+            "the playlist matching the primary reference id wins over included order"
+        );
+
+        // Direct playlist-object case: data itself is the station playlist.
+        let direct = json!({
+            "data": {
+                "id": "station-direct", "type": "playlists",
+                "relationships": { "items": { "data": [
+                    { "id": "3", "type": "tracks" }
+                ] } }
+            },
+            "included": [
+                { "id": "station-other", "type": "playlists",
+                  "relationships": { "items": { "data": [
+                      { "id": "4", "type": "tracks" }
+                  ] } } },
+                { "id": "3", "type": "tracks",
+                  "attributes": { "title": "Direct Station Track", "duration": "PT2M" } },
+                { "id": "4", "type": "tracks",
+                  "attributes": { "title": "Other Playlist Track", "duration": "PT2M" } }
+            ]
+        });
+        let direct_tracks = parse_radio_response(&direct);
+        assert_eq!(direct_tracks.len(), 1);
+        assert_eq!(direct_tracks[0].title, "Direct Station Track");
     }
 }

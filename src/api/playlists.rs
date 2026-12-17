@@ -39,6 +39,9 @@ pub(super) fn parse_track_relationship_items(resp: &Value) -> Vec<Track> {
     let album_map = build_included_map(resp, "albums");
     let mut tracks = Vec::new();
     for item_ref in refs {
+        if !is_resource_type(item_ref, "tracks") {
+            continue;
+        }
         let Some(id) = item_ref.get("id").and_then(Value::as_str) else {
             continue;
         };
@@ -63,11 +66,22 @@ pub(super) fn parse_track_relationship_items(resp: &Value) -> Vec<Track> {
 }
 
 /// Converts a parsed next-page reference into the string returned in
-/// [`PlaylistPage::next`]. Cursor-only responses are synthesised into the
-/// relationship link the caller sends back on the following request.
+/// [`PlaylistPage::next`]. Server links are normalized to a leading slash so
+/// callers can tell them apart from opaque cursors; cursor-only responses are
+/// synthesised into the relationship link the caller sends back next.
 fn playlist_page_next(resp: &Value, uuid_hint: Option<&str>) -> Option<String> {
     match parse_next_page(resp, Some("items"))? {
-        NextPage::Link(link) => Some(link),
+        NextPage::Link(link) => {
+            let trimmed = link.trim();
+            if trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+                || trimmed.starts_with('/')
+            {
+                Some(trimmed.to_owned())
+            } else {
+                Some(format!("/{}", trimmed.trim_start_matches('/')))
+            }
+        }
         NextPage::Cursor(cursor) => {
             let uuid = uuid_hint?;
             Some(format!(
@@ -102,6 +116,9 @@ pub(super) fn parse_playlist_page(resp: &Value, uuid_hint: Option<&str>) -> Play
     let album_map = build_included_map(resp, "albums");
     let mut tracks = Vec::new();
     for item_ref in refs {
+        if !is_resource_type(item_ref, "tracks") {
+            continue;
+        }
         let Some(id) = item_ref.get("id").and_then(Value::as_str) else {
             continue;
         };
@@ -393,6 +410,8 @@ mod tests {
         "relationships": {
           "items": {
             "data": [
+              { "id": "431291038", "type": "videos",
+                "meta": { "itemId": "video-item", "addedAt": "2026-10-15T18:20:27.000000Z" } },
               { "id": "431291038", "type": "tracks",
                 "meta": { "itemId": "item-1", "addedAt": "2026-10-15T18:20:28.091909Z" } },
               { "id": "431291038", "type": "tracks", "meta": { "itemId": "item-2" } },
@@ -424,6 +443,7 @@ mod tests {
 
     const PLAYLIST_TRACKS_PAGE_2: &str = r#"{
       "data": [
+        { "id": "431291039", "type": "videos", "meta": { "itemId": "video-item-2" } },
         { "id": "431291039", "type": "tracks", "meta": { "itemId": "item-3" } }
       ],
       "included": [
@@ -741,5 +761,173 @@ mod tests {
                 ("include".to_owned(), "coverArt".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn owned_ids_pagination_loop_is_error_not_partial_success() {
+        let server = MockServer::start().await;
+        const LOOP_PAGE: &str = r#"{
+          "data": [ { "id": "owned-a", "type": "playlists" } ],
+          "links": { "meta": { "nextCursor": "same-cursor" } }
+        }"#;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists"))
+            .and(query_param_is_missing("page[cursor]"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(LOOP_PAGE)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists"))
+            .and(query_param("page[cursor]", "same-cursor"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(LOOP_PAGE)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let err = client
+            .get_owned_playlist_ids()
+            .await
+            .expect_err("a repeated continuation must not certify a partial set");
+        match err {
+            ApiError::Api { status, message } => {
+                assert_eq!(status, 508, "{message}");
+                assert!(message.contains("pagination loop"), "{message}");
+            }
+            other => panic!("expected Api 508 pagination loop, got {other:?}"),
+        }
+        assert_eq!(requests_to(&server, "/v2/playlists").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pagination_detects_cursor_and_link_forms_of_the_same_request() {
+        let server = MockServer::start().await;
+        const PAGE_1: &str = r#"{
+          "data": [ { "id": "owned-a", "type": "playlists" } ],
+          "links": { "meta": { "nextCursor": "c2" } }
+        }"#;
+        const PAGE_2: &str = r#"{
+          "data": [ { "id": "owned-b", "type": "playlists" } ],
+          "links": { "next": "/playlists?filter%5Bowners.id%5D=me&countryCode=US&page%5Bcursor%5D=c2" }
+        }"#;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists"))
+            .and(query_param_is_missing("page[cursor]"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(PAGE_1)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists"))
+            .and(query_param("page[cursor]", "c2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(PAGE_2)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let err = client
+            .get_owned_playlist_ids()
+            .await
+            .expect_err("link repeating the cursor request must be detected as a loop");
+        match err {
+            ApiError::Api { status, message } => {
+                assert_eq!(status, 508, "{message}");
+                assert!(message.contains("pagination loop"), "{message}");
+            }
+            other => panic!("expected Api 508 pagination loop, got {other:?}"),
+        }
+        assert_eq!(
+            requests_to(&server, "/v2/playlists").await.len(),
+            2,
+            "the equivalent link request must be detected before it is fetched"
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_page_normalizes_relative_links_and_keeps_raw_cursor_input() {
+        let server = MockServer::start().await;
+        const FIRST: &str = r#"{
+          "data": {
+            "id": "uuid-3", "type": "playlists",
+            "attributes": { "numberOfItems": 2 },
+            "relationships": {
+              "items": {
+                "data": [ { "id": "431291038", "type": "tracks", "meta": { "itemId": "r-1" } } ],
+                "links": { "next": "playlists/uuid-3/relationships/items?page%5Bcursor%5D=rel-1&countryCode=US" }
+              }
+            }
+          },
+          "included": [
+            { "id": "431291038", "type": "tracks", "attributes": { "title": "Relative Link Track", "duration": "PT1M" } }
+          ]
+        }"#;
+        const NEXT: &str = r#"{
+          "data": [ { "id": "431291039", "type": "tracks", "meta": { "itemId": "r-2" } } ],
+          "included": [
+            { "id": "431291039", "type": "tracks", "attributes": { "title": "Followed Next Link", "duration": "PT2M" } }
+          ]
+        }"#;
+        const RAW_CURSOR_PAGE: &str = r#"{
+          "data": [ { "id": "431291040", "type": "tracks", "meta": { "itemId": "r-3" } } ],
+          "included": [
+            { "id": "431291040", "type": "tracks", "attributes": { "title": "Raw Cursor Track", "duration": "PT3M" } }
+          ]
+        }"#;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists/uuid-3"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("include", "items.artists"))
+            .and(query_param("include", "coverArt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(FIRST)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists/uuid-3/relationships/items"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("include", "items.artists"))
+            .and(query_param("page[cursor]", "rel-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(NEXT)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists/uuid-3/relationships/items"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("include", "items.artists"))
+            .and(query_param("page[cursor]", "raw-cursor"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(RAW_CURSOR_PAGE)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let first = client
+            .get_playlist_tracks("uuid-3", None)
+            .await
+            .expect("first page");
+        assert_eq!(
+            first.next.as_deref(),
+            Some("/playlists/uuid-3/relationships/items?page%5Bcursor%5D=rel-1&countryCode=US"),
+            "server paths without a leading slash are normalized before being returned"
+        );
+
+        let second = client
+            .get_playlist_tracks("uuid-3", first.next.as_deref())
+            .await
+            .expect("normalized link must be followed as a link, not as a cursor");
+        assert_eq!(second.tracks.len(), 1);
+        assert_eq!(second.tracks[0].title, "Followed Next Link");
+        assert_eq!(second.tracks[0].playlist_item_id.as_deref(), Some("r-2"));
+
+        let raw = client
+            .get_playlist_tracks("uuid-3", Some("raw-cursor"))
+            .await
+            .expect("raw opaque cursor input keeps working");
+        assert_eq!(raw.tracks.len(), 1);
+        assert_eq!(raw.tracks[0].title, "Raw Cursor Track");
+        assert_eq!(raw.tracks[0].playlist_item_id.as_deref(), Some("r-3"));
     }
 }

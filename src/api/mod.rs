@@ -556,57 +556,105 @@ enum PageSource {
     Link(String),
 }
 
-impl PageSource {
-    fn key(&self) -> String {
-        match self {
-            PageSource::Initial => "initial".to_owned(),
-            PageSource::Cursor(cursor) => format!("cursor:{cursor}"),
-            PageSource::Link(link) => format!("link:{link}"),
-        }
-    }
-}
-
 impl ApiClient {
-    /// GETs an arbitrary v2 link (`links.next` path or absolute URL), adding
+    /// Builds the URL for a v2 `path` + params, mirroring [`get_openapi`]'s
+    /// query (`countryCode` first, then the caller params).
+    fn openapi_url(&self, path: &str, params: &[(&str, String)]) -> Result<reqwest::Url, ApiError> {
+        let raw = join_url(&self.endpoints.v2, path);
+        let mut url = reqwest::Url::parse(&raw)
+            .map_err(|err| ApiError::Transport(format!("invalid API URL: {err}")))?;
+        let country = self.country_code();
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("countryCode", &country);
+            for (key, value) in params {
+                query.append_pair(key, value);
+            }
+        }
+        Ok(url)
+    }
+
+    /// Resolves a continuation link against the configured v2 base and rejects
+    /// any destination outside the configured API origin (scheme, host and
+    /// effective port must match; embedded credentials are refused) so the
+    /// bearer token is never attached to an arbitrary link. Missing `include`
+    /// and `countryCode` params are then appended.
+    fn build_openapi_link_url(
+        &self,
+        link: &str,
+        ensure_include: Option<&str>,
+    ) -> Result<reqwest::Url, ApiError> {
+        let base = reqwest::Url::parse(&self.endpoints.v2)
+            .map_err(|err| ApiError::Transport(format!("invalid API base URL: {err}")))?;
+        if !matches!(base.scheme(), "http" | "https") {
+            return Err(ApiError::Transport(
+                "unsupported API base URL scheme".to_owned(),
+            ));
+        }
+        let trimmed = link.trim();
+        let mut url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            reqwest::Url::parse(trimmed)
+                .map_err(|_| ApiError::Transport("invalid continuation URL".to_owned()))?
+        } else {
+            let base_str = base.as_str().trim_end_matches('/');
+            let joined = if let Some(rest) = trimmed.strip_prefix("/v2/") {
+                format!("{base_str}/{rest}")
+            } else {
+                format!("{base_str}/{}", trimmed.trim_start_matches('/'))
+            };
+            reqwest::Url::parse(&joined)
+                .map_err(|_| ApiError::Transport("invalid continuation URL".to_owned()))?
+        };
+        let same_origin = url.scheme() == base.scheme()
+            && url.host_str() == base.host_str()
+            && url.port_or_known_default() == base.port_or_known_default()
+            && url.username().is_empty()
+            && url.password().is_none();
+        if !same_origin {
+            return Err(ApiError::Transport(format!(
+                "refusing authenticated continuation outside the configured API origin: {}",
+                url.origin().ascii_serialization()
+            )));
+        }
+        let has_include = url.query_pairs().any(|(key, _)| key == "include");
+        let has_country = url.query_pairs().any(|(key, _)| key == "countryCode");
+        let country = self.country_code();
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(include) = ensure_include.map(str::trim).filter(|inc| !inc.is_empty())
+                && !has_include
+            {
+                query.append_pair("include", include);
+            }
+            if !has_country {
+                query.append_pair("countryCode", &country);
+            }
+        }
+        Ok(url)
+    }
+
+    /// GETs an arbitrary v2 link (`links.next` path or same-origin URL), adding
     /// `include` and `countryCode` when the link does not carry them already.
     pub(crate) async fn get_openapi_link(
         &self,
         link: &str,
         ensure_include: Option<&str>,
     ) -> Result<Value, ApiError> {
-        let base = self.endpoints.v2.trim_end_matches('/');
-        let mut url = if link.starts_with("http://") || link.starts_with("https://") {
-            link.to_owned()
-        } else if let Some(rest) = link.strip_prefix("/v2/") {
-            format!("{base}/{rest}")
-        } else {
-            format!("{base}/{}", link.trim_start_matches('/'))
-        };
-        if let Some(include) = ensure_include.map(str::trim).filter(|inc| !inc.is_empty())
-            && !query_has_key(&url, "include")
-        {
-            url.push_str(if url.contains('?') {
-                "&include="
-            } else {
-                "?include="
-            });
-            url.push_str(include);
-        }
-        if !query_has_key(&url, "countryCode") {
-            url.push_str(if url.contains('?') {
-                "&countryCode="
-            } else {
-                "?countryCode="
-            });
-            url.push_str(&self.country_code());
-        }
-        let text = self.send_checked(Method::GET, &url, &[], None).await?;
+        let url = self.build_openapi_link_url(link, ensure_include)?;
+        let text = self
+            .send_checked(Method::GET, url.as_str(), &[], None)
+            .await?;
         parse_json(&text)
     }
 
     /// Drains every page of a paginated v2 endpoint, following `links.next`
-    /// and `links.meta.nextCursor` from `parse` until a page has no next page
-    /// (or a link/cursor repeats, guarding against pagination loops).
+    /// and `links.meta.nextCursor` from `parse` until a page has no next page.
+    ///
+    /// Every request (initial, cursor or link; normalized as origin + path +
+    /// query pairs) is checked against the previously requested pages before
+    /// being fetched. A repeated request means pagination looped, so the drain
+    /// fails with `ApiError::Api { status: 508, .. }` instead of returning the
+    /// partial rows collected so far as if the list were complete.
     pub(crate) async fn fetch_openapi_all<T>(
         &self,
         path: &str,
@@ -618,15 +666,28 @@ impl ApiClient {
         let mut seen = HashSet::new();
         let mut source = PageSource::Initial;
         loop {
-            let resp: Value = match &source {
-                PageSource::Initial => self.get_openapi(path, params).await?,
+            let url = match &source {
+                PageSource::Initial => self.openapi_url(path, params)?,
                 PageSource::Cursor(cursor) => {
                     let mut all: Vec<(&str, String)> = params.to_vec();
                     all.push(("page[cursor]", cursor.clone()));
-                    self.get_openapi(path, &all).await?
+                    self.openapi_url(path, &all)?
                 }
-                PageSource::Link(link) => self.get_openapi_link(link, include_hint).await?,
+                PageSource::Link(link) => self.build_openapi_link_url(link, include_hint)?,
             };
+            if !seen.insert(request_identity(&url)) {
+                return Err(ApiError::Api {
+                    status: 508,
+                    message: format!(
+                        "pagination loop detected: repeated request to {}",
+                        url.path()
+                    ),
+                });
+            }
+            let text = self
+                .send_checked(Method::GET, url.as_str(), &[], None)
+                .await?;
+            let resp: Value = parse_json(&text)?;
             let (page_items, next) = parse(&resp);
             items.extend(page_items);
             let Some(next) = next.filter(|next| !next.is_empty()) else {
@@ -636,20 +697,33 @@ impl ApiClient {
                 NextPage::Link(link) => PageSource::Link(link),
                 NextPage::Cursor(cursor) => PageSource::Cursor(cursor),
             };
-            if !seen.insert(source.key()) {
-                break;
-            }
         }
         Ok(items)
     }
 }
 
-fn query_has_key(url: &str, key: &str) -> bool {
-    url.split_once('?').is_some_and(|(_, query)| {
-        query
-            .split('&')
-            .any(|pair| pair.split('=').next() == Some(key))
-    })
+/// Normalized identity of an authenticated GET (origin + path + sorted query
+/// pairs) used to detect pagination loops across cursor and link forms.
+fn request_identity(url: &reqwest::Url) -> String {
+    let mut pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    pairs.sort();
+    let mut identity = format!(
+        "{}://{}:{}{}",
+        url.scheme(),
+        url.host_str().unwrap_or_default(),
+        url.port_or_known_default().unwrap_or_default(),
+        url.path().trim_end_matches('/')
+    );
+    for (key, value) in pairs {
+        identity.push('\u{1f}');
+        identity.push_str(&key);
+        identity.push('=');
+        identity.push_str(&value);
+    }
+    identity
 }
 
 fn non_empty_string(value: Option<&Value>) -> Option<String> {
@@ -699,39 +773,56 @@ pub(crate) fn parse_next_page(resp: &Value, relationship: Option<&str>) -> Optio
     non_empty_string(resp.pointer("/meta/nextCursor")).map(NextPage::Cursor)
 }
 
-/// `PT5M10S` → 310. Saturating so absurd inputs never overflow.
+/// `PT5M10S` → 310, `PT1M2.5S` → 62 (fractional units are parsed, then the
+/// total is truncated to whole seconds). Clamped to `u32::MAX` so absurd
+/// inputs never overflow.
 pub(crate) fn parse_iso_duration(raw: &str) -> u32 {
     let trimmed = raw.trim();
     let body = trimmed.strip_prefix('P').unwrap_or(trimmed);
     let body = body.strip_prefix('T').unwrap_or(body);
-    let mut seconds = 0u32;
-    let mut current = String::new();
+    let mut total = 0.0_f64;
+    let mut digits = String::new();
+    let mut fraction_digits = String::new();
+    let mut after_point = false;
     for ch in body.chars() {
         match ch {
-            '0'..='9' => current.push(ch),
-            'H' => {
-                if let Ok(hours) = current.parse::<u32>() {
-                    seconds = seconds.saturating_add(hours.saturating_mul(3600));
+            '0'..='9' => {
+                if after_point {
+                    fraction_digits.push(ch);
+                } else {
+                    digits.push(ch);
                 }
-                current.clear();
             }
-            'M' => {
-                if let Ok(minutes) = current.parse::<u32>() {
-                    seconds = seconds.saturating_add(minutes.saturating_mul(60));
-                }
-                current.clear();
+            '.' | ',' => after_point = true,
+            'H' | 'M' | 'S' => {
+                let multiplier = match ch {
+                    'H' => 3600.0,
+                    'M' => 60.0,
+                    _ => 1.0,
+                };
+                let whole = digits.parse::<f64>().unwrap_or(0.0);
+                let fraction = if fraction_digits.is_empty() {
+                    0.0
+                } else {
+                    format!("0.{fraction_digits}").parse::<f64>().unwrap_or(0.0)
+                };
+                total += (whole + fraction) * multiplier;
+                digits.clear();
+                fraction_digits.clear();
+                after_point = false;
             }
-            'S' => {
-                if let Ok(secs) = current.parse::<u32>() {
-                    seconds = seconds.saturating_add(secs);
-                }
-                current.clear();
+            'T' | 'D' => {
+                digits.clear();
+                fraction_digits.clear();
+                after_point = false;
             }
-            'T' => current.clear(),
             _ => {}
         }
     }
-    seconds
+    if !total.is_finite() || total <= 0.0 {
+        return 0;
+    }
+    total.floor().min(f64::from(u32::MAX)) as u32
 }
 
 /// Duration from track attributes: ISO-8601 strings (`PT3M58S`) or plain
@@ -777,6 +868,11 @@ pub(crate) fn extract_media_metadata(
                 .map(str::to_owned)
                 .collect(),
         })
+}
+
+/// True when a JSON:API resource or reference declares the given `type`.
+pub(crate) fn is_resource_type(obj: &Value, ty: &str) -> bool {
+    obj.get("type").and_then(Value::as_str) == Some(ty)
 }
 
 /// Indexes one `type` out of `included` by id, for relationships that only
@@ -1083,7 +1179,8 @@ pub(crate) fn build_album(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        number_of_tracks: value_u32(attrs.get("numberOfTracks"))
+        number_of_tracks: value_u32(attrs.get("numberOfTrackItems"))
+            .or_else(|| value_u32(attrs.get("numberOfTracks")))
             .or_else(|| value_u32(attrs.get("numberOfItems"))),
         release_date: attrs
             .get("releaseDate")
@@ -2088,5 +2185,127 @@ mod tests {
         assert_eq!(cover_art_url(full, 320), full);
         let plain_http = "http://example.com/custom-cover.png";
         assert_eq!(cover_art_url(plain_http, 640), plain_http);
+    }
+
+    #[tokio::test]
+    async fn continuation_links_must_stay_on_configured_origin() {
+        let server = MockServer::start().await;
+        let foreign = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+            .mount(&foreign)
+            .await;
+
+        let cfg = fresh_config("fresh-token");
+        let (client, _rx) = client_for(&cfg, &server);
+
+        // (a) An absolute link on another origin is rejected before any bearer token is sent.
+        let off_origin = format!(
+            "{}/v2/searchResults/abc/relationships/albums?countryCode=AR&page%5Bcursor%5D=x",
+            foreign.uri()
+        );
+        let err = client
+            .search_albums("q", Some(&off_origin))
+            .await
+            .expect_err("off-origin continuation must be rejected");
+        assert!(
+            matches!(&err, ApiError::Transport(message) if message.contains("origin")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            foreign
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "foreign origin must never receive the authenticated request"
+        );
+        assert!(
+            recorded(&server).await.is_empty(),
+            "a rejected continuation must not trigger auth or API requests"
+        );
+
+        // (b) An HTTPS base with a plain-HTTP continuation on the same host:port is a
+        // downgrade and must be rejected before sending the token.
+        let foreign_port = foreign.uri().rsplit(':').next().expect("port").to_owned();
+        let https_endpoints = Endpoints {
+            auth: format!("https://127.0.0.1:{foreign_port}/oauth2"),
+            v1: format!("https://127.0.0.1:{foreign_port}/v1"),
+            v2: format!("https://127.0.0.1:{foreign_port}/v2"),
+        };
+        let (tx, _rx2) = unbounded_channel();
+        let https_client = ApiClient::new(&cfg, https_endpoints, tx);
+        let downgrade = format!("http://127.0.0.1:{foreign_port}/v2/steal");
+        let err = https_client
+            .search_albums("q", Some(&downgrade))
+            .await
+            .expect_err("scheme downgrade must be rejected");
+        assert!(
+            matches!(&err, ApiError::Transport(message) if message.contains("origin")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            foreign
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "downgraded continuation must never be sent"
+        );
+
+        // (c) A same-origin absolute link is still followed and gets the missing
+        // include/countryCode params appended.
+        Mock::given(method("GET"))
+            .and(path("/v2/searchResults/2Lem3lJg/relationships/albums"))
+            .and(bearer_token("fresh-token"))
+            .and(query_param("countryCode", "AR"))
+            .and(query_param("page[cursor]", "c1"))
+            .and(query_param("include", "albums.artists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "60258234", "type": "albums"}],
+                "included": [{"id": "60258234", "type": "albums", "attributes": {"title": "Discovery"}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let same_origin = format!(
+            "{}/v2/searchResults/2Lem3lJg/relationships/albums?countryCode=AR&page%5Bcursor%5D=c1",
+            server.uri()
+        );
+        let page = client
+            .search_albums("q", Some(&same_origin))
+            .await
+            .expect("same-origin absolute link must be followed");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].title, "Discovery");
+        assert!(
+            foreign
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn iso_duration_parses_whole_and_fractional_seconds() {
+        assert_eq!(parse_iso_duration("PT3M58S"), 238);
+        assert_eq!(parse_iso_duration("PT1M2S"), 62);
+        assert_eq!(
+            parse_iso_duration("PT1M2.5S"),
+            62,
+            "fractional seconds must not be concatenated into the whole part"
+        );
+        assert_eq!(parse_iso_duration("PT0.5S"), 0);
+        assert_eq!(parse_iso_duration("PT1H2M3.9S"), 3723);
+        assert_eq!(parse_iso_duration("PT5M"), 300);
+        assert_eq!(parse_iso_duration("PT45S"), 45);
+        assert_eq!(parse_iso_duration("P0DT1H"), 3600);
+        assert_eq!(parse_iso_duration(""), 0);
+        let attrs = serde_json::from_value::<serde_json::Map<String, Value>>(
+            json!({"duration": "PT1M2.5S"}),
+        )
+        .unwrap();
+        assert_eq!(parse_track_duration(&attrs), 62);
     }
 }
