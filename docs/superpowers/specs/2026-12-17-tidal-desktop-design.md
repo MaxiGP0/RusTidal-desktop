@@ -26,6 +26,7 @@ El disparador fue Riptide (TUI en Rust que solo corre en Linux/macOS). Su códig
 - Controles multimedia de Windows (SMTC): teclas multimedia y overlay de «Ahora suena» con metadatos y portada.
 - Persistencia: preferencias, cola/sesión restaurable, caché de portadas en disco, logs; pantalla de Ajustes.
 - Estados de carga, vacío y error; toasts; atajos de teclado.
+- **UI bilingüe español/inglés**: todos los textos de la interfaz centralizados; selector de idioma en Ajustes que aplica en vivo sin reiniciar y persiste; por defecto sigue el idioma de Windows (`es` → español, cualquier otro → inglés).
 - Scripts de toolchain, descarga de mpv y build de release; README con uso, login y limitaciones; tests unitarios.
 
 ### No‑objetivos (v1)
@@ -34,7 +35,7 @@ El disparador fue Riptide (TUI en Rust que solo corre en Linux/macOS). Su códig
 - Video, podcasts, Tidal Connect, feed social, conciertos, merchandising, «Para ti» algorítmico más allá de los mixes que da la API.
 - Instalador MSI/Inno, firma de código, auto‑update, Microsoft Store.
 - Selector de dispositivo de salida, ecualizador, crossfade, ReplayGain, multiventana.
-- Multi‑cuenta, i18n (la UI va en español en v1, strings centralizados).
+- Multi‑cuenta; idiomas adicionales fuera de español/inglés.
 - Tests E2E automatizados contra Tidal (se usa checklist manual).
 
 ### Anti‑objetivos
@@ -131,6 +132,7 @@ tidal-desktop/
   src/lyrics.rs                # fetch + parseo LRC + línea activa
   src/media_controls.rs        # souvlaki (SMTC)
   src/covers.rs                # caché de portadas en disco + cola de descarga
+  src/i18n.rs                  # textos es/en (struct tipado por locale) + selección de idioma
   src/ui/mod.rs                # layout raíz: sidebar, topbar, contenido, now playing, panel
   src/ui/{theme,home,search,library,detail,playlists,downloads,settings,
           queue_panel,lyrics_panel,widgets,login}.rs
@@ -227,7 +229,7 @@ Rutas con `dirs` (`config_dir` = `%APPDATA%`, `cache_dir`/`data_local_dir` = `%L
 | `%LOCALAPPDATA%\tidal-desktop\cache\manifests\` | m3u8 temporales de FLAC multiparte (limpiar al salir) |
 | `%LOCALAPPDATA%\tidal-desktop\logs\` | logs diarios `tidal-desktop.log.<fecha>` |
 
-`prefs`: `volume`, `shuffle`, `repeat` (`off|queue|track`), `queue_panel_open`, `right_panel_tab` (`queue|lyrics`), `theme` (v1 solo `dark`), `download_dir`, `quality_pref` (`lossless_preferred` por defecto | `high`), `concurrent_downloads` (2), `window_size`, `sorts` por lista (`tracks`, `albums`, `artists`, `playlists`: `alpha|date|artist`). Guardado atómico inmediato en login/refresh/logout y al cambiar preferencias críticas; el resto al salir.
+`prefs`: `volume`, `shuffle`, `repeat` (`off|queue|track`), `queue_panel_open`, `right_panel_tab` (`queue|lyrics`), `theme` (v1 solo `dark`), `language` (`system|es|en`, por defecto `system`), `download_dir`, `quality_pref` (`lossless_preferred` por defecto | `high`), `concurrent_downloads` (2), `window_size`, `sorts` por lista (`tracks`, `albums`, `artists`, `playlists`: `alpha|date|artist`). Guardado atómico inmediato en login/refresh/logout y al cambiar preferencias críticas; el resto al salir.
 
 ### 5.10 Interfaz de usuario
 
@@ -264,7 +266,8 @@ Rutas con `dirs` (`config_dir` = `%APPDATA%`, `cache_dir`/`data_local_dir` = `%L
 - **Detalle de artista**: foto, nombre, seguidores si viene, botón Seguir/Siguiendo, «Radio del artista»; bio; pestañas Populares / Álbumes / EPs / Sencillos.
 - **Detalle de playlist/mix**: cabecera con portada, título, tipo, nº tracks; Play, Aleatorio, Guardar/Guardar en biblioteca, Descargar, ⋯ (renombrar/borrar si es propia); lista de tracks con ⋯.
 - **Descargas**: sección «En curso» (barra de progreso, cancelar) y «Descargadas» (filtro, abrir carpeta, borrar); botón «Elegir carpeta».
-- **Ajustes** (modal o página): Cuenta (ID, país, nota del plan, Cerrar sesión), Reproducción (calidad preferida, gapless siempre activo), Descargas (carpeta, concurrencia), Apariencia (tema oscuro), Almacenamiento (tamaño de caché de portadas, borrar caché), Acerca de (versión, licencia GPL‑3.0, atribución a Riptide, aviso de cliente no oficial).
+- **Ajustes** (modal o página): Cuenta (ID, país, nota del plan, Cerrar sesión), Reproducción (calidad preferida, gapless siempre activo), Descargas (carpeta, concurrencia), Apariencia (tema oscuro, **idioma: Sistema / Español / English**), Almacenamiento (tamaño de caché de portadas, borrar caché), Acerca de (versión, licencia GPL‑3.0, atribución a Riptide, aviso de cliente no oficial).
+- **Idiomas (i18n)**: `src/i18n.rs` define `Language { Es, En }` y un struct de textos tipado (campos por cada string de UI: navegación, botones, estados, toasts, menús, ajustes, tooltips, confirmaciones), de modo que el compilador exige que ambos idiomas estén completos. En runtime `Lang::resolve()`: `prefs.language` si es `es`/`en`, si no el locale del sistema (Windows en español → `Es`, resto → `En`). Cambiar el idioma en Ajustes surte efecto inmediato (la UI lee los textos desde el estado en cada frame) y persiste. Nombres propios de Tidal (títulos, artistas, playlists) y mensajes de error crudos de la API se muestran tal cual; fechas relativas («Hoy»/«Today») y etiquetas de calidad se localizan.
 - **Barra Now Playing**: portada 64 px con esquinas redondeadas; título/artista/álbum clicables; shuffle, anterior, play/pausa, siguiente, repeat; barra de seek con tiempos; badge de calidad entregada; volumen + mute; botones Cola y Letras que abren/colapsan el panel derecho. Sin pista: estado vacío discreto.
 - **Panel derecho**: pestañas Cola / Letras. Cola: «Sonando ahora», «A continuación» (arrastrar para reordenar o ↑/↓), quitar, clic para saltar, «Vaciar próximas». Letras: si hay LRC sincronizado, línea activa resaltada y auto‑scroll (calculada desde posición interpolada), clic en línea busca ahí; si solo hay texto plano, se muestra con scroll; si no hay, «Sin letras para esta pista».
 - **Menús contextuales de track**: Reproducir, Reproducir a continuación, Añadir a la cola, Añadir a playlist…, ♥ Me gusta/Quitar, Ir al artista, Ir al álbum, Iniciar radio, Descargar / Quitar descarga, Copiar enlace de Tidal. De álbum/playlist: Reproducir, Aleatorio, Añadir a la cola, ♥/Guardar, Descargar, Copiar enlace, (renombrar/borrar si propia).
@@ -302,6 +305,7 @@ Rutas con `dirs` (`config_dir` = `%APPDATA%`, `cache_dir`/`data_local_dir` = `%L
   - `lyrics`: parseo LRC → lista (timestamp, texto), línea activa para una posición, letra plana.
   - Descargas: saneado de rutas, numeración de discos, colisiones, `.part`→rename, resolución `root\rel_path`, poda de índice si falta archivo, limpieza de `.part` huérfanos, cambio de `download_dir` no invalida entradas viejas.
   - Config: roundtrip JSON, escritura atómica.
+  - `i18n`: completitud de ambos idiomas (garantizada por el struct tipado), resolución `system` según locale y fallback a inglés.
   - `covers`: construcción de URL de imagen.
 - **Integración local opcional**: Player worker contra mpv real reproduciendo un WAV/FLAC silencioso local (se salta si no hay mpv), verificando `file-loaded`, `end-file(eof)` y posición.
 - **Checklist manual en este PC (definición de hecho)**:
@@ -320,12 +324,13 @@ Rutas con `dirs` (`config_dir` = `%APPDATA%`, `cache_dir`/`data_local_dir` = `%L
   13. Cerrar sesión → Login; volver a iniciar; descargas siguen reproduciéndose.
   14. Cierre de ventana no deja `mpv.exe` huérfano.
   15. La UI sigue fluida durante búsquedas y descargas; en reposo (pausado) el uso de CPU es ~0 %.
+  16. Cambiar idioma en Ajustes (Sistema / Español / English) actualiza toda la UI al instante y persiste tras reiniciar; ambos idiomas se revisan visualmente en las vistas principales.
 
 ## 6. Tamaño y fases
 
 Es un proyecto grande (app de escritorio completa). Se construye en 8 hitos, cada uno deja la app ejecutable:
 
-1. **Base**: toolchain GNU + MinGW, esqueleto cargo/eframe, `fetch-mpv.ps1`, ventana con tema oscuro.
+1. **Base**: toolchain GNU + MinGW, esqueleto cargo/eframe, `fetch-mpv.ps1`, ventana con tema oscuro, base i18n es/en.
 2. **Auth + config**: `config.rs`, login por dispositivo en UI, refresh, logout, persistencia.
 3. **API core**: `ApiClient`, modelos y parsers con fixtures/tests, workers y canales.
 4. **Audio**: `player` (mpv + named pipe), resolución de stream, cola, barra Now Playing funcional.
@@ -353,7 +358,7 @@ Es un proyecto grande (app de escritorio completa). Se construye en 8 hitos, cad
 - Audio con **mpv como proceso separado** (named pipe JSON) y no libmpv embebido: menos FFI/compilación, mismo enfoque que Riptide.
 - **Descargas** lossless FLAC (preferente) o AAC de fallback, para uso personal; sin DRM.
 - Tokens en `%APPDATA%\tidal-desktop\config.json` (por usuario, escritura atómica), como Riptide; contraseña nunca se ingresa en la app.
-- UI **en español**, tema oscuro único en v1, renderer `glow` con fallback `wgpu`.
+- UI **bilingüe español/inglés** (selector en Ajustes, por defecto idioma del sistema con fallback a inglés), tema oscuro único en v1, renderer `glow` con fallback `wgpu`.
 - Rustls en lugar de native‑tls; sin dependencias C nativas salvo el binario mpv.
 - **Login no bloquea la app**: es una vista dentro del shell; Descargas y Ajustes accesibles sin sesión. Solo un rechazo real de autorización emite `SessionExpired`; errores de red no cierran sesión (banner «Sin conexión»).
 - `GET /v1/sessions` en cada arranque con token válido y tras refresh (en segundo plano; fallo de red no fatal).
