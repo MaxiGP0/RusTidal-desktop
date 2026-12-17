@@ -1,0 +1,33 @@
+[package]
+name = "tidal-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+eframe = "0.38"
+egui = "0.38"
+egui_extras = { version = "0.38", features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "process", "sync", "time", "io-util"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "form", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+futures = "0.3"
+base64 = "0.23"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "7"
+open = "5"
+lofty = "0.26"
+rfd = "0.18"
+souvlaki = "0.9"
+sys-locale = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+
+[dev-dependencies]
+wiremock = "0.6"
+tempfile = "3"

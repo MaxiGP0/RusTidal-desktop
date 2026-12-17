@@ -1,0 +1,72 @@
+// Hide the console window in release builds; debug builds keep it for logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod api;
+mod app;
+mod auth;
+mod config;
+mod i18n;
+mod ui;
+
+use std::path::Path;
+
+use eframe::egui;
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::EnvFilter;
+
+/// Starts daily rolling file logging in `log_dir` (`tidal-desktop.log.<date>`),
+/// filtered by `TIDAL_DESKTOP_LOG` (default `warn`). Keeps the non-blocking
+/// worker guard alive by returning it to `main`; if the log directory cannot
+/// be created, logging degrades to a sink so startup never fails.
+fn init_logging(log_dir: &Path) -> Option<WorkerGuard> {
+    let filter =
+        EnvFilter::try_from_env("TIDAL_DESKTOP_LOG").unwrap_or_else(|_| EnvFilter::new("warn"));
+
+    let appender = std::fs::create_dir_all(log_dir).ok().and_then(|()| {
+        tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("tidal-desktop.log")
+            .build(log_dir)
+            .ok()
+    });
+
+    match appender {
+        Some(appender) => {
+            let (writer, guard) = tracing_appender::non_blocking(appender);
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(writer)
+                .try_init();
+            Some(guard)
+        }
+        None => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(std::io::sink)
+                .try_init();
+            None
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    let paths = config::Paths::detect();
+    let _log_guard = init_logging(&paths.log_dir());
+    tracing::info!("Tidal Desktop iniciando");
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([1024.0, 680.0])
+            .with_title("Tidal Desktop"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Tidal Desktop",
+        options,
+        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+    )
+}

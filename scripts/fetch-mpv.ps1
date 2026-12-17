@@ -1,0 +1,232 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Downloads a portable mpv build for Windows x64 into vendor\mpv\mpv.exe.
+.DESCRIPTION
+    Fetches the latest shinchiro/mpv-winbuild-cmake release asset matching
+    mpv-x86_64-*.7z and extracts it with Windows' bundled tar.exe (bsdtar).
+    If download or extraction fails (for example, Windows 10's tar.exe cannot
+    decode the LZMA-compressed .7z), falls back to installing shinchiro.mpv
+    with winget and copying the located mpv.exe (and mpv.com when present).
+    Finally runs `vendor\mpv\mpv.exe --version` (stdout redirected, since
+    mpv.exe is a GUI-subsystem binary) and fails loudly if it does not work.
+    Re-running the script is a no-op when a working vendor\mpv\mpv.exe exists
+    (use -Force to re-download).
+#>
+[CmdletBinding()]
+param(
+    [switch]$Force
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$DestDir = Join-Path $RepoRoot 'vendor\mpv'
+$DestExe = Join-Path $DestDir 'mpv.exe'
+$DestCom = Join-Path $DestDir 'mpv.com'
+$UserAgent = 'tidal-desktop-fetch-mpv'
+$ReleasesApi = 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest'
+
+function Write-Step([string]$Message) {
+    Write-Host "==> $Message" -ForegroundColor Cyan
+}
+
+# mpv.exe is linked as a Windows GUI-subsystem binary: when invoked directly
+# from PowerShell it returns immediately without attaching to the console.
+# Start-Process -Wait with redirected stdout reliably captures its output.
+function Get-MpvVersionOutput([string]$ExePath) {
+    if (-not (Test-Path -LiteralPath $ExePath)) { return $null }
+    $outFile = Join-Path $env:TEMP ("tidal-mpv-version-" + [Guid]::NewGuid().ToString('N') + '.txt')
+    try {
+        $proc = Start-Process -FilePath $ExePath -ArgumentList '--version' -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput $outFile -RedirectStandardError ($outFile + '.err')
+        if ($proc.ExitCode -ne 0) { return $null }
+        if (-not (Test-Path -LiteralPath $outFile)) { return $null }
+        $lines = @(Get-Content -LiteralPath $outFile -Encoding UTF8 -ErrorAction SilentlyContinue)
+        if ($lines.Count -eq 0) { return $null }
+        if (($lines -join "`n") -notmatch '(?m)^mpv\b') { return $null }
+        return $lines
+    } catch {
+        return $null
+    } finally {
+        Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath ($outFile + '.err') -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Copy-MpvFromDirectory([string]$SourceExe) {
+    $sourceDir = Split-Path -Parent $SourceExe
+    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+    Copy-Item -LiteralPath $SourceExe -Destination $DestExe -Force
+    $sourceCom = Join-Path $sourceDir 'mpv.com'
+    if (Test-Path -LiteralPath $sourceCom) {
+        Copy-Item -LiteralPath $sourceCom -Destination $DestCom -Force
+    }
+}
+
+function Invoke-ArchiveDownload {
+    Write-Step 'Downloading latest shinchiro mpv build (x86_64)'
+    $release = Invoke-RestMethod -Uri $ReleasesApi -UseBasicParsing -Headers @{ 'User-Agent' = $UserAgent }
+    $asset = @($release.assets | Where-Object { $_.name -match '^mpv-x86_64-\d[^/]*\.7z$' }) | Select-Object -First 1
+    if (-not $asset) {
+        throw 'No mpv-x86_64-*.7z asset found in the latest shinchiro/mpv-winbuild-cmake release.'
+    }
+    Write-Host "    Release $($release.tag_name): $($asset.name) ($([math]::Round($asset.size / 1MB, 1)) MB)"
+
+    $work = Join-Path $env:TEMP ("tidal-mpv-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    try {
+        $archive = Join-Path $work $asset.name
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive -UseBasicParsing -Headers @{ 'User-Agent' = $UserAgent }
+        $size = (Get-Item -LiteralPath $archive).Length
+        if ([int64]$asset.size -gt 0 -and $size -ne [int64]$asset.size) {
+            throw "Downloaded archive size mismatch: expected $($asset.size) bytes, got $size bytes."
+        }
+
+        $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+        if (-not (Test-Path -LiteralPath $tar)) { $tar = 'tar.exe' }
+        $extractDir = Join-Path $work 'extract'
+        New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+        Write-Step 'Extracting archive with Windows tar.exe'
+        $tarOutput = & $tar -xf $archive -C $extractDir 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "tar.exe could not extract $($asset.name) (exit $LASTEXITCODE): $($tarOutput -join ' ')"
+        }
+        $found = Get-ChildItem -LiteralPath $extractDir -Recurse -File -Filter 'mpv.exe' | Select-Object -First 1
+        if (-not $found) {
+            throw 'mpv.exe was not found inside the extracted archive.'
+        }
+        Copy-MpvFromDirectory -SourceExe $found.FullName
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Find-InstalledMpvExe {
+    $candidates = New-Object System.Collections.Generic.List[string]
+
+    # 1) Add/Remove Programs entries: InstallLocation / DisplayIcon / UninstallString.
+    $uninstallRoots = @(
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    foreach ($root in $uninstallRoots) {
+        $entries = @(Get-ItemProperty -Path $root -ErrorAction SilentlyContinue | Where-Object {
+            $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -match 'mpv'
+        })
+        foreach ($entry in $entries) {
+            if ($entry.PSObject.Properties['InstallLocation'] -and $entry.InstallLocation) {
+                $candidates.Add((Join-Path $entry.InstallLocation 'mpv.exe'))
+            }
+            if ($entry.PSObject.Properties['DisplayIcon'] -and $entry.DisplayIcon -and $entry.DisplayIcon -match 'mpv\.exe') {
+                $candidates.Add((($entry.DisplayIcon -replace ',\d+\s*$', '').Trim('"')))
+            }
+        }
+    }
+
+    # 2) Common install and portable locations.
+    $programDirs = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:LOCALAPPDATA 'Programs'))
+    foreach ($dir in $programDirs) {
+        if ($dir -and (Test-Path -LiteralPath $dir)) {
+            $candidates.Add((Join-Path $dir 'MPV Player\mpv.exe'))
+            $candidates.Add((Join-Path $dir 'mpv\mpv.exe'))
+            foreach ($sub in @(Get-ChildItem -LiteralPath $dir -Directory -Filter '*mpv*' -ErrorAction SilentlyContinue)) {
+                $candidates.Add((Join-Path $sub.FullName 'mpv.exe'))
+            }
+        }
+    }
+    $wingetLinks = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\mpv.exe'
+    $candidates.Add($wingetLinks)
+    $onPath = Get-Command mpv.exe -ErrorAction SilentlyContinue
+    if ($onPath -and $onPath.Source) { $candidates.Add($onPath.Source) }
+
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            return $candidate
+        }
+    }
+
+    # 3) Last resort: scan the WinGet packages tree for portable zip installs.
+    $packagesDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    if (Test-Path -LiteralPath $packagesDir) {
+        $found = Get-ChildItem -LiteralPath $packagesDir -Recurse -File -Filter 'mpv.exe' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
+    return $null
+}
+
+function Invoke-WingetFallback {
+    Write-Step 'Falling back to winget (shinchiro.mpv)'
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if (-not $winget) {
+        throw 'winget is not available on this machine.'
+    }
+    & winget install --id shinchiro.mpv -e --accept-source-agreements --accept-package-agreements
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "winget exited with code $LASTEXITCODE; searching for the installed mpv.exe anyway."
+    }
+    $source = Find-InstalledMpvExe
+    if (-not $source) {
+        throw 'mpv.exe could not be located after winget install.'
+    }
+    Write-Host "    Copying $source"
+    Copy-MpvFromDirectory -SourceExe $source
+}
+
+# ---------------------------------------------------------------------------
+# Already installed?
+# ---------------------------------------------------------------------------
+if (-not $Force) {
+    $existing = Get-MpvVersionOutput -ExePath $DestExe
+    if ($null -ne $existing) {
+        Write-Host "mpv already present at $DestExe" -ForegroundColor Green
+        $existing | Select-Object -First 3 | ForEach-Object { Write-Host "    $_" }
+        exit 0
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 1) Preferred path: shinchiro release archive + tar.exe
+# ---------------------------------------------------------------------------
+$haveExe = $false
+try {
+    Invoke-ArchiveDownload
+    $haveExe = Test-Path -LiteralPath $DestExe
+} catch {
+    Write-Warning "Release download/extraction failed: $($_.Exception.Message)"
+}
+
+# ---------------------------------------------------------------------------
+# 2) Fallback: winget shinchiro.mpv
+# ---------------------------------------------------------------------------
+if (-not $haveExe) {
+    try {
+        Invoke-WingetFallback
+        $haveExe = Test-Path -LiteralPath $DestExe
+    } catch {
+        Write-Warning "winget fallback failed: $($_.Exception.Message)"
+    }
+}
+
+if (-not $haveExe) {
+    throw "Failed to provide vendor\mpv\mpv.exe (tried the shinchiro release archive and the winget fallback)."
+}
+
+# ---------------------------------------------------------------------------
+# 3) Verify that the installed binary actually runs
+# ---------------------------------------------------------------------------
+Write-Step 'Verifying vendor\mpv\mpv.exe --version'
+$version = Get-MpvVersionOutput -ExePath $DestExe
+if ($null -eq $version) {
+    Remove-Item -LiteralPath $DestExe -Force -ErrorAction SilentlyContinue
+    throw "Verification failed: '$DestExe --version' did not run correctly. Removed the broken binary."
+}
+
+$version | Select-Object -First 3 | ForEach-Object { Write-Host "    $_" }
+Write-Host "mpv ready at $DestExe" -ForegroundColor Green
+exit 0
