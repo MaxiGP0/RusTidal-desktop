@@ -302,7 +302,8 @@ mod tests {
          "relationships": {"artists": {"data": [{"id": "27300885", "type": "artists"}]}}},
         {"id": "20115556", "type": "albums",
          "attributes": {"title": "Random Access Memories", "albumType": "ALBUM", "numberOfItems": 13, "releaseDate": "2013-05-20", "mediaTags": ["HIRES_LOSSLESS", "LOSSLESS"]},
-         "relationships": {"artists": {"data": [{"id": "8847", "type": "artists"}]}}},
+         "relationships": {"artists": {"data": [{"id": "8847", "type": "artists"}]},
+                           "coverArt": {"data": [{"id": "search-art-not-included", "type": "artworks"}]}}},
         {"id": "27300885", "type": "artists", "attributes": {"name": "Lambda Musique"}},
         {"id": "8847", "type": "artists", "attributes": {"name": "Daft Punk"}}
       ]
@@ -471,6 +472,10 @@ mod tests {
         assert_eq!(albums.items[0].release_date.as_deref(), Some("2013-05-20"));
         assert_eq!(albums.items[0].album_type.as_deref(), Some("ALBUM"));
         assert_eq!(albums.items[0].quality_badge(), Some("MAX"));
+        assert_eq!(
+            albums.items[0].cover, None,
+            "search does not include artworks; a coverArt relationship must not leak a raw artwork id"
+        );
         assert_eq!(albums.items[1].id, 191871116);
         assert_eq!(albums.items[1].artist_name(), "Lambda Musique");
         assert_eq!(albums.items[1].album_type.as_deref(), Some("EP"));

@@ -246,11 +246,11 @@ fn parse_owned_ids_page(resp: &Value) -> (Vec<String>, Option<NextPage>) {
 impl ApiClient {
     /// Drains every page of the user's playlist collection (owned + followed).
     pub async fn get_user_playlists(&self) -> Result<Vec<Playlist>, ApiError> {
-        let params = [("include", "items".to_owned())];
+        let params = [("include", "items.coverArt".to_owned())];
         self.fetch_openapi_all(
             "/userCollectionPlaylists/me/relationships/items",
             &params,
-            Some("items"),
+            Some("items.coverArt"),
             parse_user_playlists_page,
         )
         .await
@@ -444,7 +444,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/userCollectionPlaylists/me/relationships/items"))
             .and(query_param("countryCode", "US"))
-            .and(query_param("include", "items"))
+            .and(query_param("include", "items.coverArt"))
             .and(query_param_is_missing("page[cursor]"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(USER_PLAYLISTS_PAGE_1)))
             .expect(1)
@@ -453,7 +453,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/userCollectionPlaylists/me/relationships/items"))
             .and(query_param("countryCode", "US"))
-            .and(query_param("include", "items"))
+            .and(query_param("include", "items.coverArt"))
             .and(query_param("page[cursor]", "pl-2"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(USER_PLAYLISTS_PAGE_2)))
             .expect(1)
@@ -513,10 +513,51 @@ mod tests {
             query_pairs(&requests[0]),
             vec![
                 ("countryCode".to_owned(), "US".to_owned()),
-                ("include".to_owned(), "items".to_owned()),
+                ("include".to_owned(), "items.coverArt".to_owned()),
             ]
         );
         assert_eq!(query_values(&requests[1], "page[cursor]"), ["pl-2"]);
+        assert_eq!(
+            query_values(&requests[1], "include"),
+            ["items.coverArt"],
+            "cursor pages re-send the coverArt include"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_playlists_without_artwork_object_keep_cover_none() {
+        let server = MockServer::start().await;
+        const NO_ARTWORK: &str = r#"{
+          "data": [
+            { "id": "uuid-no-art", "type": "playlists", "meta": { "addedAt": "2026-05-01T10:00:00.000Z" } }
+          ],
+          "included": [
+            { "id": "uuid-no-art", "type": "playlists",
+              "attributes": { "name": "Coverless", "numberOfItems": 3, "playlistType": "USER" },
+              "relationships": { "coverArt": { "data": [
+                { "id": "art-not-included", "type": "artworks" }
+              ] } } }
+          ]
+        }"#;
+        Mock::given(method("GET"))
+            .and(path("/v2/userCollectionPlaylists/me/relationships/items"))
+            .and(query_param("include", "items.coverArt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(NO_ARTWORK)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let playlists = client
+            .get_user_playlists()
+            .await
+            .expect("user playlists should parse without artwork object");
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].title, "Coverless");
+        assert_eq!(
+            playlists[0].cover, None,
+            "a coverArt reference without its artwork object must not leak a raw artwork id"
+        );
     }
 
     #[tokio::test]

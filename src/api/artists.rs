@@ -118,12 +118,12 @@ impl ApiClient {
     pub async fn get_favorite_artists(&self) -> Result<Vec<Artist>, ApiError> {
         let params = [
             ("locale", "en-US".to_owned()),
-            ("include", "items".to_owned()),
+            ("include", "items.profileArt".to_owned()),
         ];
         self.fetch_openapi_all(
             "/userCollectionArtists/me",
             &params,
-            Some("items"),
+            Some("items.profileArt"),
             parse_favorite_artists_page,
         )
         .await
@@ -169,13 +169,13 @@ impl ApiClient {
     ) -> Result<Vec<Album>, ApiError> {
         let params = [
             ("locale", "en-US".to_owned()),
-            ("include", "albums".to_owned()),
+            ("include", "albums.coverArt".to_owned()),
         ];
         let albums = self
             .fetch_openapi_all(
                 &format!("/artists/{artist_id}/relationships/albums"),
                 &params,
-                Some("albums"),
+                Some("albums.coverArt"),
                 parse_artist_albums_page,
             )
             .await?;
@@ -291,7 +291,8 @@ mod tests {
             "releaseDate": "2021-07-22", "mediaTags": ["LOSSLESS"]
           },
           "relationships": {
-            "artists": { "data": [ { "id": "8847", "type": "artists" } ] }
+            "artists": { "data": [ { "id": "8847", "type": "artists" } ] },
+            "coverArt": { "data": [ { "id": "art-ep-missing", "type": "artworks" } ] }
           } },
         { "id": "1003", "type": "albums",
           "attributes": {
@@ -336,7 +337,7 @@ mod tests {
             .and(path("/v2/userCollectionArtists/me"))
             .and(query_param("countryCode", "US"))
             .and(query_param("locale", "en-US"))
-            .and(query_param("include", "items"))
+            .and(query_param("include", "items.profileArt"))
             .and(query_param_is_missing("page[cursor]"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(fixture(FAVORITE_ARTISTS_PAGE_1)),
@@ -348,7 +349,7 @@ mod tests {
             .and(path("/v2/userCollectionArtists/me"))
             .and(query_param("countryCode", "US"))
             .and(query_param("locale", "en-US"))
-            .and(query_param("include", "items"))
+            .and(query_param("include", "items.profileArt"))
             .and(query_param("page[cursor]", "artists-2"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(fixture(FAVORITE_ARTISTS_PAGE_2)),
@@ -384,7 +385,54 @@ mod tests {
 
         let requests = requests_to(&server, "/v2/userCollectionArtists/me").await;
         assert_eq!(requests.len(), 2);
+        assert_eq!(
+            query_pairs(&requests[0]),
+            vec![
+                ("countryCode".to_owned(), "US".to_owned()),
+                ("locale".to_owned(), "en-US".to_owned()),
+                ("include".to_owned(), "items.profileArt".to_owned()),
+            ]
+        );
         assert_eq!(query_values(&requests[1], "page[cursor]"), ["artists-2"]);
+        assert_eq!(query_values(&requests[1], "include"), ["items.profileArt"]);
+    }
+
+    #[tokio::test]
+    async fn favorite_artists_without_artwork_object_keep_picture_none() {
+        let server = MockServer::start().await;
+        const NO_ARTWORK: &str = r#"{
+          "data": {
+            "id": "me", "type": "userCollectionArtists",
+            "relationships": { "items": { "data": [
+              { "id": "8847", "type": "artists", "meta": { "addedAt": "2026-04-01T12:00:00.000Z" } }
+            ] } }
+          },
+          "included": [
+            { "id": "8847", "type": "artists", "attributes": { "name": "Daft Punk" },
+              "relationships": { "profileArt": { "data": [
+                { "id": "art-not-included", "type": "artworks" }
+              ] } } }
+          ]
+        }"#;
+        Mock::given(method("GET"))
+            .and(path("/v2/userCollectionArtists/me"))
+            .and(query_param("include", "items.profileArt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(NO_ARTWORK)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let artists = client
+            .get_favorite_artists()
+            .await
+            .expect("favorite artists should parse without artwork object");
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].name, "Daft Punk");
+        assert_eq!(
+            artists[0].picture, None,
+            "a profileArt reference without its artwork object must not leak a raw artwork id"
+        );
     }
 
     #[tokio::test]
@@ -433,7 +481,7 @@ mod tests {
             .and(path("/v2/artists/77/relationships/albums"))
             .and(query_param("countryCode", "US"))
             .and(query_param("locale", "en-US"))
-            .and(query_param("include", "albums"))
+            .and(query_param("include", "albums.coverArt"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(ARTIST_ALBUMS)))
             .expect(3)
             .mount(&server)
@@ -467,7 +515,10 @@ mod tests {
         assert_eq!(eps[0].album_type.as_deref(), Some("EP"));
         assert_eq!(eps[0].number_of_tracks, Some(4));
         assert_eq!(eps[0].quality_badge(), Some("HI-FI"));
-        assert_eq!(eps[0].cover, None);
+        assert_eq!(
+            eps[0].cover, None,
+            "a coverArt reference whose artwork object was not included yields no cover, never the raw artwork id"
+        );
 
         let singles = client
             .get_artist_albums(77, AlbumKind::Singles)
@@ -487,7 +538,7 @@ mod tests {
             vec![
                 ("countryCode".to_owned(), "US".to_owned()),
                 ("locale".to_owned(), "en-US".to_owned()),
-                ("include".to_owned(), "albums".to_owned()),
+                ("include".to_owned(), "albums.coverArt".to_owned()),
             ]
         );
     }

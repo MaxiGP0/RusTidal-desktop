@@ -933,10 +933,6 @@ fn relationship_ids(obj: &Value, rel: &str) -> Vec<String> {
     ids
 }
 
-pub(crate) fn first_relationship_id(obj: &Value, rel: &str) -> Option<String> {
-    relationship_ids(obj, rel).into_iter().next()
-}
-
 /// Resolves an artwork relationship to a still-image href. Referenced still
 /// artworks always win over animated (VIDEO) ones; if only a video artwork is
 /// referenced its first file is returned as a last resort.
@@ -1058,8 +1054,9 @@ pub(crate) fn build_track(
 }
 
 /// Builds an [`Album`] from an `included` `albums` object. `album_id` defaults
-/// to the object's own `id`. The cover is the resolved still-artwork href, or
-/// the `coverArt` relationship id when the artwork itself was not included.
+/// to the object's own `id`. The cover is the resolved still-artwork href from
+/// the included artwork (the `coverArt` relationship id alone is opaque and
+/// must not be stored: `cover_art_url` would turn it into a broken CDN URL).
 pub(crate) fn build_album(
     album_id: Option<&str>,
     album_obj: &Value,
@@ -1078,8 +1075,7 @@ pub(crate) fn build_album(
         .get("attributes")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
-    let cover = resolve_cover_art(album_obj, artwork_map)
-        .or_else(|| first_relationship_id(album_obj, "coverArt"));
+    let cover = resolve_cover_art(album_obj, artwork_map);
     Some(Album {
         id,
         title: attrs
