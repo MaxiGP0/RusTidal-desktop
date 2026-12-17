@@ -1,0 +1,648 @@
+//! Persistent configuration, preferences, on-disk paths and atomic file writes.
+//!
+//! Layout (Windows):
+//! - `%APPDATA%\tidal-desktop\` ([`Paths::config_dir`]): `config.json`, `session.json`,
+//!   `downloads.json`.
+//! - `%LOCALAPPDATA%\tidal-desktop\` ([`Paths::cache_dir`]): `cache\covers`,
+//!   `cache\manifests`, `logs`.
+//!
+//! Every persisted state write goes through [`atomic_write`] (temp file in the same
+//! directory + rename). Corrupt state files are moved aside with [`quarantine`] so
+//! startup can always fall back to defaults. Auth secrets (`access_token`,
+//! `refresh_token`, `client_secret`) are never logged.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context as _;
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::LanguagePref;
+
+pub const APP_DIR: &str = "tidal-desktop";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Paths {
+    pub config_dir: PathBuf,
+    pub cache_dir: PathBuf,
+}
+
+impl Paths {
+    /// `%APPDATA%\tidal-desktop` and `%LOCALAPPDATA%\tidal-desktop`.
+    pub fn detect() -> Self {
+        let config_dir = dirs::config_dir()
+            .or_else(|| dirs::home_dir().map(|home| home.join("AppData").join("Roaming")))
+            .unwrap_or_else(std::env::temp_dir)
+            .join(APP_DIR);
+        let cache_dir = dirs::cache_dir()
+            .or_else(|| dirs::home_dir().map(|home| home.join("AppData").join("Local")))
+            .unwrap_or_else(std::env::temp_dir)
+            .join(APP_DIR);
+        Self {
+            config_dir,
+            cache_dir,
+        }
+    }
+
+    pub fn at(config_dir: PathBuf, cache_dir: PathBuf) -> Self {
+        Self {
+            config_dir,
+            cache_dir,
+        }
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.json")
+    }
+
+    pub fn session_file(&self) -> PathBuf {
+        self.config_dir.join("session.json")
+    }
+
+    pub fn downloads_file(&self) -> PathBuf {
+        self.config_dir.join("downloads.json")
+    }
+
+    pub fn covers_dir(&self) -> PathBuf {
+        self.cache_dir.join("cache").join("covers")
+    }
+
+    pub fn manifests_dir(&self) -> PathBuf {
+        self.cache_dir.join("cache").join("manifests")
+    }
+
+    pub fn log_dir(&self) -> PathBuf {
+        self.cache_dir.join("logs")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    Queue,
+    Track,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RightPanelTab {
+    #[default]
+    Queue,
+    Lyrics,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPref {
+    #[default]
+    LosslessPreferred,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SortKey {
+    #[default]
+    Alpha,
+    Date,
+    Artist,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SortsPrefs {
+    pub tracks: SortKey,
+    pub albums: SortKey,
+    pub artists: SortKey,
+    pub playlists: SortKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub volume: u8,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub queue_panel_open: bool,
+    pub right_panel_tab: RightPanelTab,
+    pub theme: String,
+    pub language: LanguagePref,
+    pub download_dir: Option<PathBuf>,
+    pub quality_pref: QualityPref,
+    pub concurrent_downloads: u8,
+    pub window_size: Option<[f32; 2]>,
+    pub sorts: SortsPrefs,
+}
+
+impl Prefs {
+    pub fn download_dir_or_default(&self) -> PathBuf {
+        self.download_dir
+            .clone()
+            .unwrap_or_else(default_download_dir)
+    }
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            volume: 80,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            queue_panel_open: false,
+            right_panel_tab: RightPanelTab::Queue,
+            theme: "dark".to_owned(),
+            language: LanguagePref::System,
+            download_dir: None,
+            quality_pref: QualityPref::LosslessPreferred,
+            concurrent_downloads: 2,
+            window_size: None,
+            sorts: SortsPrefs::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<String>,
+    pub session_id: Option<String>,
+    pub user_id: Option<u64>,
+    pub country_code: String,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub prefs: Prefs,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            access_token: None,
+            refresh_token: None,
+            expires_at: None,
+            session_id: None,
+            user_id: None,
+            country_code: "US".to_owned(),
+            client_id: None,
+            client_secret: None,
+            prefs: Prefs::default(),
+        }
+    }
+}
+
+impl Config {
+    /// True when a non-empty access token exists and its RFC 3339 expiry lies
+    /// more than 60 seconds in the future (proactive refresh margin).
+    pub fn token_valid_at(&self, now: DateTime<Utc>) -> bool {
+        let Some(token) = self.access_token.as_deref() else {
+            return false;
+        };
+        if token.trim().is_empty() {
+            return false;
+        }
+        let Some(expires_at) = self.expires_at.as_deref() else {
+            return false;
+        };
+        let Ok(expiry) = DateTime::parse_from_rfc3339(expires_at) else {
+            return false;
+        };
+        expiry.with_timezone(&Utc) > now + TimeDelta::seconds(60)
+    }
+
+    /// Clears the authentication state (tokens, expiry, session, user and
+    /// country) while keeping preferences and client overrides intact.
+    pub fn clear_auth(&mut self) {
+        self.access_token = None;
+        self.refresh_token = None;
+        self.expires_at = None;
+        self.session_id = None;
+        self.user_id = None;
+        self.country_code.clear();
+    }
+}
+
+/// Default downloads folder: `%USERPROFILE%\Music\Tidal Desktop` (or the
+/// localized audio directory when known), never touching the filesystem.
+pub fn default_download_dir() -> PathBuf {
+    dirs::audio_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Music")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Tidal Desktop")
+}
+
+/// Returns `path` with `suffix` appended to its last component
+/// (`config.json` + `.tmp` -> `config.json.tmp`).
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name: OsString = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Writes `bytes` to `<file>.tmp` in the same directory, flushes it to disk and
+/// renames it over `path`, creating missing parent directories.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("no se pudo crear la carpeta {}", parent.display()))?;
+    }
+
+    let tmp = sibling_with_suffix(path, ".tmp");
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(
+            anyhow::Error::new(err).context(format!("no se pudo escribir {}", tmp.display()))
+        );
+    }
+
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(
+            anyhow::Error::new(err).context(format!("no se pudo reemplazar {}", path.display()))
+        );
+    }
+    Ok(())
+}
+
+/// Loads `config.json`. A missing file yields defaults; an unreadable or
+/// invalid file is quarantined (best effort) as `config.json.corrupt` and
+/// defaults are returned so startup never fails.
+pub fn load_config(paths: &Paths) -> Config {
+    let path = paths.config_file();
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+        Err(err) => {
+            tracing::warn!("no se pudo leer config.json: {err}");
+            let _ = quarantine(&path);
+            return Config::default();
+        }
+    };
+
+    match serde_json::from_slice::<Config>(&bytes) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            // Log only the error class and position: serde's message can quote
+            // the offending value, and config.json may hold auth tokens.
+            tracing::warn!(
+                category = ?err.classify(),
+                line = err.line(),
+                column = err.column(),
+                "config.json inválido, se mueve a cuarentena"
+            );
+            let _ = quarantine(&path);
+            Config::default()
+        }
+    }
+}
+
+pub fn save_config(paths: &Paths, cfg: &Config) -> anyhow::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(cfg)?;
+    bytes.push(b'\n');
+    atomic_write(&paths.config_file(), &bytes)
+}
+
+/// Renames `path` to `<name>.corrupt`, replacing any previous quarantine file.
+/// Returns the quarantine path on success.
+pub fn quarantine(path: &Path) -> Option<PathBuf> {
+    // Never touch an existing quarantine file when there is nothing to move.
+    if std::fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    let dest = sibling_with_suffix(path, ".corrupt");
+    if std::fs::rename(path, &dest).is_ok() {
+        return Some(dest);
+    }
+    // Windows may refuse to replace a read-only/locked quarantine file; drop
+    // the old one and retry once. Never panics: callers treat this as best effort.
+    let _ = std::fs::remove_file(&dest);
+    std::fs::rename(path, &dest).ok().map(|()| dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeDelta, TimeZone, Utc};
+    use std::path::{Path, PathBuf};
+
+    fn temp_paths(dir: &tempfile::TempDir) -> Paths {
+        Paths::at(
+            dir.path().join("roaming").join(APP_DIR),
+            dir.path().join("local").join(APP_DIR),
+        )
+    }
+
+    #[test]
+    fn defaults_match_spec() {
+        let cfg = Config::default();
+        assert_eq!(cfg.country_code, "US");
+        assert!(cfg.access_token.is_none());
+        assert!(cfg.refresh_token.is_none());
+        assert!(cfg.expires_at.is_none());
+        assert!(cfg.session_id.is_none());
+        assert!(cfg.user_id.is_none());
+        assert!(cfg.client_id.is_none());
+        assert!(cfg.client_secret.is_none());
+
+        let p = Prefs::default();
+        assert_eq!(p.volume, 80);
+        assert!(!p.shuffle);
+        assert_eq!(p.repeat, RepeatMode::Off);
+        assert!(!p.queue_panel_open);
+        assert_eq!(p.right_panel_tab, RightPanelTab::Queue);
+        assert_eq!(p.theme, "dark");
+        assert_eq!(p.language, LanguagePref::System);
+        assert!(p.download_dir.is_none());
+        assert_eq!(p.quality_pref, QualityPref::LosslessPreferred);
+        assert_eq!(p.concurrent_downloads, 2);
+        assert!(p.window_size.is_none());
+        assert_eq!(
+            p.sorts,
+            SortsPrefs {
+                tracks: SortKey::Alpha,
+                albums: SortKey::Alpha,
+                artists: SortKey::Alpha,
+                playlists: SortKey::Alpha,
+            }
+        );
+        assert_eq!(cfg.prefs, p);
+
+        let default_dir = p.download_dir_or_default();
+        assert_eq!(default_dir, default_download_dir());
+        assert!(default_dir.ends_with("Tidal Desktop"));
+
+        let custom = Prefs {
+            download_dir: Some(PathBuf::from(r"D:\Music\Custom")),
+            ..Prefs::default()
+        };
+        assert_eq!(
+            custom.download_dir_or_default(),
+            PathBuf::from(r"D:\Music\Custom")
+        );
+    }
+
+    #[test]
+    fn roundtrip_preserves_all_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        let cfg = sample_config();
+
+        save_config(&paths, &cfg).unwrap();
+
+        assert_eq!(paths.config_file().file_name().unwrap(), "config.json");
+        assert!(paths.config_file().is_file());
+        let tmp = dir
+            .path()
+            .join("roaming")
+            .join(APP_DIR)
+            .join("config.json.tmp");
+        assert!(!tmp.exists(), "temporary file must be renamed away");
+
+        let loaded = load_config(&paths);
+        assert_eq!(loaded, cfg);
+    }
+
+    fn sample_config() -> Config {
+        Config {
+            access_token: Some("access-token".into()),
+            refresh_token: Some("refresh-token".into()),
+            expires_at: Some("2030-01-02T03:04:05Z".into()),
+            session_id: Some("session-123".into()),
+            user_id: Some(42),
+            country_code: "AR".into(),
+            client_id: Some("client-id".into()),
+            client_secret: Some("client-secret".into()),
+            prefs: Prefs {
+                volume: 55,
+                shuffle: true,
+                repeat: RepeatMode::Track,
+                queue_panel_open: true,
+                right_panel_tab: RightPanelTab::Lyrics,
+                theme: "dark".into(),
+                language: LanguagePref::Es,
+                download_dir: Some(PathBuf::from(r"D:\Musica\Tidal")),
+                quality_pref: QualityPref::High,
+                concurrent_downloads: 4,
+                window_size: Some([1024.0, 680.0]),
+                sorts: SortsPrefs {
+                    tracks: SortKey::Date,
+                    albums: SortKey::Artist,
+                    artists: SortKey::Alpha,
+                    playlists: SortKey::Date,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn missing_file_returns_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+
+        let cfg = load_config(&paths);
+        assert_eq!(cfg, Config::default());
+        assert!(!cfg_path_corrupt(&paths).exists());
+    }
+
+    fn cfg_path_corrupt(paths: &Paths) -> PathBuf {
+        let mut s = paths.config_file().into_os_string();
+        s.push(".corrupt");
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn corrupt_config_is_quarantined_and_returns_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let original = b"{not json";
+        std::fs::write(paths.config_file(), original).unwrap();
+
+        let cfg = load_config(&paths);
+        assert_eq!(cfg, Config::default());
+
+        let corrupt = paths.config_dir.join("config.json.corrupt");
+        assert!(corrupt.is_file(), "corrupt file must be quarantined");
+        assert_eq!(std::fs::read(&corrupt).unwrap(), original);
+        assert!(!paths.config_file().exists());
+    }
+
+    #[test]
+    fn token_validity_uses_sixty_second_margin() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap();
+        let mut cfg = Config {
+            access_token: Some("valid-token".into()),
+            expires_at: Some((now + TimeDelta::seconds(59)).to_rfc3339()),
+            ..Config::default()
+        };
+        assert!(!cfg.token_valid_at(now), "59s left is within the margin");
+
+        cfg.expires_at = Some((now + TimeDelta::seconds(60)).to_rfc3339());
+        assert!(!cfg.token_valid_at(now), "exactly 60s left is not valid");
+
+        cfg.expires_at = Some((now + TimeDelta::seconds(61)).to_rfc3339());
+        assert!(cfg.token_valid_at(now), "61s left is beyond the margin");
+
+        cfg.expires_at = Some("not-a-date".into());
+        assert!(!cfg.token_valid_at(now), "garbage expiry is invalid");
+
+        cfg.expires_at = None;
+        assert!(!cfg.token_valid_at(now));
+
+        cfg.expires_at = Some((now + TimeDelta::seconds(3600)).to_rfc3339());
+        cfg.access_token = Some(String::new());
+        assert!(!cfg.token_valid_at(now), "empty token is invalid");
+
+        cfg.access_token = None;
+        assert!(!cfg.token_valid_at(now), "missing token is invalid");
+    }
+
+    #[test]
+    fn clear_auth_keeps_prefs() {
+        let mut cfg = sample_config();
+        let prefs = cfg.prefs.clone();
+
+        cfg.clear_auth();
+
+        assert!(cfg.access_token.is_none());
+        assert!(cfg.refresh_token.is_none());
+        assert!(cfg.expires_at.is_none());
+        assert!(cfg.session_id.is_none());
+        assert!(cfg.user_id.is_none());
+        assert!(cfg.country_code.is_empty());
+        assert_eq!(cfg.prefs, prefs);
+        assert_eq!(cfg.client_id.as_deref(), Some("client-id"));
+        assert_eq!(cfg.client_secret.as_deref(), Some("client-secret"));
+    }
+
+    #[test]
+    fn paths_layout_matches_spec() {
+        let config_dir = PathBuf::from(r"C:\Users\test\AppData\Roaming\tidal-desktop");
+        let cache_dir = PathBuf::from(r"C:\Users\test\AppData\Local\tidal-desktop");
+        let paths = Paths::at(config_dir.clone(), cache_dir.clone());
+
+        assert_eq!(paths.config_dir, config_dir);
+        assert_eq!(paths.cache_dir, cache_dir);
+        assert_eq!(paths.config_file(), config_dir.join("config.json"));
+        assert_eq!(paths.session_file(), config_dir.join("session.json"));
+        assert_eq!(paths.downloads_file(), config_dir.join("downloads.json"));
+        assert_eq!(paths.covers_dir(), cache_dir.join("cache").join("covers"));
+        assert_eq!(
+            paths.manifests_dir(),
+            cache_dir.join("cache").join("manifests")
+        );
+        assert_eq!(paths.log_dir(), cache_dir.join("logs"));
+    }
+
+    #[test]
+    fn detect_uses_dirs_with_app_dir() {
+        let paths = Paths::detect();
+        assert_eq!(paths.config_dir, dirs::config_dir().unwrap().join(APP_DIR));
+        assert_eq!(paths.cache_dir, dirs::cache_dir().unwrap().join(APP_DIR));
+    }
+
+    #[test]
+    fn enums_serialize_with_expected_names() {
+        let cases = [
+            (serde_json::to_string(&RepeatMode::Off).unwrap(), "\"off\""),
+            (
+                serde_json::to_string(&RepeatMode::Queue).unwrap(),
+                "\"queue\"",
+            ),
+            (
+                serde_json::to_string(&RepeatMode::Track).unwrap(),
+                "\"track\"",
+            ),
+            (
+                serde_json::to_string(&RightPanelTab::Queue).unwrap(),
+                "\"queue\"",
+            ),
+            (
+                serde_json::to_string(&RightPanelTab::Lyrics).unwrap(),
+                "\"lyrics\"",
+            ),
+            (
+                serde_json::to_string(&QualityPref::LosslessPreferred).unwrap(),
+                "\"lossless_preferred\"",
+            ),
+            (
+                serde_json::to_string(&QualityPref::High).unwrap(),
+                "\"high\"",
+            ),
+            (serde_json::to_string(&SortKey::Alpha).unwrap(), "\"alpha\""),
+            (serde_json::to_string(&SortKey::Date).unwrap(), "\"date\""),
+            (
+                serde_json::to_string(&SortKey::Artist).unwrap(),
+                "\"artist\"",
+            ),
+        ];
+        for (actual, expected) in cases {
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn partial_config_fills_missing_fields_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            br#"{"prefs":{"volume":55,"language":"es"},"refresh_token":"r"}"#,
+        )
+        .unwrap();
+
+        let cfg = load_config(&paths);
+        assert_eq!(cfg.prefs.volume, 55);
+        assert_eq!(cfg.prefs.language, LanguagePref::Es);
+        assert_eq!(cfg.prefs.concurrent_downloads, 2);
+        assert_eq!(cfg.prefs.sorts.tracks, SortKey::Alpha);
+        assert_eq!(cfg.country_code, "US");
+        assert_eq!(cfg.refresh_token.as_deref(), Some("r"));
+        assert!(cfg.access_token.is_none());
+    }
+
+    #[test]
+    fn atomic_write_creates_parents_and_replaces_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("deeper").join("data.bin");
+
+        atomic_write(&target, b"first").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+
+        atomic_write(&target, b"second").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+
+        let mut tmp = target.clone().into_os_string();
+        tmp.push(".tmp");
+        assert!(!PathBuf::from(tmp).exists(), "no temp file must remain");
+    }
+
+    #[test]
+    fn quarantine_overwrites_previous_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        let expected = dir.path().join("state.json.corrupt");
+
+        std::fs::write(&file, b"old-garbage").unwrap();
+        assert_eq!(quarantine(&file), Some(expected.clone()));
+        assert_eq!(std::fs::read(&expected).unwrap(), b"old-garbage");
+
+        std::fs::write(&file, b"new-garbage").unwrap();
+        assert_eq!(quarantine(&file), Some(expected.clone()));
+        assert_eq!(std::fs::read(&expected).unwrap(), b"new-garbage");
+        assert!(!file.exists());
+
+        assert_eq!(quarantine(&file), None, "missing source yields None");
+        assert!(Path::new(&expected).is_file());
+    }
+}
