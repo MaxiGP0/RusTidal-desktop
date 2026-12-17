@@ -881,6 +881,15 @@ pub(crate) fn value_u32(value: Option<&Value>) -> Option<u32> {
     value_u64(value).and_then(|value| u32::try_from(value).ok())
 }
 
+/// Track count for a playlist object. V2 `numberOfTrackItems` counts tracks
+/// only, while `numberOfItems` also includes videos; fall back to
+/// `numberOfItems` and then `numberOfTracks` when the track count is absent.
+pub(crate) fn playlist_track_count(attrs: &serde_json::Map<String, Value>) -> Option<u32> {
+    value_u32(attrs.get("numberOfTrackItems"))
+        .or_else(|| value_u32(attrs.get("numberOfItems")))
+        .or_else(|| value_u32(attrs.get("numberOfTracks")))
+}
+
 pub(crate) fn extract_media_metadata(
     attrs: &serde_json::Map<String, Value>,
 ) -> Option<MediaMetadata> {

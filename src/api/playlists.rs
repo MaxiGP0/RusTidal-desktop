@@ -181,8 +181,7 @@ fn parse_playlist(resp: &Value, fallback_uuid: &str) -> Playlist {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        number_of_tracks: value_u32(attrs.get("numberOfItems"))
-            .or_else(|| value_u32(attrs.get("numberOfTracks"))),
+        number_of_tracks: playlist_track_count(attrs),
         description: attrs
             .get("description")
             .and_then(Value::as_str)
@@ -225,7 +224,7 @@ fn parse_user_playlists_page(resp: &Value) -> (Vec<Playlist>, Option<NextPage>) 
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
-                number_of_tracks: value_u32(attrs.get("numberOfItems")),
+                number_of_tracks: playlist_track_count(attrs),
                 description: attrs
                     .get("description")
                     .and_then(Value::as_str)
@@ -326,6 +325,7 @@ impl ApiClient {
 mod tests {
     use super::*;
     use crate::api::test_support::*;
+    use serde_json::json;
     use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -338,7 +338,7 @@ mod tests {
       "included": [
         { "id": "uuid-mine", "type": "playlists",
           "attributes": {
-            "name": "Road Trip", "numberOfItems": 12,
+            "name": "Road Trip", "numberOfTrackItems": 12, "numberOfItems": 13,
             "playlistType": "USER", "description": "My jams"
           },
           "relationships": { "coverArt": { "data": [
@@ -359,7 +359,7 @@ mod tests {
       ],
       "included": [
         { "id": "uuid-mix", "type": "playlists",
-          "attributes": { "name": "My Mix 1", "numberOfItems": 20, "playlistType": "MIX" } }
+          "attributes": { "name": "My Mix 1", "numberOfTracks": 20, "playlistType": "MIX" } }
       ]
     }"#;
 
@@ -384,7 +384,7 @@ mod tests {
         "id": "uuid-1", "type": "playlists",
         "attributes": {
           "name": "Road Trip", "description": "Windows down",
-          "numberOfItems": 3, "playlistType": "USER"
+          "numberOfTrackItems": 3, "numberOfItems": 4, "playlistType": "USER"
         },
         "relationships": { "coverArt": { "data": [
           { "id": "art-1", "type": "artworks" }
@@ -489,7 +489,11 @@ mod tests {
             ["uuid-mine", "uuid-editorial", "uuid-mix"]
         );
         assert_eq!(playlists[0].title, "Road Trip");
-        assert_eq!(playlists[0].number_of_tracks, Some(12));
+        assert_eq!(
+            playlists[0].number_of_tracks,
+            Some(12),
+            "numberOfTrackItems wins over numberOfItems (which counts videos)"
+        );
         assert_eq!(playlists[0].description.as_deref(), Some("My jams"));
         assert_eq!(
             playlists[0].cover.as_deref(),
@@ -665,7 +669,11 @@ mod tests {
         assert_eq!(playlist.uuid, "uuid-1");
         assert_eq!(playlist.title, "Road Trip");
         assert_eq!(playlist.description.as_deref(), Some("Windows down"));
-        assert_eq!(playlist.number_of_tracks, Some(3));
+        assert_eq!(
+            playlist.number_of_tracks,
+            Some(3),
+            "numberOfTrackItems wins over numberOfItems (which counts videos)"
+        );
         assert_eq!(playlist.playlist_type.as_deref(), Some("USER"));
         assert_eq!(
             playlist.cover.as_deref(),
@@ -756,6 +764,56 @@ mod tests {
                 ("include".to_owned(), "coverArt".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn playlist_track_counts_prefer_track_items_with_fallbacks() {
+        let playlist = |value: serde_json::Value| {
+            parse_playlist(
+                &json!({
+                    "data": {
+                        "id": "uuid-x", "type": "playlists",
+                        "attributes": value
+                    }
+                }),
+                "uuid-x",
+            )
+        };
+        assert_eq!(
+            playlist(json!({"name": "P", "numberOfTrackItems": 12, "numberOfItems": 13}))
+                .number_of_tracks,
+            Some(12),
+            "numberOfTrackItems is the track-only count"
+        );
+        assert_eq!(
+            playlist(json!({"name": "P", "numberOfItems": 13})).number_of_tracks,
+            Some(13),
+            "numberOfItems remains the fallback"
+        );
+        assert_eq!(
+            playlist(json!({"name": "P", "numberOfTracks": 7})).number_of_tracks,
+            Some(7),
+            "numberOfTracks remains the last fallback"
+        );
+
+        let (playlists, _) = parse_user_playlists_page(&json!({
+            "data": [
+                {"id": "p1", "type": "playlists"},
+                {"id": "p2", "type": "playlists"},
+                {"id": "p3", "type": "playlists"}
+            ],
+            "included": [
+                {"id": "p1", "type": "playlists",
+                 "attributes": {"name": "A", "numberOfTrackItems": 12, "numberOfItems": 13}},
+                {"id": "p2", "type": "playlists",
+                 "attributes": {"name": "B", "numberOfItems": 13}},
+                {"id": "p3", "type": "playlists",
+                 "attributes": {"name": "C", "numberOfTracks": 7}}
+            ]
+        }));
+        assert_eq!(playlists[0].number_of_tracks, Some(12));
+        assert_eq!(playlists[1].number_of_tracks, Some(13));
+        assert_eq!(playlists[2].number_of_tracks, Some(7));
     }
 
     #[tokio::test]

@@ -196,7 +196,7 @@ fn parse_search_playlists_page(resp: &Value, fallback_path: Option<&str>) -> Sea
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned(),
-            number_of_tracks: value_u32(attrs.get("numberOfItems")),
+            number_of_tracks: playlist_track_count(attrs),
             description: attrs
                 .get("description")
                 .and_then(Value::as_str)
@@ -281,7 +281,9 @@ impl ApiClient {
 
 #[cfg(test)]
 mod tests {
+    use super::parse_search_playlists_page;
     use crate::api::test_support::*;
+    use serde_json::json;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -396,7 +398,7 @@ mod tests {
       }],
       "included": [
         {"id": "pl-1", "type": "playlists",
-         "attributes": {"name": "Daft Punk Essentials", "numberOfItems": 50, "description": "The best of", "playlistType": "EDITORIAL"}},
+         "attributes": {"name": "Daft Punk Essentials", "numberOfTrackItems": 50, "numberOfItems": 51, "description": "The best of", "playlistType": "EDITORIAL"}},
         {"id": "pl-2", "type": "playlists",
          "attributes": {"name": "French Touch", "numberOfItems": 40, "playlistType": "USER"}}
       ]
@@ -577,7 +579,11 @@ mod tests {
             ["pl-1", "pl-2"]
         );
         assert_eq!(playlists.items[0].title, "Daft Punk Essentials");
-        assert_eq!(playlists.items[0].number_of_tracks, Some(50));
+        assert_eq!(
+            playlists.items[0].number_of_tracks,
+            Some(50),
+            "numberOfTrackItems wins over numberOfItems (which counts videos)"
+        );
         assert_eq!(
             playlists.items[0].description.as_deref(),
             Some("The best of")
@@ -712,5 +718,29 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn search_playlist_track_count_handles_track_items_and_fallbacks() {
+        let page = parse_search_playlists_page(
+            &json!({
+                "data": [{
+                    "id": "sr", "type": "searchResults",
+                    "relationships": { "playlists": { "data": [
+                        {"id": "p1", "type": "playlists"},
+                        {"id": "p2", "type": "playlists"}
+                    ] } }
+                }],
+                "included": [
+                    {"id": "p1", "type": "playlists",
+                     "attributes": {"name": "A", "numberOfTrackItems": 12, "numberOfItems": 13}},
+                    {"id": "p2", "type": "playlists",
+                     "attributes": {"name": "B", "numberOfTracks": 7}}
+                ]
+            }),
+            None,
+        );
+        assert_eq!(page.items[0].number_of_tracks, Some(12));
+        assert_eq!(page.items[1].number_of_tracks, Some(7));
     }
 }

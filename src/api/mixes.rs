@@ -28,7 +28,7 @@ fn mix_from_playlist(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        number_of_tracks: value_u32(attrs.get("numberOfItems")),
+        number_of_tracks: playlist_track_count(attrs),
         description: attrs
             .get("description")
             .and_then(Value::as_str)
@@ -147,7 +147,7 @@ mod tests {
         {
           "id": "0113f754",
           "type": "playlists",
-          "attributes": { "name": "My New Arrivals", "numberOfItems": 30, "playlistType": "EDITORIAL" },
+          "attributes": { "name": "My New Arrivals", "numberOfTrackItems": 30, "numberOfItems": 31, "playlistType": "EDITORIAL" },
           "relationships": {
             "coverArt": { "data": [{ "id": "86EFpfvW", "type": "artworks" }] }
           }
@@ -176,7 +176,7 @@ mod tests {
       "data": [ { "id": "mix-1", "type": "playlists" } ],
       "included": [
         { "id": "mix-1", "type": "playlists",
-          "attributes": { "name": "Daily Mix 1", "numberOfItems": 20, "playlistType": "MIX" } }
+          "attributes": { "name": "Daily Mix 1", "numberOfTracks": 20, "playlistType": "MIX" } }
       ]
     }"#;
 
@@ -244,7 +244,11 @@ mod tests {
         assert_eq!(daily.len(), 2);
         assert_eq!(daily[0].uuid, "0113f754");
         assert_eq!(daily[0].title, "My New Arrivals");
-        assert_eq!(daily[0].number_of_tracks, Some(30));
+        assert_eq!(
+            daily[0].number_of_tracks,
+            Some(30),
+            "numberOfTrackItems wins over numberOfItems (which counts videos)"
+        );
         assert_eq!(daily[0].playlist_type.as_deref(), Some("EDITORIAL"));
         assert_eq!(
             daily[0].cover.as_deref(),
