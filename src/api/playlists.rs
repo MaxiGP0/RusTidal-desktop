@@ -1,0 +1,704 @@
+//! User playlists, their tracks and ownership detection.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::Value;
+
+use super::*;
+
+fn fill_album_from_map(track: &mut Track, album_map: &HashMap<String, Value>) {
+    let Some(album) = track.album.as_mut() else {
+        return;
+    };
+    if album.title.is_empty()
+        && let Some(album_obj) = album_map.get(&album.id.to_string())
+        && let Some(title) = album_obj
+            .pointer("/attributes/title")
+            .and_then(Value::as_str)
+    {
+        album.title = title.to_owned();
+    }
+}
+
+/// Parses a relationship items page (`/…/relationships/items`, `data` is an
+/// array of refs carrying `meta.itemId`) into tracks. Used for playlist cursor
+/// pages and artist top tracks.
+pub(super) fn parse_track_relationship_items(resp: &Value) -> Vec<Track> {
+    let refs: Vec<&Value> = resp
+        .get("data")
+        .and_then(|data| {
+            data.as_array().or_else(|| {
+                data.pointer("/relationships/items/data")
+                    .and_then(Value::as_array)
+            })
+        })
+        .map(|refs| refs.iter().collect())
+        .unwrap_or_default();
+    let track_map = build_included_map(resp, "tracks");
+    let artist_map = build_artist_map(resp);
+    let album_map = build_included_map(resp, "albums");
+    let mut tracks = Vec::new();
+    for item_ref in refs {
+        let Some(id) = item_ref.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(track_obj) = track_map.get(id) else {
+            continue;
+        };
+        let Some(mut track) = build_track(id, track_obj, &artist_map) else {
+            continue;
+        };
+        track.playlist_item_id = item_ref
+            .pointer("/meta/itemId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        track.added_at = item_ref
+            .pointer("/meta/addedAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        fill_album_from_map(&mut track, &album_map);
+        tracks.push(track);
+    }
+    tracks
+}
+
+/// Converts a parsed next-page reference into the string returned in
+/// [`PlaylistPage::next`]. Cursor-only responses are synthesised into the
+/// relationship link the caller sends back on the following request.
+fn playlist_page_next(resp: &Value, uuid_hint: Option<&str>) -> Option<String> {
+    match parse_next_page(resp, Some("items"))? {
+        NextPage::Link(link) => Some(link),
+        NextPage::Cursor(cursor) => {
+            let uuid = uuid_hint?;
+            Some(format!(
+                "/playlists/{uuid}/relationships/items?page%5Bcursor%5D={}",
+                encode_query_value(&cursor)
+            ))
+        }
+    }
+}
+
+/// Parses a playlist response (`data` object with `relationships.items.data`)
+/// or a relationship items page (`data` array) into a [`PlaylistPage`].
+pub(super) fn parse_playlist_page(resp: &Value, uuid_hint: Option<&str>) -> PlaylistPage {
+    let data_obj = resp.get("data").filter(|data| data.is_object());
+    let artwork_map = build_included_map(resp, "artworks");
+    let description = data_obj
+        .and_then(|data| data.pointer("/attributes/description"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let cover = data_obj.and_then(|data| resolve_cover_art(data, &artwork_map));
+
+    let refs: Vec<&Value> = data_obj
+        .and_then(|data| {
+            data.pointer("/relationships/items/data")
+                .and_then(Value::as_array)
+        })
+        .or_else(|| resp.get("data").and_then(Value::as_array))
+        .map(|refs| refs.iter().collect())
+        .unwrap_or_default();
+    let track_map = build_included_map(resp, "tracks");
+    let artist_map = build_artist_map(resp);
+    let album_map = build_included_map(resp, "albums");
+    let mut tracks = Vec::new();
+    for item_ref in refs {
+        let Some(id) = item_ref.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(track_obj) = track_map.get(id) else {
+            continue;
+        };
+        let Some(mut track) = build_track(id, track_obj, &artist_map) else {
+            continue;
+        };
+        track.playlist_item_id = item_ref
+            .pointer("/meta/itemId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        track.added_at = item_ref
+            .pointer("/meta/addedAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        fill_album_from_map(&mut track, &album_map);
+        tracks.push(track);
+    }
+    let total = data_obj
+        .and_then(|data| value_u32(data.pointer("/attributes/numberOfItems")))
+        .or_else(|| value_u32(resp.pointer("/meta/totalNumberOfItems")))
+        .unwrap_or(tracks.len() as u32);
+    let next = playlist_page_next(resp, uuid_hint);
+    PlaylistPage {
+        tracks,
+        total,
+        next,
+        description,
+        cover,
+    }
+}
+
+/// Parses `GET /playlists/{uuid}` metadata into a [`Playlist`].
+fn parse_playlist(resp: &Value, fallback_uuid: &str) -> Playlist {
+    let data = resp.get("data").filter(|data| data.is_object());
+    let uuid = data
+        .and_then(|data| data.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_uuid)
+        .to_owned();
+    let artwork_map = build_included_map(resp, "artworks");
+    let Some(data) = data else {
+        return Playlist {
+            uuid,
+            ..Playlist::default()
+        };
+    };
+    let empty = serde_json::Map::new();
+    let attrs = data
+        .get("attributes")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    Playlist {
+        uuid,
+        title: attrs
+            .get("name")
+            .or_else(|| attrs.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        number_of_tracks: value_u32(attrs.get("numberOfItems"))
+            .or_else(|| value_u32(attrs.get("numberOfTracks"))),
+        description: attrs
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        cover: resolve_cover_art(data, &artwork_map),
+        added_at: attrs
+            .get("addedAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        playlist_type: attrs
+            .get("playlistType")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    }
+}
+
+/// Parses one page of `/userCollectionPlaylists/me/relationships/items`:
+/// refs carry `meta.addedAt`, attributes come from `included` playlists.
+fn parse_user_playlists_page(resp: &Value) -> (Vec<Playlist>, Option<NextPage>) {
+    let playlist_map = build_included_map(resp, "playlists");
+    let artwork_map = build_included_map(resp, "artworks");
+    let mut playlists = Vec::new();
+    if let Some(refs) = resp.get("data").and_then(Value::as_array) {
+        for item_ref in refs {
+            let Some(uuid) = item_ref.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(playlist_obj) = playlist_map.get(uuid) else {
+                continue;
+            };
+            let empty = serde_json::Map::new();
+            let attrs = playlist_obj
+                .get("attributes")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            playlists.push(Playlist {
+                uuid: uuid.to_owned(),
+                title: attrs
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                number_of_tracks: value_u32(attrs.get("numberOfItems")),
+                description: attrs
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                cover: resolve_cover_art(playlist_obj, &artwork_map),
+                added_at: item_ref
+                    .pointer("/meta/addedAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                playlist_type: attrs
+                    .get("playlistType")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            });
+        }
+    }
+    (playlists, parse_next_page(resp, None))
+}
+
+/// Parses one page of `GET /playlists?filter[owners.id]=me`.
+fn parse_owned_ids_page(resp: &Value) -> (Vec<String>, Option<NextPage>) {
+    let ids = resp
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    (ids, parse_next_page(resp, None))
+}
+
+impl ApiClient {
+    /// Drains every page of the user's playlist collection (owned + followed).
+    pub async fn get_user_playlists(&self) -> Result<Vec<Playlist>, ApiError> {
+        let params = [("include", "items".to_owned())];
+        self.fetch_openapi_all(
+            "/userCollectionPlaylists/me/relationships/items",
+            &params,
+            Some("items"),
+            parse_user_playlists_page,
+        )
+        .await
+    }
+
+    /// The only reliable ownership signal: `GET /playlists?filter[owners.id]=me`,
+    /// draining every cursor page.
+    pub async fn get_owned_playlist_ids(&self) -> Result<HashSet<String>, ApiError> {
+        let params = [("filter[owners.id]", "me".to_owned())];
+        let ids = self
+            .fetch_openapi_all("/playlists", &params, None, parse_owned_ids_page)
+            .await?;
+        Ok(ids.into_iter().collect())
+    }
+
+    pub async fn get_playlist(&self, uuid: &str) -> Result<Playlist, ApiError> {
+        let resp: Value = self
+            .get_openapi(
+                &format!("/playlists/{uuid}"),
+                &[("include", "coverArt".to_owned())],
+            )
+            .await?;
+        Ok(parse_playlist(&resp, uuid))
+    }
+
+    pub async fn get_playlist_tracks(
+        &self,
+        uuid: &str,
+        next: Option<&str>,
+    ) -> Result<PlaylistPage, ApiError> {
+        let resp: Value = match next {
+            Some(next) if next.starts_with("http") || next.starts_with('/') => {
+                self.get_openapi_link(next, Some("items.artists")).await?
+            }
+            Some(cursor) => {
+                self.get_openapi(
+                    &format!("/playlists/{uuid}/relationships/items"),
+                    &[
+                        ("include", "items.artists".to_owned()),
+                        ("page[cursor]", cursor.to_owned()),
+                    ],
+                )
+                .await?
+            }
+            None => {
+                self.get_openapi(
+                    &format!("/playlists/{uuid}"),
+                    &[
+                        ("include", "items.artists".to_owned()),
+                        ("include", "coverArt".to_owned()),
+                    ],
+                )
+                .await?
+            }
+        };
+        Ok(parse_playlist_page(&resp, Some(uuid)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::test_support::*;
+    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const USER_PLAYLISTS_PAGE_1: &str = r#"{
+      "data": [
+        { "id": "uuid-mine", "type": "playlists", "meta": { "addedAt": "2026-05-01T10:00:00.000Z" } },
+        { "id": "uuid-editorial", "type": "playlists", "meta": { "addedAt": "2026-04-20T09:00:00.000Z" } }
+      ],
+      "links": { "meta": { "nextCursor": "pl-2" } },
+      "included": [
+        { "id": "uuid-mine", "type": "playlists",
+          "attributes": {
+            "name": "Road Trip", "numberOfItems": 12,
+            "playlistType": "USER", "description": "My jams"
+          },
+          "relationships": { "coverArt": { "data": [
+            { "id": "art-pl", "type": "artworks" }
+          ] } } },
+        { "id": "uuid-editorial", "type": "playlists",
+          "attributes": { "name": "Tidal Rising", "numberOfItems": 30, "playlistType": "EDITORIAL" } },
+        { "id": "art-pl", "type": "artworks", "attributes": {
+          "mediaType": "IMAGE",
+          "files": [{ "href": "https://resources.tidal.com/images/pl/320x320.jpg",
+                      "meta": { "width": 320, "height": 320 } }] } }
+      ]
+    }"#;
+
+    const USER_PLAYLISTS_PAGE_2: &str = r#"{
+      "data": [
+        { "id": "uuid-mix", "type": "playlists", "meta": { "addedAt": "2026-03-01T00:00:00.000Z" } }
+      ],
+      "included": [
+        { "id": "uuid-mix", "type": "playlists",
+          "attributes": { "name": "My Mix 1", "numberOfItems": 20, "playlistType": "MIX" } }
+      ]
+    }"#;
+
+    const OWNED_PAGE_1: &str = r#"{
+      "data": [
+        { "id": "8c67ccd0-bd1c-4eae-91d0-c18afa9fa47c", "type": "playlists",
+          "attributes": { "name": "Mine", "playlistType": "USER" } },
+        { "id": "e4658ab2-ac28-41f8-a76b-6fd0b96e1168", "type": "playlists",
+          "attributes": { "name": "Reya's Jams", "playlistType": "USER" } }
+      ],
+      "links": { "next": "/playlists?filter%5Bowners.id%5D=me&countryCode=US&page%5Bcursor%5D=owned-2" }
+    }"#;
+
+    const OWNED_PAGE_2: &str = r#"{
+      "data": [
+        { "id": "owned-third", "type": "playlists" }
+      ]
+    }"#;
+
+    const PLAYLIST: &str = r#"{
+      "data": {
+        "id": "uuid-1", "type": "playlists",
+        "attributes": {
+          "name": "Road Trip", "description": "Windows down",
+          "numberOfItems": 3, "playlistType": "USER"
+        },
+        "relationships": { "coverArt": { "data": [
+          { "id": "art-1", "type": "artworks" }
+        ] } }
+      },
+      "included": [
+        { "id": "art-1", "type": "artworks", "attributes": {
+          "mediaType": "IMAGE",
+          "files": [{ "href": "https://resources.tidal.com/images/pl-1/320x320.jpg",
+                      "meta": { "width": 320, "height": 320 } }] } }
+      ]
+    }"#;
+
+    const PLAYLIST_TRACKS_PAGE_1: &str = r#"{
+      "data": {
+        "id": "uuid-2", "type": "playlists",
+        "attributes": { "name": "Mix", "numberOfItems": 3, "description": "Evening mix" },
+        "relationships": {
+          "items": {
+            "data": [
+              { "id": "431291038", "type": "tracks",
+                "meta": { "itemId": "item-1", "addedAt": "2026-10-15T18:20:28.091909Z" } },
+              { "id": "431291038", "type": "tracks", "meta": { "itemId": "item-2" } },
+              { "id": "999", "type": "tracks" }
+            ],
+            "links": { "next": "/playlists/uuid-2/relationships/items?page%5Bcursor%5D=next-1&countryCode=US" }
+          },
+          "coverArt": { "data": [ { "id": "art-2", "type": "artworks" } ] }
+        }
+      },
+      "included": [
+        { "id": "431291038", "type": "tracks",
+          "attributes": {
+            "title": "In the Name of the Father", "duration": "PT3M47S",
+            "mediaTags": ["LOSSLESS"], "trackNumber": 1,
+            "album": { "title": "The Book of Travis" }
+          },
+          "relationships": {
+            "artists": { "data": [ { "id": "77", "type": "artists" } ] },
+            "albums": { "data": [ { "id": "555", "type": "albums" } ] }
+          } },
+        { "id": "77", "type": "artists", "attributes": { "name": "Travis" } },
+        { "id": "art-2", "type": "artworks", "attributes": {
+          "mediaType": "IMAGE",
+          "files": [{ "href": "https://resources.tidal.com/images/mix-2/320x320.jpg",
+                      "meta": { "width": 320, "height": 320 } }] } }
+      ]
+    }"#;
+
+    const PLAYLIST_TRACKS_PAGE_2: &str = r#"{
+      "data": [
+        { "id": "431291039", "type": "tracks", "meta": { "itemId": "item-3" } }
+      ],
+      "included": [
+        { "id": "431291039", "type": "tracks",
+          "attributes": {
+            "title": "Second Page", "duration": "PT2M",
+            "mediaTags": ["HIRES_LOSSLESS"],
+            "album": { "title": "The Book of Travis" }
+          },
+          "relationships": { "artists": { "data": [ { "id": "77", "type": "artists" } ] } } },
+        { "id": "77", "type": "artists", "attributes": { "name": "Travis" } }
+      ]
+    }"#;
+
+    #[tokio::test]
+    async fn user_playlists_paginate_and_parse_types() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/userCollectionPlaylists/me/relationships/items"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("include", "items"))
+            .and(query_param_is_missing("page[cursor]"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(USER_PLAYLISTS_PAGE_1)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/userCollectionPlaylists/me/relationships/items"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("include", "items"))
+            .and(query_param("page[cursor]", "pl-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(USER_PLAYLISTS_PAGE_2)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let playlists = client
+            .get_user_playlists()
+            .await
+            .expect("user playlists should paginate");
+
+        assert_eq!(
+            playlists
+                .iter()
+                .map(|p| p.uuid.as_str())
+                .collect::<Vec<_>>(),
+            ["uuid-mine", "uuid-editorial", "uuid-mix"]
+        );
+        assert_eq!(playlists[0].title, "Road Trip");
+        assert_eq!(playlists[0].number_of_tracks, Some(12));
+        assert_eq!(playlists[0].description.as_deref(), Some("My jams"));
+        assert_eq!(
+            playlists[0].cover.as_deref(),
+            Some("https://resources.tidal.com/images/pl/320x320.jpg")
+        );
+        assert_eq!(
+            playlists[0].added_at.as_deref(),
+            Some("2026-05-01T10:00:00.000Z")
+        );
+        assert_eq!(playlists[0].playlist_type.as_deref(), Some("USER"));
+
+        assert_eq!(playlists[1].title, "Tidal Rising");
+        assert_eq!(playlists[1].number_of_tracks, Some(30));
+        assert_eq!(playlists[1].description, None);
+        assert_eq!(playlists[1].playlist_type.as_deref(), Some("EDITORIAL"));
+        assert_eq!(
+            playlists[1].added_at.as_deref(),
+            Some("2026-04-20T09:00:00.000Z")
+        );
+
+        assert_eq!(playlists[2].title, "My Mix 1");
+        assert_eq!(playlists[2].number_of_tracks, Some(20));
+        assert_eq!(playlists[2].playlist_type.as_deref(), Some("MIX"));
+        assert_eq!(
+            playlists[2].added_at.as_deref(),
+            Some("2026-03-01T00:00:00.000Z")
+        );
+
+        let requests = requests_to(
+            &server,
+            "/v2/userCollectionPlaylists/me/relationships/items",
+        )
+        .await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            query_pairs(&requests[0]),
+            vec![
+                ("countryCode".to_owned(), "US".to_owned()),
+                ("include".to_owned(), "items".to_owned()),
+            ]
+        );
+        assert_eq!(query_values(&requests[1], "page[cursor]"), ["pl-2"]);
+    }
+
+    #[tokio::test]
+    async fn owned_ids_parse() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("filter[owners.id]", "me"))
+            .and(query_param_is_missing("page[cursor]"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(OWNED_PAGE_1)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("filter[owners.id]", "me"))
+            .and(query_param("page[cursor]", "owned-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(OWNED_PAGE_2)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let ids = client
+            .get_owned_playlist_ids()
+            .await
+            .expect("owned playlist ids should paginate");
+
+        let expected: HashSet<String> = [
+            "8c67ccd0-bd1c-4eae-91d0-c18afa9fa47c",
+            "e4658ab2-ac28-41f8-a76b-6fd0b96e1168",
+            "owned-third",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(ids, expected);
+
+        let requests = requests_to(&server, "/v2/playlists").await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            query_pairs(&requests[0]),
+            vec![
+                ("countryCode".to_owned(), "US".to_owned()),
+                ("filter[owners.id]".to_owned(), "me".to_owned()),
+            ]
+        );
+        assert_eq!(query_values(&requests[1], "page[cursor]"), ["owned-2"]);
+        assert_eq!(query_values(&requests[1], "filter[owners.id]"), ["me"]);
+    }
+
+    #[tokio::test]
+    async fn playlist_and_tracks_parse_with_next_and_description() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists/uuid-1"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("include", "coverArt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(PLAYLIST)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists/uuid-2"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("include", "items.artists"))
+            .and(query_param("include", "coverArt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(PLAYLIST_TRACKS_PAGE_1)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/playlists/uuid-2/relationships/items"))
+            .and(query_param("countryCode", "US"))
+            .and(query_param("include", "items.artists"))
+            .and(query_param("page[cursor]", "next-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(PLAYLIST_TRACKS_PAGE_2)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+
+        let playlist = client
+            .get_playlist("uuid-1")
+            .await
+            .expect("playlist should parse");
+        assert_eq!(playlist.uuid, "uuid-1");
+        assert_eq!(playlist.title, "Road Trip");
+        assert_eq!(playlist.description.as_deref(), Some("Windows down"));
+        assert_eq!(playlist.number_of_tracks, Some(3));
+        assert_eq!(playlist.playlist_type.as_deref(), Some("USER"));
+        assert_eq!(
+            playlist.cover.as_deref(),
+            Some("https://resources.tidal.com/images/pl-1/320x320.jpg")
+        );
+
+        let page = client
+            .get_playlist_tracks("uuid-2", None)
+            .await
+            .expect("playlist tracks first page should parse");
+        assert_eq!(page.total, 3);
+        assert_eq!(
+            page.next.as_deref(),
+            Some("/playlists/uuid-2/relationships/items?page%5Bcursor%5D=next-1&countryCode=US")
+        );
+        assert_eq!(page.description.as_deref(), Some("Evening mix"));
+        assert_eq!(
+            page.cover.as_deref(),
+            Some("https://resources.tidal.com/images/mix-2/320x320.jpg")
+        );
+        assert_eq!(page.tracks.len(), 2, "unresolved track id 999 is skipped");
+        assert_eq!(
+            page.tracks
+                .iter()
+                .map(|t| t.playlist_item_id.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("item-1"), Some("item-2")]
+        );
+        assert_eq!(page.tracks[0].id, 431291038);
+        assert_eq!(page.tracks[0].title, "In the Name of the Father");
+        assert_eq!(page.tracks[0].duration, 227);
+        assert_eq!(page.tracks[0].artist_names(), "Travis");
+        assert_eq!(page.tracks[0].album_id(), Some(555));
+        assert_eq!(page.tracks[0].album_title(), "The Book of Travis");
+        assert_eq!(page.tracks[0].quality_badge(), Some("HI-FI"));
+        assert_eq!(page.tracks[0].track_number, Some(1));
+        assert_eq!(
+            page.tracks[0].added_at.as_deref(),
+            Some("2026-10-15T18:20:28.091909Z")
+        );
+        assert_eq!(page.tracks[1].playlist_item_id.as_deref(), Some("item-2"));
+        assert_eq!(page.tracks[1].added_at, None);
+
+        let next = page.next.as_deref().unwrap();
+        let page2 = client
+            .get_playlist_tracks("uuid-2", Some(next))
+            .await
+            .expect("playlist tracks next page should parse");
+        assert_eq!(page2.tracks.len(), 1);
+        assert_eq!(page2.tracks[0].id, 431291039);
+        assert_eq!(page2.tracks[0].title, "Second Page");
+        assert_eq!(page2.tracks[0].playlist_item_id.as_deref(), Some("item-3"));
+        assert_eq!(page2.tracks[0].quality_badge(), Some("MAX"));
+        assert_eq!(page2.total, 1);
+        assert_eq!(page2.next, None);
+        assert_eq!(page2.description, None);
+        assert_eq!(page2.cover, None);
+
+        let first = requests_to(&server, "/v2/playlists/uuid-2").await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            query_pairs(&first[0]),
+            vec![
+                ("countryCode".to_owned(), "US".to_owned()),
+                ("include".to_owned(), "items.artists".to_owned()),
+                ("include".to_owned(), "coverArt".to_owned()),
+            ]
+        );
+
+        let next_requests = requests_to(&server, "/v2/playlists/uuid-2/relationships/items").await;
+        assert_eq!(next_requests.len(), 1);
+        assert_eq!(
+            query_pairs(&next_requests[0]),
+            vec![
+                ("page[cursor]".to_owned(), "next-1".to_owned()),
+                ("countryCode".to_owned(), "US".to_owned()),
+                ("include".to_owned(), "items.artists".to_owned()),
+            ],
+            "next page keeps the link's query and appends the missing include"
+        );
+
+        let playlist_requests = requests_to(&server, "/v2/playlists/uuid-1").await;
+        assert_eq!(playlist_requests.len(), 1);
+        assert_eq!(
+            query_pairs(&playlist_requests[0]),
+            vec![
+                ("countryCode".to_owned(), "US".to_owned()),
+                ("include".to_owned(), "coverArt".to_owned()),
+            ]
+        );
+    }
+}
