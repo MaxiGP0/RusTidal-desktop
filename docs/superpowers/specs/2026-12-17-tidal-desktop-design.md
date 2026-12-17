@@ -170,14 +170,16 @@ tidal-desktop/
 
 ### 5.6 Autenticación y sesión
 
-- Primer arranque sin token válido → vista Login dentro de la app:
+- La app tiene un **shell único**: Login es una vista dentro de la app, no una barrera de pantalla completa. Sin sesión válida (logout, token vencido sin red, primer arranque) el shell sigue accesible y muestra Login en el área de contenido, dejando **Descargas** (reproducción local) y **Ajustes** disponibles en la barra lateral.
+- `GET /v1/sessions` se repite en cada arranque con token válido y tras un refresh de token (el `session_id` es efímero y viaja como `sessionId` en las requests v1). Se hace en segundo plano: si falla por red, se conservan `session_id`/`user_id`/`country_code` guardados y la app sigue en modo offline.
+- El usuario escribe su contraseña solo en el navegador de Tidal; la app nunca la ve.
+- Refresh proactivo cuando falten ≤60 s; ante 401 inesperado, refresh una vez y reintentar la request. **Clasificación de errores**: un error de transporte (sin red, DNS, timeout, TLS) nunca cierra la sesión — se muestra banner «Sin conexión» y se conserva la sesión; solo un rechazo real de autorización (400/401 del endpoint de token tras el refresh, `invalid_grant`, refresh token revocado) emite `SessionExpired` → Login.
+- Logout: borra tokens/expiry/session de config (conserva prefs y descargas), limpia caches en memoria y muestra la vista Login; Descargas sigue disponible.
+- Flujo en la vista Login (al arrancar sin token válido o tras `SessionExpired`/logout):
   1. `device_authorization` → mostrar `user_code` grande, URL `verification_uri_complete` y botón «Abrir en navegador» (`open::that`); abrir automáticamente una vez.
   2. Poll cada `interval` s; manejar `authorization_pending` (seguir), `slow_down` (respetar nuevo intervalo), `expired_token` (mostrar expirado + botón «Reintentar»), `access_denied` (cancelado).
   3. Con 200: guardar tokens + expiry, `GET /v1/sessions` → `sessionId`, `userId`, `countryCode`; persistir config; entrar a Home.
-  4. Botón «Cancelar» detiene el poll.
-- El usuario escribe su contraseña solo en el navegador de Tidal; la app nunca la ve.
-- Refresh proactivo cuando falten ≤60 s; ante 401 inesperado, refresh una vez y reintentar la request; si falla → `SessionExpired` → Login.
-- Logout: borra tokens/expiry/session de config (conserva prefs y descargas), limpia caches en memoria y vuelve a Login.
+  4. Botón «Cancelar» detiene el poll; si hay red se puede seguir usando Descargas sin iniciar sesión.
 - Overrides opcionales `client_id`/`client_secret` en config (para clientes «Limited Input Device» propios). Los clientes del portal de desarrolladores de Tidal **no** sirven para device flow ni streaming; el README lo explica.
 
 ### 5.7 API Tidal (referencia: Riptide `src/api/`)
@@ -205,8 +207,9 @@ Adaptar y cubrir con tests de fixtures; base `OPENAPI_BASE=https://openapi.tidal
 - **Formato**: se resuelve el stream igual que para reproducir; si es FLAC BTS (1 o varias URLs) se descarga(n) y concatenan en un `.flac`; si solo hay AAC (`HIGH`) se guarda el `.m4a`. Sin DASH/DRM.
 - **Árbol de archivos**: raíz por defecto `%USERPROFILE%\Music\Tidal Desktop` (configurable con `rfd`). Ruta: `<Artista>/<Álbum>/<NN> - <Título>.<ext>` (si hay varios discos: `<Disco>-<NN> - <Título>.<ext>`). Sanear caracteres inválidos de Windows (`<>:"/\|?*`, control), recortar puntos/espacios finales, limitar cada segmento a ~80 caracteres; si existe colisión, sufijo ` (<track_id>)`.
 - **Tags** con `lofty`: título, artistas, álbum, álbum‑artista, nº pista/disco, año, y portada 640×640 embebida (JPEG descargado del CDN).
-- **Worker**: jobs `Track`, `Album`, `Playlist` (se expanden a tracks omitiendo ya descargados). Estados: `Queued → Resolving → Downloading(progreso) → Tagging → Done | Failed(msg) | Cancelled`. Hasta 2 concurrentes. Reintentos: 2 con backoff; si la URL expira (403/410) se re‑resuelve una vez. Escritura a `.part` y `rename` al terminar; cancelar borra el `.part`.
-- **Índice** `%APPDATA%\tidal-desktop\downloads.json` (atómico): `track_id → { ruta relativa, título, artistas, álbum, album_id, cover, duración, calidad {codec, bits, sample_rate}, bytes, fecha }`. Al arrancar se valida que los archivos existan; los ausentes se podan. Descargas huérfanas no se indexan.
+- **Worker**: jobs `Track`, `Album`, `Playlist` (se expanden a tracks omitiendo ya descargados). Estados: `Queued → Resolving → Downloading(progreso) → Tagging → Done | Failed(msg) | Cancelled`. Hasta 2 concurrentes. Reintentos: 2 con backoff; si la URL expira (403/410) se re‑resuelve una vez. Escritura a `<final>.part` y `rename` al terminar; cancelar borra el `.part`. La cola de jobs vive **solo en memoria**: al cerrar o crashear no se reanuda; lo ya completado queda en el índice y volver a pedir el álbum/playlist omite lo descargado y reencola lo pendiente. Al arrancar se limpian los `.part` huérfanos de descargas conocidas; un `.part` existente se sobrescribe al reintentar. Sin HTTP Range en v1.
+- **Índice** `%APPDATA%\tidal-desktop\downloads.json` (atómico): `track_id → { root, rel_path, título, artistas, álbum, album_id, cover, duración, calidad {codec, bits, sample_rate}, bytes, fecha }`, donde `root` es la carpeta de descargas vigente cuando se descargó y la ruta absoluta es `root\rel_path`. Al arrancar se valida que `root\rel_path` exista; solo los ausentes se podan. Descargas huérfanas no se indexan.
+- **Cambiar carpeta de descargas** en Ajustes solo afecta a descargas nuevas: las existentes conservan su `root` y siguen indexadas y reproducibles. Sin migración automática de archivos en v1.
 - **Offline**: la vista Descargas y la reproducción de lo descargado funcionan sin red ni login. En el resto de vistas, si falla la red se muestra banner «Sin conexión» y se sugiere Descargas.
 - **Borrar descarga**: elimina archivo (y carpetas vacías) e índice, previa confirmación.
 - **Aviso**: uso personal; el README indica que no se redistribuya el contenido y que las descargas pueden dejar de funcionar si Tidal cambia la API.
@@ -275,7 +278,7 @@ Rutas con `dirs` (`config_dir` = `%APPDATA%`, `cache_dir`/`data_local_dir` = `%L
 - `tracing` a archivo diario en `%LOCALAPPDATA%\tidal-desktop\logs\`; nivel por `TIDAL_DESKTOP_LOG` (default `warn`). **Nunca** loguear tokens ni cabeceras Authorization.
 - Panic hook: restaura/mata mpv y muestra diálogo nativo si es posible; `Drop` del Player worker mata el hijo.
 - Fallo de red en una acción → toast/banner, sin tumbar la app; una pista que falla al resolver → mensaje y la cola pasa a la siguiente (o se detiene si no hay más).
-- 401 → refresh y reintento único; si falla → Login.
+- Error de transporte (sin red, DNS, timeout, TLS) ≠ sesión inválida: se conserva la sesión y se muestra «Sin conexión». 401 → refresh y reintento único; solo un rechazo real de autorización (400/401 tras refresh, `invalid_grant`) → `SessionExpired` → vista Login (el shell y Descargas siguen disponibles).
 - Límite de concurrencia de portadas y descargas; requests de API sin límite estricto pero con cancelación lógica por `RequestId`.
 - Cierre de ventana: guardar prefs + sesión, matar mpv, limpiar manifiestos.
 
@@ -294,10 +297,10 @@ Rutas con `dirs` (`config_dir` = `%APPDATA%`, `cache_dir`/`data_local_dir` = `%L
 - **Unitarias (`cargo test`, sin red)**:
   - Parsers de API con fixtures JSON recortados (tracks, álbumes, artistas, playlists, mixes, búsqueda, letras, playbackinfo BTS FLAC/AAC) — portar/adaptar fixtures de Riptide.
   - Cola: PlayNow/Enqueue/PlayNext/Next/Previous, fin de cola, repeat off/queue/track, shuffle on/off preservando actual, Move/Remove/JumpTo.
-  - Auth: expiración/necesidad de refresh, parseo de errores del device flow, code_from_redirect no aplica (sin hi‑res).
+  - Auth: expiración/necesidad de refresh, parseo de errores del device flow, clasificación transporte vs. rechazo de autorización (`SessionExpired`), code_from_redirect no aplica (sin hi‑res).
   - `streaming`: selección de tier y de URL (FLAC 1 URL, FLAC multiparte, AAC, DASH→skip).
   - `lyrics`: parseo LRC → lista (timestamp, texto), línea activa para una posición, letra plana.
-  - Descargas: saneado de rutas, numeración de discos, colisiones, `.part`→rename, poda de índice si falta archivo.
+  - Descargas: saneado de rutas, numeración de discos, colisiones, `.part`→rename, resolución `root\rel_path`, poda de índice si falta archivo, limpieza de `.part` huérfanos, cambio de `download_dir` no invalida entradas viejas.
   - Config: roundtrip JSON, escritura atómica.
   - `covers`: construcción de URL de imagen.
 - **Integración local opcional**: Player worker contra mpv real reproduciendo un WAV/FLAC silencioso local (se salta si no hay mpv), verificando `file-loaded`, `end-file(eof)` y posición.
@@ -312,10 +315,11 @@ Rutas con `dirs` (`config_dir` = `%APPDATA%`, `cache_dir`/`data_local_dir` = `%L
   8. Favoritos: dar/quitar me gusta a track/álbum, seguir/dejar de seguir artista; persiste en Tidal (verificar recargando).
   9. Playlist: crear, añadir track desde menú, renombrar, reordenar, quitar track, borrar.
   10. Descargar un álbum: progreso completo, archivos FLAC con tags y portada, aparecen en Descargas; reproducir con red desconectada; borrar descarga.
-  11. Teclas multimedia de Windows controlan la reproducción; overlay SMTC muestra título/portada.
-  12. Cerrar sesión → Login; volver a iniciar; descargas siguen reproduciéndose.
-  13. Cierre de ventana no deja `mpv.exe` huérfano.
-  14. La UI sigue fluida durante búsquedas y descargas; en reposo (pausado) el uso de CPU es ~0 %.
+  11. Con la red desconectada y token vencido, la app abre en Login pero permite entrar a Descargas y reproducir lo descargado; al volver la red, la sesión se renueva sin re‑loguear si el refresh token sigue siendo válido. Cambiar la carpeta de descargas no invalida las descargas previas.
+  12. Teclas multimedia de Windows controlan la reproducción; overlay SMTC muestra título/portada.
+  13. Cerrar sesión → Login; volver a iniciar; descargas siguen reproduciéndose.
+  14. Cierre de ventana no deja `mpv.exe` huérfano.
+  15. La UI sigue fluida durante búsquedas y descargas; en reposo (pausado) el uso de CPU es ~0 %.
 
 ## 6. Tamaño y fases
 
@@ -351,6 +355,10 @@ Es un proyecto grande (app de escritorio completa). Se construye en 8 hitos, cad
 - Tokens en `%APPDATA%\tidal-desktop\config.json` (por usuario, escritura atómica), como Riptide; contraseña nunca se ingresa en la app.
 - UI **en español**, tema oscuro único en v1, renderer `glow` con fallback `wgpu`.
 - Rustls en lugar de native‑tls; sin dependencias C nativas salvo el binario mpv.
+- **Login no bloquea la app**: es una vista dentro del shell; Descargas y Ajustes accesibles sin sesión. Solo un rechazo real de autorización emite `SessionExpired`; errores de red no cierran sesión (banner «Sin conexión»).
+- `GET /v1/sessions` en cada arranque con token válido y tras refresh (en segundo plano; fallo de red no fatal).
+- `downloads.json` guarda `root` + `rel_path` por entrada; cambiar la carpeta de descargas solo afecta a descargas nuevas (sin migración en v1).
+- Cola de descargas en memoria, sin reanudación tras reinicio/crash; limpieza de `.part` huérfanos al arrancar; sin HTTP Range en v1.
 
 ## 9. Lo que queda al builder
 
