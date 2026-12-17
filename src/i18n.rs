@@ -1,0 +1,287 @@
+//! Bilingual UI copy (Spanish / English) and language resolution.
+//!
+//! Every user-facing string lives in the typed [`Strings`] struct, with one fully
+//! populated table per language ([`STRINGS_ES`], [`STRINGS_EN`]). The compiler
+//! enforces that both tables define every field.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    Es,
+    En,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LanguagePref {
+    #[default]
+    System,
+    Es,
+    En,
+}
+
+pub struct Strings {
+    pub app_name: &'static str,
+    pub nav_home: &'static str,
+    pub nav_search: &'static str,
+    pub nav_library: &'static str,
+    pub nav_playlists: &'static str,
+    pub nav_downloads: &'static str,
+    pub nav_settings: &'static str,
+    pub login_title: &'static str,
+    pub login_open_browser: &'static str,
+    pub login_waiting: &'static str,
+    pub login_cancel: &'static str,
+    pub login_expired: &'static str,
+    pub login_retry: &'static str,
+    pub settings_title: &'static str,
+    pub settings_language: &'static str,
+    pub language_system: &'static str,
+    pub language_es: &'static str,
+    pub language_en: &'static str,
+    pub common_loading: &'static str,
+    pub common_retry: &'static str,
+    pub common_cancel: &'static str,
+    pub offline_banner: &'static str,
+    pub mpv_missing_title: &'static str,
+    pub mpv_missing_body: &'static str,
+    pub toast_added_to_queue: &'static str,
+    pub toast_error: &'static str,
+}
+
+/// Resolves the UI language: an explicit preference always wins; `System`
+/// follows the OS locale (`es*`, case-insensitive, maps to Spanish; anything
+/// else, including a missing locale, falls back to English).
+pub fn resolve_language(pref: LanguagePref, system_locale: Option<&str>) -> Language {
+    match pref {
+        LanguagePref::Es => Language::Es,
+        LanguagePref::En => Language::En,
+        LanguagePref::System => match system_locale {
+            Some(locale) if locale.trim().to_ascii_lowercase().starts_with("es") => Language::Es,
+            _ => Language::En,
+        },
+    }
+}
+
+/// Returns the complete string table for `lang`.
+pub fn strings(lang: Language) -> &'static Strings {
+    match lang {
+        Language::Es => &STRINGS_ES,
+        Language::En => &STRINGS_EN,
+    }
+}
+
+pub static STRINGS_ES: Strings = Strings {
+    app_name: "Tidal Desktop",
+    nav_home: "Inicio",
+    nav_search: "Buscar",
+    nav_library: "Biblioteca",
+    nav_playlists: "Playlists",
+    nav_downloads: "Descargas",
+    nav_settings: "Ajustes",
+    login_title: "Inicia sesión con tu cuenta de Tidal",
+    login_open_browser: "Abrir en navegador",
+    login_waiting: "Esperando autorización…",
+    login_cancel: "Cancelar",
+    login_expired: "El código expiró. Vuelve a intentarlo.",
+    login_retry: "Reintentar",
+    settings_title: "Ajustes",
+    settings_language: "Idioma",
+    language_system: "Sistema",
+    language_es: "Español",
+    language_en: "Inglés",
+    common_loading: "Cargando…",
+    common_retry: "Reintentar",
+    common_cancel: "Cancelar",
+    offline_banner: "Sin conexión",
+    mpv_missing_title: "No se encontró mpv",
+    mpv_missing_body: "Tidal Desktop necesita mpv para reproducir audio. Ejecuta scripts\\fetch-mpv.ps1 o instala mpv y vuelve a intentarlo.",
+    toast_added_to_queue: "Añadido a la cola",
+    toast_error: "Algo salió mal",
+};
+
+pub static STRINGS_EN: Strings = Strings {
+    app_name: "Tidal Desktop",
+    nav_home: "Home",
+    nav_search: "Search",
+    nav_library: "Library",
+    nav_playlists: "Playlists",
+    nav_downloads: "Downloads",
+    nav_settings: "Settings",
+    login_title: "Sign in with your Tidal account",
+    login_open_browser: "Open in browser",
+    login_waiting: "Waiting for authorization…",
+    login_cancel: "Cancel",
+    login_expired: "The code expired. Please try again.",
+    login_retry: "Retry",
+    settings_title: "Settings",
+    settings_language: "Language",
+    language_system: "System",
+    language_es: "Spanish",
+    language_en: "English",
+    common_loading: "Loading…",
+    common_retry: "Retry",
+    common_cancel: "Cancel",
+    offline_banner: "You're offline",
+    mpv_missing_title: "mpv was not found",
+    mpv_missing_body: "Tidal Desktop needs mpv to play audio. Run scripts\\fetch-mpv.ps1 or install mpv and try again.",
+    toast_added_to_queue: "Added to queue",
+    toast_error: "Something went wrong",
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn resolves_pref_and_system_locale() {
+        assert_eq!(
+            resolve_language(LanguagePref::System, Some("es-AR")),
+            Language::Es
+        );
+        assert_eq!(
+            resolve_language(LanguagePref::System, Some("en-US")),
+            Language::En
+        );
+        assert_eq!(
+            resolve_language(LanguagePref::System, Some("fr-FR")),
+            Language::En
+        );
+        assert_eq!(resolve_language(LanguagePref::System, None), Language::En);
+        assert_eq!(
+            resolve_language(LanguagePref::Es, Some("en-US")),
+            Language::Es
+        );
+        assert_eq!(
+            resolve_language(LanguagePref::En, Some("es-ES")),
+            Language::En
+        );
+    }
+
+    /// Exhaustively destructures `Strings` (no `..`) so that adding a new UI key
+    /// without covering it here is a compile error.
+    fn field_values(s: &Strings) -> BTreeMap<&'static str, &'static str> {
+        let Strings {
+            app_name,
+            nav_home,
+            nav_search,
+            nav_library,
+            nav_playlists,
+            nav_downloads,
+            nav_settings,
+            login_title,
+            login_open_browser,
+            login_waiting,
+            login_cancel,
+            login_expired,
+            login_retry,
+            settings_title,
+            settings_language,
+            language_system,
+            language_es,
+            language_en,
+            common_loading,
+            common_retry,
+            common_cancel,
+            offline_banner,
+            mpv_missing_title,
+            mpv_missing_body,
+            toast_added_to_queue,
+            toast_error,
+        } = *s;
+        BTreeMap::from([
+            ("app_name", app_name),
+            ("nav_home", nav_home),
+            ("nav_search", nav_search),
+            ("nav_library", nav_library),
+            ("nav_playlists", nav_playlists),
+            ("nav_downloads", nav_downloads),
+            ("nav_settings", nav_settings),
+            ("login_title", login_title),
+            ("login_open_browser", login_open_browser),
+            ("login_waiting", login_waiting),
+            ("login_cancel", login_cancel),
+            ("login_expired", login_expired),
+            ("login_retry", login_retry),
+            ("settings_title", settings_title),
+            ("settings_language", settings_language),
+            ("language_system", language_system),
+            ("language_es", language_es),
+            ("language_en", language_en),
+            ("common_loading", common_loading),
+            ("common_retry", common_retry),
+            ("common_cancel", common_cancel),
+            ("offline_banner", offline_banner),
+            ("mpv_missing_title", mpv_missing_title),
+            ("mpv_missing_body", mpv_missing_body),
+            ("toast_added_to_queue", toast_added_to_queue),
+            ("toast_error", toast_error),
+        ])
+    }
+
+    #[test]
+    fn both_languages_are_complete_and_distinct() {
+        let es = field_values(strings(Language::Es));
+        let en = field_values(strings(Language::En));
+        assert_eq!(es.len(), 26, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), en.len());
+
+        for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
+            for (field, value) in table {
+                assert!(
+                    !value.trim().is_empty(),
+                    "{lang:?} string `{field}` must not be empty"
+                );
+            }
+        }
+
+        assert_eq!(strings(Language::Es).app_name, "Tidal Desktop");
+        assert_eq!(strings(Language::En).app_name, "Tidal Desktop");
+
+        // Proper nouns / loanwords shared verbatim by both locales.
+        let shared = ["app_name", "nav_playlists"];
+        for (field, es_value) in &es {
+            if shared.contains(field) {
+                assert_eq!(
+                    es_value, &en[*field],
+                    "`{field}` is expected to be identical in both languages"
+                );
+            } else {
+                assert_ne!(
+                    es_value, &en[*field],
+                    "`{field}` must be translated in Es and En"
+                );
+            }
+        }
+
+        // Representative fields with their expected copy.
+        assert_eq!(es["nav_home"], "Inicio");
+        assert_eq!(en["nav_home"], "Home");
+        assert_eq!(es["nav_search"], "Buscar");
+        assert_eq!(en["nav_search"], "Search");
+        assert_eq!(es["settings_title"], "Ajustes");
+        assert_eq!(en["settings_title"], "Settings");
+        assert_eq!(es["offline_banner"], "Sin conexión");
+        assert_eq!(en["offline_banner"], "You're offline");
+    }
+
+    #[test]
+    fn language_pref_serializes_lowercase_and_defaults_to_system() {
+        assert_eq!(LanguagePref::default(), LanguagePref::System);
+        assert_eq!(
+            serde_json::to_string(&LanguagePref::System).unwrap(),
+            "\"system\""
+        );
+        assert_eq!(serde_json::to_string(&LanguagePref::Es).unwrap(), "\"es\"");
+        assert_eq!(serde_json::to_string(&LanguagePref::En).unwrap(), "\"en\"");
+        assert_eq!(
+            serde_json::from_str::<LanguagePref>("\"es\"").unwrap(),
+            LanguagePref::Es
+        );
+        assert_eq!(serde_json::to_string(&Language::Es).unwrap(), "\"es\"");
+        assert_eq!(serde_json::to_string(&Language::En).unwrap(), "\"en\"");
+    }
+}
