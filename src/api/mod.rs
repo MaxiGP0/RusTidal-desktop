@@ -1,0 +1,1423 @@
+//! Tidal API client core: models, token renewal, retry and error mapping.
+
+pub mod models;
+pub use models::*;
+
+use std::sync::RwLock as StdRwLock;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use reqwest::Method;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::sync::RwLock;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::auth::{self, API_V1_BASE, AUTH_BASE, AuthError};
+use crate::config::Config;
+
+#[derive(Clone, Debug)]
+pub struct Endpoints {
+    pub auth: String,
+    pub v1: String,
+    pub v2: String,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Self {
+            auth: AUTH_BASE.to_owned(),
+            v1: API_V1_BASE.to_owned(),
+            v2: OPENAPI_BASE_V2.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenUpdate {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: String,
+    pub session_id: Option<String>,
+    pub user_id: Option<u64>,
+    pub country_code: Option<String>,
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ApiError {
+    #[error("network error: {0}")]
+    Transport(String),
+    #[error("session rejected: {0}")]
+    Unauthorized(String),
+    #[error("Tidal API error {status}: {message}")]
+    Api { status: u16, message: String },
+}
+
+/// Refresh margin: tokens expiring within 60 s are renewed proactively.
+const REFRESH_MARGIN_SECS: i64 = 60;
+/// Maximum length of an error detail/snippet kept in [`ApiError`].
+const ERROR_DETAIL_MAX_CHARS: usize = 200;
+
+struct TokenState {
+    access_token: Option<String>,
+    expires_at: Option<DateTime<Utc>>,
+}
+
+impl TokenState {
+    /// Returns the stored token only when it exists and its expiry lies more
+    /// than [`REFRESH_MARGIN_SECS`] in the future.
+    fn valid_access_token(&self, now: DateTime<Utc>) -> Option<String> {
+        let token = self.access_token.as_deref()?;
+        let expires_at = self.expires_at?;
+        (expires_at > now + TimeDelta::seconds(REFRESH_MARGIN_SECS)).then(|| token.to_owned())
+    }
+}
+
+struct RuntimeAuth {
+    refresh_token: Option<String>,
+    session_id: Option<String>,
+    user_id: Option<u64>,
+    country_code: String,
+    client_id: String,
+    client_secret: String,
+}
+
+pub struct ApiClient {
+    http: reqwest::Client,
+    endpoints: Endpoints,
+    tokens: RwLock<TokenState>,
+    /// Synchronous lock: `session_id()`/`country_code()` are sync accessors
+    /// and this state is never held across an `.await`.
+    auth: StdRwLock<RuntimeAuth>,
+    token_tx: UnboundedSender<TokenUpdate>,
+}
+
+impl ApiClient {
+    pub fn new(cfg: &Config, endpoints: Endpoints, token_tx: UnboundedSender<TokenUpdate>) -> Self {
+        let expires_at = cfg
+            .expires_at
+            .as_deref()
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|parsed| parsed.with_timezone(&Utc));
+        let access_token = cfg
+            .access_token
+            .clone()
+            .filter(|token| !token.trim().is_empty());
+        let refresh_token = cfg
+            .refresh_token
+            .clone()
+            .filter(|token| !token.trim().is_empty());
+        let runtime = RuntimeAuth {
+            refresh_token,
+            session_id: cfg.session_id.clone(),
+            user_id: cfg.user_id,
+            country_code: cfg.country_code.clone(),
+            client_id: auth::client_id(cfg).to_owned(),
+            client_secret: auth::client_secret(cfg).to_owned(),
+        };
+        Self {
+            http: auth::http_client(),
+            endpoints,
+            tokens: RwLock::new(TokenState {
+                access_token,
+                expires_at,
+            }),
+            auth: StdRwLock::new(runtime),
+            token_tx,
+        }
+    }
+
+    /// Returns a usable access token, refreshing it proactively when the
+    /// stored expiry is missing or within the 60 s margin.
+    pub async fn access_token(&self) -> Result<String, ApiError> {
+        {
+            let tokens = self.tokens.read().await;
+            if let Some(token) = tokens.valid_access_token(Utc::now()) {
+                return Ok(token);
+            }
+        }
+        self.refresh_token(None).await
+    }
+
+    /// Re-reads `GET {v1}/sessions` with the current access token and updates
+    /// session id/user/country, emitting one [`TokenUpdate`]. Any error is
+    /// logged (without token values) and ignored.
+    pub async fn refresh_session_best_effort(&self) {
+        let access_token = match self.access_token().await {
+            Ok(token) => token,
+            Err(err) => {
+                tracing::debug!(
+                    reason = %err,
+                    "no se pudo obtener un token para actualizar la sesión"
+                );
+                return;
+            }
+        };
+        match auth::fetch_session(&self.http, &self.endpoints.v1, &access_token).await {
+            Ok(session) => {
+                {
+                    let mut auth_state = self.auth_write();
+                    auth_state.session_id = Some(session.session_id);
+                    auth_state.user_id = Some(session.user_id);
+                    auth_state.country_code = session.country_code;
+                }
+                self.emit_token_update().await;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    reason = %err,
+                    "no se pudo actualizar la sesión; se conserva la anterior"
+                );
+            }
+        }
+    }
+
+    pub fn session_id(&self) -> Option<String> {
+        self.auth_read().session_id.clone()
+    }
+
+    pub fn country_code(&self) -> String {
+        self.auth_read().country_code.clone()
+    }
+
+    pub(crate) async fn get_openapi<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<T, ApiError> {
+        let url = join_url(&self.endpoints.v2, path);
+        let query = self.openapi_query(params);
+        let text = self.send_checked(Method::GET, &url, &query, None).await?;
+        parse_json(&text)
+    }
+
+    pub(crate) async fn get_v1<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<T, ApiError> {
+        let url = join_url(&self.endpoints.v1, path);
+        let query = owned_params(params);
+        let text = self.send_checked(Method::GET, &url, &query, None).await?;
+        parse_json(&text)
+    }
+
+    pub(crate) async fn post_openapi_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), ApiError> {
+        self.send_openapi_json(Method::POST, path, Some(body))
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn delete_openapi_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), ApiError> {
+        self.send_openapi_json(Method::DELETE, path, Some(body))
+            .await
+            .map(|_| ())
+    }
+
+    /// Sends `method` to `{v2}{path}` with the `countryCode` query parameter
+    /// and an optional JSON body. Returns the parsed JSON body on 2xx (or
+    /// `Value::Null` for an empty 2xx body).
+    pub(crate) async fn send_openapi_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let url = join_url(&self.endpoints.v2, path);
+        let query = self.openapi_query(&[]);
+        let text = self.send_checked(method, &url, &query, body).await?;
+        if text.trim().is_empty() {
+            Ok(Value::Null)
+        } else {
+            parse_json(&text)
+        }
+    }
+
+    fn auth_read(&self) -> std::sync::RwLockReadGuard<'_, RuntimeAuth> {
+        self.auth
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn auth_write(&self) -> std::sync::RwLockWriteGuard<'_, RuntimeAuth> {
+        self.auth
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn openapi_query(&self, params: &[(&str, String)]) -> Vec<(String, String)> {
+        let mut query = Vec::with_capacity(params.len() + 1);
+        query.push(("countryCode".to_owned(), self.country_code()));
+        query.extend(owned_params(params));
+        query
+    }
+
+    /// Refreshes the access token under the tokens write lock.
+    ///
+    /// `rejected` carries the token the server just answered 401 to: a forced
+    /// refresh, unless another task already replaced it with a valid token.
+    /// `None` is the proactive path, which re-checks freshness inside the lock
+    /// so concurrent callers only refresh once.
+    async fn refresh_token(&self, rejected: Option<&str>) -> Result<String, ApiError> {
+        let mut tokens = self.tokens.write().await;
+        let now = Utc::now();
+        match rejected {
+            None => {
+                if let Some(token) = tokens.valid_access_token(now) {
+                    return Ok(token);
+                }
+            }
+            Some(stale) => {
+                if let Some(current) = tokens.access_token.as_deref() {
+                    if current != stale && tokens.valid_access_token(now).is_some() {
+                        return Ok(current.to_owned());
+                    }
+                }
+            }
+        }
+
+        let (refresh_token, client_id, client_secret) = {
+            let auth_state = self.auth_read();
+            (
+                auth_state.refresh_token.clone(),
+                auth_state.client_id.clone(),
+                auth_state.client_secret.clone(),
+            )
+        };
+        let Some(refresh_token) = refresh_token else {
+            return Err(ApiError::Unauthorized("no refresh token stored".to_owned()));
+        };
+
+        let response = auth::refresh_access_token(
+            &self.http,
+            &self.endpoints.auth,
+            &client_id,
+            &client_secret,
+            &refresh_token,
+        )
+        .await
+        .map_err(|err| match err {
+            AuthError::Rejected(detail) => ApiError::Unauthorized(detail),
+            AuthError::Transport(detail) => ApiError::Transport(detail),
+        })?;
+
+        let access_token = response.access_token;
+        let refresh = response.refresh_token.or(Some(refresh_token));
+        let expiry = expiry_from(Utc::now(), response.expires_in);
+
+        {
+            let mut auth_state = self.auth_write();
+            auth_state.refresh_token = refresh;
+            if let Some(user) = response.user {
+                auth_state.user_id = Some(user.user_id);
+                if !user.country_code.trim().is_empty() {
+                    auth_state.country_code = user.country_code;
+                }
+            }
+        }
+
+        tokens.access_token = Some(access_token.clone());
+        tokens.expires_at = Some(expiry);
+
+        // Best-effort session lookup: a hiccup keeps the previous session id
+        // and never fails the token refresh.
+        match auth::fetch_session(&self.http, &self.endpoints.v1, &access_token).await {
+            Ok(session) => {
+                let mut auth_state = self.auth_write();
+                auth_state.session_id = Some(session.session_id);
+                auth_state.user_id = Some(session.user_id);
+                auth_state.country_code = session.country_code;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    reason = %err,
+                    "no se pudo actualizar la sesión tras renovar el token"
+                );
+            }
+        }
+
+        drop(tokens);
+        self.emit_token_update().await;
+        Ok(access_token)
+    }
+
+    async fn emit_token_update(&self) {
+        let tokens = self.tokens.read().await;
+        let auth_state = self.auth_read();
+        let (Some(access_token), Some(expires_at)) =
+            (tokens.access_token.clone(), tokens.expires_at)
+        else {
+            return;
+        };
+        let update = TokenUpdate {
+            access_token,
+            refresh_token: auth_state.refresh_token.clone(),
+            expires_at: expires_at.to_rfc3339(),
+            session_id: auth_state.session_id.clone(),
+            user_id: auth_state.user_id,
+            country_code: (!auth_state.country_code.trim().is_empty())
+                .then(|| auth_state.country_code.clone()),
+        };
+        // No receiver means the app is shutting down or does not persist tokens.
+        let _ = self.token_tx.send(update);
+    }
+
+    async fn send_once(
+        &self,
+        method: Method,
+        url: &str,
+        query: &[(String, String)],
+        body: Option<&Value>,
+        token: &str,
+    ) -> Result<reqwest::Response, ApiError> {
+        let mut request = self.http.request(method, url).bearer_auth(token);
+        if !query.is_empty() {
+            request = request.query(query);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        request
+            .send()
+            .await
+            .map_err(|err| ApiError::Transport(err.to_string()))
+    }
+
+    /// Sends a request with Bearer auth, forcing one refresh and retry on 401.
+    /// Returns the response body text on 2xx; non-2xx responses map to
+    /// [`ApiError::Unauthorized`] (401) or [`ApiError::Api`] (everything else,
+    /// including 403 passthrough and 429/5xx).
+    async fn send_checked(
+        &self,
+        method: Method,
+        url: &str,
+        query: &[(String, String)],
+        body: Option<&Value>,
+    ) -> Result<String, ApiError> {
+        let token = self.access_token().await?;
+        let response = self
+            .send_once(method.clone(), url, query, body, &token)
+            .await?;
+
+        let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let _ = response.bytes().await;
+            let new_token = self.refresh_token(Some(&token)).await?;
+            let retried = self.send_once(method, url, query, body, &new_token).await?;
+            if retried.status() == reqwest::StatusCode::UNAUTHORIZED {
+                let text = retried
+                    .text()
+                    .await
+                    .map_err(|err| ApiError::Transport(err.to_string()))?;
+                return Err(ApiError::Unauthorized(error_detail(
+                    reqwest::StatusCode::UNAUTHORIZED,
+                    &text,
+                )));
+            }
+            retried
+        } else {
+            response
+        };
+
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|err| ApiError::Transport(err.to_string()))?;
+        if status.is_success() {
+            return Ok(text);
+        }
+        let message = error_detail(status, &text);
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(ApiError::Unauthorized(message));
+        }
+        Err(ApiError::Api {
+            status: status.as_u16(),
+            message,
+        })
+    }
+}
+
+fn join_url(base: &str, path: &str) -> String {
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
+}
+
+fn owned_params(params: &[(&str, String)]) -> Vec<(String, String)> {
+    params
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), value.clone()))
+        .collect()
+}
+
+fn expiry_from(now: DateTime<Utc>, expires_in: u64) -> DateTime<Utc> {
+    i64::try_from(expires_in)
+        .ok()
+        .and_then(TimeDelta::try_seconds)
+        .and_then(|delta| now.checked_add_signed(delta))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
+fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T, ApiError> {
+    serde_json::from_str(text)
+        .map_err(|err| ApiError::Transport(format!("invalid response: {err}")))
+}
+
+/// Error message for a non-2xx response: Tidal's `errors[0].detail`, then
+/// `error_description`/`error`, then a truncated body snippet.
+fn error_detail(status: reqwest::StatusCode, body: &str) -> String {
+    let detail = extract_detail(body);
+    if detail.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        detail
+    }
+}
+
+fn extract_detail(body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        let tidal_detail = value
+            .get("errors")
+            .and_then(Value::as_array)
+            .and_then(|errors| errors.first())
+            .and_then(|error| error.get("detail"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        if let Some(detail) = tidal_detail {
+            return truncate_chars(detail, ERROR_DETAIL_MAX_CHARS);
+        }
+        for key in ["error_description", "error"] {
+            let text = value
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            if let Some(text) = text {
+                return truncate_chars(text, ERROR_DETAIL_MAX_CHARS);
+            }
+        }
+    }
+    truncate_chars(body.trim(), ERROR_DETAIL_MAX_CHARS)
+}
+
+/// Caps `text` at `max_chars` characters including the trailing ellipsis.
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use base64::Engine as _;
+    use chrono::{DateTime, TimeDelta, Utc};
+    use serde_json::{Value, json};
+    use std::collections::HashSet;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use wiremock::matchers::{
+        basic_auth, bearer_token, body_json, body_string_contains, method, path, query_param,
+    };
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    fn endpoints_for(server: &MockServer) -> Endpoints {
+        Endpoints {
+            auth: format!("{}/oauth2", server.uri()),
+            v1: format!("{}/v1", server.uri()),
+            v2: format!("{}/v2", server.uri()),
+        }
+    }
+
+    fn fresh_config(token: &str) -> Config {
+        Config {
+            access_token: Some(token.to_owned()),
+            refresh_token: Some("refresh-1".to_owned()),
+            expires_at: Some((Utc::now() + TimeDelta::seconds(3600)).to_rfc3339()),
+            session_id: Some("sess-old".to_owned()),
+            user_id: Some(7),
+            country_code: "AR".to_owned(),
+            client_id: Some("cid".to_owned()),
+            client_secret: Some("csecret".to_owned()),
+            ..Config::default()
+        }
+    }
+
+    fn client_for(
+        cfg: &Config,
+        server: &MockServer,
+    ) -> (ApiClient, UnboundedReceiver<TokenUpdate>) {
+        let (tx, rx) = unbounded_channel();
+        let client = ApiClient::new(cfg, endpoints_for(server), tx);
+        (client, rx)
+    }
+
+    fn basic_header(user: &str, password: &str) -> String {
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+        )
+    }
+
+    async fn recorded(server: &MockServer) -> Vec<Request> {
+        server
+            .received_requests()
+            .await
+            .expect("wiremock records requests")
+    }
+
+    async fn requests_to(server: &MockServer, path: &str) -> Vec<Request> {
+        recorded(server)
+            .await
+            .into_iter()
+            .filter(|request| request.url.path() == path)
+            .collect()
+    }
+
+    /// Loopback port that was just released: connections are refused without
+    /// leaving the machine.
+    fn unreachable_base() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let address = listener.local_addr().expect("local address");
+        drop(listener);
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn fresh_token_is_used_without_refresh() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/tracks/1"))
+            .and(bearer_token("fresh-token"))
+            .and(query_param("countryCode", "AR"))
+            .and(query_param("limit", "5"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": 1, "title": "Uno"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = fresh_config("fresh-token");
+        let (client, mut rx) = client_for(&cfg, &server);
+
+        let value: Value = client
+            .get_openapi("/tracks/1", &[("limit", "5".to_owned())])
+            .await
+            .expect("fresh token request should succeed");
+        assert_eq!(value["title"], "Uno");
+
+        let all = recorded(&server).await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            all[0].url.query(),
+            Some("countryCode=AR&limit=5"),
+            "countryCode goes first, then caller params"
+        );
+        assert!(
+            requests_to(&server, "/oauth2/token").await.is_empty(),
+            "no refresh call for a fresh token"
+        );
+        assert!(rx.try_recv().is_err(), "no token update expected");
+    }
+
+    #[tokio::test]
+    async fn expiring_token_is_refreshed_proactively_and_emits_token_update() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(basic_auth("cid", "csecret"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .and(body_string_contains("refresh_token=refresh-1"))
+            .and(body_string_contains("client_id=cid"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "new-access",
+                "refresh_token": "new-refresh",
+                "expires_in": 3600,
+                "user": {"userId": 99, "countryCode": "UY"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/tracks/42"))
+            .and(bearer_token("new-access"))
+            .and(query_param("countryCode", "UY"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": 42, "title": "Nuevo"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut cfg = fresh_config("old-access");
+        cfg.expires_at = Some((Utc::now() + TimeDelta::seconds(10)).to_rfc3339());
+        let (client, mut rx) = client_for(&cfg, &server);
+
+        let before = Utc::now();
+        let token = client
+            .access_token()
+            .await
+            .expect("proactive refresh should succeed");
+        assert_eq!(token, "new-access");
+
+        let update = rx.try_recv().expect("one token update emitted");
+        assert_eq!(update.access_token, "new-access");
+        assert_eq!(update.refresh_token.as_deref(), Some("new-refresh"));
+        let expiry = DateTime::parse_from_rfc3339(&update.expires_at)
+            .expect("rfc3339 expiry")
+            .with_timezone(&Utc);
+        let expected = before + TimeDelta::seconds(3600);
+        assert!(
+            (expiry - expected).num_seconds().abs() <= 30,
+            "expiry {expiry} should be near now + expires_in ({expected})"
+        );
+        assert_eq!(
+            update.session_id.as_deref(),
+            Some("sess-old"),
+            "old session kept when /sessions returns 503"
+        );
+        assert_eq!(update.user_id, Some(99));
+        assert_eq!(update.country_code.as_deref(), Some("UY"));
+        assert!(rx.try_recv().is_err(), "exactly one token update");
+
+        let value: Value = client
+            .get_openapi("/tracks/42", &[])
+            .await
+            .expect("request should use the refreshed token");
+        assert_eq!(value["title"], "Nuevo");
+
+        let token_requests = requests_to(&server, "/oauth2/token").await;
+        assert_eq!(token_requests.len(), 1);
+        let request = &token_requests[0];
+        assert_eq!(
+            request
+                .headers
+                .get("authorization")
+                .expect("authorization header")
+                .to_str()
+                .unwrap(),
+            basic_header("cid", "csecret")
+        );
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(body.contains("grant_type=refresh_token"), "{body}");
+        assert!(body.contains("refresh_token=refresh-1"), "{body}");
+        assert!(!body.contains("csecret"), "secret only in Basic auth");
+    }
+
+    #[tokio::test]
+    async fn refresh_transport_failure_is_not_a_rejection() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("upstream down"))
+            .mount(&server)
+            .await;
+        let mut cfg = fresh_config("old-access");
+        cfg.expires_at = Some((Utc::now() - TimeDelta::seconds(5)).to_rfc3339());
+        let (client, mut rx) = client_for(&cfg, &server);
+
+        let err = client
+            .access_token()
+            .await
+            .expect_err("503 must not produce a token");
+        assert!(
+            matches!(&err, ApiError::Transport(_)),
+            "503 must be Transport, got {err:?}"
+        );
+        assert!(rx.try_recv().is_err(), "failed refresh emits nothing");
+
+        // 429 is a transport-class failure too.
+        let throttled = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(ResponseTemplate::new(429).set_body_string("slow down"))
+            .mount(&throttled)
+            .await;
+        let (client, _rx) = client_for(&cfg, &throttled);
+        let err = client
+            .access_token()
+            .await
+            .expect_err("429 must not produce a token");
+        assert!(
+            matches!(&err, ApiError::Transport(_)),
+            "429 must be Transport, got {err:?}"
+        );
+
+        // Unreachable server: send failure is Transport.
+        let base = unreachable_base();
+        let endpoints = Endpoints {
+            auth: format!("{base}/oauth2"),
+            v1: format!("{base}/v1"),
+            v2: format!("{base}/v2"),
+        };
+        let (tx, _rx) = unbounded_channel();
+        let client = ApiClient::new(&cfg, endpoints, tx);
+        let err = client
+            .access_token()
+            .await
+            .expect_err("closed port must not produce a token");
+        assert!(
+            matches!(&err, ApiError::Transport(_)),
+            "send failure must be Transport, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_rejection_maps_to_unauthorized() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "invalid_grant",
+                "error_description": "Refresh token is invalid"
+            })))
+            .mount(&server)
+            .await;
+        let mut cfg = fresh_config("old-access");
+        cfg.expires_at = Some((Utc::now() - TimeDelta::seconds(5)).to_rfc3339());
+        let (client, _rx) = client_for(&cfg, &server);
+
+        let err = client
+            .access_token()
+            .await
+            .expect_err("rejected refresh must fail");
+        match &err {
+            ApiError::Unauthorized(message) => {
+                assert!(message.contains("invalid_grant"), "{message}");
+            }
+            other => panic!("expected Unauthorized, got {other:?}"),
+        }
+
+        // No stored refresh token: Unauthorized without any network call.
+        let quiet = MockServer::start().await;
+        let mut cfg = fresh_config("old-access");
+        cfg.expires_at = Some((Utc::now() - TimeDelta::seconds(5)).to_rfc3339());
+        cfg.refresh_token = None;
+        let (client, _rx) = client_for(&cfg, &quiet);
+        let err = client
+            .access_token()
+            .await
+            .expect_err("missing refresh token must fail");
+        match err {
+            ApiError::Unauthorized(message) => {
+                assert!(message.contains("no refresh token"), "{message}")
+            }
+            other => panic!("expected Unauthorized, got {other:?}"),
+        }
+        assert!(
+            recorded(&quiet).await.is_empty(),
+            "no refresh request without a refresh token"
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_response_triggers_single_refresh_and_retry() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/tracks/7"))
+            .and(bearer_token("stale-access"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"errors": [{"detail": "Token expired"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(basic_auth("cid", "csecret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "retry-access",
+                "refresh_token": "retry-refresh",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sessionId": "sess-retry",
+                "userId": 7,
+                "countryCode": "AR"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/tracks/7"))
+            .and(bearer_token("retry-access"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": 7, "title": "Reintento"})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        // Token is not near expiry: the 401 itself forces the refresh.
+        let cfg = fresh_config("stale-access");
+        let (client, mut rx) = client_for(&cfg, &server);
+
+        let value: Value = client
+            .get_openapi("/tracks/7", &[])
+            .await
+            .expect("retry after refresh should succeed");
+        assert_eq!(value["title"], "Reintento");
+
+        assert_eq!(
+            requests_to(&server, "/oauth2/token").await.len(),
+            1,
+            "exactly one refresh"
+        );
+        assert_eq!(
+            requests_to(&server, "/v2/tracks/7").await.len(),
+            2,
+            "original call + one retry"
+        );
+
+        let update = rx.try_recv().expect("refresh emits a token update");
+        assert_eq!(update.access_token, "retry-access");
+        assert_eq!(update.refresh_token.as_deref(), Some("retry-refresh"));
+        assert_eq!(update.session_id.as_deref(), Some("sess-retry"));
+        assert_eq!(update.user_id, Some(7));
+        assert_eq!(update.country_code.as_deref(), Some("AR"));
+
+        // The next call reuses the refreshed token with no extra refresh.
+        let _: Value = client
+            .get_openapi("/tracks/7", &[])
+            .await
+            .expect("second call with refreshed token");
+        assert_eq!(requests_to(&server, "/oauth2/token").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_still_unauthorized_maps_to_unauthorized() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/tracks/7"))
+            .and(bearer_token("stale-access"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"errors": [{"detail": "Expired"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "still-bad",
+                "refresh_token": "refresh-2",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"errors": [{"detail": "no session"}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/tracks/7"))
+            .and(bearer_token("still-bad"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"errors": [{"detail": "Still rejected"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = fresh_config("stale-access");
+        let (client, _rx) = client_for(&cfg, &server);
+        let err = client
+            .get_openapi::<Value>("/tracks/7", &[])
+            .await
+            .expect_err("a second 401 must fail");
+
+        match err {
+            ApiError::Unauthorized(message) => {
+                assert!(message.contains("Still rejected"), "{message}")
+            }
+            other => panic!("expected Unauthorized, got {other:?}"),
+        }
+        assert_eq!(
+            requests_to(&server, "/oauth2/token").await.len(),
+            1,
+            "only one forced refresh"
+        );
+        assert_eq!(requests_to(&server, "/v2/tracks/7").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn refresh_session_best_effort_updates_session_id_and_keeps_old_on_transport_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .and(bearer_token("fresh-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sessionId": "sess-new",
+                "userId": 4242,
+                "countryCode": "UY"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = fresh_config("fresh-token");
+        let expected_expiry = cfg.expires_at.clone().unwrap();
+        let (client, mut rx) = client_for(&cfg, &server);
+        assert_eq!(client.session_id().as_deref(), Some("sess-old"));
+        assert_eq!(client.country_code(), "AR");
+
+        client.refresh_session_best_effort().await;
+
+        assert_eq!(client.session_id().as_deref(), Some("sess-new"));
+        assert_eq!(client.country_code(), "UY");
+        let update = rx.try_recv().expect("session refresh emits a token update");
+        assert_eq!(update.access_token, "fresh-token");
+        assert_eq!(update.refresh_token.as_deref(), Some("refresh-1"));
+        assert_eq!(update.expires_at, expected_expiry);
+        assert_eq!(update.session_id.as_deref(), Some("sess-new"));
+        assert_eq!(update.user_id, Some(4242));
+        assert_eq!(update.country_code.as_deref(), Some("UY"));
+        assert!(requests_to(&server, "/oauth2/token").await.is_empty());
+
+        // Transport error: old session stays and nothing is emitted.
+        let failing = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+            .mount(&failing)
+            .await;
+        let (client, mut rx) = client_for(&cfg, &failing);
+        client.refresh_session_best_effort().await;
+        assert_eq!(client.session_id().as_deref(), Some("sess-old"));
+        assert_eq!(client.country_code(), "AR");
+        assert!(
+            rx.try_recv().is_err(),
+            "transport error must not emit a token update"
+        );
+    }
+
+    #[tokio::test]
+    async fn forbidden_passes_through_as_api_error_and_errors_use_tidal_detail() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/tracks/9"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(json!({"errors": [{"detail": "Not entitled to this track"}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/tracks/10"))
+            .respond_with(ResponseTemplate::new(429).set_body_string("slow down"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/tracks/11"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "error": "not_found",
+                "error_description": "Track missing"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/tracks/12"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("x".repeat(300)))
+            .mount(&server)
+            .await;
+
+        let cfg = fresh_config("fresh-token");
+        let (client, _rx) = client_for(&cfg, &server);
+
+        match client.get_openapi::<Value>("/tracks/9", &[]).await {
+            Err(ApiError::Api {
+                status: 403,
+                message,
+            }) => {
+                assert!(message.contains("Not entitled"), "{message}")
+            }
+            other => panic!("403 must pass through as Api, got {other:?}"),
+        }
+        match client.get_openapi::<Value>("/tracks/10", &[]).await {
+            Err(ApiError::Api {
+                status: 429,
+                message,
+            }) => {
+                assert!(message.contains("slow down"), "{message}")
+            }
+            other => panic!("429 on normal request must be Api, got {other:?}"),
+        }
+        match client.get_openapi::<Value>("/tracks/11", &[]).await {
+            Err(ApiError::Api {
+                status: 404,
+                message,
+            }) => {
+                assert!(message.contains("Track missing"), "{message}")
+            }
+            other => panic!("404 must be Api, got {other:?}"),
+        }
+        match client.get_openapi::<Value>("/tracks/12", &[]).await {
+            Err(ApiError::Api {
+                status: 500,
+                message,
+            }) => {
+                assert_eq!(message.chars().count(), 200, "snippet capped at 200 chars");
+            }
+            other => panic!("500 must be Api, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn post_delete_and_send_openapi_json_send_body_and_country_code() {
+        let server = MockServer::start().await;
+        let body = json!({"data": [{"id": "item-1"}]});
+
+        // POST via send_openapi_json: JSON body + countryCode, parsed response.
+        Mock::given(method("POST"))
+            .and(path("/v2/userCollections/send"))
+            .and(bearer_token("fresh-token"))
+            .and(query_param("countryCode", "AR"))
+            .and(body_json(body.clone()))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"ok": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // POST via post_openapi_json: () on 2xx even with a JSON body.
+        Mock::given(method("POST"))
+            .and(path("/v2/userCollections/post"))
+            .and(bearer_token("fresh-token"))
+            .and(query_param("countryCode", "AR"))
+            .and(body_json(body.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"added": "item-1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // DELETE via delete_openapi_json: JSON body allowed, empty 204.
+        Mock::given(method("DELETE"))
+            .and(path("/v2/userCollections/delete"))
+            .and(bearer_token("fresh-token"))
+            .and(query_param("countryCode", "AR"))
+            .and(body_json(body.clone()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // DELETE via send_openapi_json: empty 2xx body parses as Null.
+        Mock::given(method("DELETE"))
+            .and(path("/v2/userCollections/send"))
+            .and(bearer_token("fresh-token"))
+            .and(query_param("countryCode", "AR"))
+            .and(body_json(body.clone()))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = fresh_config("fresh-token");
+        let (client, _rx) = client_for(&cfg, &server);
+
+        let sent = client
+            .send_openapi_json(Method::POST, "/userCollections/send", Some(&body))
+            .await
+            .expect("POST via send_openapi_json should succeed");
+        assert_eq!(sent, json!({"ok": true}));
+
+        client
+            .post_openapi_json("/userCollections/post", &body)
+            .await
+            .expect("post_openapi_json should succeed");
+
+        client
+            .delete_openapi_json("/userCollections/delete", &body)
+            .await
+            .expect("delete_openapi_json with body should succeed");
+
+        let deleted = client
+            .send_openapi_json(Method::DELETE, "/userCollections/send", Some(&body))
+            .await
+            .expect("empty 2xx DELETE body parses as Null");
+        assert_eq!(deleted, Value::Null);
+
+        let all = recorded(&server).await;
+        assert_eq!(all.len(), 4);
+        assert!(
+            all.iter()
+                .all(|request| request.url.query() == Some("countryCode=AR")),
+            "every openapi write carries only countryCode in the query"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_v1_sends_given_params_without_country_code() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/tracks/5"))
+            .and(bearer_token("fresh-token"))
+            .and(query_param("quality", "LOSSLESS"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 5})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = fresh_config("fresh-token");
+        let (client, _rx) = client_for(&cfg, &server);
+        let value: Value = client
+            .get_v1("/tracks/5", &[("quality", "LOSSLESS".to_owned())])
+            .await
+            .expect("v1 GET should succeed");
+        assert_eq!(value["id"], 5);
+
+        let all = recorded(&server).await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].url.query(), Some("quality=LOSSLESS"));
+    }
+
+    #[test]
+    fn endpoints_default_match_tidal_bases() {
+        let endpoints = Endpoints::default();
+        assert_eq!(endpoints.auth, crate::auth::AUTH_BASE);
+        assert_eq!(endpoints.v1, crate::auth::API_V1_BASE);
+        assert_eq!(endpoints.v2, OPENAPI_BASE_V2);
+        assert_eq!(OPENAPI_BASE_V2, "https://openapi.tidal.com/v2");
+        assert_eq!(
+            crate::auth::AUTH_BASE,
+            "https://auth.tidal.com/v1/oauth2",
+            "auth base carries the /v1 segment used by the oauth endpoints"
+        );
+    }
+
+    #[test]
+    fn models_helpers_format_artists_duration_badge_and_share_url() {
+        let track: Track = serde_json::from_value(json!({
+            "id": 123,
+            "title": "Song",
+            "duration": 245,
+            "artists": [{"name": "A"}, {"name": "B"}],
+            "album": {
+                "id": 55,
+                "title": "Album",
+                "cover": "abc-def",
+                "mediaMetadata": {"tags": ["LOSSLESS"]}
+            },
+            "mediaMetadata": {"tags": ["HIRES_LOSSLESS", "LOSSLESS"]},
+            "added_at": "2026-01-01",
+            "playlist_item_id": "item-9",
+            "track_number": 3,
+            "disc_number": 1
+        }))
+        .expect("track parses");
+
+        assert_eq!(track.id, 123);
+        assert_eq!(track.artist_name(), "A");
+        assert_eq!(track.artist_names(), "A, B");
+        assert_eq!(track.album_title(), "Album");
+        assert_eq!(track.album_id(), Some(55));
+        assert_eq!(track.cover(), Some("abc-def"));
+        assert_eq!(track.duration_display(), "4:05");
+        assert_eq!(track.quality_badge(), Some("MAX"));
+        assert_eq!(track.share_url(), "https://tidal.com/browse/track/123");
+        assert_eq!(track.track_number, Some(3));
+        assert_eq!(track.disc_number, Some(1));
+        assert_eq!(track.playlist_item_id.as_deref(), Some("item-9"));
+
+        // Single artist field, no artists list, no album metadata.
+        let single: Track = serde_json::from_value(json!({
+            "id": 1,
+            "title": "Solo",
+            "duration": 5,
+            "artist": {"name": "Solo Artist"}
+        }))
+        .expect("single-artist track parses");
+        assert_eq!(single.artist_name(), "Solo Artist");
+        assert_eq!(single.artist_names(), "Solo Artist");
+        assert_eq!(single.album_title(), "");
+        assert_eq!(single.album_id(), None);
+        assert_eq!(single.cover(), None);
+        assert_eq!(single.duration_display(), "0:05");
+        assert_eq!(single.quality_badge(), None);
+        assert_eq!(single.share_url(), "https://tidal.com/browse/track/1");
+
+        // Defaults tolerate an empty object; lossless-only -> HI-FI.
+        let empty: Track = serde_json::from_value(json!({})).expect("empty track parses");
+        assert_eq!(empty.id, 0);
+        assert_eq!(empty.artist_name(), "");
+        assert_eq!(empty.artist_names(), "");
+        assert_eq!(empty.album_title(), "");
+        assert_eq!(empty.album_id(), None);
+        assert_eq!(empty.cover(), None);
+        assert_eq!(empty.duration_display(), "0:00");
+        assert_eq!(empty.quality_badge(), None);
+        assert_eq!(empty.share_url(), "https://tidal.com/browse/track/0");
+
+        let lossless: Track = serde_json::from_value(json!({
+            "id": 2,
+            "duration": 600,
+            "mediaMetadata": {"tags": ["LOSSLESS"]}
+        }))
+        .unwrap();
+        assert_eq!(lossless.quality_badge(), Some("HI-FI"));
+        assert_eq!(lossless.duration_display(), "10:00");
+
+        let album: Album = serde_json::from_value(json!({
+            "id": 55,
+            "title": "Album",
+            "numberOfTracks": 10,
+            "releaseDate": "2020-01-02",
+            "cover": "abc-def",
+            "artist": {"name": "Artist"},
+            "mediaMetadata": {"tags": ["HIRES_LOSSLESS"]},
+            "added_at": "2026-01-01",
+            "album_type": "ALBUM"
+        }))
+        .expect("album parses");
+        assert_eq!(album.id, 55);
+        assert_eq!(album.title, "Album");
+        assert_eq!(album.number_of_tracks, Some(10));
+        assert_eq!(album.release_date.as_deref(), Some("2020-01-02"));
+        assert_eq!(album.added_at.as_deref(), Some("2026-01-01"));
+        assert_eq!(album.album_type.as_deref(), Some("ALBUM"));
+        assert_eq!(album.artist_name(), "Artist");
+        assert_eq!(album.quality_badge(), Some("MAX"));
+        assert_eq!(album.share_url(), "https://tidal.com/browse/album/55");
+
+        let plain = Album::default();
+        assert_eq!(plain.artist_name(), "");
+        assert_eq!(plain.quality_badge(), None);
+        assert_eq!(plain.share_url(), "https://tidal.com/browse/album/0");
+
+        let hi_fi_album: Album = serde_json::from_value(json!({
+            "id": 1, "title": "X", "mediaMetadata": {"tags": ["LOSSLESS"]}
+        }))
+        .unwrap();
+        assert_eq!(hi_fi_album.quality_badge(), Some("HI-FI"));
+    }
+
+    #[test]
+    fn playlist_kind_and_stream_codec_helpers() {
+        let owned: HashSet<String> = ["mine".to_owned()].into_iter().collect();
+        let playlist = |uuid: &str, ty: Option<&str>| Playlist {
+            uuid: uuid.to_owned(),
+            title: String::new(),
+            number_of_tracks: None,
+            description: None,
+            cover: None,
+            added_at: None,
+            playlist_type: ty.map(str::to_owned),
+        };
+        let cases = [
+            (playlist("mine", Some("USER")), PlaylistKind::Yours),
+            (playlist("mine", None), PlaylistKind::Yours),
+            (playlist("other", Some("EDITORIAL")), PlaylistKind::Tidal),
+            (playlist("other", Some("TIDAL")), PlaylistKind::Tidal),
+            (playlist("other", Some("USER")), PlaylistKind::User),
+            (playlist("other", Some("MIX")), PlaylistKind::Mix),
+            (playlist("other", Some("ARTIST")), PlaylistKind::Other),
+            (playlist("other", None), PlaylistKind::Other),
+        ];
+        for (playlist, want) in cases {
+            assert_eq!(
+                playlist.kind(&owned),
+                want,
+                "{} / {:?}",
+                playlist.uuid,
+                playlist.playlist_type
+            );
+        }
+
+        let parsed: Playlist = serde_json::from_value(json!({
+            "uuid": "u-1",
+            "title": "Mix",
+            "numberOfTracks": 12,
+            "playlistType": "MIX",
+            "cover": "c-d",
+            "description": "desc"
+        }))
+        .expect("playlist parses");
+        assert_eq!(parsed.number_of_tracks, Some(12));
+        assert_eq!(parsed.playlist_type.as_deref(), Some("MIX"));
+        assert_eq!(parsed.kind(&owned), PlaylistKind::Mix);
+
+        assert_eq!(StreamCodec::Flac.ext(), "flac");
+        assert_eq!(StreamCodec::Aac.ext(), "m4a");
+        assert_eq!(
+            serde_json::to_string(&StreamCodec::Flac).unwrap(),
+            "\"flac\""
+        );
+        assert_eq!(serde_json::to_string(&StreamCodec::Aac).unwrap(), "\"aac\"");
+        assert_eq!(
+            serde_json::from_str::<StreamCodec>("\"aac\"").unwrap(),
+            StreamCodec::Aac
+        );
+        assert_eq!(
+            serde_json::to_string(&StreamTier::Lossless).unwrap(),
+            "\"lossless\""
+        );
+        assert_eq!(
+            serde_json::to_string(&StreamTier::High).unwrap(),
+            "\"high\""
+        );
+        assert_eq!(
+            serde_json::from_str::<StreamTier>("\"high\"").unwrap(),
+            StreamTier::High
+        );
+
+        assert_eq!(
+            quality_badge_for_tags(&["HIRES_LOSSLESS".to_owned(), "LOSSLESS".to_owned()]),
+            Some("MAX")
+        );
+        assert_eq!(
+            quality_badge_for_tags(&["LOSSLESS".to_owned()]),
+            Some("HI-FI")
+        );
+        assert_eq!(quality_badge_for_tags(&["DOLBY_ATMOS".to_owned()]), None);
+        assert_eq!(quality_badge_for_tags(&[]), None);
+
+        let lyrics: LyricsResponse =
+            serde_json::from_value(json!({"lyrics": "la la"})).expect("lyrics parse");
+        assert_eq!(lyrics.lyrics.as_deref(), Some("la la"));
+        assert!(lyrics.subtitles.is_none());
+    }
+
+    #[test]
+    fn cover_art_url_handles_dashed_ids_and_full_urls() {
+        assert_eq!(
+            cover_art_url("33fd4c9b-5673-4c1e-bbd4-5346d397b8e0", 320),
+            "https://resources.tidal.com/images/33fd4c9b/5673/4c1e/bbd4/5346d397b8e0/320x320.jpg"
+        );
+        assert_eq!(
+            cover_art_url("abc-def", 640),
+            "https://resources.tidal.com/images/abc/def/640x640.jpg"
+        );
+        let full =
+            "https://resources.tidal.com/images/33fd4c9b/5673/4c1e/bbd4/5346d397b8e0/320x320.jpg";
+        assert_eq!(cover_art_url(full, 320), full);
+        let plain_http = "http://example.com/custom-cover.png";
+        assert_eq!(cover_art_url(plain_http, 640), plain_http);
+    }
+}
