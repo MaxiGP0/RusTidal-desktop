@@ -245,8 +245,9 @@ impl ApiClient {
             .map(|_| ())
     }
 
-    /// Sends `method` to `{v2}{path}` with the `countryCode` query parameter
-    /// and an optional JSON body. Returns the parsed JSON body on 2xx (or
+    /// Sends `method` to `{v2}{path}` with a `countryCode` query built from the
+    /// current auth state on every attempt (so proactive/401 refreshes update
+    /// it) and an optional JSON body. Returns the parsed JSON body on 2xx (or
     /// `Value::Null` for an empty 2xx body).
     pub(crate) async fn send_openapi_json(
         &self,
@@ -255,8 +256,18 @@ impl ApiClient {
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, ApiError> {
         let url = join_url(&self.endpoints.v2, path);
-        let query = self.openapi_query(&[]);
-        let text = self.send_checked(method, &url, &query, body).await?;
+        let text = match self
+            .send_checked_detailed_with(&self.http, None, method, &url, body, |client| {
+                client.openapi_query(&[])
+            })
+            .await
+        {
+            Ok((_, text)) => text,
+            Err(SendFailure::NotSent(err)) => return Err(err),
+            Err(SendFailure::OutcomeUnknown(detail)) => {
+                return Err(ApiError::Transport(detail));
+            }
+        };
         if text.trim().is_empty() {
             Ok(Value::Null)
         } else {
@@ -525,9 +536,9 @@ impl ApiClient {
             // refreshed-and-replayed: the earlier hop may have committed it.
             if saw_redirect.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                 let text = response.text().await.unwrap_or_default();
-                let detail = error_detail(reqwest::StatusCode::UNAUTHORIZED, &text);
-                return Err(SendFailure::OutcomeUnknown(format!(
-                    "{detail} after redirect (not replayed)"
+                return Err(SendFailure::OutcomeUnknown(redirected_rejection_detail(
+                    reqwest::StatusCode::UNAUTHORIZED,
+                    &text,
                 )));
             }
             let _ = response.bytes().await;
@@ -553,9 +564,9 @@ impl ApiClient {
                 // body falls back to a status-only Unauthorized error.
                 let text = retried.text().await.unwrap_or_default();
                 if saw_redirect.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-                    let detail = error_detail(reqwest::StatusCode::UNAUTHORIZED, &text);
-                    return Err(SendFailure::OutcomeUnknown(format!(
-                        "{detail} after redirect (not replayed)"
+                    return Err(SendFailure::OutcomeUnknown(redirected_rejection_detail(
+                        reqwest::StatusCode::UNAUTHORIZED,
+                        &text,
                     )));
                 }
                 return Err(SendFailure::NotSent(ApiError::Unauthorized(error_detail(
@@ -581,6 +592,13 @@ impl ApiClient {
         };
         if status.is_success() {
             return Ok((status, text));
+        }
+        // Any terminal rejection after a followed redirect hop keeps the
+        // mutation's outcome uncertain: the earlier hop may have committed it.
+        if saw_redirect.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(SendFailure::OutcomeUnknown(redirected_rejection_detail(
+                status, &text,
+            )));
         }
         let message = error_detail(status, &text);
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -637,6 +655,24 @@ fn expiry_from(now: DateTime<Utc>, expires_in: u64) -> DateTime<Utc> {
 fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T, ApiError> {
     serde_json::from_str(text)
         .map_err(|err| ApiError::Transport(format!("invalid response: {err}")))
+}
+
+/// Diagnostic for a non-2xx rejection received after at least one followed
+/// redirect hop. Preserves the HTTP status alongside any body detail and
+/// keeps the mutation's outcome uncertain: the earlier hop may have committed
+/// the change before the redirect target rejected the replay.
+fn redirected_rejection_detail(status: reqwest::StatusCode, body: &str) -> String {
+    let message = error_detail(status, body);
+    if message.starts_with("HTTP ") {
+        format!(
+            "{message} after a redirect — Tidal may have committed the change; refresh before retrying"
+        )
+    } else {
+        format!(
+            "HTTP {} ({message}) after a redirect — Tidal may have committed the change; refresh before retrying",
+            status.as_u16()
+        )
+    }
 }
 
 /// Error message for a non-2xx response: Tidal's `errors[0].detail`, then
@@ -2513,5 +2549,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parse_track_duration(&attrs), 123);
+    }
+
+    #[tokio::test]
+    async fn post_openapi_json_rebuilds_country_query_after_refresh() {
+        let server = MockServer::start().await;
+        let body = json!({"data": {"probe": true}});
+        Mock::given(method("POST"))
+            .and(path("/v2/probe"))
+            .and(bearer_token("stale-token"))
+            .and(query_param("countryCode", "AR"))
+            .and(body_json(body.clone()))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"errors": [{"detail": "Token expired"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(basic_auth("cid", "csecret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "fresh-token",
+                "refresh_token": "refresh-2",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .and(bearer_token("fresh-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sessionId": "sess-new",
+                "userId": 7,
+                "countryCode": "UY"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/probe"))
+            .and(bearer_token("fresh-token"))
+            .and(query_param("countryCode", "UY"))
+            .and(body_json(body.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = fresh_config("stale-token");
+        let (client, _rx) = client_for(&cfg, &server);
+        let out = client
+            .send_openapi_json(Method::POST, "/probe", Some(&body))
+            .await
+            .expect("retry after refresh should succeed");
+        assert_eq!(out["ok"], true);
+
+        assert_eq!(requests_to(&server, "/oauth2/token").await.len(), 1);
+        let probes = requests_to(&server, "/v2/probe").await;
+        assert_eq!(probes.len(), 2);
+        assert_eq!(probes[0].url.query(), Some("countryCode=AR"));
+        assert_eq!(
+            probes[1].url.query(),
+            Some("countryCode=UY"),
+            "the retried JSON mutation must rebuild countryCode from refreshed auth"
+        );
     }
 }

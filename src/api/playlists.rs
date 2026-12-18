@@ -298,10 +298,13 @@ fn parse_created_playlist(resp: &Value) -> Result<Playlist, ApiError> {
 /// Reads the outcome of a single-track add. `skipped` is checked first because
 /// Tidal answers 200 whether or not it accepted the track.
 fn parse_add_outcome(resp: &Value) -> Result<AddOutcome, ApiError> {
+    // A confirmed skip requires an object entry; null/scalar entries do not
+    // prove Tidal skipped anything. A valid object with no reason falls back
+    // to UNKNOWN.
     if let Some(skipped) = resp
         .pointer("/meta/skipped")
         .and_then(Value::as_array)
-        .and_then(|skipped| skipped.first())
+        .and_then(|skipped| skipped.iter().find(|entry| entry.is_object()))
     {
         let reason = skipped
             .get("reason")
@@ -311,12 +314,18 @@ fn parse_add_outcome(resp: &Value) -> Result<AddOutcome, ApiError> {
             reason: reason.to_owned(),
         });
     }
-    match resp.pointer("/data/0/meta/itemId").and_then(Value::as_str) {
+    // Only a nonblank itemId confirms the add; keep the original string
+    // (including any surrounding spaces) as returned by Tidal.
+    match resp
+        .pointer("/data/0/meta/itemId")
+        .and_then(Value::as_str)
+        .filter(|item_id| !item_id.trim().is_empty())
+    {
         Some(item_id) => Ok(AddOutcome::Added {
             item_id: item_id.to_owned(),
         }),
         None => Err(ApiError::Transport(
-            "invalid response: add to playlist carries neither an itemId nor a skipped entry"
+            "invalid response: add to playlist carries neither a usable itemId nor a skipped entry"
                 .to_owned(),
         )),
     }
@@ -351,6 +360,20 @@ const ADD_TO_PLAYLIST_GUIDANCE: (&str, &str) = (
     "add_to_playlist",
     "refresh the playlist's items before retrying",
 );
+const RENAME_PLAYLIST_GUIDANCE: (&str, &str) =
+    ("rename_playlist", "refresh playlists before retrying");
+const DELETE_PLAYLIST_GUIDANCE: (&str, &str) =
+    ("delete_playlist", "refresh playlists before retrying");
+const SET_PLAYLIST_SAVED_GUIDANCE: (&str, &str) =
+    ("set_playlist_saved", "refresh playlists before retrying");
+const REMOVE_FROM_PLAYLIST_GUIDANCE: (&str, &str) = (
+    "remove_from_playlist",
+    "refresh the playlist's items before retrying",
+);
+const MOVE_IN_PLAYLIST_GUIDANCE: (&str, &str) = (
+    "move_in_playlist",
+    "refresh the playlist's items before retrying",
+);
 
 /// Classifies an HTTP error returned by a mutation that may have committed on
 /// Tidal. A 5xx or 429 answer can arrive after Tidal committed (or from an
@@ -381,6 +404,32 @@ fn unconfirmed_success(operation: &str, recovery: &str, status: u16, outcome: &s
 }
 
 impl ApiClient {
+    /// Sends a one-shot mutation through the outcome-aware raw sender.
+    ///
+    /// Unknown outcomes (post-send/lost response, truncated 2xx body, connect
+    /// failure or non-2xx rejection after a followed redirect) become a
+    /// transport error with reconciliation guidance. 5xx/429 answers get the
+    /// same unknown-outcome guidance while preserving their status; definitive
+    /// 4xx rejections and pre-send connect failures stay unchanged.
+    async fn send_mutation_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        guidance: (&str, &str),
+    ) -> Result<(), ApiError> {
+        let (operation, recovery) = guidance;
+        match self.send_openapi_raw(method, path, body).await {
+            Ok(_) => Ok(()),
+            Err(SendFailure::NotSent(err)) => {
+                Err(maybe_committed_http_failure(operation, recovery, err))
+            }
+            Err(SendFailure::OutcomeUnknown(detail)) => {
+                Err(outcome_unknown_transport(operation, recovery, &detail))
+            }
+        }
+    }
+
     /// Drains every page of the user's playlist collection (owned + followed).
     pub async fn get_user_playlists(&self) -> Result<Vec<Playlist>, ApiError> {
         let params = [("include", "items.coverArt".to_owned())];
@@ -489,21 +538,43 @@ impl ApiClient {
         }
     }
 
+    /// Renames a playlist.
+    ///
+    /// A post-send transport failure, a followed redirect ending in a non-2xx
+    /// rejection, a 5xx/429 answer, or an unreadable 2xx body is surfaced as
+    /// an outcome-unknown error: the rename may already have been applied, so
+    /// callers must reload the playlists before retrying (Task 16 does this).
+    /// A definite pre-send connect failure stays plain [`ApiError::Transport`];
+    /// direct 4xx rejections stay ordinary [`ApiError::Api`] errors.
     pub async fn rename_playlist(&self, uuid: &str, name: &str) -> Result<(), ApiError> {
-        self.send_openapi_json(
+        self.send_mutation_raw(
             Method::PATCH,
             &format!("/playlists/{uuid}"),
             Some(&rename_body(uuid, name)),
+            RENAME_PLAYLIST_GUIDANCE,
         )
         .await?;
         tracing::debug!("renamed playlist {uuid}");
         Ok(())
     }
 
-    /// Sent with no body, matching the form verified against the live API.
+    /// Deletes a playlist. Sent with no body, matching the form verified
+    /// against the live API.
+    ///
+    /// Outcome-unknown errors (lost/truncated response, connect failure or
+    /// non-2xx rejection after a redirect hop, 5xx/429) mean the playlist may
+    /// already have been deleted: refresh the playlists before retrying
+    /// (Task 16 reconciles). A definite pre-send connect failure stays plain
+    /// [`ApiError::Transport`]; direct 4xx rejections stay ordinary
+    /// [`ApiError::Api`] errors.
     pub async fn delete_playlist(&self, uuid: &str) -> Result<(), ApiError> {
-        self.send_openapi_json(Method::DELETE, &format!("/playlists/{uuid}"), None)
-            .await?;
+        self.send_mutation_raw(
+            Method::DELETE,
+            &format!("/playlists/{uuid}"),
+            None,
+            DELETE_PLAYLIST_GUIDANCE,
+        )
+        .await?;
         tracing::debug!("deleted playlist {uuid}");
         Ok(())
     }
@@ -565,16 +636,25 @@ impl ApiClient {
         Ok(outcome)
     }
 
+    /// Removes an entry from a playlist.
+    ///
+    /// Outcome-unknown errors (lost/truncated response, connect failure or
+    /// non-2xx rejection after a redirect hop, 5xx/429) mean the entry may
+    /// already have been removed: refresh the playlist's items before
+    /// retrying (Task 16 reconciles). A definite pre-send connect failure
+    /// stays plain [`ApiError::Transport`]; direct 4xx rejections stay
+    /// ordinary [`ApiError::Api`] errors.
     pub async fn remove_from_playlist(
         &self,
         uuid: &str,
         track_id: u64,
         item_id: &str,
     ) -> Result<(), ApiError> {
-        self.send_openapi_json(
+        self.send_mutation_raw(
             Method::DELETE,
             &format!("/playlists/{uuid}/relationships/items"),
             Some(&remove_item_body(track_id, item_id)),
+            REMOVE_FROM_PLAYLIST_GUIDANCE,
         )
         .await?;
         tracing::debug!("removed item {item_id} (track {track_id}) from playlist {uuid}");
@@ -590,6 +670,13 @@ impl ApiClient {
     /// snapshot. Callers (e.g. the playlist editor) must re-fetch the playlist
     /// after success and display that authoritative order instead of assuming
     /// the local snapshot was applied.
+    ///
+    /// Outcome-unknown errors (lost/truncated response, connect failure or
+    /// non-2xx rejection after a redirect hop, 5xx/429) mean the move may
+    /// already have been applied: reload the playlist's items before retrying
+    /// (Task 16 reconciles). A definite pre-send connect failure stays plain
+    /// [`ApiError::Transport`]; direct 4xx rejections stay ordinary
+    /// [`ApiError::Api`] errors.
     pub async fn move_in_playlist(
         &self,
         uuid: &str,
@@ -597,24 +684,33 @@ impl ApiClient {
         item_id: &str,
         before_item_id: Option<&str>,
     ) -> Result<(), ApiError> {
-        self.send_openapi_json(
+        self.send_mutation_raw(
             Method::PATCH,
             &format!("/playlists/{uuid}/relationships/items"),
             Some(&move_body(track_id, item_id, before_item_id)),
+            MOVE_IN_PLAYLIST_GUIDANCE,
         )
         .await?;
         tracing::debug!("moved item {item_id} in playlist {uuid} before {before_item_id:?}");
         Ok(())
     }
 
+    /// Saves or unsaves a playlist in the user's collection.
+    ///
+    /// Outcome-unknown errors (lost/truncated response, connect failure or
+    /// non-2xx rejection after a redirect hop, 5xx/429) mean the change may
+    /// already have been applied: refresh the playlists before retrying. A
+    /// definite pre-send connect failure stays plain [`ApiError::Transport`];
+    /// direct 4xx rejections stay ordinary [`ApiError::Api`] errors.
     pub async fn set_playlist_saved(&self, uuid: &str, saved: bool) -> Result<(), ApiError> {
         let body = serde_json::json!({"data": [{"id": uuid, "type": "playlists"}]});
         let path = "/userCollectionPlaylists/me/relationships/items";
+        let method = if saved { Method::POST } else { Method::DELETE };
+        self.send_mutation_raw(method, path, Some(&body), SET_PLAYLIST_SAVED_GUIDANCE)
+            .await?;
         if saved {
-            self.post_openapi_json(path, &body).await?;
             tracing::debug!("saved playlist {uuid}");
         } else {
-            self.delete_openapi_json(path, &body).await?;
             tracing::debug!("unsaved playlist {uuid}");
         }
         Ok(())
@@ -2457,5 +2553,676 @@ mod tests {
         );
         let update = rx.try_recv().expect("refresh emits token update");
         assert_eq!(update.access_token, "fresh-access");
+    }
+
+    #[test]
+    fn parse_add_outcome_requires_usable_item_id_or_skipped_object() {
+        // Blank itemId with empty skipped is not a usable Added outcome.
+        assert!(
+            parse_add_outcome(&json!({
+                "data": [{ "id": "431291038", "type": "tracks", "meta": { "itemId": " " } }],
+                "meta": { "skipped": [] }
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_add_outcome(&json!({
+                "data": [{ "id": "431291038", "type": "tracks", "meta": { "itemId": "" } }],
+                "meta": { "skipped": [] }
+            }))
+            .is_err()
+        );
+        // Null or non-object skipped entries do not confirm a skip.
+        assert!(parse_add_outcome(&json!({"data": [], "meta": { "skipped": [null] }})).is_err());
+        assert!(parse_add_outcome(&json!({"data": [], "meta": { "skipped": ["text"] }})).is_err());
+        // A valid skipped object with a missing/non-string reason falls back to UNKNOWN.
+        assert_eq!(
+            parse_add_outcome(&json!({
+                "data": [],
+                "meta": { "skipped": [{ "id": "1", "type": "tracks" }] }
+            }))
+            .unwrap(),
+            AddOutcome::Skipped {
+                reason: "UNKNOWN".to_owned()
+            }
+        );
+        assert_eq!(
+            parse_add_outcome(&json!({
+                "data": [],
+                "meta": { "skipped": [{ "reason": "NOT_FOUND" }] }
+            }))
+            .unwrap(),
+            AddOutcome::Skipped {
+                reason: "NOT_FOUND".to_owned()
+            }
+        );
+        // Nonblank itemIds keep the server's exact string (spaces included).
+        assert_eq!(
+            parse_add_outcome(&json!({
+                "data": [{ "id": "431291038", "type": "tracks", "meta": { "itemId": " item-7 " } }],
+                "meta": { "skipped": [null] }
+            }))
+            .unwrap(),
+            AddOutcome::Added {
+                item_id: " item-7 ".to_owned()
+            }
+        );
+        assert_eq!(
+            parse_add_outcome(&json!({
+                "data": [{ "id": "431291038", "type": "tracks", "meta": { "itemId": "item-9 " } }],
+                "meta": { "skipped": [] }
+            }))
+            .unwrap(),
+            AddOutcome::Added {
+                item_id: "item-9 ".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_blank_item_id_or_null_skipped_is_unconfirmed_add() {
+        let scenarios = [
+            json!({
+                "data": [{ "id": "431291038", "type": "tracks", "meta": { "itemId": " " } }],
+                "meta": { "skipped": [] }
+            }),
+            json!({
+                "data": [],
+                "meta": { "skipped": [null] }
+            }),
+            json!({
+                "data": [{ "id": "431291038", "type": "tracks", "meta": { "itemId": "\t" } }],
+                "meta": { "skipped": [null] }
+            }),
+        ];
+        for response in scenarios {
+            let server = MockServer::start().await;
+            let add_body = json!({"data": [{"id": "431291038", "type": "tracks"}]});
+            Mock::given(method("POST"))
+                .and(path("/v2/playlists/uuid-add/relationships/items"))
+                .and(bearer_token("test-token"))
+                .and(query_param("countryCode", "US"))
+                .and(body_json(add_body))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response.clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let (client, _rx) = test_client(&server);
+            let err = client
+                .add_to_playlist("uuid-add", 431291038)
+                .await
+                .expect_err("blank itemId / null skipped must not confirm the add");
+
+            match err {
+                ApiError::Api { status, message } => {
+                    assert_eq!(status, 200);
+                    assert!(message.contains("may have added the track"), "{message}");
+                    assert!(message.contains("no item id"), "{message}");
+                    assert!(
+                        message.contains("refresh the playlist's items before retrying"),
+                        "{message}"
+                    );
+                }
+                other => panic!("expected Api unconfirmed-add error, got {other:?}"),
+            }
+            assert_eq!(
+                requests_to(&server, "/v2/playlists/uuid-add/relationships/items")
+                    .await
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_nonblank_item_id_with_spaces_is_added_as_returned() {
+        let server = MockServer::start().await;
+        let add_body = json!({"data": [{"id": "431291038", "type": "tracks"}]});
+        Mock::given(method("POST"))
+            .and(path("/v2/playlists/uuid-add/relationships/items"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .and(body_json(add_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "id": "431291038", "type": "tracks", "meta": { "itemId": " item-7 " } }],
+                "meta": { "skipped": [] }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let outcome = client
+            .add_to_playlist("uuid-add", 431291038)
+            .await
+            .expect("nonblank itemId with spaces should confirm the add");
+        assert_eq!(
+            outcome,
+            AddOutcome::Added {
+                item_id: " item-7 ".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn create_playlist_redirected_403_is_outcome_unknown_not_replayed() {
+        let server = MockServer::start().await;
+        let redirect_target = format!("{}/redirected-create-403", server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v2/playlists"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", redirect_target))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/redirected-create-403"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "errors": [{ "detail": "Forbidden by policy" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let err = client
+            .create_playlist("Road Trip")
+            .await
+            .expect_err("a redirected 403 must not look like an ordinary rejection");
+
+        match err {
+            ApiError::Transport(message) => {
+                assert!(
+                    message.contains("create_playlist: outcome unknown"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("refresh playlists before retrying"),
+                    "{message}"
+                );
+                assert!(message.contains("403"), "status missing: {message}");
+                assert!(message.contains("after a redirect"), "{message}");
+                assert!(message.contains("Forbidden by policy"), "{message}");
+                assert!(!message.contains("127.0.0.1"), "URL leaked: {message}");
+            }
+            other => panic!("expected Transport outcome-unknown error, got {other:?}"),
+        }
+        assert_eq!(
+            requests_to(&server, "/v2/playlists").await.len(),
+            1,
+            "the original create POST must not be replayed"
+        );
+        assert_eq!(
+            requests_to(&server, "/redirected-create-403").await.len(),
+            1
+        );
+        assert!(
+            requests_to(&server, "/oauth2/token").await.is_empty(),
+            "a redirected rejection must not trigger a token refresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_redirected_403_is_outcome_unknown_not_replayed() {
+        let server = MockServer::start().await;
+        let redirect_target = format!("{}/redirected-add-403", server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v2/playlists/uuid-add/relationships/items"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", redirect_target))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/redirected-add-403"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "errors": [{ "detail": "Forbidden by policy" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let err = client
+            .add_to_playlist("uuid-add", 431291038)
+            .await
+            .expect_err("a redirected 403 must not look like an ordinary rejection");
+
+        match err {
+            ApiError::Transport(message) => {
+                assert!(
+                    message.contains("add_to_playlist: outcome unknown"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("refresh the playlist's items before retrying"),
+                    "{message}"
+                );
+                assert!(message.contains("403"), "status missing: {message}");
+                assert!(message.contains("after a redirect"), "{message}");
+                assert!(message.contains("Forbidden by policy"), "{message}");
+                assert!(!message.contains("127.0.0.1"), "URL leaked: {message}");
+            }
+            other => panic!("expected Transport outcome-unknown error, got {other:?}"),
+        }
+        assert_eq!(
+            requests_to(&server, "/v2/playlists/uuid-add/relationships/items")
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(requests_to(&server, "/redirected-add-403").await.len(), 1);
+        assert!(requests_to(&server, "/oauth2/token").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_403_playlist_mutations_stay_ordinary_api_rejections() {
+        fn assert_ordinary_forbidden(err: ApiError) {
+            match err {
+                ApiError::Api { status, message } => {
+                    assert_eq!(status, 403);
+                    assert!(message.contains("Forbidden direct"), "{message}");
+                    assert!(!message.contains("outcome unknown"), "{message}");
+                    assert!(!message.contains("refresh"), "{message}");
+                }
+                other => panic!("expected ordinary Api 403, got {other:?}"),
+            }
+        }
+
+        let server = MockServer::start().await;
+        let forbidden = || {
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"errors": [{"detail": "Forbidden direct"}]}))
+        };
+        for (verb, path_value) in [
+            ("POST", "/v2/playlists"),
+            ("POST", "/v2/playlists/uuid-add/relationships/items"),
+            ("DELETE", "/v2/playlists/uuid-del"),
+            ("DELETE", "/v2/playlists/uuid-rem/relationships/items"),
+            ("PATCH", "/v2/playlists/uuid-mov/relationships/items"),
+            ("PATCH", "/v2/playlists/uuid-ren"),
+            ("POST", "/v2/userCollectionPlaylists/me/relationships/items"),
+        ] {
+            Mock::given(method(verb))
+                .and(path(path_value))
+                .and(bearer_token("test-token"))
+                .and(query_param("countryCode", "US"))
+                .respond_with(forbidden())
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let (client, _rx) = test_client(&server);
+        assert_ordinary_forbidden(
+            client
+                .create_playlist("Road Trip")
+                .await
+                .expect_err("direct 403 create"),
+        );
+        assert_ordinary_forbidden(
+            client
+                .add_to_playlist("uuid-add", 431291038)
+                .await
+                .expect_err("direct 403 add"),
+        );
+        assert_ordinary_forbidden(
+            client
+                .delete_playlist("uuid-del")
+                .await
+                .expect_err("direct 403 delete"),
+        );
+        assert_ordinary_forbidden(
+            client
+                .remove_from_playlist("uuid-rem", 431291038, "item-1")
+                .await
+                .expect_err("direct 403 remove"),
+        );
+        assert_ordinary_forbidden(
+            client
+                .move_in_playlist("uuid-mov", 431291038, "item-1", None)
+                .await
+                .expect_err("direct 403 move"),
+        );
+        assert_ordinary_forbidden(
+            client
+                .rename_playlist("uuid-ren", "New Name")
+                .await
+                .expect_err("direct 403 rename"),
+        );
+        assert_ordinary_forbidden(
+            client
+                .set_playlist_saved("uuid-save", true)
+                .await
+                .expect_err("direct 403 save"),
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_playlist_401_rebuilds_country_query_after_refresh() {
+        let server = MockServer::start().await;
+        let rename = json!({
+            "data": { "id": "uuid-ren", "type": "playlists", "attributes": { "name": "New Name" } }
+        });
+        Mock::given(method("PATCH"))
+            .and(path("/v2/playlists/uuid-ren"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .and(body_json(rename.clone()))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"errors": [{"detail": "Token expired"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(basic_auth("cid", "csecret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "fresh-access",
+                "refresh_token": "refresh-2",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .and(bearer_token("fresh-access"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sessionId": "sess-new",
+                "userId": 7,
+                "countryCode": "UY"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/v2/playlists/uuid-ren"))
+            .and(bearer_token("fresh-access"))
+            .and(query_param("countryCode", "UY"))
+            .and(body_json(rename))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, mut rx) = test_client(&server);
+        client
+            .rename_playlist("uuid-ren", "New Name")
+            .await
+            .expect("a direct 401 rename should refresh once and retry");
+
+        assert_eq!(requests_to(&server, "/oauth2/token").await.len(), 1);
+        let patches = requests_to(&server, "/v2/playlists/uuid-ren").await;
+        assert_eq!(patches.len(), 2);
+        assert_eq!(query_values(&patches[0], "countryCode"), ["US"]);
+        assert_eq!(
+            query_values(&patches[1], "countryCode"),
+            ["UY"],
+            "the retried PATCH must use the refreshed country code"
+        );
+        let update = rx.try_recv().expect("refresh emits token update");
+        assert_eq!(update.access_token, "fresh-access");
+    }
+
+    #[tokio::test]
+    async fn rename_playlist_proactive_refresh_uses_refreshed_country_on_first_attempt() {
+        use chrono::{TimeDelta, Utc};
+
+        let server = MockServer::start().await;
+        let rename = json!({
+            "data": { "id": "uuid-ren", "type": "playlists", "attributes": { "name": "New Name" } }
+        });
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(basic_auth("cid", "csecret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "fresh-access",
+                "refresh_token": "refresh-2",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .and(bearer_token("fresh-access"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sessionId": "sess-new",
+                "userId": 7,
+                "countryCode": "UY"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/v2/playlists/uuid-ren"))
+            .and(bearer_token("fresh-access"))
+            .and(query_param("countryCode", "UY"))
+            .and(body_json(rename))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut cfg = test_config();
+        cfg.expires_at = Some((Utc::now() + TimeDelta::seconds(10)).to_rfc3339());
+        let (tx, _rx) = unbounded_channel();
+        let client = ApiClient::new(&cfg, endpoints_for(&server), tx);
+
+        client
+            .rename_playlist("uuid-ren", "New Name")
+            .await
+            .expect("proactive refresh should happen before the first attempt");
+
+        let patches = requests_to(&server, "/v2/playlists/uuid-ren").await;
+        assert_eq!(patches.len(), 1);
+        assert_eq!(
+            query_values(&patches[0], "countryCode"),
+            ["UY"],
+            "the first attempt already carries the refreshed country code"
+        );
+        assert_eq!(requests_to(&server, "/oauth2/token").await.len(), 1);
+    }
+
+    async fn raw_client(response: Option<String>) -> (ApiClient, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local listener");
+        let address = listener.local_addr().expect("local address");
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                if let Some(response) = response {
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+                drop(stream);
+            }
+        });
+        let base = format!("http://{address}");
+        let (tx, _rx) = unbounded_channel();
+        let client = ApiClient::new(
+            &test_config(),
+            Endpoints {
+                auth: format!("{base}/oauth2"),
+                v1: format!("{base}/v1"),
+                v2: format!("{base}/v2"),
+            },
+            tx,
+        );
+        (client, server_task)
+    }
+
+    fn assert_outcome_unknown(err: ApiError, operation: &str, recovery: &str) {
+        match err {
+            ApiError::Transport(message) => {
+                assert!(
+                    message.contains(&format!("{operation}: outcome unknown")),
+                    "{message}"
+                );
+                assert!(message.contains(recovery), "{message}");
+                assert!(!message.contains("127.0.0.1"), "URL leaked: {message}");
+            }
+            other => panic!("expected Transport outcome-unknown error, got {other:?}"),
+        }
+    }
+
+    fn assert_plain_connect_transport(err: ApiError) {
+        match err {
+            ApiError::Transport(message) => {
+                assert!(!message.contains("outcome unknown"), "{message}");
+                assert!(!message.contains("refresh"), "{message}");
+            }
+            other => panic!("expected plain Transport connect error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn one_shot_playlist_mutations_lost_response_report_outcome_unknown() {
+        let (client, task) = raw_client(None).await;
+        let err = client
+            .delete_playlist("uuid-del")
+            .await
+            .expect_err("lost response for delete");
+        assert_outcome_unknown(err, "delete_playlist", "refresh playlists before retrying");
+        task.await.expect("raw listener");
+
+        let (client, task) = raw_client(None).await;
+        let err = client
+            .remove_from_playlist("uuid-rem", 431291038, "item-1")
+            .await
+            .expect_err("lost response for remove");
+        assert_outcome_unknown(
+            err,
+            "remove_from_playlist",
+            "refresh the playlist's items before retrying",
+        );
+        task.await.expect("raw listener");
+
+        let (client, task) = raw_client(None).await;
+        let err = client
+            .move_in_playlist("uuid-mov", 431291038, "item-1", Some("item-before"))
+            .await
+            .expect_err("lost response for move");
+        assert_outcome_unknown(
+            err,
+            "move_in_playlist",
+            "refresh the playlist's items before retrying",
+        );
+        task.await.expect("raw listener");
+
+        let (client, task) = raw_client(None).await;
+        let err = client
+            .rename_playlist("uuid-ren", "New Name")
+            .await
+            .expect_err("lost response for rename");
+        assert_outcome_unknown(err, "rename_playlist", "refresh playlists before retrying");
+        task.await.expect("raw listener");
+
+        let (client, task) = raw_client(None).await;
+        let err = client
+            .set_playlist_saved("uuid-save", true)
+            .await
+            .expect_err("lost response for save");
+        assert_outcome_unknown(
+            err,
+            "set_playlist_saved",
+            "refresh playlists before retrying",
+        );
+        task.await.expect("raw listener");
+    }
+
+    #[tokio::test]
+    async fn one_shot_playlist_mutations_truncated_success_body_report_outcome_unknown() {
+        let truncated = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ok\":".to_owned();
+
+        let (client, task) = raw_client(Some(truncated.clone())).await;
+        let err = client
+            .delete_playlist("uuid-del")
+            .await
+            .expect_err("truncated success for delete");
+        assert_outcome_unknown(err, "delete_playlist", "refresh playlists before retrying");
+        task.await.expect("raw listener");
+
+        let (client, task) = raw_client(Some(truncated.clone())).await;
+        let err = client
+            .remove_from_playlist("uuid-rem", 431291038, "item-1")
+            .await
+            .expect_err("truncated success for remove");
+        assert_outcome_unknown(
+            err,
+            "remove_from_playlist",
+            "refresh the playlist's items before retrying",
+        );
+        task.await.expect("raw listener");
+
+        let (client, task) = raw_client(Some(truncated)).await;
+        let err = client
+            .move_in_playlist("uuid-mov", 431291038, "item-1", None)
+            .await
+            .expect_err("truncated success for move");
+        assert_outcome_unknown(
+            err,
+            "move_in_playlist",
+            "refresh the playlist's items before retrying",
+        );
+        task.await.expect("raw listener");
+    }
+
+    #[tokio::test]
+    async fn one_shot_playlist_mutations_connect_refused_stay_plain_transport() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_address = closed.local_addr().expect("local address");
+        drop(closed);
+        let closed_base = format!("http://{closed_address}");
+        let (tx, _rx) = unbounded_channel();
+        let client = ApiClient::new(
+            &test_config(),
+            Endpoints {
+                auth: format!("{closed_base}/oauth2"),
+                v1: format!("{closed_base}/v1"),
+                v2: format!("{closed_base}/v2"),
+            },
+            tx,
+        );
+
+        assert_plain_connect_transport(
+            client
+                .delete_playlist("uuid-del")
+                .await
+                .expect_err("connect refused delete"),
+        );
+        assert_plain_connect_transport(
+            client
+                .remove_from_playlist("uuid-rem", 431291038, "item-1")
+                .await
+                .expect_err("connect refused remove"),
+        );
+        assert_plain_connect_transport(
+            client
+                .move_in_playlist("uuid-mov", 431291038, "item-1", Some("item-before"))
+                .await
+                .expect_err("connect refused move"),
+        );
+        assert_plain_connect_transport(
+            client
+                .rename_playlist("uuid-ren", "New Name")
+                .await
+                .expect_err("connect refused rename"),
+        );
+        assert_plain_connect_transport(
+            client
+                .set_playlist_saved("uuid-save", false)
+                .await
+                .expect_err("connect refused unsave"),
+        );
     }
 }
