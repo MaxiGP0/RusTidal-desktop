@@ -3,6 +3,9 @@
 pub mod models;
 pub use models::*;
 
+pub mod worker;
+pub use worker::*;
+
 mod albums;
 mod artists;
 mod mixes;

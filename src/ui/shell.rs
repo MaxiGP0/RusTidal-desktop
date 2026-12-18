@@ -1,0 +1,852 @@
+//! Application shell: sidebar navigation, top bar, content routing, right
+//! placeholder panel and bottom now-playing placeholder.
+//!
+//! Every visible label comes from [`crate::i18n::strings`]; this module never
+//! hardcodes user-facing copy.
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Sense,
+    Stroke, StrokeKind, Vec2,
+};
+
+use crate::app::{App, LibraryTab, View};
+use crate::i18n::{self, Strings};
+use crate::ui::theme;
+
+pub const SIDEBAR_WIDTH: f32 = 232.0;
+pub const NOW_PLAYING_HEIGHT: f32 = 92.0;
+pub const RIGHT_PANEL_WIDTH: f32 = 280.0;
+pub const TOP_BAR_HEIGHT: f32 = 56.0;
+
+const SIDEBAR_MARGIN: i8 = 16;
+const CONTENT_MARGIN: i8 = 28;
+const NAV_ROW_HEIGHT: f32 = 38.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavItem {
+    Home,
+    Search,
+    Library,
+    Playlists,
+    Downloads,
+    Settings,
+}
+
+impl NavItem {
+    const TOP: [NavItem; 5] = [
+        NavItem::Home,
+        NavItem::Search,
+        NavItem::Library,
+        NavItem::Playlists,
+        NavItem::Downloads,
+    ];
+
+    fn target(self) -> View {
+        match self {
+            NavItem::Home => View::Home,
+            NavItem::Search => View::Search,
+            NavItem::Library => View::Library(LibraryTab::Tracks),
+            NavItem::Playlists => View::Playlists,
+            NavItem::Downloads => View::Downloads,
+            NavItem::Settings => View::Settings,
+        }
+    }
+
+    fn selected(self, view: &View) -> bool {
+        match self {
+            NavItem::Home => matches!(view, View::Home),
+            NavItem::Search => matches!(view, View::Search),
+            NavItem::Library => matches!(view, View::Library(_)),
+            NavItem::Playlists => matches!(view, View::Playlists),
+            NavItem::Downloads => matches!(view, View::Downloads),
+            NavItem::Settings => matches!(view, View::Settings),
+        }
+    }
+
+    /// Signed-out users can still reach Descargas and Ajustes.
+    fn enabled(self, signed_in: bool) -> bool {
+        signed_in || matches!(self, NavItem::Downloads | NavItem::Settings)
+    }
+
+    fn label(self, s: &'static Strings) -> &'static str {
+        match self {
+            NavItem::Home => s.nav_home,
+            NavItem::Search => s.nav_search,
+            NavItem::Library => s.nav_library,
+            NavItem::Playlists => s.nav_playlists,
+            NavItem::Downloads => s.nav_downloads,
+            NavItem::Settings => s.nav_settings,
+        }
+    }
+}
+
+/// True when the content area must render the Login view instead of the
+/// current view: signed out and not on Descargas/Ajustes.
+pub(crate) fn shows_login(view: &View, signed_in: bool) -> bool {
+    !signed_in && !matches!(view, View::Downloads | View::Settings)
+}
+
+/// Localized title of a view for the top bar and placeholder headings.
+pub(crate) fn view_title(view: &View, s: &'static Strings) -> String {
+    match view {
+        View::Home => s.nav_home.to_owned(),
+        View::Search => s.nav_search.to_owned(),
+        View::Library(_) => s.nav_library.to_owned(),
+        View::Playlists => s.nav_playlists.to_owned(),
+        View::Downloads => s.nav_downloads.to_owned(),
+        View::Settings => s.settings_title.to_owned(),
+        View::Album(_) => s.view_album.to_owned(),
+        View::Artist { name, .. } => name.clone(),
+        View::Playlist { title, .. } => {
+            if title.trim().is_empty() {
+                s.nav_playlists.to_owned()
+            } else {
+                title.clone()
+            }
+        }
+    }
+}
+
+/// Paints the whole application shell into the root `ui` provided by eframe.
+pub fn show(ui: &mut egui::Ui, app: &mut App) {
+    let s = i18n::strings(app.lang);
+
+    egui::Panel::left("sidebar")
+        .exact_size(SIDEBAR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::SURFACE)
+                .inner_margin(Margin::same(SIDEBAR_MARGIN)),
+        )
+        .show(ui, |ui| sidebar(ui, app, s));
+
+    egui::Panel::right("right_panel")
+        .exact_size(RIGHT_PANEL_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::SURFACE)
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ui, |ui| right_placeholder(ui));
+
+    egui::Panel::bottom("now_playing")
+        .exact_size(NOW_PLAYING_HEIGHT)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::SURFACE_ELEVATED)
+                .inner_margin(Margin::symmetric(24, 16)),
+        )
+        .show(ui, |ui| now_playing(ui, s));
+
+    egui::Panel::top("top_bar")
+        .exact_size(TOP_BAR_HEIGHT)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::BG)
+                .inner_margin(Margin::symmetric(28, 10)),
+        )
+        .show(ui, |ui| top_bar(ui, app, s));
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(theme::BG)
+                .inner_margin(Margin::same(CONTENT_MARGIN)),
+        )
+        .show(ui, |ui| content(ui, app, s));
+}
+
+// ---------------------------------------------------------------------------
+// Top bar
+// ---------------------------------------------------------------------------
+
+fn top_bar(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    ui.horizontal_centered(|ui| {
+        if !app.nav_stack.is_empty() {
+            let back = egui::Button::new(
+                RichText::new(format!("← {}", s.back))
+                    .font(theme::regular(13.5))
+                    .color(theme::TEXT),
+            )
+            .fill(theme::SURFACE)
+            .corner_radius(CornerRadius::same(theme::RADIUS_SM));
+            if ui.add(back).clicked() {
+                app.back();
+            }
+            ui.add_space(4.0);
+        }
+        ui.label(
+            RichText::new(view_title(&app.view, s))
+                .font(theme::semibold(17.0))
+                .color(theme::TEXT),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if app.offline {
+                ui.label(
+                    RichText::new(s.offline_banner)
+                        .font(theme::semibold(12.5))
+                        .color(theme::ERROR),
+                );
+            }
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar
+// ---------------------------------------------------------------------------
+
+fn sidebar(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+        logo(ui, s);
+        ui.add_space(24.0);
+
+        for item in NavItem::TOP {
+            nav_item(ui, app, item, item.label(s));
+        }
+
+        // Settings stays pinned to the bottom of the sidebar.
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            nav_item(ui, app, NavItem::Settings, s.nav_settings);
+        });
+    });
+}
+
+fn logo(ui: &mut egui::Ui, s: &'static Strings) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), theme::ACCENT);
+        // Equalizer bars inside the brand badge.
+        for (i, h) in [9.0_f32, 16.0, 12.0, 7.0].into_iter().enumerate() {
+            let x = rect.left() + 7.5 + i as f32 * 4.0;
+            let bar_rect =
+                Rect::from_center_size(Pos2::new(x + 1.25, rect.center().y), Vec2::new(2.5, h));
+            p.rect_filled(bar_rect, CornerRadius::same(2), theme::BG);
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(s.app_name)
+                .font(theme::semibold(18.0))
+                .color(theme::TEXT),
+        );
+    });
+}
+
+fn nav_item(ui: &mut egui::Ui, app: &mut App, item: NavItem, label: &'static str) {
+    let enabled = item.enabled(app.signed_in());
+    let selected = item.selected(&app.view) && enabled;
+    let width = ui.available_width();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, NAV_ROW_HEIGHT), sense);
+    if enabled && response.clicked() {
+        let target = item.target();
+        if app.view != target {
+            app.open_view(target);
+        }
+    }
+    let hovered = enabled && response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(theme::RADIUS_SM),
+            theme::SURFACE_ELEVATED,
+        );
+        let indicator = Rect::from_center_size(
+            Pos2::new(rect.left() + 2.0, rect.center().y),
+            Vec2::new(3.0, 18.0),
+        );
+        p.rect_filled(indicator, CornerRadius::same(2), theme::ACCENT);
+    } else if hovered {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(theme::RADIUS_SM),
+            theme::SURFACE_ELEVATED,
+        );
+    }
+
+    let fg = if !enabled {
+        theme::TEXT_SECONDARY.gamma_multiply(0.45)
+    } else if selected {
+        theme::ACCENT
+    } else if hovered {
+        theme::TEXT
+    } else {
+        theme::TEXT_SECONDARY
+    };
+
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 24.0, rect.center().y),
+        Vec2::splat(18.0),
+    );
+    paint_nav_icon(p, icon_rect, item, fg);
+
+    let font = if selected {
+        theme::semibold(14.5)
+    } else {
+        theme::regular(14.5)
+    };
+    p.text(
+        Pos2::new(rect.left() + 44.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+}
+
+fn paint_nav_icon(p: &egui::Painter, rect: Rect, item: NavItem, color: Color32) {
+    let stroke = Stroke::new(1.6, color);
+    let c = rect.center();
+    let l = rect.left();
+    let r = rect.right();
+    let t = rect.top();
+    let b = rect.bottom();
+
+    match item {
+        NavItem::Home => {
+            p.line_segment(
+                [Pos2::new(l + 1.5, t + 8.0), Pos2::new(c.x, t + 1.5)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x, t + 1.5), Pos2::new(r - 1.5, t + 8.0)],
+                stroke,
+            );
+            let body = Rect::from_min_max(Pos2::new(l + 3.5, t + 7.5), Pos2::new(r - 3.5, b - 1.5));
+            p.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            p.line_segment([Pos2::new(c.x, b - 1.5), Pos2::new(c.x, b - 6.5)], stroke);
+        }
+        NavItem::Search => {
+            p.circle_stroke(Pos2::new(c.x - 1.5, c.y - 1.5), 5.0, stroke);
+            p.line_segment(
+                [Pos2::new(c.x + 2.2, c.y + 2.2), Pos2::new(r - 1.5, b - 1.5)],
+                stroke,
+            );
+        }
+        NavItem::Library => {
+            let bar = |x: f32, top: f32| {
+                Rect::from_min_max(Pos2::new(x, top), Pos2::new(x + 2.6, b - 1.5))
+            };
+            p.rect_filled(bar(l + 2.4, t + 4.5), CornerRadius::same(1), color);
+            p.rect_filled(bar(l + 6.8, t + 1.5), CornerRadius::same(1), color);
+            p.rect_filled(bar(l + 11.2, t + 7.0), CornerRadius::same(1), color);
+        }
+        NavItem::Playlists => {
+            for (i, y) in [t + 4.5, c.y, b - 4.5].into_iter().enumerate() {
+                p.circle_filled(Pos2::new(l + 2.5, y), 1.4, color);
+                let end = if i == 2 { r - 5.0 } else { r - 1.0 };
+                p.line_segment([Pos2::new(l + 6.5, y), Pos2::new(end, y)], stroke);
+            }
+        }
+        NavItem::Downloads => {
+            p.line_segment([Pos2::new(c.x, t + 1.5), Pos2::new(c.x, b - 6.0)], stroke);
+            p.line_segment(
+                [Pos2::new(c.x - 4.2, b - 10.2), Pos2::new(c.x, b - 6.0)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x + 4.2, b - 10.2), Pos2::new(c.x, b - 6.0)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(l + 2.5, b - 2.0), Pos2::new(r - 2.5, b - 2.0)],
+                stroke,
+            );
+        }
+        NavItem::Settings => {
+            p.circle_stroke(c, 3.3, stroke);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                let (sin, cos) = a.sin_cos();
+                p.line_segment(
+                    [
+                        c + Vec2::new(cos * 5.6, sin * 5.6),
+                        c + Vec2::new(cos * 8.2, sin * 8.2),
+                    ],
+                    stroke,
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Content area (Login view or placeholders until later tasks)
+// ---------------------------------------------------------------------------
+
+fn content(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    if shows_login(&app.view, app.signed_in()) {
+        app.show_login(ui);
+        return;
+    }
+    let title = view_title(&app.view, s);
+    placeholder_content(ui, &title);
+}
+
+fn placeholder_content(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .font(theme::semibold(26.0))
+            .color(theme::TEXT),
+    );
+    ui.add_space(2.0);
+    let (underline, _) = ui.allocate_exact_size(Vec2::new(44.0, 3.0), Sense::hover());
+    ui.painter()
+        .rect_filled(underline, CornerRadius::same(2), theme::ACCENT);
+    ui.add_space(16.0);
+
+    // Cover grid placeholder (6 tiles).
+    let gap = 18.0_f32;
+    let cols = 6.0_f32;
+    let avail_w = ui.available_width();
+    let tile = ((avail_w - gap * (cols - 1.0)) / cols).clamp(96.0, 190.0);
+    let row_h = tile + 34.0;
+    let (grid_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
+    let p = ui.painter();
+    for i in 0..6 {
+        let x = grid_rect.left() + i as f32 * (tile + gap);
+        let cover = Rect::from_min_size(Pos2::new(x, grid_rect.top()), Vec2::splat(tile));
+        p.rect_filled(cover, CornerRadius::same(theme::RADIUS_LG), theme::SURFACE);
+        // Disc motif so the placeholder reads as a cover.
+        p.circle_filled(cover.center(), tile * 0.20, theme::SURFACE_ELEVATED);
+        p.circle_filled(cover.center(), tile * 0.055, theme::skeleton());
+        skeleton(p, x, cover.bottom() + 12.0, tile * 0.72, 10.0, 5);
+        skeleton(p, x, cover.bottom() + 28.0, tile * 0.45, 8.0, 4);
+    }
+    ui.add_space(22.0);
+
+    // Track list placeholder in the remaining space.
+    let remaining = ui.available_size();
+    if remaining.y >= 80.0 {
+        let (rect, _) = ui.allocate_exact_size(remaining, Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(theme::RADIUS_LG), theme::SURFACE);
+        let row_h = 56.0;
+        let rows = (((rect.height() - 16.0) / row_h).floor() as usize).min(6);
+        for i in 0..rows {
+            let cy = rect.top() + 8.0 + i as f32 * row_h + row_h * 0.5;
+            let art = Rect::from_center_size(Pos2::new(rect.left() + 40.0, cy), Vec2::splat(36.0));
+            p.rect_filled(
+                art,
+                CornerRadius::same(theme::RADIUS_SM),
+                theme::SURFACE_ELEVATED,
+            );
+            let bar_x = rect.left() + 72.0;
+            let title_w = (rect.width() * 0.24).clamp(90.0, 240.0);
+            let sub_w = (rect.width() * 0.15).clamp(60.0, 160.0);
+            skeleton(p, bar_x, cy - 11.0, title_w, 10.0, 5);
+            skeleton(p, bar_x, cy + 4.0, sub_w, 8.0, 4);
+            skeleton(p, rect.right() - 64.0, cy - 3.0, 28.0, 7.0, 4);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Right placeholder panel (replaced by queue/lyrics in Task 17)
+// ---------------------------------------------------------------------------
+
+fn right_placeholder(ui: &mut egui::Ui) {
+    let rect = ui.max_rect();
+    let p = ui.painter();
+    skeleton(p, rect.left(), rect.top() + 4.0, 64.0, 12.0, 5);
+    skeleton(p, rect.left() + 84.0, rect.top() + 4.0, 64.0, 12.0, 5);
+    let line_y = rect.top() + 30.0;
+    p.line_segment(
+        [
+            Pos2::new(rect.left(), line_y),
+            Pos2::new(rect.right(), line_y),
+        ],
+        Stroke::new(1.0, theme::SURFACE_ELEVATED),
+    );
+
+    let cover = Rect::from_min_size(Pos2::new(rect.left(), line_y + 16.0), Vec2::splat(52.0));
+    p.rect_filled(
+        cover,
+        CornerRadius::same(theme::RADIUS_SM),
+        theme::SURFACE_ELEVATED,
+    );
+    skeleton(
+        p,
+        cover.right() + 12.0,
+        cover.top() + 12.0,
+        rect.width() * 0.45,
+        10.0,
+        5,
+    );
+    skeleton(
+        p,
+        cover.right() + 12.0,
+        cover.top() + 30.0,
+        rect.width() * 0.30,
+        8.0,
+        4,
+    );
+
+    let divider_y = cover.bottom() + 12.0;
+    p.line_segment(
+        [
+            Pos2::new(rect.left(), divider_y),
+            Pos2::new(rect.right(), divider_y),
+        ],
+        Stroke::new(1.0, theme::SURFACE_ELEVATED),
+    );
+    let row_h = 44.0;
+    let mut y = divider_y + 10.0;
+    while y + row_h <= rect.bottom() {
+        let art = Rect::from_min_size(Pos2::new(rect.left(), y + 4.0), Vec2::splat(32.0));
+        p.rect_filled(
+            art,
+            CornerRadius::same(theme::RADIUS_SM),
+            theme::SURFACE_ELEVATED,
+        );
+        skeleton(p, art.right() + 10.0, y + 10.0, rect.width() * 0.42, 9.0, 4);
+        skeleton(p, art.right() + 10.0, y + 24.0, rect.width() * 0.28, 7.0, 4);
+        y += row_h;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Now-playing bar (placeholder until the player worker lands)
+// ---------------------------------------------------------------------------
+
+fn now_playing(ui: &mut egui::Ui, _s: &'static Strings) {
+    let rect = ui.max_rect();
+    let p = ui.painter();
+    let cy = rect.center().y;
+
+    // Left: cover, title and artist placeholders.
+    let cover = Rect::from_center_size(Pos2::new(rect.left() + 28.0, cy), Vec2::splat(56.0));
+    p.rect_filled(cover, CornerRadius::same(theme::RADIUS_MD), theme::SURFACE);
+    p.circle_filled(cover.center(), 11.0, theme::skeleton());
+    p.circle_filled(cover.center(), 3.0, theme::BG);
+    let tx = cover.right() + 14.0;
+    skeleton(p, tx, cy - 13.0, 132.0, 11.0, 5);
+    skeleton(p, tx, cy + 5.0, 88.0, 8.0, 4);
+
+    // Center: transport controls + seek bar.
+    let cx = rect.center().x;
+    let transport_y = cy - 9.0;
+    paint_icon_prev(p, Pos2::new(cx - 54.0, transport_y), theme::TEXT_SECONDARY);
+    paint_icon_next(p, Pos2::new(cx + 54.0, transport_y), theme::TEXT_SECONDARY);
+    p.circle_filled(Pos2::new(cx, transport_y), 18.0, theme::ACCENT);
+    paint_icon_play(p, Pos2::new(cx + 1.5, transport_y), theme::BG);
+
+    let seek_half = (rect.width() * 0.17).clamp(96.0, 150.0);
+    let seek_y = cy + 20.0;
+    let track = Rect::from_center_size(Pos2::new(cx, seek_y), Vec2::new(seek_half * 2.0, 4.0));
+    p.rect_filled(track, CornerRadius::same(2), theme::groove());
+    let progress = 0.32_f32;
+    let fill_w = track.width() * progress;
+    let fill = Rect::from_min_size(track.min, Vec2::new(fill_w, track.height()));
+    p.rect_filled(fill, CornerRadius::same(2), theme::ACCENT);
+    p.circle_filled(
+        Pos2::new(track.left() + fill_w, track.center().y),
+        5.5,
+        theme::TEXT,
+    );
+    skeleton(p, track.left() - 34.0, seek_y - 3.0, 24.0, 6.0, 3);
+    skeleton(p, track.right() + 10.0, seek_y - 3.0, 24.0, 6.0, 3);
+
+    // Right: volume.
+    let vol_track = Rect::from_min_size(
+        Pos2::new(rect.right() - 88.0, cy - 2.0),
+        Vec2::new(84.0, 4.0),
+    );
+    paint_icon_volume(
+        p,
+        Pos2::new(vol_track.left() - 18.0, cy),
+        theme::TEXT_SECONDARY,
+    );
+    p.rect_filled(vol_track, CornerRadius::same(2), theme::groove());
+    let vol = 0.7_f32;
+    let vol_fill = Rect::from_min_size(
+        vol_track.min,
+        Vec2::new(vol_track.width() * vol, vol_track.height()),
+    );
+    p.rect_filled(vol_fill, CornerRadius::same(2), theme::ACCENT);
+    p.circle_filled(
+        Pos2::new(vol_track.left() + vol_track.width() * vol, cy),
+        4.5,
+        theme::TEXT,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Painting helpers
+// ---------------------------------------------------------------------------
+
+fn skeleton(p: &egui::Painter, x: f32, y: f32, w: f32, h: f32, radius: u8) {
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h)),
+        CornerRadius::same(radius),
+        theme::skeleton(),
+    );
+}
+
+fn fill_triangle(p: &egui::Painter, points: [Pos2; 3], color: Color32) {
+    p.add(egui::Shape::convex_polygon(
+        points.to_vec(),
+        color,
+        Stroke::NONE,
+    ));
+}
+
+fn paint_icon_play(p: &egui::Painter, center: Pos2, color: Color32) {
+    let s = 11.0;
+    fill_triangle(
+        p,
+        [
+            Pos2::new(center.x - s * 0.42, center.y - s * 0.60),
+            Pos2::new(center.x + s * 0.62, center.y),
+            Pos2::new(center.x - s * 0.42, center.y + s * 0.60),
+        ],
+        color,
+    );
+}
+
+fn paint_icon_prev(p: &egui::Painter, center: Pos2, color: Color32) {
+    let s = 9.0;
+    fill_triangle(
+        p,
+        [
+            Pos2::new(center.x + s * 0.55, center.y - s * 0.60),
+            Pos2::new(center.x - s * 0.45, center.y),
+            Pos2::new(center.x + s * 0.55, center.y + s * 0.60),
+        ],
+        color,
+    );
+    p.rect_filled(
+        Rect::from_center_size(
+            Pos2::new(center.x - s * 0.65, center.y),
+            Vec2::new(2.0, s * 1.2),
+        ),
+        CornerRadius::same(1),
+        color,
+    );
+}
+
+fn paint_icon_next(p: &egui::Painter, center: Pos2, color: Color32) {
+    let s = 9.0;
+    fill_triangle(
+        p,
+        [
+            Pos2::new(center.x - s * 0.55, center.y - s * 0.60),
+            Pos2::new(center.x + s * 0.45, center.y),
+            Pos2::new(center.x - s * 0.55, center.y + s * 0.60),
+        ],
+        color,
+    );
+    p.rect_filled(
+        Rect::from_center_size(
+            Pos2::new(center.x + s * 0.65, center.y),
+            Vec2::new(2.0, s * 1.2),
+        ),
+        CornerRadius::same(1),
+        color,
+    );
+}
+
+fn paint_icon_volume(p: &egui::Painter, center: Pos2, color: Color32) {
+    p.rect_filled(
+        Rect::from_center_size(Pos2::new(center.x - 4.5, center.y), Vec2::new(4.0, 5.0)),
+        CornerRadius::same(1),
+        color,
+    );
+    fill_triangle(
+        p,
+        [
+            Pos2::new(center.x + 2.0, center.y - 6.0),
+            Pos2::new(center.x + 2.0, center.y + 6.0),
+            Pos2::new(center.x - 2.5, center.y + 2.5),
+        ],
+        color,
+    );
+    fill_triangle(
+        p,
+        [
+            Pos2::new(center.x - 2.5, center.y - 2.5),
+            Pos2::new(center.x + 2.0, center.y - 6.0),
+            Pos2::new(center.x - 2.5, center.y + 2.5),
+        ],
+        color,
+    );
+    let stroke = Stroke::new(1.5, color);
+    p.line_segment(
+        [
+            Pos2::new(center.x + 5.0, center.y - 3.5),
+            Pos2::new(center.x + 7.5, center.y),
+        ],
+        stroke,
+    );
+    p.line_segment(
+        [
+            Pos2::new(center.x + 7.5, center.y),
+            Pos2::new(center.x + 5.0, center.y + 3.5),
+        ],
+        stroke,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::PlaylistKind;
+    use crate::app::LoginUiState;
+    use crate::i18n::{Language, strings};
+
+    #[test]
+    fn signed_out_content_shows_login_except_downloads_and_settings() {
+        let gated = [
+            View::Home,
+            View::Search,
+            View::Library(LibraryTab::Tracks),
+            View::Library(LibraryTab::Playlists),
+            View::Playlists,
+            View::Album(1),
+            View::Artist {
+                id: 2,
+                name: "Daft Punk".into(),
+            },
+            View::Playlist {
+                uuid: "p".into(),
+                kind: PlaylistKind::Mix,
+                title: "Mix".into(),
+            },
+        ];
+        for view in gated {
+            assert!(
+                shows_login(&view, false),
+                "{view:?} must show Login signed out"
+            );
+            assert!(
+                !shows_login(&view, true),
+                "{view:?} must not show Login signed in"
+            );
+        }
+        for view in [View::Downloads, View::Settings] {
+            assert!(
+                !shows_login(&view, false),
+                "{view:?} stays reachable signed out"
+            );
+            assert!(!shows_login(&view, true));
+        }
+    }
+
+    #[test]
+    fn nav_items_are_enabled_only_when_signed_in_or_downloads_settings() {
+        for item in [
+            NavItem::Home,
+            NavItem::Search,
+            NavItem::Library,
+            NavItem::Playlists,
+        ] {
+            assert!(!item.enabled(false), "{item:?} must be disabled signed out");
+            assert!(item.enabled(true), "{item:?} must be enabled signed in");
+        }
+        assert!(NavItem::Downloads.enabled(false));
+        assert!(NavItem::Settings.enabled(false));
+        assert_eq!(NavItem::Library.target(), View::Library(LibraryTab::Tracks));
+        assert!(NavItem::Library.selected(&View::Library(LibraryTab::Albums)));
+        assert!(!NavItem::Home.selected(&View::Downloads));
+    }
+
+    #[test]
+    fn view_titles_use_localized_copy_and_entity_names() {
+        let es = strings(Language::Es);
+        let en = strings(Language::En);
+        assert_eq!(view_title(&View::Home, es), "Inicio");
+        assert_eq!(view_title(&View::Home, en), "Home");
+        assert_eq!(view_title(&View::Settings, es), "Ajustes");
+        assert_eq!(
+            view_title(&View::Library(LibraryTab::Albums), en),
+            "Library"
+        );
+        assert_eq!(view_title(&View::Album(7), es), "Álbum");
+        assert_eq!(view_title(&View::Album(7), en), "Album");
+        assert_eq!(
+            view_title(
+                &View::Artist {
+                    id: 1,
+                    name: "Daft Punk".into()
+                },
+                en
+            ),
+            "Daft Punk"
+        );
+        assert_eq!(
+            view_title(
+                &View::Playlist {
+                    uuid: "u".into(),
+                    kind: PlaylistKind::Yours,
+                    title: "Roadtrip".into()
+                },
+                en
+            ),
+            "Roadtrip"
+        );
+        assert_eq!(
+            view_title(
+                &View::Playlist {
+                    uuid: "u".into(),
+                    kind: PlaylistKind::Mix,
+                    title: String::new()
+                },
+                es
+            ),
+            "Playlists"
+        );
+    }
+
+    #[test]
+    fn signed_out_shell_renders_login_and_auto_starts_device_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::at(
+            dir.path().join("roaming").join(crate::config::APP_DIR),
+            dir.path().join("local").join(crate::config::APP_DIR),
+        );
+        let (cmds, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_event_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App {
+            paths,
+            config: crate::config::Config::default(),
+            lang: Language::En,
+            offline: false,
+            view: View::Home,
+            nav_stack: Vec::new(),
+            api: crate::api::ApiHandle { cmds },
+            api_rx,
+            next_request_id: 1,
+            pending: std::collections::HashMap::new(),
+            login: LoginUiState::Idle,
+        };
+
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui, &mut app));
+        output.drop_without_applying_deltas();
+
+        assert_eq!(app.login, LoginUiState::Requesting);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(crate::api::worker::WorkerCmd::StartLogin)
+        ));
+    }
+}

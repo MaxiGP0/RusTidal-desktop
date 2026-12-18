@@ -36,6 +36,10 @@ pub struct Strings {
     pub login_cancel: &'static str,
     pub login_expired: &'static str,
     pub login_retry: &'static str,
+    pub login_cancelled: &'static str,
+    pub login_denied: &'static str,
+    pub back: &'static str,
+    pub view_album: &'static str,
     pub settings_title: &'static str,
     pub settings_language: &'static str,
     pub language_system: &'static str,
@@ -87,6 +91,10 @@ pub static STRINGS_ES: Strings = Strings {
     login_cancel: "Cancelar",
     login_expired: "El código expiró. Vuelve a intentarlo.",
     login_retry: "Reintentar",
+    login_cancelled: "Inicio de sesión cancelado.",
+    login_denied: "Se denegó el acceso a tu cuenta.",
+    back: "Volver",
+    view_album: "Álbum",
     settings_title: "Ajustes",
     settings_language: "Idioma",
     language_system: "Sistema",
@@ -116,6 +124,10 @@ pub static STRINGS_EN: Strings = Strings {
     login_cancel: "Cancel",
     login_expired: "The code expired. Please try again.",
     login_retry: "Retry",
+    login_cancelled: "Sign-in cancelled.",
+    login_denied: "Access to your account was denied.",
+    back: "Back",
+    view_album: "Album",
     settings_title: "Settings",
     settings_language: "Language",
     language_system: "System",
@@ -178,6 +190,10 @@ mod tests {
             login_cancel,
             login_expired,
             login_retry,
+            login_cancelled,
+            login_denied,
+            back,
+            view_album,
             settings_title,
             settings_language,
             language_system,
@@ -206,6 +222,10 @@ mod tests {
             ("login_cancel", login_cancel),
             ("login_expired", login_expired),
             ("login_retry", login_retry),
+            ("login_cancelled", login_cancelled),
+            ("login_denied", login_denied),
+            ("back", back),
+            ("view_album", view_album),
             ("settings_title", settings_title),
             ("settings_language", settings_language),
             ("language_system", language_system),
@@ -226,7 +246,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 26, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 30, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
