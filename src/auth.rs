@@ -289,6 +289,11 @@ pub async fn refresh_access_token(
         return serde_json::from_str::<TokenResponse>(&body)
             .map_err(|err| AuthError::Transport(format!("invalid token response: {err}")));
     }
+    // Request Timeout is transient (like 5xx/429): never treat it as an
+    // authorization rejection, or automatic retries would drop credentials.
+    if status == StatusCode::REQUEST_TIMEOUT {
+        return Err(AuthError::Transport(format!("request timeout {status}")));
+    }
     if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
         return Err(AuthError::Transport(format!("server error {status}")));
     }
@@ -851,6 +856,22 @@ mod tests {
         assert!(
             matches!(err, AuthError::Transport(_)),
             "429 must be Transport, got {err:?}"
+        );
+
+        // 408 Request Timeout -> Transport as well (a timeout must never sign
+        // the user out; automatic retries keep the stored credentials).
+        let timed_out = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(408).set_body_string("request timeout"))
+            .mount(&timed_out)
+            .await;
+        let err = refresh_access_token(&http_client(), &timed_out.uri(), "cid", "csecret", "r")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AuthError::Transport(_)),
+            "408 must be Transport, got {err:?}"
         );
 
         // Closed server -> Transport. Dropping a `wiremock::MockServer` only

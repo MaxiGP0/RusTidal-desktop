@@ -10,6 +10,20 @@
 //! directory + rename). Corrupt state files are moved aside with [`quarantine`] so
 //! startup can always fall back to defaults. Auth secrets (`access_token`,
 //! `refresh_token`, `client_secret`) are never logged.
+//!
+//! Multi-instance safety:
+//! - Every config write path (`save_config`, all [`ConfigWriter`] commands and
+//!   conditional clears) takes an exclusive OS lock on `config.lock` next to
+//!   `config.json` for the whole read-check-write, so two desktop processes
+//!   sharing a profile cannot interleave a binding check with a replacement.
+//! - Writes that belong to an existing session (token renewals/startup refresh
+//!   updates, expiry and sign-out clears) are compare-and-swap on the on-disk
+//!   credential binding ([`CredentialBinding`] = access token + refresh token +
+//!   session id) against the session's last-known binding. If the disk profile
+//!   belongs to a different/newer login, the write is skipped and the disk
+//!   profile (newer login and its prefs) is left untouched.
+//! - Fresh device-login commits overwrite the profile unconditionally under the
+//!   lock.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -55,6 +69,11 @@ impl Paths {
 
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.json")
+    }
+
+    /// Per-profile exclusive lock file guarding `config.json` writers.
+    pub fn config_lock_file(&self) -> PathBuf {
+        self.config_dir.join("config.lock")
     }
 
     pub fn session_file(&self) -> PathBuf {
@@ -305,15 +324,59 @@ pub fn load_config(paths: &Paths) -> Config {
     }
 }
 
+/// Writes `cfg` to `config.json` atomically under the per-profile lock.
+/// Prefer [`ConfigWriter`] for background/App flows; this synchronous helper
+/// uses the same lock and write path.
 pub fn save_config(paths: &Paths, cfg: &Config) -> anyhow::Result<()> {
+    let _lock = ProfileLock::acquire(paths).map_err(anyhow::Error::msg)?;
+    write_config_unlocked(paths, cfg)
+}
+
+fn write_config_unlocked(paths: &Paths, cfg: &Config) -> anyhow::Result<()> {
     let mut bytes = serde_json::to_vec_pretty(cfg)?;
     bytes.push(b'\n');
     atomic_write(&paths.config_file(), &bytes)
 }
 
-/// Credential identity of a session, used to decide whether a session-expiry
-/// clear still owns the on-disk profile.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Exclusive OS lock (`config.lock` next to `config.json`) held for the whole
+/// read-check-write of every configuration mutation. std file locks are
+/// released when the file handle closes; `unlock` is called explicitly too.
+struct ProfileLock {
+    file: std::fs::File,
+}
+
+impl ProfileLock {
+    fn acquire(paths: &Paths) -> Result<Self, String> {
+        let lock_path = paths.config_lock_file();
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                format!("no se pudo crear la carpeta del lock de configuración: {err}")
+            })?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|err| format!("no se pudo abrir config.lock: {err}"))?;
+        file.lock()
+            .map_err(|err| format!("no se pudo bloquear config.lock: {err}"))?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Credential identity of a session, used as the compare-and-swap key for
+/// session-owned writes/clears owned by an existing session. `Default` is the
+/// binding of a signed-out profile (all fields `None`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct CredentialBinding {
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
@@ -332,23 +395,36 @@ impl Config {
 }
 
 enum ConfigWriteCmd {
-    Save {
+    /// Fresh device-login commit: overwrite the profile unconditionally under
+    /// the lock.
+    SaveFresh {
         cfg: Config,
-        ack: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+        ack: std::sync::mpsc::Sender<Result<(), String>>,
     },
+    /// Session-owned write (token renewal, prefs of an existing session):
+    /// compare-and-swap; skipped when the disk binding differs from `expected`.
+    SaveConditional {
+        cfg: Config,
+        expected: CredentialBinding,
+        ack: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+    /// Expiry/sign-out clear: reload under the lock and clear credentials only
+    /// when the disk binding still equals `expected`.
     ClearSessionIfMatches {
         expected: CredentialBinding,
-        ack: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+        ack: std::sync::mpsc::Sender<Result<(), String>>,
     },
     Flush {
-        ack: std::sync::mpsc::Sender<()>,
+        ack: std::sync::mpsc::Sender<Result<(), String>>,
     },
 }
 
-/// Single background writer that serializes every configuration save/clear so
-/// an older token snapshot can never overwrite a later session clear. Writes
-/// happen off the UI frame-drain path; [`ConfigWriter::flush`] (and `Drop`)
-/// waits until every queued change has been persisted.
+/// Single background writer that serializes every configuration mutation so
+/// an older snapshot can never overwrite a later clear. Writes happen off the
+/// UI frame-drain path. Every command returns its actual write outcome through
+/// an ack channel, and [`ConfigWriter::flush`] is a real persistence barrier
+/// (returns the first write error accumulated since the previous flush, or
+/// `Ok(())` once everything queued before it reached disk).
 pub struct ConfigWriter {
     tx: Option<std::sync::mpsc::Sender<ConfigWriteCmd>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -367,49 +443,65 @@ impl ConfigWriter {
         }
     }
 
-    /// Enqueues a full config snapshot (no acknowledgement).
-    pub fn save(&self, cfg: Config) {
-        if let Some(tx) = &self.tx
-            && tx.send(ConfigWriteCmd::Save { cfg, ack: None }).is_err()
-        {
-            tracing::error!("el writer de configuración no está disponible");
-        }
-    }
-
-    /// Enqueues a config snapshot and returns a channel that receives the
-    /// write result once it has been attempted (used to gate login success).
-    pub fn save_with_ack(&self, cfg: Config) -> std::sync::mpsc::Receiver<Result<(), String>> {
+    /// Fresh device-login commit: overwrites auth unconditionally under the
+    /// profile lock.
+    pub fn save_fresh(&self, cfg: Config) -> std::sync::mpsc::Receiver<Result<(), String>> {
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         if let Some(tx) = &self.tx {
-            let _ = tx.send(ConfigWriteCmd::Save {
+            let _ = tx.send(ConfigWriteCmd::SaveFresh { cfg, ack: ack_tx });
+        }
+        ack_rx
+    }
+
+    /// Session-owned write: writes only when the on-disk credential binding
+    /// still equals `expected`; otherwise leaves the newer disk profile alone
+    /// and reports `Ok(())` (skipped).
+    pub fn save_conditional(
+        &self,
+        cfg: Config,
+        expected: CredentialBinding,
+    ) -> std::sync::mpsc::Receiver<Result<(), String>> {
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(ConfigWriteCmd::SaveConditional {
                 cfg,
-                ack: Some(ack_tx),
+                expected,
+                ack: ack_tx,
             });
         }
         ack_rx
     }
 
-    /// Reloads the on-disk profile and clears its credentials only when it
-    /// still matches `expected` (the rejected session). If another instance
-    /// saved a newer login, the disk file is left untouched.
-    pub fn clear_session_if_matches(&self, expected: CredentialBinding) {
+    /// Reloads the on-disk profile under the lock and clears its credentials
+    /// only when it still matches `expected` (the rejected session). Returns
+    /// the actual write result (errors included).
+    pub fn clear_session_if_matches(
+        &self,
+        expected: CredentialBinding,
+    ) -> std::sync::mpsc::Receiver<Result<(), String>> {
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         if let Some(tx) = &self.tx {
             let _ = tx.send(ConfigWriteCmd::ClearSessionIfMatches {
                 expected,
-                ack: None,
+                ack: ack_tx,
             });
         }
+        ack_rx
     }
 
-    /// Blocks until every command queued before this call has been processed.
-    pub fn flush(&self) {
+    /// Persistence barrier: waits until every command queued before this call
+    /// has been processed and returns the first actual write error accumulated
+    /// since the previous flush (or `Ok(())` when all writes succeeded).
+    pub fn flush(&self) -> Result<(), String> {
         let Some(tx) = &self.tx else {
-            return;
+            return Err("config writer unavailable".to_owned());
         };
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-        if tx.send(ConfigWriteCmd::Flush { ack: ack_tx }).is_ok() {
-            let _ = ack_rx.recv();
-        }
+        tx.send(ConfigWriteCmd::Flush { ack: ack_tx })
+            .map_err(|_| "config writer unavailable".to_owned())?;
+        ack_rx
+            .recv()
+            .map_err(|_| "config writer stopped".to_owned())?
     }
 }
 
@@ -424,29 +516,53 @@ impl Drop for ConfigWriter {
     }
 }
 
+fn with_profile_lock<T>(paths: &Paths, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _lock = ProfileLock::acquire(paths)?;
+    f()
+}
+
+fn record_unflushed_error(accumulated: &mut Option<String>, result: &Result<(), String>) {
+    if let Err(err) = result
+        && accumulated.is_none()
+    {
+        *accumulated = Some(err.clone());
+    }
+}
+
 fn run_config_writer(paths: Paths, rx: std::sync::mpsc::Receiver<ConfigWriteCmd>) {
+    let mut unflushed_error: Option<String> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            ConfigWriteCmd::Save { cfg, ack } => {
-                let result = save_config(&paths, &cfg).map_err(|err| err.to_string());
-                if let Err(err) = &result {
-                    tracing::error!("no se pudo guardar la configuración: {err}");
-                }
-                if let Some(ack) = ack {
-                    let _ = ack.send(result);
-                }
+            ConfigWriteCmd::SaveFresh { cfg, ack } => {
+                let result = with_profile_lock(&paths, || {
+                    write_config_unlocked(&paths, &cfg).map_err(|err| err.to_string())
+                });
+                record_unflushed_error(&mut unflushed_error, &result);
+                let _ = ack.send(result);
+            }
+            ConfigWriteCmd::SaveConditional { cfg, expected, ack } => {
+                let result = with_profile_lock(&paths, || {
+                    let disk = load_config(&paths);
+                    if disk.credential_binding() != expected {
+                        tracing::info!(
+                            "config.json en disco pertenece a otra sesión; no se sobrescribe"
+                        );
+                        return Ok(());
+                    }
+                    write_config_unlocked(&paths, &cfg).map_err(|err| err.to_string())
+                });
+                record_unflushed_error(&mut unflushed_error, &result);
+                let _ = ack.send(result);
             }
             ConfigWriteCmd::ClearSessionIfMatches { expected, ack } => {
-                let result = clear_session_on_disk_if_matches(&paths, &expected);
-                if let Err(err) = &result {
-                    tracing::error!("no se pudo limpiar la sesión en disco: {err}");
-                }
-                if let Some(ack) = ack {
-                    let _ = ack.send(result);
-                }
+                let result = with_profile_lock(&paths, || {
+                    clear_session_on_disk_if_matches(&paths, &expected)
+                });
+                record_unflushed_error(&mut unflushed_error, &result);
+                let _ = ack.send(result);
             }
             ConfigWriteCmd::Flush { ack } => {
-                let _ = ack.send(());
+                let _ = ack.send(unflushed_error.take().map_or(Ok(()), Err));
             }
         }
     }
@@ -454,6 +570,7 @@ fn run_config_writer(paths: Paths, rx: std::sync::mpsc::Receiver<ConfigWriteCmd>
 
 /// Clears the on-disk session only when the disk profile still carries the
 /// exact rejected credential binding; another instance's newer login wins.
+/// Must be called with the profile lock held.
 fn clear_session_on_disk_if_matches(
     paths: &Paths,
     expected: &CredentialBinding,
@@ -464,7 +581,7 @@ fn clear_session_on_disk_if_matches(
         return Ok(());
     }
     disk.clear_auth();
-    save_config(paths, &disk).map_err(|err| err.to_string())
+    write_config_unlocked(paths, &disk).map_err(|err| err.to_string())
 }
 
 /// Renames `path` to `<name>.corrupt`, replacing any previous quarantine file.
@@ -783,6 +900,17 @@ mod tests {
         assert!(!PathBuf::from(tmp).exists(), "no temp file must remain");
     }
 
+    fn wait_ack(rx: std::sync::mpsc::Receiver<Result<(), String>>) -> Result<(), String> {
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("writer must acknowledge the command")
+    }
+
+    fn tmp_dir_blocker(paths: &Paths) -> PathBuf {
+        let mut tmp = paths.config_file().into_os_string();
+        tmp.push(".tmp");
+        PathBuf::from(tmp)
+    }
+
     #[test]
     fn config_writer_preserves_order_and_flushes_last_snapshot() {
         let dir = tempfile::tempdir().unwrap();
@@ -790,20 +918,26 @@ mod tests {
         let writer = ConfigWriter::spawn(paths.clone());
 
         let signed_in = sample_config();
-        let mut cleared = signed_in.clone();
-        cleared.clear_auth();
-
-        writer.save(signed_in);
-        writer.save(cleared.clone());
-        writer.flush();
+        let binding = signed_in.credential_binding();
+        assert_eq!(wait_ack(writer.save_fresh(signed_in.clone())), Ok(()));
+        // The later clear is queued after the token snapshot and must win.
+        assert_eq!(wait_ack(writer.clear_session_if_matches(binding)), Ok(()));
+        assert_eq!(writer.flush(), Ok(()));
+        assert!(
+            paths.config_lock_file().is_file(),
+            "profile lock file must live next to config.json"
+        );
+        assert_eq!(
+            paths.config_lock_file(),
+            paths.config_dir.join("config.lock")
+        );
 
         let disk = load_config(&paths);
-        assert_eq!(
-            disk, cleared,
-            "the later clear must win over the older token snapshot"
-        );
         assert!(disk.access_token.is_none());
-        assert_eq!(disk.prefs, cleared.prefs);
+        assert!(disk.refresh_token.is_none());
+        assert!(disk.session_id.is_none());
+        assert_eq!(disk.prefs, signed_in.prefs);
+        assert_eq!(disk.client_id, signed_in.client_id);
     }
 
     #[test]
@@ -823,8 +957,8 @@ mod tests {
         save_config(&paths, &session_b).unwrap();
 
         let writer = ConfigWriter::spawn(paths.clone());
-        writer.clear_session_if_matches(binding_a);
-        writer.flush();
+        assert_eq!(wait_ack(writer.clear_session_if_matches(binding_a)), Ok(()));
+        assert_eq!(writer.flush(), Ok(()));
 
         let disk = load_config(&paths);
         assert_eq!(
@@ -834,8 +968,11 @@ mod tests {
 
         // When the disk still holds the rejected session, credentials are cleared.
         save_config(&paths, &session_a).unwrap();
-        writer.clear_session_if_matches(session_a.credential_binding());
-        writer.flush();
+        assert_eq!(
+            wait_ack(writer.clear_session_if_matches(session_a.credential_binding())),
+            Ok(())
+        );
+        assert_eq!(writer.flush(), Ok(()));
         let disk = load_config(&paths);
         assert!(disk.access_token.is_none());
         assert!(disk.refresh_token.is_none());
@@ -845,18 +982,97 @@ mod tests {
     }
 
     #[test]
-    fn config_writer_reports_save_failure_through_ack() {
+    fn config_writer_conditional_cas_skips_newer_login_and_writes_on_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+
+        let session_a = sample_config();
+        let binding_a = session_a.credential_binding();
+        save_config(&paths, &session_a).unwrap();
+
+        let mut renewed = session_a.clone();
+        renewed.access_token = Some("renewed-access".into());
+        renewed.session_id = Some("renewed-session".into());
+        renewed.prefs.volume = 51;
+
+        // Matching binding: the session-owned snapshot is written.
+        let writer = ConfigWriter::spawn(paths.clone());
+        assert_eq!(
+            wait_ack(writer.save_conditional(renewed.clone(), binding_a.clone())),
+            Ok(())
+        );
+        assert_eq!(writer.flush(), Ok(()));
+        assert_eq!(load_config(&paths), renewed);
+
+        // Another instance commits a fresh login B...
+        let mut session_b = sample_config();
+        session_b.access_token = Some("newer-access".into());
+        session_b.refresh_token = Some("newer-refresh".into());
+        session_b.session_id = Some("newer-session".into());
+        session_b.prefs.volume = 33;
+        let other_writer = ConfigWriter::spawn(paths.clone());
+        assert_eq!(wait_ack(other_writer.save_fresh(session_b.clone())), Ok(()));
+        assert_eq!(other_writer.flush(), Ok(()));
+
+        // ...then this instance's successful refresh tries to save A's tokens
+        // with the old binding: CAS mismatch must skip the write.
+        let mut stale_renewal = renewed.clone();
+        stale_renewal.access_token = Some("stale-renewed-access".into());
+        assert_eq!(
+            wait_ack(writer.save_conditional(stale_renewal, binding_a)),
+            Ok(())
+        );
+        assert_eq!(writer.flush(), Ok(()));
+        assert_eq!(
+            load_config(&paths),
+            session_b,
+            "a stale instance's refresh must not overwrite the newer saved login"
+        );
+    }
+
+    #[test]
+    fn config_writer_reports_save_and_clear_failures_through_ack_and_flush() {
         let dir = tempfile::tempdir().unwrap();
         let paths = temp_paths(&dir);
         // A directory in place of config.json makes atomic replace fail.
         std::fs::create_dir_all(paths.config_file()).unwrap();
 
         let writer = ConfigWriter::spawn(paths.clone());
-        let ack = writer.save_with_ack(sample_config());
-        let result = ack
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("writer must acknowledge the failed save");
-        assert!(result.is_err(), "saving over a directory must fail");
+        let save_result = wait_ack(writer.save_fresh(sample_config()));
+        assert!(save_result.is_err(), "saving over a directory must fail");
+        assert!(
+            writer.flush().is_err(),
+            "flush must surface the failed write instead of acknowledging it"
+        );
+        assert_eq!(writer.flush(), Ok(()), "the failure is reported once");
+
+        // A failing conditional clear (blocked temp file) reports Err too.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = temp_paths(&dir2);
+        let session = sample_config();
+        save_config(&paths2, &session).unwrap();
+        std::fs::create_dir_all(tmp_dir_blocker(&paths2)).unwrap();
+
+        let writer2 = ConfigWriter::spawn(paths2.clone());
+        assert!(
+            wait_ack(writer2.clear_session_if_matches(session.credential_binding())).is_err(),
+            "a clear that cannot write must report the failure"
+        );
+        assert!(writer2.flush().is_err());
+        assert_eq!(
+            load_config(&paths2),
+            session,
+            "the old profile remains intact after the failed clear"
+        );
+
+        // Freeing the path lets a retry against the same binding succeed.
+        std::fs::remove_dir_all(tmp_dir_blocker(&paths2)).unwrap();
+        assert_eq!(
+            wait_ack(writer2.clear_session_if_matches(session.credential_binding())),
+            Ok(())
+        );
+        assert_eq!(writer2.flush(), Ok(()));
+        assert!(load_config(&paths2).access_token.is_none());
     }
 
     #[test]

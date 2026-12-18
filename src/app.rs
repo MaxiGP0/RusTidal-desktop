@@ -7,7 +7,7 @@ use crate::api::{
     ApiError, ApiEvent, ApiHandle, ApiRequest, INITIAL_SESSION_GENERATION, LOGIN_CANCELLED_CODE,
     PlaylistKind, RequestId, TokenUpdate, spawn_api_worker,
 };
-use crate::config::{self, Config, ConfigWriter, Paths};
+use crate::config::{self, Config, ConfigWriter, CredentialBinding, Paths};
 use crate::i18n::{self, Language, LanguagePref};
 use crate::ui;
 
@@ -64,11 +64,64 @@ pub enum LoginUiState {
 /// one variant per pending load/mutation.
 pub enum PendingKind {}
 
+/// Which persistence operation failed (used for the localized banner copy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageErrorKind {
+    Save,
+    Clear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClearPurpose {
+    SessionExpiry,
+    SignOut,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PersistenceRetry {
+    SaveConditional {
+        cfg: Config,
+        expected: CredentialBinding,
+    },
+    ClearSession {
+        expected: CredentialBinding,
+        purpose: ClearPurpose,
+    },
+}
+
+/// A failed background persistence operation surfaced to the UI with enough
+/// information to retry it against the same binding/snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StorageError {
+    pub kind: StorageErrorKind,
+    pub detail: String,
+    retry: PersistenceRetry,
+}
+
 struct PendingLoginSave {
     attempt_id: u64,
+    session_generation: u64,
+    staged_config: Config,
     ack: Option<Receiver<Result<(), String>>>,
     saved: bool,
     worker_finished: bool,
+}
+
+struct PendingWrite {
+    kind: WriteKind,
+    ack: Receiver<Result<(), String>>,
+}
+
+enum WriteKind {
+    SessionSave {
+        cfg: Config,
+        expected: CredentialBinding,
+        generation: Option<u64>,
+    },
+    ClearSession {
+        expected: CredentialBinding,
+        purpose: ClearPurpose,
+    },
 }
 
 pub struct App {
@@ -89,8 +142,14 @@ pub struct App {
     /// Login attempt id currently tracked by the UI (events for any other id
     /// are ignored).
     pub login_attempt: Option<u64>,
+    /// Last background config persistence failure (shown with a Retry button).
+    pub persistence_error: Option<StorageError>,
+    /// Outcome of the last sign-out disk clear (observed asynchronously; the
+    /// Settings caller can poll this field).
+    pub sign_out_result: Option<Result<(), String>>,
     next_login_attempt_id: u64,
     pending_login_save: Option<PendingLoginSave>,
+    pending_writes: Vec<PendingWrite>,
     config_writer: ConfigWriter,
 }
 
@@ -123,8 +182,11 @@ impl App {
             login: LoginUiState::Idle,
             session_generation,
             login_attempt: None,
+            persistence_error: None,
+            sign_out_result: None,
             next_login_attempt_id: 1,
             pending_login_save: None,
+            pending_writes: Vec::new(),
             config_writer,
         }
     }
@@ -158,15 +220,25 @@ impl App {
             login,
             session_generation,
             login_attempt: None,
+            persistence_error: None,
+            sign_out_result: None,
             next_login_attempt_id: 1,
             pending_login_save: None,
+            pending_writes: Vec::new(),
             config_writer,
         }
     }
 
-    /// A usable session needs both a stored access token and a refresh token.
+    /// A usable session needs both tokens, no uncommitted (staged) login save,
+    /// and no unresolved device-login form hiding behind a recovered session.
     pub fn signed_in(&self) -> bool {
-        self.config.access_token.is_some() && self.config.refresh_token.is_some()
+        let has_tokens = self.config.access_token.is_some() && self.config.refresh_token.is_some();
+        let login_form_unresolved = self.login_attempt.is_some()
+            && matches!(
+                self.login,
+                LoginUiState::Requesting | LoginUiState::Waiting { .. } | LoginUiState::Cancelling
+            );
+        has_tokens && self.pending_login_save.is_none() && !login_form_unresolved
     }
 
     /// Allocates a request id, records what the response is for and sends the
@@ -207,9 +279,9 @@ impl App {
     /// Hook where later tasks trigger the view-specific loads.
     fn on_view_entered(&mut self) {}
 
-    /// Persists the current configuration synchronously, logging (never
-    /// panicking) on error. Prefer the ordered background writer in the
-    /// background flows below.
+    /// Persists the current configuration synchronously under the per-profile
+    /// lock, logging (never panicking) on error. Background flows use the
+    /// ordered [`ConfigWriter`].
     #[allow(dead_code)] // Kept for explicit settings actions in later tasks.
     pub fn save_config(&mut self) {
         if let Err(err) = config::save_config(&self.paths, &self.config) {
@@ -217,18 +289,25 @@ impl App {
         }
     }
 
-    /// Waits for every configuration write queued so far to reach disk.
-    pub fn flush_config(&mut self) {
-        self.config_writer.flush();
+    /// Persistence barrier for every config write queued so far. Returns the
+    /// actual write result (first failure accumulated by the writer, if any)
+    /// and drains pending acknowledgements into App state.
+    pub fn flush_config(&mut self) -> Result<(), String> {
+        let result = self.config_writer.flush();
+        self.poll_persistence();
+        self.poll_login_persistence();
+        result
     }
 
     /// Applies a language preference live and persists it through the ordered
-    /// background writer.
+    /// writer using a conditional save against the current session binding.
     #[allow(dead_code)] // Wired to the settings view in a later task.
     pub fn set_language(&mut self, pref: LanguagePref) {
+        let expected = self.config.credential_binding();
         self.config.prefs.language = pref;
         self.lang = i18n::resolve_language(pref, sys_locale::get_locale().as_deref());
-        self.config_writer.save(self.config.clone());
+        let cfg = self.config.clone();
+        self.queue_conditional_save(cfg, expected);
     }
 
     /// Starts a new device-flow login attempt with a fresh attempt id.
@@ -273,10 +352,13 @@ impl App {
 
     /// Signs out locally and in the worker: credentials are cleared, the
     /// active session generation is invalidated (so queued token updates from
-    /// the old session are ignored) and the clear is queued on the ordered
-    /// config writer after any earlier snapshot.
+    /// the old session are ignored) and a conditional disk clear is queued on
+    /// the ordered writer after any earlier snapshot. The persistence outcome
+    /// is recorded in [`App::sign_out_result`] (and failures also surface via
+    /// [`App::persistence_error`]) so the Settings caller can observe it.
     #[allow(dead_code)] // Wired to the settings view in a later task.
     pub fn sign_out(&mut self) {
+        let expected = self.config.credential_binding();
         self.config.clear_auth();
         self.session_generation = None;
         self.login = LoginUiState::Idle;
@@ -284,10 +366,11 @@ impl App {
         self.pending_login_save = None;
         self.pending.clear();
         self.offline = false;
+        self.sign_out_result = None;
         if let Err(err) = self.api.sign_out() {
             tracing::warn!("worker de API no disponible al cerrar sesión: {err}");
         }
-        self.config_writer.save(self.config.clone());
+        self.queue_clear_session(expected, ClearPurpose::SignOut);
         self.replace_view(View::Home);
     }
 
@@ -364,14 +447,17 @@ impl App {
                     if self.login_attempt != Some(attempt_id) {
                         return;
                     }
-                    self.merge_token_update(update);
-                    self.session_generation = Some(session_generation);
-                    self.offline = false;
-                    // Persist before entering Home; the writer ack is polled
-                    // off the frame-drain path.
-                    let ack = self.config_writer.save_with_ack(self.config.clone());
+                    // Stage a clean fresh-login candidate: previous identity
+                    // fields never carry over into the new account, and the
+                    // tokens are not counted as signed in until saved.
+                    let mut candidate = self.config.clone();
+                    candidate.clear_auth();
+                    merge_token_update_into(&mut candidate, update);
+                    let ack = self.config_writer.save_fresh(candidate.clone());
                     self.pending_login_save = Some(PendingLoginSave {
                         attempt_id,
+                        session_generation,
+                        staged_config: candidate,
                         ack: Some(ack),
                         saved: false,
                         worker_finished: false,
@@ -382,9 +468,13 @@ impl App {
                     if self.session_generation != Some(session_generation) {
                         return;
                     }
-                    self.merge_token_update(update);
+                    // Session-owned renewal/startup refresh: compare-and-swap
+                    // on the binding the disk should currently hold.
+                    let expected = self.config.credential_binding();
+                    merge_token_update_into(&mut self.config, update);
                     self.offline = false;
-                    self.config_writer.save(self.config.clone());
+                    let cfg = self.config.clone();
+                    self.queue_conditional_save(cfg, expected);
                 }
             },
             ApiEvent::Connectivity {
@@ -403,13 +493,12 @@ impl App {
                     return;
                 }
                 tracing::warn!(reason = %detail, "sesión expirada");
-                let rejected_binding = self.config.credential_binding();
+                let expected = self.config.credential_binding();
                 self.config.clear_auth();
                 self.session_generation = None;
                 self.pending.clear();
                 self.offline = false;
-                self.config_writer
-                    .clear_session_if_matches(rejected_binding);
+                self.queue_clear_session(expected, ClearPurpose::SessionExpiry);
                 // Keep any active or cancelled login form untouched; an idle
                 // form stays Idle and the Login view auto-starts on render.
             }
@@ -438,20 +527,103 @@ impl App {
         ui::login::show(ui, self);
     }
 
-    fn merge_token_update(&mut self, update: TokenUpdate) {
-        self.config.access_token = Some(update.access_token);
-        if let Some(refresh_token) = update.refresh_token {
-            self.config.refresh_token = Some(refresh_token);
+    /// Drains background write outcomes and records persistence failures/retries.
+    pub fn poll_persistence(&mut self) {
+        let mut index = 0;
+        while index < self.pending_writes.len() {
+            let outcome = match self.pending_writes[index].ack.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("config writer stopped".to_owned())),
+            };
+            let Some(result) = outcome else {
+                index += 1;
+                continue;
+            };
+            let pending = self.pending_writes.remove(index);
+            self.handle_write_outcome(pending.kind, result);
         }
-        self.config.expires_at = Some(update.expires_at);
-        if let Some(session_id) = update.session_id {
-            self.config.session_id = Some(session_id);
+    }
+
+    /// Retries the failed persistence operation against the same binding or
+    /// snapshot (shown as the Retry action of the storage error banner).
+    pub fn retry_persistence(&mut self) {
+        let Some(error) = self.persistence_error.take() else {
+            return;
+        };
+        match error.retry {
+            PersistenceRetry::SaveConditional { cfg, expected } => {
+                self.queue_conditional_save(cfg, expected);
+            }
+            PersistenceRetry::ClearSession { expected, purpose } => {
+                self.queue_clear_session(expected, purpose);
+            }
         }
-        if let Some(user_id) = update.user_id {
-            self.config.user_id = Some(user_id);
-        }
-        if let Some(country_code) = update.country_code {
-            self.config.country_code = country_code;
+    }
+
+    fn queue_conditional_save(&mut self, cfg: Config, expected: CredentialBinding) {
+        let generation = self.session_generation;
+        let ack = self
+            .config_writer
+            .save_conditional(cfg.clone(), expected.clone());
+        self.pending_writes.push(PendingWrite {
+            kind: WriteKind::SessionSave {
+                cfg,
+                expected,
+                generation,
+            },
+            ack,
+        });
+    }
+
+    fn queue_clear_session(&mut self, expected: CredentialBinding, purpose: ClearPurpose) {
+        let ack = self
+            .config_writer
+            .clear_session_if_matches(expected.clone());
+        self.pending_writes.push(PendingWrite {
+            kind: WriteKind::ClearSession { expected, purpose },
+            ack,
+        });
+    }
+
+    fn handle_write_outcome(&mut self, kind: WriteKind, result: Result<(), String>) {
+        match kind {
+            WriteKind::SessionSave {
+                cfg,
+                expected,
+                generation,
+            } => {
+                if self.session_generation != generation {
+                    // Stale session write: disk CAS/clear ordering handles it.
+                    return;
+                }
+                if let Err(detail) = result {
+                    tracing::error!(reason = %detail, "no se pudo guardar la configuración");
+                    self.persistence_error = Some(StorageError {
+                        kind: StorageErrorKind::Save,
+                        detail,
+                        retry: PersistenceRetry::SaveConditional { cfg, expected },
+                    });
+                }
+            }
+            WriteKind::ClearSession { expected, purpose } => match result {
+                Ok(()) => {
+                    if purpose == ClearPurpose::SignOut {
+                        self.sign_out_result = Some(Ok(()));
+                    }
+                }
+                Err(detail) => {
+                    tracing::error!(reason = %detail, "no se pudo limpiar la sesión en disco");
+                    if purpose == ClearPurpose::SignOut {
+                        self.sign_out_result = Some(Err(detail.clone()));
+                    }
+                    self.persistence_error = Some(StorageError {
+                        kind: StorageErrorKind::Clear,
+                        detail,
+                        retry: PersistenceRetry::ClearSession { expected, purpose },
+                    });
+                }
+            },
         }
     }
 
@@ -494,9 +666,13 @@ impl App {
     }
 
     fn finish_login_success(&mut self) {
+        let Some(pending) = self.pending_login_save.take() else {
+            return;
+        };
+        self.config = pending.staged_config;
+        self.session_generation = Some(pending.session_generation);
         self.login = LoginUiState::Idle;
         self.login_attempt = None;
-        self.pending_login_save = None;
         self.offline = false;
         self.replace_view(View::Home);
     }
@@ -522,6 +698,23 @@ impl App {
     }
 }
 
+fn merge_token_update_into(cfg: &mut Config, update: TokenUpdate) {
+    cfg.access_token = Some(update.access_token);
+    if let Some(refresh_token) = update.refresh_token {
+        cfg.refresh_token = Some(refresh_token);
+    }
+    cfg.expires_at = Some(update.expires_at);
+    if let Some(session_id) = update.session_id {
+        cfg.session_id = Some(session_id);
+    }
+    if let Some(user_id) = update.user_id {
+        cfg.user_id = Some(user_id);
+    }
+    if let Some(country_code) = update.country_code {
+        cfg.country_code = country_code;
+    }
+}
+
 impl eframe::App for App {
     // eframe 0.38 replaced the old `App::update(ctx, frame)` hook with
     // `App::ui(ui, frame)`; the shell is painted into the root `ui`.
@@ -529,8 +722,9 @@ impl eframe::App for App {
         while let Ok(ev) = self.api_rx.try_recv() {
             self.handle_api_event(ev);
         }
+        self.poll_persistence();
         self.poll_login_persistence();
-        if self.pending_login_save.is_some() {
+        if self.pending_login_save.is_some() || !self.pending_writes.is_empty() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -540,8 +734,11 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        // Ensure the last queued config change reaches disk before exiting.
-        self.flush_config();
+        // Ensure the last queued config change reaches disk before exiting and
+        // report failures instead of silently acknowledging them.
+        if let Err(err) = self.flush_config() {
+            tracing::error!(reason = %err, "no se pudo persistir la configuración al salir");
+        }
         self.api.shutdown();
     }
 }
@@ -576,8 +773,11 @@ mod tests {
             login: LoginUiState::Idle,
             session_generation: None,
             login_attempt: None,
+            persistence_error: None,
+            sign_out_result: None,
             next_login_attempt_id: 1,
             pending_login_save: None,
+            pending_writes: Vec::new(),
             config_writer,
         };
         (app, cmd_rx)
@@ -615,6 +815,12 @@ mod tests {
             user_id: Some(4242),
             country_code: Some("AR".to_owned()),
         }
+    }
+
+    fn tmp_dir_blocker(paths: &Paths) -> std::path::PathBuf {
+        let mut tmp = paths.config_file().into_os_string();
+        tmp.push(".tmp");
+        std::path::PathBuf::from(tmp)
     }
 
     fn wait_for_login_result(app: &mut App) {
@@ -655,6 +861,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _rx) = test_app_with_config(&dir, signed_in_config());
         app.config.prefs.volume = 55;
+        // The profile this instance loaded is already on disk (binding A).
+        config::save_config(&app.paths, &app.config).unwrap();
 
         app.handle_api_event(ApiEvent::TokensUpdated {
             session_generation: 1,
@@ -682,7 +890,7 @@ mod tests {
         assert_eq!(app.config.session_id.as_deref(), Some("old-session"));
         assert_eq!(app.config.user_id, Some(99));
         assert_eq!(app.config.country_code, "US");
-        app.flush_config();
+        app.flush_config().unwrap();
         assert_eq!(config::load_config(&app.paths), app.config);
 
         // A token update from a stale generation is rejected.
@@ -718,10 +926,57 @@ mod tests {
         assert_eq!(app.config.session_id.as_deref(), Some("new-session"));
         assert_eq!(app.config.user_id, Some(99), "None user keeps previous");
         assert_eq!(app.config.country_code, "AR");
-        app.flush_config();
+        app.flush_config().unwrap();
         let saved = config::load_config(&app.paths);
         assert_eq!(saved, app.config);
         assert_eq!(saved.prefs.volume, 55);
+    }
+
+    #[test]
+    fn stale_instance_renewal_does_not_overwrite_newer_saved_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app_with_config(&dir, signed_in_config());
+        // Instance A loaded session A (already on disk)...
+        config::save_config(&app.paths, &app.config).unwrap();
+        // ...then another instance commits and saves a newer login B.
+        let mut session_b = signed_in_config();
+        session_b.access_token = Some("newer-access".to_owned());
+        session_b.refresh_token = Some("newer-refresh".to_owned());
+        session_b.session_id = Some("newer-session".to_owned());
+        session_b.prefs.volume = 77;
+        config::save_config(&app.paths, &session_b).unwrap();
+
+        // A's startup/renewal refresh succeeds and tries to write A's tokens.
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: None,
+            update: TokenUpdate {
+                access_token: "renewed-access".to_owned(),
+                refresh_token: Some("renewed-refresh".to_owned()),
+                expires_at: "2035-01-01T00:00:00Z".to_owned(),
+                session_id: Some("renewed-session".to_owned()),
+                user_id: Some(1),
+                country_code: Some("US".to_owned()),
+            },
+        });
+        app.flush_config().unwrap();
+        app.poll_persistence();
+
+        assert_eq!(
+            config::load_config(&app.paths),
+            session_b,
+            "a stale instance's successful refresh must not overwrite B on disk"
+        );
+        assert!(
+            app.persistence_error.is_none(),
+            "a skipped CAS write is not a persistence error"
+        );
+        assert_eq!(
+            app.config.access_token.as_deref(),
+            Some("renewed-access"),
+            "in-memory session A keeps working"
+        );
+        assert!(app.signed_in());
     }
 
     #[test]
@@ -761,11 +1016,100 @@ mod tests {
             "shell keeps the view and shows Login in the content area"
         );
 
-        app.flush_config();
+        app.flush_config().unwrap();
         let saved = config::load_config(&app.paths);
         assert!(saved.access_token.is_none());
         assert!(saved.refresh_token.is_none());
         assert_eq!(saved.prefs.volume, 42);
+        assert_eq!(app.persistence_error, None);
+    }
+
+    #[test]
+    fn expiry_clear_failure_surfaces_error_and_retry_clears_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app_with_config(&dir, signed_in_config());
+        app.config.prefs.volume = 42;
+        config::save_config(&app.paths, &app.config).unwrap();
+        // Block the atomic temp file so the conditional clear cannot write.
+        std::fs::create_dir_all(tmp_dir_blocker(&app.paths)).unwrap();
+
+        app.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 1,
+            detail: "invalid_grant".to_owned(),
+        });
+        let flush_result = app.flush_config();
+        assert!(
+            flush_result.is_err(),
+            "a failed clear must be reported by the persistence barrier"
+        );
+        let error = app
+            .persistence_error
+            .clone()
+            .expect("failed clear must surface a retryable storage error");
+        assert_eq!(error.kind, StorageErrorKind::Clear);
+        assert_eq!(
+            config::load_config(&app.paths).refresh_token.as_deref(),
+            Some("old-refresh"),
+            "disk still holds the rejected profile after the failed clear"
+        );
+
+        // The retryable error renders in the shell (Login view + banner path).
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::ui::shell::show(ui, &mut app);
+        });
+        output.drop_without_applying_deltas();
+        assert!(app.persistence_error.is_some());
+
+        // Free the path and retry against the same rejected binding.
+        std::fs::remove_dir_all(tmp_dir_blocker(&app.paths)).unwrap();
+        app.retry_persistence();
+        assert_eq!(app.persistence_error, None);
+        app.flush_config().unwrap();
+        assert_eq!(app.persistence_error, None);
+        let disk = config::load_config(&app.paths);
+        assert!(disk.access_token.is_none());
+        assert!(disk.refresh_token.is_none());
+        assert_eq!(disk.prefs.volume, 42);
+    }
+
+    #[test]
+    fn renewal_save_failure_surfaces_error_and_retry_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app_with_config(&dir, signed_in_config());
+        config::save_config(&app.paths, &app.config).unwrap();
+        std::fs::create_dir_all(tmp_dir_blocker(&app.paths)).unwrap();
+
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: None,
+            update: TokenUpdate {
+                access_token: "renewed-access".to_owned(),
+                refresh_token: Some("renewed-refresh".to_owned()),
+                expires_at: "2035-01-01T00:00:00Z".to_owned(),
+                session_id: Some("renewed-session".to_owned()),
+                user_id: Some(1),
+                country_code: Some("US".to_owned()),
+            },
+        });
+        let flush_result = app.flush_config();
+        assert!(
+            flush_result.is_err(),
+            "failed renewal save must surface at the persistence barrier"
+        );
+        let error = app
+            .persistence_error
+            .clone()
+            .expect("renewal failure must be recorded as a retryable error");
+        assert_eq!(error.kind, StorageErrorKind::Save);
+
+        std::fs::remove_dir_all(tmp_dir_blocker(&app.paths)).unwrap();
+        app.retry_persistence();
+        app.flush_config().unwrap();
+        assert_eq!(app.persistence_error, None);
+        let disk = config::load_config(&app.paths);
+        assert_eq!(disk.access_token.as_deref(), Some("renewed-access"));
+        assert_eq!(disk.session_id.as_deref(), Some("renewed-session"));
     }
 
     #[test]
@@ -824,7 +1168,7 @@ mod tests {
         );
         assert_eq!(app.session_generation, Some(2));
         assert!(app.offline);
-        app.flush_config();
+        app.flush_config().unwrap();
         assert_eq!(config::load_config(&app.paths), app.config);
     }
 
@@ -848,11 +1192,77 @@ mod tests {
         });
         assert!(!app.signed_in(), "in-memory session is still cleared");
 
-        app.flush_config();
+        app.flush_config().unwrap();
         let disk = config::load_config(&app.paths);
         assert_eq!(
             disk, newer,
             "the newer on-disk login from another instance must be preserved"
+        );
+        assert_eq!(app.persistence_error, None);
+    }
+
+    #[test]
+    fn startup_renewal_keeps_active_login_form_and_cancel_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        // Refresh-only profile: Login auto-starts while startup recovers it.
+        let refresh_only = Config {
+            refresh_token: Some("old-refresh".to_owned()),
+            ..Config::default()
+        };
+        let (mut app, mut rx) = test_app_with_config(&dir, refresh_only.clone());
+        config::save_config(&app.paths, &refresh_only).unwrap();
+        app.begin_login();
+        app.login = LoginUiState::Waiting {
+            user_code: "ABCD-1234".to_owned(),
+            url: "https://link.tidal.com/ABCD-1234".to_owned(),
+        };
+        let _ = rx.try_recv(); // StartLogin command
+
+        // Startup renewal succeeds while the device-code form is waiting.
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: None,
+            update: TokenUpdate {
+                access_token: "recovered-access".to_owned(),
+                refresh_token: Some("recovered-refresh".to_owned()),
+                expires_at: "2035-01-01T00:00:00Z".to_owned(),
+                session_id: Some("recovered-session".to_owned()),
+                user_id: Some(7),
+                country_code: Some("ES".to_owned()),
+            },
+        });
+
+        assert!(
+            !app.signed_in(),
+            "an unresolved device-login form keeps Login reachable"
+        );
+        assert_eq!(app.login_attempt, Some(1));
+        assert!(
+            crate::ui::shell::shows_login(&View::Home, app.signed_in()),
+            "shell keeps rendering the Login form (with Cancel) while waiting"
+        );
+        assert_eq!(app.config.access_token.as_deref(), Some("recovered-access"));
+
+        // Cancel is still reachable and waits for the worker terminal event.
+        app.cancel_login();
+        assert_eq!(app.login, LoginUiState::Cancelling);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCmd::CancelLogin { attempt_id: 1 })
+        ));
+        app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: 1,
+            result: Err(LOGIN_CANCELLED_CODE.to_owned()),
+        });
+        assert_eq!(app.login, LoginUiState::Failed(String::new()));
+        assert!(
+            app.signed_in(),
+            "once the attempt resolves the recovered session is usable"
+        );
+        app.flush_config().unwrap();
+        assert_eq!(
+            config::load_config(&app.paths).access_token.as_deref(),
+            Some("recovered-access")
         );
     }
 
@@ -922,8 +1332,12 @@ mod tests {
             update: login_token_update("persisted-access", "persisted-refresh"),
         });
         assert_eq!(app.login, LoginUiState::Saving);
-        assert_eq!(app.session_generation, Some(1));
-        assert!(app.signed_in());
+        assert_eq!(app.session_generation, None, "staged until saved");
+        assert!(
+            !app.signed_in(),
+            "staged credentials are not signed in before the writer ack"
+        );
+        assert!(app.config.access_token.is_none());
         assert_eq!(app.view, View::Search, "Home waits for persistence");
 
         app.handle_api_event(ApiEvent::LoginFinished {
@@ -935,14 +1349,111 @@ mod tests {
             View::Search,
             "Home still waits for the writer ack"
         );
+        assert!(!app.signed_in());
 
         wait_for_login_result(&mut app);
         assert_eq!(app.login, LoginUiState::Idle);
         assert_eq!(app.login_attempt, None);
         assert_eq!(app.view, View::Home);
         assert!(app.pending_login_save.is_none());
+        assert_eq!(app.session_generation, Some(1));
+        assert!(app.signed_in());
 
-        app.flush_config();
+        app.flush_config().unwrap();
+        assert_eq!(config::load_config(&app.paths), app.config);
+    }
+
+    #[test]
+    fn rendered_home_stays_signed_out_while_login_save_ack_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(&dir);
+        app.login = LoginUiState::Requesting;
+        app.login_attempt = Some(1);
+
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: Some(1),
+            update: login_token_update("staged-access", "staged-refresh"),
+        });
+        assert_eq!(app.login, LoginUiState::Saving);
+        assert!(!app.signed_in());
+        assert!(crate::ui::shell::shows_login(&app.view, app.signed_in()));
+        assert!(
+            app.pending_login_save.is_some(),
+            "ack is still pending before rendering"
+        );
+
+        // Render the real shell on Home while the save ack is pending.
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::ui::shell::show(ui, &mut app);
+        });
+        output.drop_without_applying_deltas();
+
+        assert!(
+            !app.signed_in(),
+            "Home must stay signed out while ack pending"
+        );
+        assert_eq!(app.login, LoginUiState::Saving);
+        assert_eq!(app.login_attempt, Some(1));
+        assert!(
+            crate::ui::shell::shows_login(&app.view, app.signed_in()),
+            "Login/Saving form stays on screen instead of signed-in Home"
+        );
+    }
+
+    #[test]
+    fn fresh_login_candidate_drops_previous_account_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_profile = Config {
+            access_token: Some("old-access".to_owned()),
+            refresh_token: None,
+            expires_at: Some("2020-01-01T00:00:00Z".to_owned()),
+            session_id: Some("old-session".to_owned()),
+            user_id: Some(1),
+            country_code: "US".to_owned(),
+            prefs: config::Prefs {
+                volume: 44,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let (mut app, _rx) = test_app_with_config(&dir, old_profile);
+        app.login = LoginUiState::Requesting;
+        app.login_attempt = Some(1);
+
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: Some(1),
+            update: TokenUpdate {
+                access_token: "new-access".to_owned(),
+                refresh_token: Some("new-refresh".to_owned()),
+                expires_at: "2031-01-01T00:00:00Z".to_owned(),
+                session_id: None,
+                user_id: None,
+                country_code: None,
+            },
+        });
+        app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: 1,
+            result: Ok(()),
+        });
+        wait_for_login_result(&mut app);
+
+        assert!(app.signed_in());
+        assert_eq!(app.config.access_token.as_deref(), Some("new-access"));
+        assert_eq!(app.config.refresh_token.as_deref(), Some("new-refresh"));
+        assert_eq!(
+            app.config.session_id, None,
+            "old session id must not carry over"
+        );
+        assert_eq!(app.config.user_id, None, "old user id must not carry over");
+        assert_eq!(
+            app.config.country_code, "",
+            "old country must not carry over when the new login omits it"
+        );
+        assert_eq!(app.config.prefs.volume, 44, "prefs are preserved");
+        app.flush_config().unwrap();
         assert_eq!(config::load_config(&app.paths), app.config);
     }
 
@@ -961,6 +1472,7 @@ mod tests {
             login_attempt: Some(1),
             update: login_token_update("lost-access", "lost-refresh"),
         });
+        assert!(!app.signed_in(), "staged tokens never count as signed in");
         app.handle_api_event(ApiEvent::LoginFinished {
             attempt_id: 1,
             result: Ok(()),
@@ -1215,6 +1727,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut rx) = test_app_with_config(&dir, signed_in_config());
         app.config.prefs.volume = 44;
+        config::save_config(&app.paths, &app.config).unwrap();
         app.view = View::Album(3);
         app.nav_stack = vec![View::Home];
 
@@ -1250,7 +1763,48 @@ mod tests {
         );
         assert!(app.config.access_token.is_none());
 
-        app.flush_config();
+        app.flush_config().unwrap();
+        assert_eq!(app.sign_out_result, Some(Ok(())));
+        let disk = config::load_config(&app.paths);
+        assert!(disk.access_token.is_none());
+        assert!(disk.refresh_token.is_none());
+        assert_eq!(disk.prefs.volume, 44);
+    }
+
+    #[test]
+    fn sign_out_reports_persistence_failure_and_retry_clears_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app_with_config(&dir, signed_in_config());
+        app.config.prefs.volume = 44;
+        config::save_config(&app.paths, &app.config).unwrap();
+        std::fs::create_dir_all(tmp_dir_blocker(&app.paths)).unwrap();
+
+        app.sign_out();
+        assert_eq!(app.sign_out_result, None);
+        let flush_result = app.flush_config();
+        assert!(
+            flush_result.is_err(),
+            "failed sign-out clear must surface at the barrier"
+        );
+        assert!(
+            matches!(app.sign_out_result, Some(Err(_))),
+            "sign-out must observe the failed disk clear"
+        );
+        let error = app
+            .persistence_error
+            .as_ref()
+            .expect("sign-out failure must surface a retryable error");
+        assert_eq!(error.kind, StorageErrorKind::Clear);
+        assert_eq!(
+            config::load_config(&app.paths).refresh_token.as_deref(),
+            Some("old-refresh")
+        );
+
+        std::fs::remove_dir_all(tmp_dir_blocker(&app.paths)).unwrap();
+        app.retry_persistence();
+        app.flush_config().unwrap();
+        assert_eq!(app.sign_out_result, Some(Ok(())));
+        assert_eq!(app.persistence_error, None);
         let disk = config::load_config(&app.paths);
         assert!(disk.access_token.is_none());
         assert!(disk.refresh_token.is_none());
@@ -1291,7 +1845,7 @@ mod tests {
         app.set_language(LanguagePref::Es);
         assert_eq!(app.lang, Language::Es);
         assert_eq!(app.config.prefs.language, LanguagePref::Es);
-        app.flush_config();
+        app.flush_config().unwrap();
         assert_eq!(
             config::load_config(&app.paths).prefs.language,
             LanguagePref::Es
@@ -1299,7 +1853,7 @@ mod tests {
 
         app.set_language(LanguagePref::En);
         assert_eq!(app.lang, Language::En);
-        app.flush_config();
+        app.flush_config().unwrap();
         assert_eq!(
             config::load_config(&app.paths).prefs.language,
             LanguagePref::En

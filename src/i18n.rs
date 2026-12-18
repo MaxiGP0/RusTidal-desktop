@@ -43,6 +43,8 @@ pub struct Strings {
     pub login_save_failed: &'static str,
     pub login_incomplete: &'static str,
     pub login_worker_unavailable: &'static str,
+    pub storage_save_failed: &'static str,
+    pub storage_clear_failed: &'static str,
     pub back: &'static str,
     pub view_album: &'static str,
     pub settings_title: &'static str,
@@ -103,6 +105,8 @@ pub static STRINGS_ES: Strings = Strings {
     login_save_failed: "No se pudo guardar la sesión. Vuelve a intentarlo.",
     login_incomplete: "Tidal no devolvió una sesión completa. Vuelve a intentarlo.",
     login_worker_unavailable: "El servicio de red no está disponible. Vuelve a intentarlo.",
+    storage_save_failed: "No se pudo guardar la configuración. Reintentar.",
+    storage_clear_failed: "No se pudo limpiar la sesión en disco. Reintentar.",
     back: "Volver",
     view_album: "Álbum",
     settings_title: "Ajustes",
@@ -141,6 +145,8 @@ pub static STRINGS_EN: Strings = Strings {
     login_save_failed: "Could not save the session. Please try again.",
     login_incomplete: "Tidal did not return a complete session. Please try again.",
     login_worker_unavailable: "The network worker is unavailable. Please try again.",
+    storage_save_failed: "Could not save the configuration. Retry.",
+    storage_clear_failed: "Could not clear the session on disk. Retry.",
     back: "Back",
     view_album: "Album",
     settings_title: "Settings",
@@ -212,6 +218,8 @@ mod tests {
             login_save_failed,
             login_incomplete,
             login_worker_unavailable,
+            storage_save_failed,
+            storage_clear_failed,
             back,
             view_album,
             settings_title,
@@ -249,6 +257,8 @@ mod tests {
             ("login_save_failed", login_save_failed),
             ("login_incomplete", login_incomplete),
             ("login_worker_unavailable", login_worker_unavailable),
+            ("storage_save_failed", storage_save_failed),
+            ("storage_clear_failed", storage_clear_failed),
             ("back", back),
             ("view_album", view_album),
             ("settings_title", settings_title),
@@ -271,7 +281,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 35, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 37, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

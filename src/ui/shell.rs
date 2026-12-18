@@ -9,7 +9,7 @@ use eframe::egui::{
     Stroke, StrokeKind, Vec2,
 };
 
-use crate::app::{App, LibraryTab, View};
+use crate::app::{App, LibraryTab, StorageErrorKind, View};
 use crate::i18n::{self, Strings};
 use crate::ui::theme;
 
@@ -183,7 +183,46 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 .fill(theme::BG)
                 .inner_margin(Margin::same(CONTENT_MARGIN)),
         )
-        .show(ui, |ui| content(ui, app, s));
+        .show(ui, |ui| {
+            persistence_banner(ui, app, s);
+            content(ui, app, s);
+        });
+}
+
+/// Surfaces failed background persistence (save/clear) with a Retry action;
+/// shown on every view, including Login.
+fn persistence_banner(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    let Some(kind) = app.persistence_error.as_ref().map(|error| error.kind) else {
+        return;
+    };
+    let message = match kind {
+        StorageErrorKind::Save => s.storage_save_failed,
+        StorageErrorKind::Clear => s.storage_clear_failed,
+    };
+    egui::Frame::new()
+        .fill(theme::SURFACE_ELEVATED)
+        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(message)
+                        .font(theme::semibold(13.5))
+                        .color(theme::ERROR),
+                );
+                if ui
+                    .button(
+                        RichText::new(s.common_retry)
+                            .font(theme::regular(13.0))
+                            .color(theme::TEXT),
+                    )
+                    .clicked()
+                {
+                    app.retry_persistence();
+                }
+            });
+        });
+    ui.add_space(12.0);
 }
 
 // ---------------------------------------------------------------------------

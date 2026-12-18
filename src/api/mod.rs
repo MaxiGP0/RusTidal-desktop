@@ -164,9 +164,13 @@ impl ApiClient {
     }
 
     /// Re-reads `GET {v1}/sessions` with the current access token and updates
-    /// session id/user/country, emitting one [`TokenUpdate`]. Any error is
-    /// logged (without token values) and ignored.
-    pub async fn refresh_session_best_effort(&self) {
+    /// session id/user/country, emitting one [`TokenUpdate`].
+    ///
+    /// The outcome is returned so callers (the startup probe) can distinguish
+    /// a transport failure (stay offline and retry the lookup later) from an
+    /// authorization rejection (kept session, logged without token values).
+    /// The previous session metadata is preserved on any error.
+    pub async fn refresh_session_best_effort(&self) -> Result<(), ApiError> {
         let access_token = match self.access_token().await {
             Ok(token) => token,
             Err(err) => {
@@ -174,7 +178,7 @@ impl ApiClient {
                     reason = %err,
                     "no se pudo obtener un token para actualizar la sesión"
                 );
-                return;
+                return Err(err);
             }
         };
         match auth::fetch_session(&self.http, &self.endpoints.v1, &access_token).await {
@@ -186,12 +190,21 @@ impl ApiClient {
                     auth_state.country_code = session.country_code;
                 }
                 self.emit_token_update().await;
+                Ok(())
             }
-            Err(err) => {
+            Err(auth::AuthError::Rejected(detail)) => {
                 tracing::debug!(
-                    reason = %err,
+                    reason = %detail,
+                    "sesión rechazada al actualizar; se conserva la anterior"
+                );
+                Err(ApiError::Unauthorized(detail))
+            }
+            Err(auth::AuthError::Transport(detail)) => {
+                tracing::debug!(
+                    reason = %detail,
                     "no se pudo actualizar la sesión; se conserva la anterior"
                 );
+                Err(ApiError::Transport(detail))
             }
         }
     }
@@ -2004,7 +2017,7 @@ mod tests {
         assert_eq!(client.session_id().as_deref(), Some("sess-old"));
         assert_eq!(client.country_code(), "AR");
 
-        client.refresh_session_best_effort().await;
+        assert!(matches!(client.refresh_session_best_effort().await, Ok(())));
 
         assert_eq!(client.session_id().as_deref(), Some("sess-new"));
         assert_eq!(client.country_code(), "UY");
@@ -2025,13 +2038,35 @@ mod tests {
             .mount(&failing)
             .await;
         let (client, mut rx) = client_for(&cfg, &failing);
-        client.refresh_session_best_effort().await;
+        let outcome = client.refresh_session_best_effort().await;
+        assert!(
+            matches!(outcome, Err(ApiError::Transport(_))),
+            "503 on /sessions must surface as Transport, got {outcome:?}"
+        );
         assert_eq!(client.session_id().as_deref(), Some("sess-old"));
         assert_eq!(client.country_code(), "AR");
         assert!(
             rx.try_recv().is_err(),
             "transport error must not emit a token update"
         );
+
+        // Authorization rejection: old session stays, outcome is Unauthorized.
+        let rejected = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_json(json!({"error": "invalid_token"})),
+            )
+            .mount(&rejected)
+            .await;
+        let (client, mut rx) = client_for(&cfg, &rejected);
+        let outcome = client.refresh_session_best_effort().await;
+        assert!(
+            matches!(outcome, Err(ApiError::Unauthorized(_))),
+            "401 on /sessions must surface as Unauthorized, got {outcome:?}"
+        );
+        assert_eq!(client.session_id().as_deref(), Some("sess-old"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
