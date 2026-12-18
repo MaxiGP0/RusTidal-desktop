@@ -70,18 +70,24 @@ impl ApiClient {
         );
 
         for &tier in tiers {
-            let mut params: Vec<(String, String)> = vec![
-                ("countryCode".to_owned(), self.country_code()),
-                ("audioquality".to_owned(), tier.to_owned()),
-                ("playbackmode".to_owned(), "STREAM".to_owned()),
-                ("assetpresentation".to_owned(), "FULL".to_owned()),
-                ("immersiveaudio".to_owned(), "false".to_owned()),
-            ];
-            if let Some(session_id) = self.session_id() {
-                params.push(("sessionId".to_owned(), session_id));
-            }
-
-            let text = match self.send_checked(Method::GET, &url, &params, None).await {
+            // Rebuilt on every attempt (including after a 401 refresh) so the
+            // retry carries the refreshed session id and country code.
+            let text = match self
+                .get_checked_rebuilding_query(&url, |client| {
+                    let mut params: Vec<(String, String)> = vec![
+                        ("countryCode".to_owned(), client.country_code()),
+                        ("audioquality".to_owned(), tier.to_owned()),
+                        ("playbackmode".to_owned(), "STREAM".to_owned()),
+                        ("assetpresentation".to_owned(), "FULL".to_owned()),
+                        ("immersiveaudio".to_owned(), "false".to_owned()),
+                    ];
+                    if let Some(session_id) = client.session_id() {
+                        params.push(("sessionId".to_owned(), session_id));
+                    }
+                    params
+                })
+                .await
+            {
                 Ok(text) => text,
                 Err(ApiError::Api { status: 403, .. }) => {
                     tracing::debug!(track_id, tier, "tier not entitled; trying next tier");
@@ -635,7 +641,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "sessionId": "sess-new",
                 "userId": 7,
-                "countryCode": "US"
+                "countryCode": "UY"
             })))
             .expect(1)
             .mount(&server)
@@ -643,9 +649,9 @@ mod tests {
         Mock::given(method("GET"))
             .and(path(TRACK_PATH))
             .and(bearer_token("stream-access"))
-            .and(query_param("countryCode", "US"))
+            .and(query_param("countryCode", "UY"))
             .and(query_param("audioquality", "LOSSLESS"))
-            .and(query_param("sessionId", "sess"))
+            .and(query_param("sessionId", "sess-new"))
             .respond_with(bts_response(
                 "flac",
                 Some("NONE"),
@@ -676,8 +682,14 @@ mod tests {
         assert_eq!(query_values(&track_requests[0], "sessionId"), ["sess"]);
         assert_eq!(
             query_values(&track_requests[1], "sessionId"),
-            ["sess"],
-            "the core retry resends the original query while the refreshed session stays stored"
+            ["sess-new"],
+            "the retried request must use the session refreshed after the 401"
+        );
+        assert_eq!(query_values(&track_requests[0], "countryCode"), ["US"]);
+        assert_eq!(
+            query_values(&track_requests[1], "countryCode"),
+            ["UY"],
+            "the retried request must use the refreshed country code"
         );
         assert_eq!(client.session_id().as_deref(), Some("sess-new"));
         assert_eq!(

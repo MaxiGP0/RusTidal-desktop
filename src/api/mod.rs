@@ -273,7 +273,11 @@ impl ApiClient {
     /// hop occurred: a connect failure after a redirect is reported as
     /// [`SendFailure::OutcomeUnknown`] because the original request may
     /// already have been delivered, while a direct connect failure with no hop
-    /// stays [`SendFailure::NotSent`].
+    /// stays [`SendFailure::NotSent`]. Likewise a 401 that arrives after a
+    /// followed redirect is never refreshed-and-replayed: the mutation may
+    /// already have committed before the redirect hop, so it is reported as
+    /// [`SendFailure::OutcomeUnknown`]. A direct 401 keeps the single refresh
+    /// and retry, with the query rebuilt from the refreshed auth state.
     pub(crate) async fn send_openapi_raw(
         &self,
         method: Method,
@@ -283,10 +287,33 @@ impl ApiClient {
         let saw_redirect = Arc::new(AtomicBool::new(false));
         let http = auth::http_client_tracking_redirects(Arc::clone(&saw_redirect));
         let url = join_url(&self.endpoints.v2, path);
-        let query = self.openapi_query(&[]);
-        self.send_checked_detailed_with(&http, Some(&saw_redirect), method, &url, &query, body)
+        self.send_checked_detailed_with(&http, Some(&saw_redirect), method, &url, body, |client| {
+            client.openapi_query(&[])
+        })
+        .await
+        .map(|(status, text)| (status.as_u16(), text))
+    }
+
+    /// Like [`send_checked`] for a GET whose query must follow the current
+    /// auth state: the query is rebuilt before the first attempt and again
+    /// after a 401 refresh, so the retry carries the refreshed session id and
+    /// country code (falling back to the old values if the refresh kept them).
+    pub(crate) async fn get_checked_rebuilding_query<F>(
+        &self,
+        url: &str,
+        build_query: F,
+    ) -> Result<String, ApiError>
+    where
+        F: Fn(&ApiClient) -> Vec<(String, String)>,
+    {
+        match self
+            .send_checked_detailed_with(&self.http, None, Method::GET, url, None, build_query)
             .await
-            .map(|(status, text)| (status.as_u16(), text))
+        {
+            Ok((_, text)) => Ok(text),
+            Err(SendFailure::NotSent(err)) => Err(err),
+            Err(SendFailure::OutcomeUnknown(detail)) => Err(ApiError::Transport(detail)),
+        }
     }
 
     fn auth_read(&self) -> std::sync::RwLockReadGuard<'_, RuntimeAuth> {
@@ -461,38 +488,76 @@ impl ApiClient {
         query: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<(reqwest::StatusCode, String), SendFailure> {
-        self.send_checked_detailed_with(&self.http, None, method, url, query, body)
+        self.send_checked_detailed_with(&self.http, None, method, url, body, |_| query.to_vec())
             .await
     }
 
-    async fn send_checked_detailed_with(
+    /// Core checked sender. `build_query` is evaluated before every attempt,
+    /// so a retry after a 401 refresh picks up the refreshed session/country.
+    async fn send_checked_detailed_with<F>(
         &self,
         http: &reqwest::Client,
         saw_redirect: Option<&AtomicBool>,
         method: Method,
         url: &str,
-        query: &[(String, String)],
         body: Option<&Value>,
-    ) -> Result<(reqwest::StatusCode, String), SendFailure> {
+        build_query: F,
+    ) -> Result<(reqwest::StatusCode, String), SendFailure>
+    where
+        F: Fn(&ApiClient) -> Vec<(String, String)>,
+    {
         let token = self.access_token().await.map_err(SendFailure::NotSent)?;
+        let query = build_query(self);
         let response = self
-            .send_once(http, saw_redirect, method.clone(), url, query, body, &token)
+            .send_once(
+                http,
+                saw_redirect,
+                method.clone(),
+                url,
+                &query,
+                body,
+                &token,
+            )
             .await?;
 
         let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            // A mutation that already followed a redirect must not be
+            // refreshed-and-replayed: the earlier hop may have committed it.
+            if saw_redirect.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                let text = response.text().await.unwrap_or_default();
+                let detail = error_detail(reqwest::StatusCode::UNAUTHORIZED, &text);
+                return Err(SendFailure::OutcomeUnknown(format!(
+                    "{detail} after redirect (not replayed)"
+                )));
+            }
             let _ = response.bytes().await;
             let new_token = self
                 .refresh_token(Some(&token))
                 .await
                 .map_err(SendFailure::NotSent)?;
+            let retry_query = build_query(self);
             let retried = self
-                .send_once(http, saw_redirect, method, url, query, body, &new_token)
+                .send_once(
+                    http,
+                    saw_redirect,
+                    method,
+                    url,
+                    &retry_query,
+                    body,
+                    &new_token,
+                )
                 .await?;
             if retried.status() == reqwest::StatusCode::UNAUTHORIZED {
                 // The retried request was definitively rejected with 401, so
                 // it cannot have caused a side effect. A truncated diagnostic
                 // body falls back to a status-only Unauthorized error.
                 let text = retried.text().await.unwrap_or_default();
+                if saw_redirect.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    let detail = error_detail(reqwest::StatusCode::UNAUTHORIZED, &text);
+                    return Err(SendFailure::OutcomeUnknown(format!(
+                        "{detail} after redirect (not replayed)"
+                    )));
+                }
                 return Err(SendFailure::NotSent(ApiError::Unauthorized(error_detail(
                     reqwest::StatusCode::UNAUTHORIZED,
                     &text,
