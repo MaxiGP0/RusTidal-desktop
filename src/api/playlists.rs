@@ -267,9 +267,13 @@ fn parse_created_playlist(resp: &Value) -> Result<Playlist, ApiError> {
             "invalid response: created playlist missing data".to_owned(),
         ));
     };
-    let Some(uuid) = data.get("id").and_then(Value::as_str) else {
+    let Some(uuid) = data
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|uuid| !uuid.trim().is_empty())
+    else {
         return Err(ApiError::Transport(
-            "invalid response: created playlist missing data.id".to_owned(),
+            "invalid response: created playlist missing a usable UUID".to_owned(),
         ));
     };
     let attrs = data.get("attributes");
@@ -324,6 +328,10 @@ fn remove_item_body(track_id: u64, item_id: &str) -> Value {
 }
 
 /// Move-to-end omits the whole top-level `meta`, the form verified live.
+///
+/// The body is a relative placement (`positionBefore`), not a concurrency
+/// precondition: success only means Tidal applied it against Tidal's current
+/// order, not that the caller's snapshot order was preserved.
 fn move_body(track_id: u64, item_id: &str, before: Option<&str>) -> Value {
     let mut body = serde_json::json!({"data": [{"id": track_id.to_string(), "type": "tracks",
         "meta": {"itemId": item_id}}]});
@@ -398,16 +406,47 @@ impl ApiClient {
         Ok(parse_playlist_page(&resp, Some(uuid)))
     }
 
+    /// Creates a new playlist and returns it.
+    ///
+    /// Tidal commits the playlist under the account's ownership and there is
+    /// no operation key tying a retry to the first create, so callers must
+    /// treat certain errors as **"maybe created"**: if Tidal accepted the
+    /// create but acknowledged it without a usable UUID, the error is
+    /// [`ApiError::Api`] saying the playlist may have been created; if the
+    /// request may have reached Tidal but no response arrived (a post-send
+    /// transport failure, unlike a connect-phase failure), the error is
+    /// [`ApiError::Transport`] with an unknown outcome. In either case,
+    /// refresh/reload the user's playlists to recover the playlist instead of
+    /// automatically retrying the create.
     pub async fn create_playlist(&self, name: &str) -> Result<Playlist, ApiError> {
         let body = serde_json::json!({"data": {"type": "playlists", "attributes": {
             "name": name, "description": "", "accessType": "UNLISTED"
         }}});
-        let resp = self
-            .send_openapi_json(Method::POST, "/playlists", Some(&body))
-            .await?;
-        let playlist = parse_created_playlist(&resp)?;
-        tracing::debug!("created playlist {}", playlist.uuid);
-        Ok(playlist)
+        let (status, text) = match self
+            .send_openapi_raw(Method::POST, "/playlists", Some(&body))
+            .await
+        {
+            Ok(result) => result,
+            Err(SendFailure::NotSent(err)) => return Err(err),
+            Err(SendFailure::OutcomeUnknown(detail)) => {
+                return Err(ApiError::Transport(format!(
+                    "create_playlist: outcome unknown — refresh playlists before retrying: {detail}"
+                )));
+            }
+        };
+        let created = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|resp| parse_created_playlist(&resp).ok());
+        match created {
+            Some(playlist) => {
+                tracing::debug!("created playlist {}", playlist.uuid);
+                Ok(playlist)
+            }
+            None => Err(ApiError::Api {
+                status,
+                message: "create_playlist: Tidal may have created the playlist but returned no UUID — refresh playlists before retrying".to_owned(),
+            }),
+        }
     }
 
     pub async fn rename_playlist(&self, uuid: &str, name: &str) -> Result<(), ApiError> {
@@ -466,8 +505,15 @@ impl ApiClient {
         Ok(())
     }
 
-    /// `before_item_id` is the entry this one lands in front of; `None` moves
-    /// it to the end.
+    /// Moves an entry before `before_item_id` (or to the end when `None`).
+    ///
+    /// The move is relative to Tidal's current order, which may have changed
+    /// since the caller last fetched the playlist. Success only confirms Tidal
+    /// applied the requested "before" relationship against its own order; it
+    /// does not confirm the order the caller computed from an earlier
+    /// snapshot. Callers (e.g. the playlist editor) must re-fetch the playlist
+    /// after success and display that authoritative order instead of assuming
+    /// the local snapshot was applied.
     pub async fn move_in_playlist(
         &self,
         uuid: &str,
@@ -504,6 +550,7 @@ mod tests {
     use super::*;
     use crate::api::test_support::*;
     use serde_json::json;
+    use tokio::sync::mpsc::unbounded_channel;
     use wiremock::matchers::{
         bearer_token, body_json, method, path, query_param, query_param_is_missing,
     };
@@ -1617,6 +1664,126 @@ mod tests {
             );
             let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             assert_eq!(sent, body);
+        }
+    }
+
+    #[tokio::test]
+    async fn create_playlist_without_uuid_reports_unconfirmed_create() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/playlists"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "type": "playlists",
+                    "attributes": { "name": "Road Trip" }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let err = client
+            .create_playlist("Road Trip")
+            .await
+            .expect_err("a 2xx without a playlist UUID must not look like success");
+
+        match err {
+            ApiError::Api { status, message } => {
+                assert_eq!(status, 200);
+                assert!(
+                    message.contains("may have created the playlist"),
+                    "{message}"
+                );
+                assert!(message.contains("no UUID"), "{message}");
+                assert!(
+                    message.contains("refresh playlists before retrying"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Api unconfirmed-create error, got {other:?}"),
+        }
+        assert_eq!(
+            requests_to(&server, "/v2/playlists").await.len(),
+            1,
+            "an unconfirmed create must not be retried automatically"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_playlist_transport_failure_marks_outcome_unknown() {
+        // A local listener that accepts the TCP connection, reads the request
+        // and closes without answering: the connect phase succeeded, so this
+        // exercises the post-send "maybe the playlist exists" path.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local listener");
+        let address = listener.local_addr().expect("local address");
+        let server_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                drop(stream);
+            }
+        });
+
+        let base = format!("http://{address}");
+        let endpoints = Endpoints {
+            auth: format!("{base}/oauth2"),
+            v1: format!("{base}/v1"),
+            v2: format!("{base}/v2"),
+        };
+        let (tx, _rx) = unbounded_channel();
+        let client = ApiClient::new(&test_config(), endpoints, tx);
+
+        let err = client
+            .create_playlist("Road Trip")
+            .await
+            .expect_err("a closed connection without a response is not success");
+        match err {
+            ApiError::Transport(message) => {
+                assert!(
+                    message.contains("create_playlist: outcome unknown"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("refresh playlists before retrying"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Transport outcome-unknown error, got {other:?}"),
+        }
+        server_task.await.expect("listener task");
+
+        // Connect-phase failures stay plain Transport: the request never
+        // reached Tidal, so the caller knows no playlist was created.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_address = closed.local_addr().expect("local address");
+        drop(closed);
+        let closed_base = format!("http://{closed_address}");
+        let (tx, _rx) = unbounded_channel();
+        let client = ApiClient::new(
+            &test_config(),
+            Endpoints {
+                auth: format!("{closed_base}/oauth2"),
+                v1: format!("{closed_base}/v1"),
+                v2: format!("{closed_base}/v2"),
+            },
+            tx,
+        );
+        let err = client
+            .create_playlist("Road Trip")
+            .await
+            .expect_err("connection refused must be an error");
+        match err {
+            ApiError::Transport(message) => {
+                assert!(!message.contains("outcome unknown"), "{message}");
+                assert!(!message.contains("refresh playlists"), "{message}");
+            }
+            other => panic!("expected plain Transport connect error, got {other:?}"),
         }
     }
 }

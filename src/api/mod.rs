@@ -62,6 +62,18 @@ pub enum ApiError {
     Api { status: u16, message: String },
 }
 
+/// Transport failure of a checked request, split by whether the request may
+/// already have reached the server. Endpoints whose replay could duplicate a
+/// side effect (like creating a playlist) use this to tell a connect-phase
+/// failure apart from an unknown outcome after the request was sent.
+pub(crate) enum SendFailure {
+    /// The request was definitely not delivered or definitely rejected
+    /// (connect failure, token refresh failure, or a mapped HTTP error).
+    NotSent(ApiError),
+    /// The request may have reached Tidal without a usable response arriving.
+    OutcomeUnknown(String),
+}
+
 /// Refresh margin: tokens expiring within 60 s are renewed proactively.
 const REFRESH_MARGIN_SECS: i64 = 60;
 /// Maximum length of an error detail/snippet kept in [`ApiError`].
@@ -250,6 +262,23 @@ impl ApiClient {
         }
     }
 
+    /// Like [`send_openapi_json`], but returns the 2xx status code and raw
+    /// body text so callers can classify an empty, invalid or incomplete
+    /// success response themselves. Transport failures after the request may
+    /// have been delivered come back as [`SendFailure::OutcomeUnknown`].
+    pub(crate) async fn send_openapi_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<(u16, String), SendFailure> {
+        let url = join_url(&self.endpoints.v2, path);
+        let query = self.openapi_query(&[]);
+        self.send_checked_detailed(method, &url, &query, body)
+            .await
+            .map(|(status, text)| (status.as_u16(), text))
+    }
+
     fn auth_read(&self) -> std::sync::RwLockReadGuard<'_, RuntimeAuth> {
         self.auth
             .read()
@@ -386,7 +415,7 @@ impl ApiClient {
         query: &[(String, String)],
         body: Option<&Value>,
         token: &str,
-    ) -> Result<reqwest::Response, ApiError> {
+    ) -> Result<reqwest::Response, SendFailure> {
         let mut request = self.http.request(method, url).bearer_auth(token);
         if !query.is_empty() {
             request = request.query(query);
@@ -394,10 +423,72 @@ impl ApiClient {
         if let Some(body) = body {
             request = request.json(body);
         }
-        request
-            .send()
+        request.send().await.map_err(|err| {
+            if err.is_connect() {
+                SendFailure::NotSent(ApiError::Transport(err.to_string()))
+            } else {
+                SendFailure::OutcomeUnknown(err.to_string())
+            }
+        })
+    }
+
+    /// Sends a request with Bearer auth, forcing one refresh and retry on 401.
+    /// Returns the 2xx status and raw body text; non-2xx responses map to
+    /// [`ApiError::Unauthorized`] (401) or [`ApiError::Api`] (everything else,
+    /// including 403 passthrough and 429/5xx), while transport failures are
+    /// classified as [`SendFailure`].
+    async fn send_checked_detailed(
+        &self,
+        method: Method,
+        url: &str,
+        query: &[(String, String)],
+        body: Option<&Value>,
+    ) -> Result<(reqwest::StatusCode, String), SendFailure> {
+        let token = self.access_token().await.map_err(SendFailure::NotSent)?;
+        let response = self
+            .send_once(method.clone(), url, query, body, &token)
+            .await?;
+
+        let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let _ = response.bytes().await;
+            let new_token = self
+                .refresh_token(Some(&token))
+                .await
+                .map_err(SendFailure::NotSent)?;
+            let retried = self.send_once(method, url, query, body, &new_token).await?;
+            if retried.status() == reqwest::StatusCode::UNAUTHORIZED {
+                // The retried request was definitively rejected with 401, so
+                // it cannot have caused a side effect.
+                let text = retried
+                    .text()
+                    .await
+                    .map_err(|err| SendFailure::NotSent(ApiError::Transport(err.to_string())))?;
+                return Err(SendFailure::NotSent(ApiError::Unauthorized(error_detail(
+                    reqwest::StatusCode::UNAUTHORIZED,
+                    &text,
+                ))));
+            }
+            retried
+        } else {
+            response
+        };
+
+        let status = response.status();
+        let text = response
+            .text()
             .await
-            .map_err(|err| ApiError::Transport(err.to_string()))
+            .map_err(|err| SendFailure::OutcomeUnknown(err.to_string()))?;
+        if status.is_success() {
+            return Ok((status, text));
+        }
+        let message = error_detail(status, &text);
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(SendFailure::NotSent(ApiError::Unauthorized(message)));
+        }
+        Err(SendFailure::NotSent(ApiError::Api {
+            status: status.as_u16(),
+            message,
+        }))
     }
 
     /// Sends a request with Bearer auth, forcing one refresh and retry on 401.
@@ -411,46 +502,11 @@ impl ApiClient {
         query: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<String, ApiError> {
-        let token = self.access_token().await?;
-        let response = self
-            .send_once(method.clone(), url, query, body, &token)
-            .await?;
-
-        let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            let _ = response.bytes().await;
-            let new_token = self.refresh_token(Some(&token)).await?;
-            let retried = self.send_once(method, url, query, body, &new_token).await?;
-            if retried.status() == reqwest::StatusCode::UNAUTHORIZED {
-                let text = retried
-                    .text()
-                    .await
-                    .map_err(|err| ApiError::Transport(err.to_string()))?;
-                return Err(ApiError::Unauthorized(error_detail(
-                    reqwest::StatusCode::UNAUTHORIZED,
-                    &text,
-                )));
-            }
-            retried
-        } else {
-            response
-        };
-
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|err| ApiError::Transport(err.to_string()))?;
-        if status.is_success() {
-            return Ok(text);
+        match self.send_checked_detailed(method, url, query, body).await {
+            Ok((_, text)) => Ok(text),
+            Err(SendFailure::NotSent(err)) => Err(err),
+            Err(SendFailure::OutcomeUnknown(detail)) => Err(ApiError::Transport(detail)),
         }
-        let message = error_detail(status, &text);
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(ApiError::Unauthorized(message));
-        }
-        Err(ApiError::Api {
-            status: status.as_u16(),
-            message,
-        })
     }
 }
 
