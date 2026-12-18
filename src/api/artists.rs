@@ -114,6 +114,11 @@ fn parse_artist_bio(resp: &Value) -> String {
     included.first().and_then(text_of).unwrap_or_default()
 }
 
+const FOLLOW_ARTIST_GUIDANCE: (&str, &str) = (
+    "set_follow_artist",
+    "refresh following/artists before retrying",
+);
+
 impl ApiClient {
     pub async fn get_favorite_artists(&self) -> Result<Vec<Artist>, ApiError> {
         let params = [
@@ -198,6 +203,29 @@ impl ApiClient {
             )
             .await?;
         Ok(parse_artist_bio(&resp))
+    }
+
+    /// Follows or unfollows an artist.
+    ///
+    /// Outcome-unknown errors (lost/truncated response, a 3xx redirect that
+    /// is not followed, or a 5xx/429 answer) mean the follow change may
+    /// already have been applied: callers must reconcile/reload the followed
+    /// artists collection before offering a retry instead of rolling back
+    /// optimistic state (Task 12 UI does this). A definite pre-send connect
+    /// failure stays plain [`ApiError::Transport`]; direct 4xx rejections
+    /// stay ordinary [`ApiError::Api`] errors.
+    pub async fn set_follow_artist(&self, artist_id: u64, follow: bool) -> Result<(), ApiError> {
+        let body = serde_json::json!({"data": [{"id": artist_id.to_string(), "type": "artists"}]});
+        let path = "/userCollectionArtists/me/relationships/items";
+        let method = if follow { Method::POST } else { Method::DELETE };
+        self.send_mutation_raw(method, path, Some(&body), FOLLOW_ARTIST_GUIDANCE)
+            .await?;
+        if follow {
+            tracing::debug!(artist_id, "followed artist");
+        } else {
+            tracing::debug!(artist_id, "unfollowed artist");
+        }
+        Ok(())
     }
 }
 

@@ -9,6 +9,7 @@ mod mixes;
 mod playlists;
 mod radio;
 mod search;
+mod streaming;
 mod tracks;
 
 use std::collections::{HashMap, HashSet};
@@ -59,6 +60,18 @@ pub enum ApiError {
     Unauthorized(String),
     #[error("Tidal API error {status}: {message}")]
     Api { status: u16, message: String },
+}
+
+/// Transport failure of a checked request, split by whether the request may
+/// already have reached the server. Endpoints whose replay could duplicate a
+/// side effect (like creating a playlist) use this to tell a connect-phase
+/// failure apart from an unknown outcome after the request was sent.
+pub(crate) enum SendFailure {
+    /// The request was definitely not delivered or definitely rejected
+    /// (connect failure, token refresh failure, or a mapped HTTP error).
+    NotSent(ApiError),
+    /// The request may have reached Tidal without a usable response arriving.
+    OutcomeUnknown(String),
 }
 
 /// Refresh margin: tokens expiring within 60 s are renewed proactively.
@@ -210,6 +223,7 @@ impl ApiClient {
         parse_json(&text)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn post_openapi_json(
         &self,
         path: &str,
@@ -220,6 +234,7 @@ impl ApiClient {
             .map(|_| ())
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn delete_openapi_json(
         &self,
         path: &str,
@@ -230,9 +245,11 @@ impl ApiClient {
             .map(|_| ())
     }
 
-    /// Sends `method` to `{v2}{path}` with the `countryCode` query parameter
-    /// and an optional JSON body. Returns the parsed JSON body on 2xx (or
+    /// Sends `method` to `{v2}{path}` with a `countryCode` query built from the
+    /// current auth state on every attempt (so proactive/401 refreshes update
+    /// it) and an optional JSON body. Returns the parsed JSON body on 2xx (or
     /// `Value::Null` for an empty 2xx body).
+    #[allow(dead_code)]
     pub(crate) async fn send_openapi_json(
         &self,
         method: Method,
@@ -240,12 +257,97 @@ impl ApiClient {
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, ApiError> {
         let url = join_url(&self.endpoints.v2, path);
-        let query = self.openapi_query(&[]);
-        let text = self.send_checked(method, &url, &query, body).await?;
+        let text = match self
+            .send_checked_detailed_with(&self.http, false, method, &url, body, |client| {
+                client.openapi_query(&[])
+            })
+            .await
+        {
+            Ok((_, text)) => text,
+            Err(SendFailure::NotSent(err)) => return Err(err),
+            Err(SendFailure::OutcomeUnknown(detail)) => {
+                return Err(ApiError::Transport(detail));
+            }
+        };
         if text.trim().is_empty() {
             Ok(Value::Null)
         } else {
             parse_json(&text)
+        }
+    }
+
+    /// Like [`send_openapi_json`], but returns the 2xx status code and raw
+    /// body text so callers can classify an empty, invalid or incomplete
+    /// success response themselves. Transport failures after the request may
+    /// have been delivered come back as [`SendFailure::OutcomeUnknown`].
+    ///
+    /// Redirects are never followed on this mutation path (no-redirect
+    /// client): a 3xx response is surfaced as
+    /// [`SendFailure::OutcomeUnknown`] with its status and reconciliation
+    /// guidance instead of replaying the request against the Location target.
+    /// A direct 401 keeps the single refresh and retry (query rebuilt from the
+    /// refreshed auth state); a direct connect failure stays
+    /// [`SendFailure::NotSent`].
+    pub(crate) async fn send_openapi_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<(u16, String), SendFailure> {
+        let http = auth::http_client_no_redirect();
+        let url = join_url(&self.endpoints.v2, path);
+        self.send_checked_detailed_with(&http, true, method, &url, body, |client| {
+            client.openapi_query(&[])
+        })
+        .await
+        .map(|(status, text)| (status.as_u16(), text))
+    }
+
+    /// Sends a one-shot mutation through the outcome-aware raw sender.
+    ///
+    /// Unknown outcomes (post-send/lost or truncated response, 3xx redirect
+    /// that is not replayed) become a transport error with reconciliation
+    /// guidance. 5xx/429 answers get the same unknown-outcome guidance while
+    /// preserving their status; definitive 4xx rejections and pre-send connect
+    /// failures (no redirect followed) stay unchanged.
+    pub(crate) async fn send_mutation_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        guidance: (&str, &str),
+    ) -> Result<(), ApiError> {
+        let (operation, recovery) = guidance;
+        match self.send_openapi_raw(method, path, body).await {
+            Ok(_) => Ok(()),
+            Err(SendFailure::NotSent(err)) => {
+                Err(maybe_committed_http_failure(operation, recovery, err))
+            }
+            Err(SendFailure::OutcomeUnknown(detail)) => {
+                Err(outcome_unknown_transport(operation, recovery, &detail))
+            }
+        }
+    }
+
+    /// Like [`send_checked`] for a GET whose query must follow the current
+    /// auth state: the query is rebuilt before the first attempt and again
+    /// after a 401 refresh, so the retry carries the refreshed session id and
+    /// country code (falling back to the old values if the refresh kept them).
+    pub(crate) async fn get_checked_rebuilding_query<F>(
+        &self,
+        url: &str,
+        build_query: F,
+    ) -> Result<String, ApiError>
+    where
+        F: Fn(&ApiClient) -> Vec<(String, String)>,
+    {
+        match self
+            .send_checked_detailed_with(&self.http, false, Method::GET, url, None, build_query)
+            .await
+        {
+            Ok((_, text)) => Ok(text),
+            Err(SendFailure::NotSent(err)) => Err(err),
+            Err(SendFailure::OutcomeUnknown(detail)) => Err(ApiError::Transport(detail)),
         }
     }
 
@@ -378,25 +480,128 @@ impl ApiClient {
         let _ = self.token_tx.send(update);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_once(
         &self,
+        http: &reqwest::Client,
         method: Method,
         url: &str,
         query: &[(String, String)],
         body: Option<&Value>,
         token: &str,
-    ) -> Result<reqwest::Response, ApiError> {
-        let mut request = self.http.request(method, url).bearer_auth(token);
+    ) -> Result<reqwest::Response, SendFailure> {
+        let mut request = http.request(method, url).bearer_auth(token);
         if !query.is_empty() {
             request = request.query(query);
         }
         if let Some(body) = body {
             request = request.json(body);
         }
-        request
-            .send()
+        request.send().await.map_err(|err| {
+            let is_connect = err.is_connect();
+            // Never leak request URLs (track ids, session ids) into error text.
+            let detail = err.without_url().to_string();
+            if is_connect {
+                SendFailure::NotSent(ApiError::Transport(detail))
+            } else {
+                SendFailure::OutcomeUnknown(detail)
+            }
+        })
+    }
+
+    /// Sends a request with Bearer auth, forcing one refresh and retry on 401.
+    /// Returns the 2xx status and raw body text; non-2xx responses map to
+    /// [`ApiError::Unauthorized`] (401) or [`ApiError::Api`] (everything else,
+    /// including 403 passthrough and 429/5xx), while transport failures are
+    /// classified as [`SendFailure`].
+    async fn send_checked_detailed(
+        &self,
+        method: Method,
+        url: &str,
+        query: &[(String, String)],
+        body: Option<&Value>,
+    ) -> Result<(reqwest::StatusCode, String), SendFailure> {
+        self.send_checked_detailed_with(&self.http, false, method, url, body, |_| query.to_vec())
             .await
-            .map_err(|err| ApiError::Transport(err.to_string()))
+    }
+
+    /// Core checked sender. `build_query` is evaluated before every attempt,
+    /// so a retry after a 401 refresh picks up the refreshed session/country.
+    /// When `reject_redirects_as_unknown` is set (mutation sends that never
+    /// follow redirects), a 3xx response becomes an unknown mutation outcome
+    /// instead of an ordinary HTTP rejection.
+    async fn send_checked_detailed_with<F>(
+        &self,
+        http: &reqwest::Client,
+        reject_redirects_as_unknown: bool,
+        method: Method,
+        url: &str,
+        body: Option<&Value>,
+        build_query: F,
+    ) -> Result<(reqwest::StatusCode, String), SendFailure>
+    where
+        F: Fn(&ApiClient) -> Vec<(String, String)>,
+    {
+        let token = self.access_token().await.map_err(SendFailure::NotSent)?;
+        let query = build_query(self);
+        let response = self
+            .send_once(http, method.clone(), url, &query, body, &token)
+            .await?;
+
+        let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let _ = response.bytes().await;
+            let new_token = self
+                .refresh_token(Some(&token))
+                .await
+                .map_err(SendFailure::NotSent)?;
+            let retry_query = build_query(self);
+            let retried = self
+                .send_once(http, method, url, &retry_query, body, &new_token)
+                .await?;
+            if retried.status() == reqwest::StatusCode::UNAUTHORIZED {
+                // The retried request was definitively rejected with 401, so
+                // it cannot have caused a side effect. A truncated diagnostic
+                // body falls back to a status-only Unauthorized error.
+                let text = retried.text().await.unwrap_or_default();
+                return Err(SendFailure::NotSent(ApiError::Unauthorized(error_detail(
+                    reqwest::StatusCode::UNAUTHORIZED,
+                    &text,
+                ))));
+            }
+            retried
+        } else {
+            response
+        };
+
+        let status = response.status();
+        // Non-2xx bodies are optional diagnostics: when reading one fails,
+        // keep the known HTTP error with a status-only message. A 2xx body is
+        // the payload itself, so its read failure stays an unknown outcome.
+        let text = match response.text().await {
+            Ok(text) => text,
+            Err(err) if status.is_success() => {
+                return Err(SendFailure::OutcomeUnknown(err.without_url().to_string()));
+            }
+            Err(_) => String::new(),
+        };
+        if status.is_success() {
+            return Ok((status, text));
+        }
+        // Mutation sends never auto-follow redirects: a 3xx answer is surfaced
+        // as an unknown outcome without replaying or refreshing.
+        if reject_redirects_as_unknown && status.is_redirection() {
+            return Err(SendFailure::OutcomeUnknown(redirect_not_replayed_detail(
+                status,
+            )));
+        }
+        let message = error_detail(status, &text);
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(SendFailure::NotSent(ApiError::Unauthorized(message)));
+        }
+        Err(SendFailure::NotSent(ApiError::Api {
+            status: status.as_u16(),
+            message,
+        }))
     }
 
     /// Sends a request with Bearer auth, forcing one refresh and retry on 401.
@@ -410,46 +615,11 @@ impl ApiClient {
         query: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<String, ApiError> {
-        let token = self.access_token().await?;
-        let response = self
-            .send_once(method.clone(), url, query, body, &token)
-            .await?;
-
-        let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            let _ = response.bytes().await;
-            let new_token = self.refresh_token(Some(&token)).await?;
-            let retried = self.send_once(method, url, query, body, &new_token).await?;
-            if retried.status() == reqwest::StatusCode::UNAUTHORIZED {
-                let text = retried
-                    .text()
-                    .await
-                    .map_err(|err| ApiError::Transport(err.to_string()))?;
-                return Err(ApiError::Unauthorized(error_detail(
-                    reqwest::StatusCode::UNAUTHORIZED,
-                    &text,
-                )));
-            }
-            retried
-        } else {
-            response
-        };
-
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|err| ApiError::Transport(err.to_string()))?;
-        if status.is_success() {
-            return Ok(text);
+        match self.send_checked_detailed(method, url, query, body).await {
+            Ok((_, text)) => Ok(text),
+            Err(SendFailure::NotSent(err)) => Err(err),
+            Err(SendFailure::OutcomeUnknown(detail)) => Err(ApiError::Transport(detail)),
         }
-        let message = error_detail(status, &text);
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(ApiError::Unauthorized(message));
-        }
-        Err(ApiError::Api {
-            status: status.as_u16(),
-            message,
-        })
     }
 }
 
@@ -479,6 +649,44 @@ fn expiry_from(now: DateTime<Utc>, expires_in: u64) -> DateTime<Utc> {
 fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T, ApiError> {
     serde_json::from_str(text)
         .map_err(|err| ApiError::Transport(format!("invalid response: {err}")))
+}
+
+/// Detail for a 3xx response to a one-shot mutation whose client never
+/// follows redirects: the original request was not replayed, but Tidal may
+/// already have acted on it before answering with the redirect.
+fn redirect_not_replayed_detail(status: reqwest::StatusCode) -> String {
+    format!(
+        "mutation got HTTP {} redirect — not replayed; refresh/reconcile before retrying",
+        status.as_u16()
+    )
+}
+
+/// Classifies an HTTP error returned by a mutation that may have committed on
+/// Tidal. A 5xx or 429 answer can arrive after Tidal committed (or from an
+/// intermediary), so it gets unknown-outcome guidance; definitive 4xx
+/// rejections (with 401 handled by the core) stay ordinary errors without
+/// retry guidance.
+fn maybe_committed_http_failure(operation: &str, recovery: &str, err: ApiError) -> ApiError {
+    match err {
+        ApiError::Api { status, message } if status >= 500 || status == 429 => ApiError::Api {
+            status,
+            message: format!("{operation}: outcome unknown — {recovery}: {message}"),
+        },
+        other => other,
+    }
+}
+
+fn outcome_unknown_transport(operation: &str, recovery: &str, detail: &str) -> ApiError {
+    ApiError::Transport(format!(
+        "{operation}: outcome unknown — {recovery}: {detail}"
+    ))
+}
+
+fn unconfirmed_success(operation: &str, recovery: &str, status: u16, outcome: &str) -> ApiError {
+    ApiError::Api {
+        status,
+        message: format!("{operation}: Tidal may have {outcome} — {recovery}"),
+    }
 }
 
 /// Error message for a non-2xx response: Tidal's `errors[0].detail`, then
@@ -2355,5 +2563,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parse_track_duration(&attrs), 123);
+    }
+
+    #[tokio::test]
+    async fn post_openapi_json_rebuilds_country_query_after_refresh() {
+        let server = MockServer::start().await;
+        let body = json!({"data": {"probe": true}});
+        Mock::given(method("POST"))
+            .and(path("/v2/probe"))
+            .and(bearer_token("stale-token"))
+            .and(query_param("countryCode", "AR"))
+            .and(body_json(body.clone()))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"errors": [{"detail": "Token expired"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(basic_auth("cid", "csecret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "fresh-token",
+                "refresh_token": "refresh-2",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .and(bearer_token("fresh-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sessionId": "sess-new",
+                "userId": 7,
+                "countryCode": "UY"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/probe"))
+            .and(bearer_token("fresh-token"))
+            .and(query_param("countryCode", "UY"))
+            .and(body_json(body.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = fresh_config("stale-token");
+        let (client, _rx) = client_for(&cfg, &server);
+        let out = client
+            .send_openapi_json(Method::POST, "/probe", Some(&body))
+            .await
+            .expect("retry after refresh should succeed");
+        assert_eq!(out["ok"], true);
+
+        assert_eq!(requests_to(&server, "/oauth2/token").await.len(), 1);
+        let probes = requests_to(&server, "/v2/probe").await;
+        assert_eq!(probes.len(), 2);
+        assert_eq!(probes[0].url.query(), Some("countryCode=AR"));
+        assert_eq!(
+            probes[1].url.query(),
+            Some("countryCode=UY"),
+            "the retried JSON mutation must rebuild countryCode from refreshed auth"
+        );
     }
 }

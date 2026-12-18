@@ -135,6 +135,11 @@ fn parse_lyrics(resp: &Value) -> LyricsResponse {
     LyricsResponse { lyrics, subtitles }
 }
 
+const FAVORITE_TRACK_GUIDANCE: (&str, &str) = (
+    "set_favorite_track",
+    "refresh favorites/tracks before retrying",
+);
+
 impl ApiClient {
     pub async fn get_favorite_tracks(&self) -> Result<Vec<Track>, ApiError> {
         let params = [
@@ -177,6 +182,33 @@ impl ApiClient {
             Err(err) => Err(err),
         }
     }
+
+    /// Sets or clears the favorite state of a track.
+    ///
+    /// Outcome-unknown errors (lost/truncated response, a 3xx redirect that
+    /// is not followed, or a 5xx/429 answer) mean the favorite change may
+    /// already have been applied: callers must reconcile/reload the favorite
+    /// tracks collection before offering a retry instead of rolling back
+    /// optimistic state (Task 12 UI does this). A definite pre-send connect
+    /// failure stays plain [`ApiError::Transport`]; direct 4xx rejections
+    /// stay ordinary [`ApiError::Api`] errors.
+    pub async fn set_favorite_track(&self, track_id: u64, favorite: bool) -> Result<(), ApiError> {
+        let body = serde_json::json!({"data": [{"id": track_id.to_string(), "type": "tracks"}]});
+        let path = "/userCollectionTracks/me/relationships/items";
+        let method = if favorite {
+            Method::POST
+        } else {
+            Method::DELETE
+        };
+        self.send_mutation_raw(method, path, Some(&body), FAVORITE_TRACK_GUIDANCE)
+            .await?;
+        if favorite {
+            tracing::debug!(track_id, "favorited track");
+        } else {
+            tracing::debug!(track_id, "unfavorited track");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -184,7 +216,10 @@ mod tests {
     use super::*;
     use crate::api::test_support::*;
     use serde_json::json;
-    use wiremock::matchers::{bearer_token, method, path, query_param, query_param_is_missing};
+    use tokio::sync::mpsc::unbounded_channel;
+    use wiremock::matchers::{
+        bearer_token, body_json, method, path, query_param, query_param_is_missing,
+    };
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Trimmed capture of `GET /userCollectionTracks/me?include=items,items.artists`.
@@ -714,5 +749,582 @@ mod tests {
         }));
         assert!(parsed.lyrics.is_none());
         assert!(parsed.subtitles.is_none());
+    }
+
+    #[tokio::test]
+    async fn favorite_track_album_follow_add_and_remove_request_shapes() {
+        let server = MockServer::start().await;
+
+        let cases = [
+            (
+                "POST",
+                "/v2/userCollectionTracks/me/relationships/items",
+                json!({"data": [{"id": "101", "type": "tracks"}]}),
+            ),
+            (
+                "DELETE",
+                "/v2/userCollectionTracks/me/relationships/items",
+                json!({"data": [{"id": "101", "type": "tracks"}]}),
+            ),
+            (
+                "POST",
+                "/v2/userCollectionAlbums/me/relationships/items",
+                json!({"data": [{"id": "202", "type": "albums"}]}),
+            ),
+            (
+                "DELETE",
+                "/v2/userCollectionAlbums/me/relationships/items",
+                json!({"data": [{"id": "202", "type": "albums"}]}),
+            ),
+            (
+                "POST",
+                "/v2/userCollectionArtists/me/relationships/items",
+                json!({"data": [{"id": "303", "type": "artists"}]}),
+            ),
+            (
+                "DELETE",
+                "/v2/userCollectionArtists/me/relationships/items",
+                json!({"data": [{"id": "303", "type": "artists"}]}),
+            ),
+        ];
+        for (method_name, path_value, body) in &cases {
+            Mock::given(method(*method_name))
+                .and(path(*path_value))
+                .and(bearer_token("test-token"))
+                .and(query_param("countryCode", "US"))
+                .and(body_json((*body).clone()))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let (client, _rx) = test_client(&server);
+        client
+            .set_favorite_track(101, true)
+            .await
+            .expect("favorite track POST");
+        client
+            .set_favorite_track(101, false)
+            .await
+            .expect("favorite track DELETE");
+        client
+            .set_favorite_album(202, true)
+            .await
+            .expect("favorite album POST");
+        client
+            .set_favorite_album(202, false)
+            .await
+            .expect("favorite album DELETE");
+        client
+            .set_follow_artist(303, true)
+            .await
+            .expect("follow artist POST");
+        client
+            .set_follow_artist(303, false)
+            .await
+            .expect("follow artist DELETE");
+
+        let requests = recorded(&server).await;
+        assert_eq!(requests.len(), 6);
+        for (request, (method_name, path_value, body)) in requests.iter().zip(cases.iter()) {
+            assert_eq!(request.method.as_str(), *method_name);
+            assert_eq!(request.url.path(), *path_value);
+            assert_eq!(
+                query_pairs(request),
+                vec![("countryCode".to_owned(), "US".to_owned())]
+            );
+            let sent: serde_json::Value =
+                serde_json::from_slice(&request.body).expect("JSON request body");
+            assert_eq!(&sent, body);
+        }
+    }
+
+    async fn raw_mutation_client(
+        response: Option<String>,
+    ) -> (ApiClient, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local listener");
+        let address = listener.local_addr().expect("local address");
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                if let Some(response) = response {
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+                drop(stream);
+            }
+        });
+        let base = format!("http://{address}");
+        let (tx, _rx) = unbounded_channel();
+        let client = ApiClient::new(
+            &test_config(),
+            Endpoints {
+                auth: format!("{base}/oauth2"),
+                v1: format!("{base}/v1"),
+                v2: format!("{base}/v2"),
+            },
+            tx,
+        );
+        (client, server_task)
+    }
+
+    fn assert_favorite_outcome_unknown(err: ApiError, operation: &str, recovery: &str) {
+        match err {
+            ApiError::Transport(message) => {
+                assert!(
+                    message.contains(&format!("{operation}: outcome unknown")),
+                    "{message}"
+                );
+                assert!(message.contains(recovery), "{message}");
+                assert!(!message.contains("127.0.0.1"), "URL leaked: {message}");
+            }
+            other => panic!("expected Transport outcome-unknown error, got {other:?}"),
+        }
+    }
+
+    fn assert_plain_transport(err: ApiError) {
+        match err {
+            ApiError::Transport(message) => {
+                assert!(!message.contains("outcome unknown"), "{message}");
+                assert!(!message.contains("refresh"), "{message}");
+            }
+            other => panic!("expected plain Transport error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn favorite_and_follow_lost_response_report_outcome_unknown() {
+        let (client, task) = raw_mutation_client(None).await;
+        let err = client
+            .set_favorite_track(101, true)
+            .await
+            .expect_err("lost response for favorite track");
+        assert_favorite_outcome_unknown(
+            err,
+            "set_favorite_track",
+            "refresh favorites/tracks before retrying",
+        );
+        task.await.expect("raw listener");
+
+        let (client, task) = raw_mutation_client(None).await;
+        let err = client
+            .set_favorite_album(202, false)
+            .await
+            .expect_err("lost response for favorite album");
+        assert_favorite_outcome_unknown(
+            err,
+            "set_favorite_album",
+            "refresh favorites/albums before retrying",
+        );
+        task.await.expect("raw listener");
+
+        let (client, task) = raw_mutation_client(None).await;
+        let err = client
+            .set_follow_artist(303, true)
+            .await
+            .expect_err("lost response for follow artist");
+        assert_favorite_outcome_unknown(
+            err,
+            "set_follow_artist",
+            "refresh following/artists before retrying",
+        );
+        task.await.expect("raw listener");
+    }
+
+    #[tokio::test]
+    async fn favorite_and_follow_truncated_success_body_report_outcome_unknown() {
+        let truncated = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ok\":".to_owned();
+
+        let (client, task) = raw_mutation_client(Some(truncated.clone())).await;
+        let err = client
+            .set_favorite_track(101, false)
+            .await
+            .expect_err("truncated success for favorite track");
+        assert_favorite_outcome_unknown(
+            err,
+            "set_favorite_track",
+            "refresh favorites/tracks before retrying",
+        );
+        task.await.expect("raw listener");
+
+        let (client, task) = raw_mutation_client(Some(truncated.clone())).await;
+        let err = client
+            .set_favorite_album(202, true)
+            .await
+            .expect_err("truncated success for favorite album");
+        assert_favorite_outcome_unknown(
+            err,
+            "set_favorite_album",
+            "refresh favorites/albums before retrying",
+        );
+        task.await.expect("raw listener");
+
+        let (client, task) = raw_mutation_client(Some(truncated)).await;
+        let err = client
+            .set_follow_artist(303, false)
+            .await
+            .expect_err("truncated success for follow artist");
+        assert_favorite_outcome_unknown(
+            err,
+            "set_follow_artist",
+            "refresh following/artists before retrying",
+        );
+        task.await.expect("raw listener");
+    }
+
+    #[tokio::test]
+    async fn favorite_and_follow_connect_refused_stay_plain_transport() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_address = closed.local_addr().expect("local address");
+        drop(closed);
+        let closed_base = format!("http://{closed_address}");
+        let (tx, _rx) = unbounded_channel();
+        let client = ApiClient::new(
+            &test_config(),
+            Endpoints {
+                auth: format!("{closed_base}/oauth2"),
+                v1: format!("{closed_base}/v1"),
+                v2: format!("{closed_base}/v2"),
+            },
+            tx,
+        );
+
+        assert_plain_transport(
+            client
+                .set_favorite_track(101, true)
+                .await
+                .expect_err("connect refused favorite track"),
+        );
+        assert_plain_transport(
+            client
+                .set_favorite_album(202, false)
+                .await
+                .expect_err("connect refused favorite album"),
+        );
+        assert_plain_transport(
+            client
+                .set_follow_artist(303, true)
+                .await
+                .expect_err("connect refused follow artist"),
+        );
+    }
+
+    #[tokio::test]
+    async fn favorite_and_follow_direct_4xx_stay_ordinary_api_errors() {
+        fn assert_ordinary(err: ApiError, expected_status: u16, detail: &str) {
+            match err {
+                ApiError::Api { status, message } => {
+                    assert_eq!(status, expected_status);
+                    assert!(message.contains(detail), "{message}");
+                    assert!(!message.contains("outcome unknown"), "{message}");
+                    assert!(!message.contains("refresh"), "{message}");
+                }
+                other => panic!("expected ordinary Api error, got {other:?}"),
+            }
+        }
+
+        let server = MockServer::start().await;
+        for (verb, path_value, status, detail) in [
+            (
+                "POST",
+                "/v2/userCollectionTracks/me/relationships/items",
+                403u16,
+                "Forbidden track",
+            ),
+            (
+                "DELETE",
+                "/v2/userCollectionTracks/me/relationships/items",
+                400,
+                "Bad track",
+            ),
+            (
+                "POST",
+                "/v2/userCollectionAlbums/me/relationships/items",
+                400,
+                "Bad album",
+            ),
+            (
+                "DELETE",
+                "/v2/userCollectionAlbums/me/relationships/items",
+                403,
+                "Forbidden album",
+            ),
+            (
+                "POST",
+                "/v2/userCollectionArtists/me/relationships/items",
+                403,
+                "Forbidden follow",
+            ),
+            (
+                "DELETE",
+                "/v2/userCollectionArtists/me/relationships/items",
+                400,
+                "Bad follow",
+            ),
+        ] {
+            Mock::given(method(verb))
+                .and(path(path_value))
+                .and(bearer_token("test-token"))
+                .and(query_param("countryCode", "US"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .set_body_json(json!({"errors": [{"detail": detail}]})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let (client, _rx) = test_client(&server);
+        assert_ordinary(
+            client
+                .set_favorite_track(101, true)
+                .await
+                .expect_err("direct 403 favorite"),
+            403,
+            "Forbidden track",
+        );
+        assert_ordinary(
+            client
+                .set_favorite_track(101, false)
+                .await
+                .expect_err("direct 400 unfavorite"),
+            400,
+            "Bad track",
+        );
+        assert_ordinary(
+            client
+                .set_favorite_album(202, true)
+                .await
+                .expect_err("direct 400 favorite album"),
+            400,
+            "Bad album",
+        );
+        assert_ordinary(
+            client
+                .set_favorite_album(202, false)
+                .await
+                .expect_err("direct 403 unfavorite album"),
+            403,
+            "Forbidden album",
+        );
+        assert_ordinary(
+            client
+                .set_follow_artist(303, true)
+                .await
+                .expect_err("direct 403 follow"),
+            403,
+            "Forbidden follow",
+        );
+        assert_ordinary(
+            client
+                .set_follow_artist(303, false)
+                .await
+                .expect_err("direct 400 unfollow"),
+            400,
+            "Bad follow",
+        );
+    }
+
+    #[tokio::test]
+    async fn favorite_and_follow_server_errors_report_outcome_unknown() {
+        fn assert_unknown_http(
+            err: ApiError,
+            expected_status: u16,
+            operation: &str,
+            recovery: &str,
+        ) {
+            match err {
+                ApiError::Api { status, message } => {
+                    assert_eq!(status, expected_status);
+                    assert!(
+                        message.contains(&format!("{operation}: outcome unknown")),
+                        "{message}"
+                    );
+                    assert!(message.contains(recovery), "{message}");
+                }
+                other => panic!("expected Api outcome-unknown error, got {other:?}"),
+            }
+        }
+
+        let server = MockServer::start().await;
+        for (verb, path_value, status, detail) in [
+            (
+                "POST",
+                "/v2/userCollectionTracks/me/relationships/items",
+                500u16,
+                "Internal favorite",
+            ),
+            (
+                "DELETE",
+                "/v2/userCollectionAlbums/me/relationships/items",
+                429,
+                "Slow album",
+            ),
+            (
+                "POST",
+                "/v2/userCollectionArtists/me/relationships/items",
+                503,
+                "Unavailable follow",
+            ),
+        ] {
+            Mock::given(method(verb))
+                .and(path(path_value))
+                .and(bearer_token("test-token"))
+                .and(query_param("countryCode", "US"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .set_body_json(json!({"errors": [{"detail": detail}]})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let (client, _rx) = test_client(&server);
+        assert_unknown_http(
+            client
+                .set_favorite_track(101, true)
+                .await
+                .expect_err("500 favorite"),
+            500,
+            "set_favorite_track",
+            "refresh favorites/tracks before retrying",
+        );
+        assert_unknown_http(
+            client
+                .set_favorite_album(202, false)
+                .await
+                .expect_err("429 favorite album"),
+            429,
+            "set_favorite_album",
+            "refresh favorites/albums before retrying",
+        );
+        assert_unknown_http(
+            client
+                .set_follow_artist(303, true)
+                .await
+                .expect_err("503 follow"),
+            503,
+            "set_follow_artist",
+            "refresh following/artists before retrying",
+        );
+    }
+
+    #[tokio::test]
+    async fn set_favorite_track_redirect_307_is_outcome_unknown_not_replayed() {
+        let server = MockServer::start().await;
+        let redirect_target = format!("{}/redirected-favorite", server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v2/userCollectionTracks/me/relationships/items"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", redirect_target))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/redirected-favorite"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"errors": [{"detail": "Unauthorized"}]})),
+            )
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let err = client
+            .set_favorite_track(101, true)
+            .await
+            .expect_err("a 307 redirect on favorite must not be followed");
+
+        match err {
+            ApiError::Transport(message) => {
+                assert!(
+                    message.contains("set_favorite_track: outcome unknown"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("refresh favorites/tracks before retrying"),
+                    "{message}"
+                );
+                assert!(message.contains("307"), "status missing: {message}");
+                assert!(message.contains("not replayed"), "{message}");
+                assert!(message.contains("redirect"), "{message}");
+            }
+            other => panic!("expected Transport outcome-unknown error, got {other:?}"),
+        }
+        assert_eq!(
+            requests_to(&server, "/v2/userCollectionTracks/me/relationships/items")
+                .await
+                .len(),
+            1
+        );
+        assert!(
+            requests_to(&server, "/redirected-favorite")
+                .await
+                .is_empty(),
+            "the redirect target must receive zero requests"
+        );
+        assert!(requests_to(&server, "/oauth2/token").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_favorite_album_redirect_308_is_outcome_unknown_not_replayed() {
+        let server = MockServer::start().await;
+        let redirect_target = format!("{}/redirected-favorite-album", server.uri());
+        Mock::given(method("DELETE"))
+            .and(path("/v2/userCollectionAlbums/me/relationships/items"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .respond_with(ResponseTemplate::new(308).insert_header("Location", redirect_target))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/redirected-favorite-album"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let err = client
+            .set_favorite_album(202, false)
+            .await
+            .expect_err("a 308 redirect on favorite album must not be followed");
+
+        match err {
+            ApiError::Transport(message) => {
+                assert!(
+                    message.contains("set_favorite_album: outcome unknown"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("refresh favorites/albums before retrying"),
+                    "{message}"
+                );
+                assert!(message.contains("308"), "status missing: {message}");
+                assert!(message.contains("not replayed"), "{message}");
+                assert!(message.contains("redirect"), "{message}");
+            }
+            other => panic!("expected Transport outcome-unknown error, got {other:?}"),
+        }
+        assert_eq!(
+            requests_to(&server, "/v2/userCollectionAlbums/me/relationships/items")
+                .await
+                .len(),
+            1
+        );
+        assert!(
+            requests_to(&server, "/redirected-favorite-album")
+                .await
+                .is_empty()
+        );
+        assert!(requests_to(&server, "/oauth2/token").await.is_empty());
     }
 }

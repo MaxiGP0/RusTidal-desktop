@@ -125,6 +125,18 @@ pub fn http_client() -> reqwest::Client {
         .expect("failed to build HTTP client")
 }
 
+/// HTTP client that never follows redirects, used for non-idempotent writes:
+/// a 3xx response is surfaced to the caller as an unknown outcome instead of
+/// automatically replaying the request against the redirect target.
+pub fn http_client_no_redirect() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("failed to build HTTP client")
+}
+
 /// Starts the OAuth device flow: requests a device/user code pair that the
 /// user enters at `verificationUriComplete`.
 ///
