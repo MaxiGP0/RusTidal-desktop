@@ -13,9 +13,7 @@ mod streaming;
 mod tracks;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::Method;
@@ -225,6 +223,7 @@ impl ApiClient {
         parse_json(&text)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn post_openapi_json(
         &self,
         path: &str,
@@ -235,6 +234,7 @@ impl ApiClient {
             .map(|_| ())
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn delete_openapi_json(
         &self,
         path: &str,
@@ -249,6 +249,7 @@ impl ApiClient {
     /// current auth state on every attempt (so proactive/401 refreshes update
     /// it) and an optional JSON body. Returns the parsed JSON body on 2xx (or
     /// `Value::Null` for an empty 2xx body).
+    #[allow(dead_code)]
     pub(crate) async fn send_openapi_json(
         &self,
         method: Method,
@@ -257,7 +258,7 @@ impl ApiClient {
     ) -> Result<serde_json::Value, ApiError> {
         let url = join_url(&self.endpoints.v2, path);
         let text = match self
-            .send_checked_detailed_with(&self.http, None, method, &url, body, |client| {
+            .send_checked_detailed_with(&self.http, false, method, &url, body, |client| {
                 client.openapi_query(&[])
             })
             .await
@@ -280,29 +281,52 @@ impl ApiClient {
     /// success response themselves. Transport failures after the request may
     /// have been delivered come back as [`SendFailure::OutcomeUnknown`].
     ///
-    /// Redirects are followed with a per-call client that records whether any
-    /// hop occurred: a connect failure after a redirect is reported as
-    /// [`SendFailure::OutcomeUnknown`] because the original request may
-    /// already have been delivered, while a direct connect failure with no hop
-    /// stays [`SendFailure::NotSent`]. Likewise a 401 that arrives after a
-    /// followed redirect is never refreshed-and-replayed: the mutation may
-    /// already have committed before the redirect hop, so it is reported as
-    /// [`SendFailure::OutcomeUnknown`]. A direct 401 keeps the single refresh
-    /// and retry, with the query rebuilt from the refreshed auth state.
+    /// Redirects are never followed on this mutation path (no-redirect
+    /// client): a 3xx response is surfaced as
+    /// [`SendFailure::OutcomeUnknown`] with its status and reconciliation
+    /// guidance instead of replaying the request against the Location target.
+    /// A direct 401 keeps the single refresh and retry (query rebuilt from the
+    /// refreshed auth state); a direct connect failure stays
+    /// [`SendFailure::NotSent`].
     pub(crate) async fn send_openapi_raw(
         &self,
         method: Method,
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<(u16, String), SendFailure> {
-        let saw_redirect = Arc::new(AtomicBool::new(false));
-        let http = auth::http_client_tracking_redirects(Arc::clone(&saw_redirect));
+        let http = auth::http_client_no_redirect();
         let url = join_url(&self.endpoints.v2, path);
-        self.send_checked_detailed_with(&http, Some(&saw_redirect), method, &url, body, |client| {
+        self.send_checked_detailed_with(&http, true, method, &url, body, |client| {
             client.openapi_query(&[])
         })
         .await
         .map(|(status, text)| (status.as_u16(), text))
+    }
+
+    /// Sends a one-shot mutation through the outcome-aware raw sender.
+    ///
+    /// Unknown outcomes (post-send/lost or truncated response, 3xx redirect
+    /// that is not replayed) become a transport error with reconciliation
+    /// guidance. 5xx/429 answers get the same unknown-outcome guidance while
+    /// preserving their status; definitive 4xx rejections and pre-send connect
+    /// failures (no redirect followed) stay unchanged.
+    pub(crate) async fn send_mutation_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        guidance: (&str, &str),
+    ) -> Result<(), ApiError> {
+        let (operation, recovery) = guidance;
+        match self.send_openapi_raw(method, path, body).await {
+            Ok(_) => Ok(()),
+            Err(SendFailure::NotSent(err)) => {
+                Err(maybe_committed_http_failure(operation, recovery, err))
+            }
+            Err(SendFailure::OutcomeUnknown(detail)) => {
+                Err(outcome_unknown_transport(operation, recovery, &detail))
+            }
+        }
     }
 
     /// Like [`send_checked`] for a GET whose query must follow the current
@@ -318,7 +342,7 @@ impl ApiClient {
         F: Fn(&ApiClient) -> Vec<(String, String)>,
     {
         match self
-            .send_checked_detailed_with(&self.http, None, Method::GET, url, None, build_query)
+            .send_checked_detailed_with(&self.http, false, Method::GET, url, None, build_query)
             .await
         {
             Ok((_, text)) => Ok(text),
@@ -460,7 +484,6 @@ impl ApiClient {
     async fn send_once(
         &self,
         http: &reqwest::Client,
-        saw_redirect: Option<&AtomicBool>,
         method: Method,
         url: &str,
         query: &[(String, String)],
@@ -475,11 +498,10 @@ impl ApiClient {
             request = request.json(body);
         }
         request.send().await.map_err(|err| {
-            let after_redirect = saw_redirect.is_some_and(|flag| flag.load(Ordering::SeqCst));
             let is_connect = err.is_connect();
             // Never leak request URLs (track ids, session ids) into error text.
             let detail = err.without_url().to_string();
-            if is_connect && !after_redirect {
+            if is_connect {
                 SendFailure::NotSent(ApiError::Transport(detail))
             } else {
                 SendFailure::OutcomeUnknown(detail)
@@ -499,16 +521,19 @@ impl ApiClient {
         query: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<(reqwest::StatusCode, String), SendFailure> {
-        self.send_checked_detailed_with(&self.http, None, method, url, body, |_| query.to_vec())
+        self.send_checked_detailed_with(&self.http, false, method, url, body, |_| query.to_vec())
             .await
     }
 
     /// Core checked sender. `build_query` is evaluated before every attempt,
     /// so a retry after a 401 refresh picks up the refreshed session/country.
+    /// When `reject_redirects_as_unknown` is set (mutation sends that never
+    /// follow redirects), a 3xx response becomes an unknown mutation outcome
+    /// instead of an ordinary HTTP rejection.
     async fn send_checked_detailed_with<F>(
         &self,
         http: &reqwest::Client,
-        saw_redirect: Option<&AtomicBool>,
+        reject_redirects_as_unknown: bool,
         method: Method,
         url: &str,
         body: Option<&Value>,
@@ -520,27 +545,10 @@ impl ApiClient {
         let token = self.access_token().await.map_err(SendFailure::NotSent)?;
         let query = build_query(self);
         let response = self
-            .send_once(
-                http,
-                saw_redirect,
-                method.clone(),
-                url,
-                &query,
-                body,
-                &token,
-            )
+            .send_once(http, method.clone(), url, &query, body, &token)
             .await?;
 
         let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            // A mutation that already followed a redirect must not be
-            // refreshed-and-replayed: the earlier hop may have committed it.
-            if saw_redirect.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-                let text = response.text().await.unwrap_or_default();
-                return Err(SendFailure::OutcomeUnknown(redirected_rejection_detail(
-                    reqwest::StatusCode::UNAUTHORIZED,
-                    &text,
-                )));
-            }
             let _ = response.bytes().await;
             let new_token = self
                 .refresh_token(Some(&token))
@@ -548,27 +556,13 @@ impl ApiClient {
                 .map_err(SendFailure::NotSent)?;
             let retry_query = build_query(self);
             let retried = self
-                .send_once(
-                    http,
-                    saw_redirect,
-                    method,
-                    url,
-                    &retry_query,
-                    body,
-                    &new_token,
-                )
+                .send_once(http, method, url, &retry_query, body, &new_token)
                 .await?;
             if retried.status() == reqwest::StatusCode::UNAUTHORIZED {
                 // The retried request was definitively rejected with 401, so
                 // it cannot have caused a side effect. A truncated diagnostic
                 // body falls back to a status-only Unauthorized error.
                 let text = retried.text().await.unwrap_or_default();
-                if saw_redirect.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-                    return Err(SendFailure::OutcomeUnknown(redirected_rejection_detail(
-                        reqwest::StatusCode::UNAUTHORIZED,
-                        &text,
-                    )));
-                }
                 return Err(SendFailure::NotSent(ApiError::Unauthorized(error_detail(
                     reqwest::StatusCode::UNAUTHORIZED,
                     &text,
@@ -593,11 +587,11 @@ impl ApiClient {
         if status.is_success() {
             return Ok((status, text));
         }
-        // Any terminal rejection after a followed redirect hop keeps the
-        // mutation's outcome uncertain: the earlier hop may have committed it.
-        if saw_redirect.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            return Err(SendFailure::OutcomeUnknown(redirected_rejection_detail(
-                status, &text,
+        // Mutation sends never auto-follow redirects: a 3xx answer is surfaced
+        // as an unknown outcome without replaying or refreshing.
+        if reject_redirects_as_unknown && status.is_redirection() {
+            return Err(SendFailure::OutcomeUnknown(redirect_not_replayed_detail(
+                status,
             )));
         }
         let message = error_detail(status, &text);
@@ -657,21 +651,41 @@ fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T, ApiError> {
         .map_err(|err| ApiError::Transport(format!("invalid response: {err}")))
 }
 
-/// Diagnostic for a non-2xx rejection received after at least one followed
-/// redirect hop. Preserves the HTTP status alongside any body detail and
-/// keeps the mutation's outcome uncertain: the earlier hop may have committed
-/// the change before the redirect target rejected the replay.
-fn redirected_rejection_detail(status: reqwest::StatusCode, body: &str) -> String {
-    let message = error_detail(status, body);
-    if message.starts_with("HTTP ") {
-        format!(
-            "{message} after a redirect — Tidal may have committed the change; refresh before retrying"
-        )
-    } else {
-        format!(
-            "HTTP {} ({message}) after a redirect — Tidal may have committed the change; refresh before retrying",
-            status.as_u16()
-        )
+/// Detail for a 3xx response to a one-shot mutation whose client never
+/// follows redirects: the original request was not replayed, but Tidal may
+/// already have acted on it before answering with the redirect.
+fn redirect_not_replayed_detail(status: reqwest::StatusCode) -> String {
+    format!(
+        "mutation got HTTP {} redirect — not replayed; refresh/reconcile before retrying",
+        status.as_u16()
+    )
+}
+
+/// Classifies an HTTP error returned by a mutation that may have committed on
+/// Tidal. A 5xx or 429 answer can arrive after Tidal committed (or from an
+/// intermediary), so it gets unknown-outcome guidance; definitive 4xx
+/// rejections (with 401 handled by the core) stay ordinary errors without
+/// retry guidance.
+fn maybe_committed_http_failure(operation: &str, recovery: &str, err: ApiError) -> ApiError {
+    match err {
+        ApiError::Api { status, message } if status >= 500 || status == 429 => ApiError::Api {
+            status,
+            message: format!("{operation}: outcome unknown — {recovery}: {message}"),
+        },
+        other => other,
+    }
+}
+
+fn outcome_unknown_transport(operation: &str, recovery: &str, detail: &str) -> ApiError {
+    ApiError::Transport(format!(
+        "{operation}: outcome unknown — {recovery}: {detail}"
+    ))
+}
+
+fn unconfirmed_success(operation: &str, recovery: &str, status: u16, outcome: &str) -> ApiError {
+    ApiError::Api {
+        status,
+        message: format!("{operation}: Tidal may have {outcome} — {recovery}"),
     }
 }
 

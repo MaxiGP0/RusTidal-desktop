@@ -375,61 +375,7 @@ const MOVE_IN_PLAYLIST_GUIDANCE: (&str, &str) = (
     "refresh the playlist's items before retrying",
 );
 
-/// Classifies an HTTP error returned by a mutation that may have committed on
-/// Tidal. A 5xx or 429 answer can arrive after Tidal committed (or from an
-/// intermediary), so it gets unknown-outcome guidance; definitive 4xx
-/// rejections (with 401 handled by the core) stay ordinary errors without
-/// retry guidance.
-fn maybe_committed_http_failure(operation: &str, recovery: &str, err: ApiError) -> ApiError {
-    match err {
-        ApiError::Api { status, message } if status >= 500 || status == 429 => ApiError::Api {
-            status,
-            message: format!("{operation}: outcome unknown — {recovery}: {message}"),
-        },
-        other => other,
-    }
-}
-
-fn outcome_unknown_transport(operation: &str, recovery: &str, detail: &str) -> ApiError {
-    ApiError::Transport(format!(
-        "{operation}: outcome unknown — {recovery}: {detail}"
-    ))
-}
-
-fn unconfirmed_success(operation: &str, recovery: &str, status: u16, outcome: &str) -> ApiError {
-    ApiError::Api {
-        status,
-        message: format!("{operation}: Tidal may have {outcome} — {recovery}"),
-    }
-}
-
 impl ApiClient {
-    /// Sends a one-shot mutation through the outcome-aware raw sender.
-    ///
-    /// Unknown outcomes (post-send/lost response, truncated 2xx body, connect
-    /// failure or non-2xx rejection after a followed redirect) become a
-    /// transport error with reconciliation guidance. 5xx/429 answers get the
-    /// same unknown-outcome guidance while preserving their status; definitive
-    /// 4xx rejections and pre-send connect failures stay unchanged.
-    async fn send_mutation_raw(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<&Value>,
-        guidance: (&str, &str),
-    ) -> Result<(), ApiError> {
-        let (operation, recovery) = guidance;
-        match self.send_openapi_raw(method, path, body).await {
-            Ok(_) => Ok(()),
-            Err(SendFailure::NotSent(err)) => {
-                Err(maybe_committed_http_failure(operation, recovery, err))
-            }
-            Err(SendFailure::OutcomeUnknown(detail)) => {
-                Err(outcome_unknown_transport(operation, recovery, &detail))
-            }
-        }
-    }
-
     /// Drains every page of the user's playlist collection (owned + followed).
     pub async fn get_user_playlists(&self) -> Result<Vec<Playlist>, ApiError> {
         let params = [("include", "items.coverArt".to_owned())];
@@ -498,12 +444,12 @@ impl ApiClient {
     /// create but acknowledged it without a usable UUID, the error is
     /// [`ApiError::Api`] saying the playlist may have been created; if the
     /// request may have reached Tidal but no usable response arrived (a
-    /// post-send transport failure, a connect failure or 401 after a redirect
-    /// hop, or a 5xx/429 answer), the error carries unknown-outcome guidance.
-    /// A redirected 401 is never refreshed-and-replayed. In every such case,
-    /// refresh/reload the user's playlists to recover the playlist instead of
-    /// automatically retrying the create. Definitive direct 4xx rejections
-    /// (other than 401, handled by the core refresh) stay ordinary errors.
+    /// post-send transport failure, a 3xx redirect that is not followed, or a
+    /// 5xx/429 answer), the error carries unknown-outcome guidance. Redirects
+    /// are never auto-followed/replayed. In every such case, refresh/reload
+    /// the user's playlists to recover the playlist instead of automatically
+    /// retrying the create. Definitive direct 4xx rejections (other than 401,
+    /// handled by the core refresh) stay ordinary errors.
     pub async fn create_playlist(&self, name: &str) -> Result<Playlist, ApiError> {
         let (operation, recovery) = CREATE_PLAYLIST_GUIDANCE;
         let body = serde_json::json!({"data": {"type": "playlists", "attributes": {
@@ -540,8 +486,8 @@ impl ApiClient {
 
     /// Renames a playlist.
     ///
-    /// A post-send transport failure, a followed redirect ending in a non-2xx
-    /// rejection, a 5xx/429 answer, or an unreadable 2xx body is surfaced as
+    /// A post-send transport failure, a 3xx redirect that is not followed, a
+    /// 5xx/429 answer, or an unreadable 2xx body is surfaced as
     /// an outcome-unknown error: the rename may already have been applied, so
     /// callers must reload the playlists before retrying (Task 16 does this).
     /// A definite pre-send connect failure stays plain [`ApiError::Transport`];
@@ -561,12 +507,11 @@ impl ApiClient {
     /// Deletes a playlist. Sent with no body, matching the form verified
     /// against the live API.
     ///
-    /// Outcome-unknown errors (lost/truncated response, connect failure or
-    /// non-2xx rejection after a redirect hop, 5xx/429) mean the playlist may
-    /// already have been deleted: refresh the playlists before retrying
-    /// (Task 16 reconciles). A definite pre-send connect failure stays plain
-    /// [`ApiError::Transport`]; direct 4xx rejections stay ordinary
-    /// [`ApiError::Api`] errors.
+    /// Outcome-unknown errors (lost/truncated response, a 3xx redirect that
+    /// is not followed, 5xx/429) mean the playlist may already have been
+    /// deleted: refresh the playlists before retrying (Task 16 reconciles). A
+    /// definite pre-send connect failure stays plain [`ApiError::Transport`];
+    /// direct 4xx rejections stay ordinary [`ApiError::Api`] errors.
     pub async fn delete_playlist(&self, uuid: &str) -> Result<(), ApiError> {
         self.send_mutation_raw(
             Method::DELETE,
@@ -587,14 +532,14 @@ impl ApiClient {
     /// the playlist's items before offering a retry:
     /// - a 2xx response carrying neither a usable `itemId` nor a `skipped`
     ///   result → [`ApiError::Api`] saying the track may have been added;
-    /// - a post-send transport failure, a connect failure or 401 after a
-    ///   redirect hop, or a 5xx/429 answer → outcome-unknown guidance telling
-    ///   the caller to refresh the playlist's items before retrying.
+    /// - a post-send transport failure, a 3xx redirect that is not followed,
+    ///   or a 5xx/429 answer → outcome-unknown guidance telling the caller to
+    ///   refresh the playlist's items before retrying.
     ///
-    /// A direct connect failure with no redirect hop stays a plain
+    /// A direct connect failure with no redirect stays a plain
     /// [`ApiError::Transport`] (the request was never delivered), and a direct
-    /// 401 gets the core single refresh and retry. A redirected 401 is never
-    /// refreshed-and-replayed. Definitive 4xx rejections stay ordinary errors.
+    /// 401 gets the core single refresh and retry. Redirects are never
+    /// auto-followed/replayed. Definitive 4xx rejections stay ordinary errors.
     pub async fn add_to_playlist(&self, uuid: &str, track_id: u64) -> Result<AddOutcome, ApiError> {
         let (operation, recovery) = ADD_TO_PLAYLIST_GUIDANCE;
         let body = serde_json::json!({"data": [{"id": track_id.to_string(), "type": "tracks"}]});
@@ -638,12 +583,11 @@ impl ApiClient {
 
     /// Removes an entry from a playlist.
     ///
-    /// Outcome-unknown errors (lost/truncated response, connect failure or
-    /// non-2xx rejection after a redirect hop, 5xx/429) mean the entry may
-    /// already have been removed: refresh the playlist's items before
-    /// retrying (Task 16 reconciles). A definite pre-send connect failure
-    /// stays plain [`ApiError::Transport`]; direct 4xx rejections stay
-    /// ordinary [`ApiError::Api`] errors.
+    /// Outcome-unknown errors (lost/truncated response, a 3xx redirect that
+    /// is not followed, 5xx/429) mean the entry may already have been removed:
+    /// refresh the playlist's items before retrying (Task 16 reconciles). A
+    /// definite pre-send connect failure stays plain [`ApiError::Transport`];
+    /// direct 4xx rejections stay ordinary [`ApiError::Api`] errors.
     pub async fn remove_from_playlist(
         &self,
         uuid: &str,
@@ -671,12 +615,11 @@ impl ApiClient {
     /// after success and display that authoritative order instead of assuming
     /// the local snapshot was applied.
     ///
-    /// Outcome-unknown errors (lost/truncated response, connect failure or
-    /// non-2xx rejection after a redirect hop, 5xx/429) mean the move may
-    /// already have been applied: reload the playlist's items before retrying
-    /// (Task 16 reconciles). A definite pre-send connect failure stays plain
-    /// [`ApiError::Transport`]; direct 4xx rejections stay ordinary
-    /// [`ApiError::Api`] errors.
+    /// Outcome-unknown errors (lost/truncated response, a 3xx redirect that
+    /// is not followed, 5xx/429) mean the move may already have been applied:
+    /// reload the playlist's items before retrying (Task 16 reconciles). A
+    /// definite pre-send connect failure stays plain [`ApiError::Transport`];
+    /// direct 4xx rejections stay ordinary [`ApiError::Api`] errors.
     pub async fn move_in_playlist(
         &self,
         uuid: &str,
@@ -697,11 +640,11 @@ impl ApiClient {
 
     /// Saves or unsaves a playlist in the user's collection.
     ///
-    /// Outcome-unknown errors (lost/truncated response, connect failure or
-    /// non-2xx rejection after a redirect hop, 5xx/429) mean the change may
-    /// already have been applied: refresh the playlists before retrying. A
-    /// definite pre-send connect failure stays plain [`ApiError::Transport`];
-    /// direct 4xx rejections stay ordinary [`ApiError::Api`] errors.
+    /// Outcome-unknown errors (lost/truncated response, a 3xx redirect that
+    /// is not followed, 5xx/429) mean the change may already have been
+    /// applied: refresh the playlists before retrying. A definite pre-send
+    /// connect failure stays plain [`ApiError::Transport`]; direct 4xx
+    /// rejections stay ordinary [`ApiError::Api`] errors.
     pub async fn set_playlist_saved(&self, uuid: &str, saved: bool) -> Result<(), ApiError> {
         let body = serde_json::json!({"data": [{"id": uuid, "type": "playlists"}]});
         let path = "/userCollectionPlaylists/me/relationships/items";
@@ -2047,6 +1990,8 @@ mod tests {
                     message.contains("refresh playlists before retrying"),
                     "{message}"
                 );
+                assert!(message.contains("307"), "status missing: {message}");
+                assert!(message.contains("not replayed"), "{message}");
                 assert!(!message.contains("127.0.0.1"), "URL leaked: {message}");
                 assert!(
                     !message.contains("/redirected-create"),
@@ -2055,6 +2000,7 @@ mod tests {
             }
             other => panic!("expected Transport outcome-unknown error, got {other:?}"),
         }
+        assert_eq!(requests_to(&server, "/v2/playlists").await.len(), 1);
     }
 
     #[tokio::test]
@@ -2291,7 +2237,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_to_playlist_redirected_401_is_outcome_unknown_not_replayed() {
+    async fn add_to_playlist_redirect_307_is_outcome_unknown_not_replayed() {
         let server = MockServer::start().await;
         let redirect_target = format!("{}/redirected-add", server.uri());
         Mock::given(method("POST"))
@@ -2308,7 +2254,6 @@ mod tests {
                 ResponseTemplate::new(401)
                     .set_body_json(json!({"errors": [{"detail": "Unauthorized"}]})),
             )
-            .expect(1)
             .mount(&server)
             .await;
 
@@ -2316,7 +2261,7 @@ mod tests {
         let err = client
             .add_to_playlist("uuid-add", 431291038)
             .await
-            .expect_err("a redirected 401 must not be replayed");
+            .expect_err("a 307 redirect must be surfaced, not replayed");
 
         match err {
             ApiError::Transport(message) => {
@@ -2328,6 +2273,9 @@ mod tests {
                     message.contains("refresh the playlist's items before retrying"),
                     "{message}"
                 );
+                assert!(message.contains("307"), "status missing: {message}");
+                assert!(message.contains("not replayed"), "{message}");
+                assert!(message.contains("redirect"), "{message}");
             }
             other => panic!("expected Transport outcome-unknown error, got {other:?}"),
         }
@@ -2336,21 +2284,20 @@ mod tests {
                 .await
                 .len(),
             1,
-            "the original add POST must not be replayed"
+            "only the original add POST is attempted"
         );
-        assert_eq!(
-            requests_to(&server, "/redirected-add").await.len(),
-            1,
-            "the redirect hop was followed once"
+        assert!(
+            requests_to(&server, "/redirected-add").await.is_empty(),
+            "the redirect target must receive zero requests"
         );
         assert!(
             requests_to(&server, "/oauth2/token").await.is_empty(),
-            "a redirected 401 must not trigger a token refresh"
+            "a redirect must not trigger a token refresh"
         );
     }
 
     #[tokio::test]
-    async fn create_playlist_redirected_401_is_unconfirmed_not_replayed() {
+    async fn create_playlist_redirect_307_is_outcome_unknown_not_replayed() {
         let server = MockServer::start().await;
         let redirect_target = format!("{}/redirected-playlists", server.uri());
         Mock::given(method("POST"))
@@ -2367,7 +2314,6 @@ mod tests {
                 ResponseTemplate::new(401)
                     .set_body_json(json!({"errors": [{"detail": "Unauthorized"}]})),
             )
-            .expect(1)
             .mount(&server)
             .await;
 
@@ -2375,7 +2321,7 @@ mod tests {
         let err = client
             .create_playlist("Road Trip")
             .await
-            .expect_err("a redirected 401 must not be replayed");
+            .expect_err("a 307 redirect must be surfaced, not replayed");
 
         match err {
             ApiError::Transport(message) => {
@@ -2387,22 +2333,26 @@ mod tests {
                     message.contains("refresh playlists before retrying"),
                     "{message}"
                 );
+                assert!(message.contains("307"), "status missing: {message}");
+                assert!(message.contains("not replayed"), "{message}");
+                assert!(message.contains("redirect"), "{message}");
             }
             other => panic!("expected Transport outcome-unknown error, got {other:?}"),
         }
         assert_eq!(
             requests_to(&server, "/v2/playlists").await.len(),
             1,
-            "the original create POST must not be replayed"
+            "only the original create POST is attempted"
         );
-        assert_eq!(
-            requests_to(&server, "/redirected-playlists").await.len(),
-            1,
-            "the redirect hop was followed once"
+        assert!(
+            requests_to(&server, "/redirected-playlists")
+                .await
+                .is_empty(),
+            "the redirect target must receive zero requests"
         );
         assert!(
             requests_to(&server, "/oauth2/token").await.is_empty(),
-            "a redirected 401 must not trigger a token refresh"
+            "a redirect must not trigger a token refresh"
         );
     }
 
@@ -2706,23 +2656,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_playlist_redirected_403_is_outcome_unknown_not_replayed() {
+    async fn create_playlist_redirect_308_is_outcome_unknown_not_replayed() {
         let server = MockServer::start().await;
-        let redirect_target = format!("{}/redirected-create-403", server.uri());
+        let redirect_target = format!("{}/redirected-create-308", server.uri());
         Mock::given(method("POST"))
             .and(path("/v2/playlists"))
             .and(bearer_token("test-token"))
             .and(query_param("countryCode", "US"))
-            .respond_with(ResponseTemplate::new(307).insert_header("Location", redirect_target))
+            .respond_with(ResponseTemplate::new(308).insert_header("Location", redirect_target))
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/redirected-create-403"))
+            .and(path("/redirected-create-308"))
             .respond_with(ResponseTemplate::new(403).set_body_json(json!({
                 "errors": [{ "detail": "Forbidden by policy" }]
             })))
-            .expect(1)
             .mount(&server)
             .await;
 
@@ -2730,7 +2679,7 @@ mod tests {
         let err = client
             .create_playlist("Road Trip")
             .await
-            .expect_err("a redirected 403 must not look like an ordinary rejection");
+            .expect_err("a 308 redirect must be surfaced, not replayed");
 
         match err {
             ApiError::Transport(message) => {
@@ -2742,9 +2691,9 @@ mod tests {
                     message.contains("refresh playlists before retrying"),
                     "{message}"
                 );
-                assert!(message.contains("403"), "status missing: {message}");
-                assert!(message.contains("after a redirect"), "{message}");
-                assert!(message.contains("Forbidden by policy"), "{message}");
+                assert!(message.contains("308"), "status missing: {message}");
+                assert!(message.contains("not replayed"), "{message}");
+                assert!(message.contains("redirect"), "{message}");
                 assert!(!message.contains("127.0.0.1"), "URL leaked: {message}");
             }
             other => panic!("expected Transport outcome-unknown error, got {other:?}"),
@@ -2752,36 +2701,37 @@ mod tests {
         assert_eq!(
             requests_to(&server, "/v2/playlists").await.len(),
             1,
-            "the original create POST must not be replayed"
+            "only the original create POST is attempted"
         );
-        assert_eq!(
-            requests_to(&server, "/redirected-create-403").await.len(),
-            1
+        assert!(
+            requests_to(&server, "/redirected-create-308")
+                .await
+                .is_empty(),
+            "the redirect target must receive zero requests"
         );
         assert!(
             requests_to(&server, "/oauth2/token").await.is_empty(),
-            "a redirected rejection must not trigger a token refresh"
+            "a redirect must not trigger a token refresh"
         );
     }
 
     #[tokio::test]
-    async fn add_to_playlist_redirected_403_is_outcome_unknown_not_replayed() {
+    async fn add_to_playlist_redirect_308_is_outcome_unknown_not_replayed() {
         let server = MockServer::start().await;
-        let redirect_target = format!("{}/redirected-add-403", server.uri());
+        let redirect_target = format!("{}/redirected-add-308", server.uri());
         Mock::given(method("POST"))
             .and(path("/v2/playlists/uuid-add/relationships/items"))
             .and(bearer_token("test-token"))
             .and(query_param("countryCode", "US"))
-            .respond_with(ResponseTemplate::new(307).insert_header("Location", redirect_target))
+            .respond_with(ResponseTemplate::new(308).insert_header("Location", redirect_target))
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/redirected-add-403"))
+            .and(path("/redirected-add-308"))
             .respond_with(ResponseTemplate::new(403).set_body_json(json!({
                 "errors": [{ "detail": "Forbidden by policy" }]
             })))
-            .expect(1)
             .mount(&server)
             .await;
 
@@ -2789,7 +2739,7 @@ mod tests {
         let err = client
             .add_to_playlist("uuid-add", 431291038)
             .await
-            .expect_err("a redirected 403 must not look like an ordinary rejection");
+            .expect_err("a 308 redirect must be surfaced, not replayed");
 
         match err {
             ApiError::Transport(message) => {
@@ -2801,9 +2751,9 @@ mod tests {
                     message.contains("refresh the playlist's items before retrying"),
                     "{message}"
                 );
-                assert!(message.contains("403"), "status missing: {message}");
-                assert!(message.contains("after a redirect"), "{message}");
-                assert!(message.contains("Forbidden by policy"), "{message}");
+                assert!(message.contains("308"), "status missing: {message}");
+                assert!(message.contains("not replayed"), "{message}");
+                assert!(message.contains("redirect"), "{message}");
                 assert!(!message.contains("127.0.0.1"), "URL leaked: {message}");
             }
             other => panic!("expected Transport outcome-unknown error, got {other:?}"),
@@ -2814,7 +2764,7 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(requests_to(&server, "/redirected-add-403").await.len(), 1);
+        assert!(requests_to(&server, "/redirected-add-308").await.is_empty());
         assert!(requests_to(&server, "/oauth2/token").await.is_empty());
     }
 

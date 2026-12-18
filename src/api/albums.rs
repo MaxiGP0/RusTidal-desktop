@@ -120,6 +120,11 @@ fn parse_album_tracks_page(resp: &Value, album_id: u64) -> (Vec<Track>, Option<N
     (tracks, parse_next_page(resp, None))
 }
 
+const FAVORITE_ALBUM_GUIDANCE: (&str, &str) = (
+    "set_favorite_album",
+    "refresh favorites/albums before retrying",
+);
+
 impl ApiClient {
     pub async fn get_favorite_albums(&self) -> Result<Vec<Album>, ApiError> {
         let params = [
@@ -160,14 +165,28 @@ impl ApiClient {
         .await
     }
 
+    /// Sets or clears the favorite state of an album.
+    ///
+    /// Outcome-unknown errors (lost/truncated response, a 3xx redirect that
+    /// is not followed, or a 5xx/429 answer) mean the favorite change may
+    /// already have been applied: callers must reconcile/reload the favorite
+    /// albums collection before offering a retry instead of rolling back
+    /// optimistic state (Task 12 UI does this). A definite pre-send connect
+    /// failure stays plain [`ApiError::Transport`]; direct 4xx rejections
+    /// stay ordinary [`ApiError::Api`] errors.
     pub async fn set_favorite_album(&self, album_id: u64, favorite: bool) -> Result<(), ApiError> {
         let body = serde_json::json!({"data": [{"id": album_id.to_string(), "type": "albums"}]});
         let path = "/userCollectionAlbums/me/relationships/items";
+        let method = if favorite {
+            Method::POST
+        } else {
+            Method::DELETE
+        };
+        self.send_mutation_raw(method, path, Some(&body), FAVORITE_ALBUM_GUIDANCE)
+            .await?;
         if favorite {
-            self.post_openapi_json(path, &body).await?;
             tracing::debug!(album_id, "favorited album");
         } else {
-            self.delete_openapi_json(path, &body).await?;
             tracing::debug!(album_id, "unfavorited album");
         }
         Ok(())
