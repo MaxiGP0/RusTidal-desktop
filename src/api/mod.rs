@@ -13,7 +13,9 @@ mod streaming;
 mod tracks;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::Method;
@@ -266,15 +268,23 @@ impl ApiClient {
     /// body text so callers can classify an empty, invalid or incomplete
     /// success response themselves. Transport failures after the request may
     /// have been delivered come back as [`SendFailure::OutcomeUnknown`].
+    ///
+    /// Redirects are followed with a per-call client that records whether any
+    /// hop occurred: a connect failure after a redirect is reported as
+    /// [`SendFailure::OutcomeUnknown`] because the original request may
+    /// already have been delivered, while a direct connect failure with no hop
+    /// stays [`SendFailure::NotSent`].
     pub(crate) async fn send_openapi_raw(
         &self,
         method: Method,
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<(u16, String), SendFailure> {
+        let saw_redirect = Arc::new(AtomicBool::new(false));
+        let http = auth::http_client_tracking_redirects(Arc::clone(&saw_redirect));
         let url = join_url(&self.endpoints.v2, path);
         let query = self.openapi_query(&[]);
-        self.send_checked_detailed(method, &url, &query, body)
+        self.send_checked_detailed_with(&http, Some(&saw_redirect), method, &url, &query, body)
             .await
             .map(|(status, text)| (status.as_u16(), text))
     }
@@ -408,15 +418,18 @@ impl ApiClient {
         let _ = self.token_tx.send(update);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_once(
         &self,
+        http: &reqwest::Client,
+        saw_redirect: Option<&AtomicBool>,
         method: Method,
         url: &str,
         query: &[(String, String)],
         body: Option<&Value>,
         token: &str,
     ) -> Result<reqwest::Response, SendFailure> {
-        let mut request = self.http.request(method, url).bearer_auth(token);
+        let mut request = http.request(method, url).bearer_auth(token);
         if !query.is_empty() {
             request = request.query(query);
         }
@@ -424,10 +437,14 @@ impl ApiClient {
             request = request.json(body);
         }
         request.send().await.map_err(|err| {
-            if err.is_connect() {
-                SendFailure::NotSent(ApiError::Transport(err.to_string()))
+            let after_redirect = saw_redirect.is_some_and(|flag| flag.load(Ordering::SeqCst));
+            let is_connect = err.is_connect();
+            // Never leak request URLs (track ids, session ids) into error text.
+            let detail = err.without_url().to_string();
+            if is_connect && !after_redirect {
+                SendFailure::NotSent(ApiError::Transport(detail))
             } else {
-                SendFailure::OutcomeUnknown(err.to_string())
+                SendFailure::OutcomeUnknown(detail)
             }
         })
     }
@@ -444,9 +461,22 @@ impl ApiClient {
         query: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<(reqwest::StatusCode, String), SendFailure> {
+        self.send_checked_detailed_with(&self.http, None, method, url, query, body)
+            .await
+    }
+
+    async fn send_checked_detailed_with(
+        &self,
+        http: &reqwest::Client,
+        saw_redirect: Option<&AtomicBool>,
+        method: Method,
+        url: &str,
+        query: &[(String, String)],
+        body: Option<&Value>,
+    ) -> Result<(reqwest::StatusCode, String), SendFailure> {
         let token = self.access_token().await.map_err(SendFailure::NotSent)?;
         let response = self
-            .send_once(method.clone(), url, query, body, &token)
+            .send_once(http, saw_redirect, method.clone(), url, query, body, &token)
             .await?;
 
         let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -455,14 +485,14 @@ impl ApiClient {
                 .refresh_token(Some(&token))
                 .await
                 .map_err(SendFailure::NotSent)?;
-            let retried = self.send_once(method, url, query, body, &new_token).await?;
+            let retried = self
+                .send_once(http, saw_redirect, method, url, query, body, &new_token)
+                .await?;
             if retried.status() == reqwest::StatusCode::UNAUTHORIZED {
                 // The retried request was definitively rejected with 401, so
-                // it cannot have caused a side effect.
-                let text = retried
-                    .text()
-                    .await
-                    .map_err(|err| SendFailure::NotSent(ApiError::Transport(err.to_string())))?;
+                // it cannot have caused a side effect. A truncated diagnostic
+                // body falls back to a status-only Unauthorized error.
+                let text = retried.text().await.unwrap_or_default();
                 return Err(SendFailure::NotSent(ApiError::Unauthorized(error_detail(
                     reqwest::StatusCode::UNAUTHORIZED,
                     &text,
@@ -474,10 +504,16 @@ impl ApiClient {
         };
 
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|err| SendFailure::OutcomeUnknown(err.to_string()))?;
+        // Non-2xx bodies are optional diagnostics: when reading one fails,
+        // keep the known HTTP error with a status-only message. A 2xx body is
+        // the payload itself, so its read failure stays an unknown outcome.
+        let text = match response.text().await {
+            Ok(text) => text,
+            Err(err) if status.is_success() => {
+                return Err(SendFailure::OutcomeUnknown(err.without_url().to_string()));
+            }
+            Err(_) => String::new(),
+        };
         if status.is_success() {
             return Ok((status, text));
         }

@@ -715,4 +715,247 @@ mod tests {
             "expected Transport, got {err:?}"
         );
     }
+
+    /// Reads one HTTP/1.1 request (headers + declared body) from a raw socket.
+    async fn read_raw_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(headers_end) = buf
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                        .map(|position| position + 4)
+                    {
+                        let headers =
+                            String::from_utf8_lossy(&buf[..headers_end]).to_ascii_lowercase();
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        while buf.len() < headers_end + content_length {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                Err(_) => break,
+                            }
+                        }
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Serves `responses` in order over fresh local connections and returns
+    /// the base URL plus a task yielding the raw requests received.
+    async fn raw_sequence(
+        responses: Vec<String>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raw listener");
+        let address = listener.local_addr().expect("local address");
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.expect("accept raw client");
+                requests.push(read_raw_request(&mut stream).await);
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write raw response");
+                let _ = stream.shutdown().await;
+            }
+            requests
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    async fn finish_raw(handle: tokio::task::JoinHandle<Vec<String>>) -> Vec<String> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("raw server timed out")
+            .expect("raw server task")
+    }
+
+    fn raw_http(status_line: &str, body: &str, truncated: bool) -> String {
+        let declared = if truncated {
+            body.len() + 64
+        } else {
+            body.len()
+        };
+        format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n{body}"
+        )
+    }
+
+    fn client_for_base(base: &str) -> ApiClient {
+        let endpoints = Endpoints {
+            auth: format!("{base}/oauth2"),
+            v1: format!("{base}/v1"),
+            v2: format!("{base}/v2"),
+        };
+        let (tx, _rx) = unbounded_channel();
+        ApiClient::new(&test_config(), endpoints, tx)
+    }
+
+    #[tokio::test]
+    async fn stream_403_truncated_body_falls_back_to_high() {
+        let high_body = playback_info(
+            &bts_manifest("mp4a.40.2", None, &["https://cdn.example/track-123.m4a"]),
+            "application/vnd.tidal.bts",
+            None,
+            Some(44100),
+        )
+        .to_string();
+        let (base, server_task) = raw_sequence(vec![
+            raw_http(
+                "403 Forbidden",
+                "{\"errors\":[{\"detail\":\"Not entitled",
+                true,
+            ),
+            raw_http("200 OK", &high_body, false),
+        ])
+        .await;
+
+        let client = client_for_base(&base);
+        let info = client
+            .resolve_stream(123, QualityPref::LosslessPreferred)
+            .await
+            .expect("a truncated 403 body must still count as tier-not-entitled");
+
+        assert_eq!(info.tier, StreamTier::High);
+        assert_eq!(info.codec, StreamCodec::Aac);
+        assert_eq!(
+            info.urls,
+            vec!["https://cdn.example/track-123.m4a".to_owned()]
+        );
+
+        let requests = finish_raw(server_task).await;
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].starts_with("GET /v1/tracks/123/playbackinfopostpaywall?"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("audioquality=LOSSLESS"),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[1].contains("audioquality=HIGH"), "{}", requests[1]);
+    }
+
+    #[tokio::test]
+    async fn stream_retry_401_truncated_body_is_unauthorized() {
+        let (base, server_task) = raw_sequence(vec![
+            raw_http(
+                "401 Unauthorized",
+                "{\"errors\":[{\"detail\":\"Token expired\"}]}",
+                false,
+            ),
+            raw_http(
+                "200 OK",
+                "{\"access_token\":\"retry-access\",\"refresh_token\":\"refresh-2\",\"expires_in\":3600}",
+                false,
+            ),
+            raw_http(
+                "200 OK",
+                "{\"sessionId\":\"sess\",\"userId\":7,\"countryCode\":\"US\"}",
+                false,
+            ),
+            raw_http(
+                "401 Unauthorized",
+                "{\"errors\":[{\"detail\":\"Still rejected",
+                true,
+            ),
+        ])
+        .await;
+
+        let client = client_for_base(&base);
+        let err = client
+            .resolve_stream(123, QualityPref::LosslessPreferred)
+            .await
+            .expect_err("a truncated 401 body on retry must stay Unauthorized");
+
+        match err {
+            ApiError::Unauthorized(message) => {
+                assert!(message.contains("401"), "{message}");
+            }
+            other => panic!("expected Unauthorized, got {other:?}"),
+        }
+
+        let requests = finish_raw(server_task).await;
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests[1].starts_with("POST /oauth2/token"),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[2].starts_with("GET /v1/sessions"),
+            "{}",
+            requests[2]
+        );
+        assert!(
+            requests[3].starts_with("GET /v1/tracks/123/playbackinfopostpaywall?"),
+            "{}",
+            requests[3]
+        );
+        assert!(
+            requests[3]
+                .to_ascii_lowercase()
+                .contains("bearer retry-access"),
+            "{}",
+            requests[3]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_transport_error_strips_request_url_and_session_id() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let address = listener.local_addr().expect("local address");
+        drop(listener);
+        let base = format!("http://{address}");
+        let client = client_for_base(&base);
+
+        let err = client
+            .resolve_stream(98765, QualityPref::LosslessPreferred)
+            .await
+            .expect_err("unreachable playback endpoint must be a transport error");
+
+        match err {
+            ApiError::Transport(message) => {
+                assert!(
+                    !message.contains(&address.to_string()),
+                    "URL leaked: {message}"
+                );
+                assert!(!message.contains("127.0.0.1"), "host leaked: {message}");
+                assert!(
+                    !message.contains("playbackinfopostpaywall"),
+                    "path leaked: {message}"
+                );
+                assert!(!message.contains("98765"), "track id leaked: {message}");
+                assert!(
+                    !message.contains("sessionId"),
+                    "session param leaked: {message}"
+                );
+                assert!(
+                    !message.contains("=sess"),
+                    "session value leaked: {message}"
+                );
+                assert!(!message.contains("countryCode"), "query leaked: {message}");
+            }
+            other => panic!("expected Transport, got {other:?}"),
+        }
+    }
 }

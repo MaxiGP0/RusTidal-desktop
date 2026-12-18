@@ -345,6 +345,23 @@ fn rename_body(uuid: &str, name: &str) -> Value {
     serde_json::json!({"data": {"id": uuid, "type": "playlists", "attributes": {"name": name}}})
 }
 
+/// Classifies an error returned by the create request. A 5xx or 429 answer can
+/// arrive after Tidal committed the playlist (or from an intermediary), so it
+/// gets the same unknown-outcome guidance as a lost response. Other HTTP
+/// rejections (definitive 4xx, with 401 already handled by the core) remain
+/// ordinary errors without refresh-before-retry guidance.
+fn create_http_failure(err: ApiError) -> ApiError {
+    match err {
+        ApiError::Api { status, message } if status >= 500 || status == 429 => ApiError::Api {
+            status,
+            message: format!(
+                "create_playlist: outcome unknown — refresh playlists before retrying: {message}"
+            ),
+        },
+        other => other,
+    }
+}
+
 impl ApiClient {
     /// Drains every page of the user's playlist collection (owned + followed).
     pub async fn get_user_playlists(&self) -> Result<Vec<Playlist>, ApiError> {
@@ -413,11 +430,12 @@ impl ApiClient {
     /// treat certain errors as **"maybe created"**: if Tidal accepted the
     /// create but acknowledged it without a usable UUID, the error is
     /// [`ApiError::Api`] saying the playlist may have been created; if the
-    /// request may have reached Tidal but no response arrived (a post-send
-    /// transport failure, unlike a connect-phase failure), the error is
-    /// [`ApiError::Transport`] with an unknown outcome. In either case,
-    /// refresh/reload the user's playlists to recover the playlist instead of
-    /// automatically retrying the create.
+    /// request may have reached Tidal but no usable response arrived (a
+    /// post-send transport failure, a connect failure after a redirect hop,
+    /// or a 5xx/429 answer), the error carries unknown-outcome guidance. In
+    /// either case, refresh/reload the user's playlists to recover the playlist
+    /// instead of automatically retrying the create. Definitive 4xx rejections
+    /// (other than 401, handled by the core refresh) stay ordinary errors.
     pub async fn create_playlist(&self, name: &str) -> Result<Playlist, ApiError> {
         let body = serde_json::json!({"data": {"type": "playlists", "attributes": {
             "name": name, "description": "", "accessType": "UNLISTED"
@@ -427,7 +445,7 @@ impl ApiClient {
             .await
         {
             Ok(result) => result,
-            Err(SendFailure::NotSent(err)) => return Err(err),
+            Err(SendFailure::NotSent(err)) => return Err(create_http_failure(err)),
             Err(SendFailure::OutcomeUnknown(detail)) => {
                 return Err(ApiError::Transport(format!(
                     "create_playlist: outcome unknown — refresh playlists before retrying: {detail}"
@@ -1785,5 +1803,156 @@ mod tests {
             }
             other => panic!("expected plain Transport connect error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn create_playlist_server_errors_mark_outcome_unknown_while_4xx_is_rejection() {
+        for (status, unknown) in [
+            (500u16, true),
+            (503, true),
+            (429, true),
+            (400, false),
+            (403, false),
+            (409, false),
+        ] {
+            let server = MockServer::start().await;
+            let detail = format!("detail-{status}");
+            Mock::given(method("POST"))
+                .and(path("/v2/playlists"))
+                .and(bearer_token("test-token"))
+                .and(query_param("countryCode", "US"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                    "errors": [{ "detail": detail.clone() }]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let (client, _rx) = test_client(&server);
+            let err = client
+                .create_playlist("Road Trip")
+                .await
+                .expect_err("an error HTTP status must fail");
+
+            match err {
+                ApiError::Api {
+                    status: got,
+                    message,
+                } => {
+                    assert_eq!(got, status);
+                    if unknown {
+                        assert!(message.contains("outcome unknown"), "{status}: {message}");
+                        assert!(
+                            message.contains("refresh playlists before retrying"),
+                            "{status}: {message}"
+                        );
+                    } else {
+                        assert!(message.contains(&detail), "{status}: {message}");
+                        assert!(!message.contains("outcome unknown"), "{status}: {message}");
+                        assert!(
+                            !message.contains("refresh playlists"),
+                            "{status}: {message}"
+                        );
+                    }
+                }
+                other => panic!("status {status}: expected Api error, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_playlist_redirect_hop_failure_is_outcome_unknown() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_address = closed.local_addr().expect("local address");
+        drop(closed);
+        let redirect_target = format!("http://{closed_address}/redirected-create");
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/playlists"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", redirect_target))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let err = client
+            .create_playlist("Road Trip")
+            .await
+            .expect_err("a redirect hop followed by a failed connect is not a definite non-create");
+
+        match err {
+            ApiError::Transport(message) => {
+                assert!(
+                    message.contains("create_playlist: outcome unknown"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("refresh playlists before retrying"),
+                    "{message}"
+                );
+                assert!(!message.contains("127.0.0.1"), "URL leaked: {message}");
+                assert!(
+                    !message.contains("/redirected-create"),
+                    "redirect URL leaked: {message}"
+                );
+            }
+            other => panic!("expected Transport outcome-unknown error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_playlist_truncated_500_body_preserves_unknown_outcome() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local listener");
+        let address = listener.local_addr().expect("local address");
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut stream, _) = listener.accept().await.expect("accept client");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = "{\"errors\":[{\"detail\":\"Internal";
+            let response = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len() + 50
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let base = format!("http://{address}");
+        let (tx, _rx) = unbounded_channel();
+        let client = ApiClient::new(
+            &test_config(),
+            Endpoints {
+                auth: format!("{base}/oauth2"),
+                v1: format!("{base}/v1"),
+                v2: format!("{base}/v2"),
+            },
+            tx,
+        );
+
+        let err = client
+            .create_playlist("Road Trip")
+            .await
+            .expect_err("a truncated 500 must not look like success");
+        match err {
+            ApiError::Api { status, message } => {
+                assert_eq!(status, 500);
+                assert!(message.contains("outcome unknown"), "{message}");
+                assert!(
+                    message.contains("refresh playlists before retrying"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Api 500 outcome-unknown, got {other:?}"),
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("raw server timed out")
+            .expect("raw server task");
     }
 }

@@ -8,6 +8,8 @@
 //! becomes [`AuthError::Transport`] so callers never sign the user out on a
 //! flaky network.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -121,6 +123,26 @@ pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(HTTP_TIMEOUT)
+        .build()
+        .expect("failed to build HTTP client")
+}
+
+/// HTTP client that follows up to 10 redirects like the default policy while
+/// setting `saw_redirect` before any hop is followed. Used for non-idempotent
+/// writes so a connect failure after a followed redirect is not mistaken for
+/// a request that was never delivered.
+pub fn http_client_tracking_redirects(saw_redirect: Arc<AtomicBool>) -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            saw_redirect.store(true, Ordering::SeqCst);
+            if attempt.previous().len() > 10 {
+                attempt.error("too many redirects")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .expect("failed to build HTTP client")
 }
