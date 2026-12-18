@@ -38,6 +38,11 @@ pub struct Strings {
     pub login_retry: &'static str,
     pub login_cancelled: &'static str,
     pub login_denied: &'static str,
+    pub login_cancelling: &'static str,
+    pub login_saving: &'static str,
+    pub login_save_failed: &'static str,
+    pub login_incomplete: &'static str,
+    pub login_worker_unavailable: &'static str,
     pub back: &'static str,
     pub view_album: &'static str,
     pub settings_title: &'static str,
@@ -93,6 +98,11 @@ pub static STRINGS_ES: Strings = Strings {
     login_retry: "Reintentar",
     login_cancelled: "Inicio de sesión cancelado.",
     login_denied: "Se denegó el acceso a tu cuenta.",
+    login_cancelling: "Cancelando…",
+    login_saving: "Guardando sesión…",
+    login_save_failed: "No se pudo guardar la sesión. Vuelve a intentarlo.",
+    login_incomplete: "Tidal no devolvió una sesión completa. Vuelve a intentarlo.",
+    login_worker_unavailable: "El servicio de red no está disponible. Vuelve a intentarlo.",
     back: "Volver",
     view_album: "Álbum",
     settings_title: "Ajustes",
@@ -126,6 +136,11 @@ pub static STRINGS_EN: Strings = Strings {
     login_retry: "Retry",
     login_cancelled: "Sign-in cancelled.",
     login_denied: "Access to your account was denied.",
+    login_cancelling: "Cancelling…",
+    login_saving: "Saving session…",
+    login_save_failed: "Could not save the session. Please try again.",
+    login_incomplete: "Tidal did not return a complete session. Please try again.",
+    login_worker_unavailable: "The network worker is unavailable. Please try again.",
     back: "Back",
     view_album: "Album",
     settings_title: "Settings",
@@ -192,6 +207,11 @@ mod tests {
             login_retry,
             login_cancelled,
             login_denied,
+            login_cancelling,
+            login_saving,
+            login_save_failed,
+            login_incomplete,
+            login_worker_unavailable,
             back,
             view_album,
             settings_title,
@@ -224,6 +244,11 @@ mod tests {
             ("login_retry", login_retry),
             ("login_cancelled", login_cancelled),
             ("login_denied", login_denied),
+            ("login_cancelling", login_cancelling),
+            ("login_saving", login_saving),
+            ("login_save_failed", login_save_failed),
+            ("login_incomplete", login_incomplete),
+            ("login_worker_unavailable", login_worker_unavailable),
             ("back", back),
             ("view_album", view_album),
             ("settings_title", settings_title),
@@ -246,7 +271,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 30, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 35, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

@@ -2,20 +2,41 @@
 
 use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText, Vec2};
 
+use crate::api::{ACCESS_DENIED_CODE, EXPIRED_CODE, INCOMPLETE_SESSION_CODE};
 use crate::app::{App, LoginUiState};
 use crate::i18n::{self, Strings};
 use crate::ui::theme;
 
+const LOGIN_CARD_MAX_INNER_WIDTH: f32 = 420.0;
+const LOGIN_CARD_WIDE_PADDING_X: i8 = 32;
+const LOGIN_CARD_NARROW_PADDING_X: i8 = 16;
+const LOGIN_CARD_WIDE_THRESHOLD: f32 =
+    LOGIN_CARD_MAX_INNER_WIDTH + 2.0 * LOGIN_CARD_WIDE_PADDING_X as f32 + 16.0;
+
+/// Returns `(inner_width, horizontal_padding)` for the login card so it never
+/// exceeds the available central width (456 pt at the 1024 px minimum window).
+pub(crate) fn login_card_layout(available_width: f32) -> (f32, i8) {
+    let available = available_width.max(0.0);
+    let padding_x = if available >= LOGIN_CARD_WIDE_THRESHOLD {
+        LOGIN_CARD_WIDE_PADDING_X
+    } else {
+        LOGIN_CARD_NARROW_PADDING_X
+    };
+    let inner = (available - 2.0 * padding_x as f32).clamp(0.0, LOGIN_CARD_MAX_INNER_WIDTH);
+    (inner, padding_x)
+}
+
 /// Localized message for the error states; `None` while no error is shown.
 ///
 /// The worker emits language-neutral codes (`expired_token`,
-/// `access_denied`) for the known OAuth outcomes; any other text is a raw
-/// diagnostic message shown as-is.
+/// `access_denied`, `incomplete_session`) for the known outcomes; any other
+/// text is a raw diagnostic message shown as-is.
 pub(crate) fn status_message<'a>(state: &'a LoginUiState, s: &'a Strings) -> Option<&'a str> {
     match state {
         LoginUiState::Expired(detail) => Some(match detail.as_str() {
-            "" | "expired_token" => s.login_expired,
-            "access_denied" => s.login_denied,
+            "" | EXPIRED_CODE => s.login_expired,
+            ACCESS_DENIED_CODE => s.login_denied,
+            INCOMPLETE_SESSION_CODE => s.login_incomplete,
             other => other,
         }),
         LoginUiState::Failed(detail) => Some(if detail.is_empty() {
@@ -27,17 +48,23 @@ pub(crate) fn status_message<'a>(state: &'a LoginUiState, s: &'a Strings) -> Opt
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginAction {
+    None,
+    Begin,
+    Cancel,
+}
+
 /// Paints the Login view. Auto-starts the device flow the first time the view
 /// is shown while idle and signed out.
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let s = i18n::strings(app.lang);
 
     if !app.signed_in() && app.login == LoginUiState::Idle {
-        app.login = LoginUiState::Requesting;
-        app.api.start_login();
+        app.begin_login();
     }
 
-    let state = app.login.clone();
+    let mut action = LoginAction::None;
     ui.vertical_centered(|ui| {
         ui.add_space(36.0);
         ui.label(
@@ -47,23 +74,20 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         );
         ui.add_space(20.0);
 
+        let (card_inner_width, padding_x) = login_card_layout(ui.available_width());
         egui::Frame::new()
             .fill(theme::SURFACE)
             .corner_radius(CornerRadius::same(theme::RADIUS_LG))
-            .inner_margin(Margin::symmetric(32, 28))
+            .inner_margin(Margin::symmetric(padding_x, 28))
             .show(ui, |ui| {
-                ui.set_width(420.0);
-                ui.vertical_centered(|ui| match &state {
+                ui.set_width(card_inner_width);
+                ui.vertical_centered(|ui| match &app.login {
                     LoginUiState::Idle => {}
                     LoginUiState::Requesting => {
                         spinner_row(ui, s.common_loading);
                         ui.add_space(18.0);
                         if ui.add(secondary_button(s.login_cancel)).clicked() {
-                            app.api.cancel_login();
-                            // Failed with an empty detail renders the localized
-                            // "cancelled" message and keeps auto-start from
-                            // immediately restarting the flow.
-                            app.login = LoginUiState::Failed(String::new());
+                            action = LoginAction::Cancel;
                         }
                     }
                     LoginUiState::Waiting { user_code, url } => {
@@ -91,12 +115,17 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         spinner_row(ui, s.login_waiting);
                         ui.add_space(18.0);
                         if ui.add(secondary_button(s.login_cancel)).clicked() {
-                            app.api.cancel_login();
-                            app.login = LoginUiState::Failed(String::new());
+                            action = LoginAction::Cancel;
                         }
                     }
+                    LoginUiState::Cancelling => {
+                        spinner_row(ui, s.login_cancelling);
+                    }
+                    LoginUiState::Saving => {
+                        spinner_row(ui, s.login_saving);
+                    }
                     LoginUiState::Expired(_) | LoginUiState::Failed(_) => {
-                        let message = status_message(&state, s).unwrap_or_default().to_owned();
+                        let message = status_message(&app.login, s).unwrap_or_default().to_owned();
                         ui.label(
                             RichText::new(message)
                                 .font(theme::regular(15.0))
@@ -104,13 +133,18 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         );
                         ui.add_space(18.0);
                         if ui.add(primary_button(s.login_retry)).clicked() {
-                            app.login = LoginUiState::Requesting;
-                            app.api.start_login();
+                            action = LoginAction::Begin;
                         }
                     }
                 });
             });
     });
+
+    match action {
+        LoginAction::Begin => app.begin_login(),
+        LoginAction::Cancel => app.cancel_login(),
+        LoginAction::None => {}
+    }
 }
 
 fn spinner_row(ui: &mut egui::Ui, label: &str) {
@@ -158,6 +192,7 @@ fn secondary_button(label: &str) -> egui::Button<'static> {
 mod tests {
     use super::*;
     use crate::i18n::{Language, strings};
+    use crate::ui::shell::{CONTENT_MARGIN, RIGHT_PANEL_WIDTH, SIDEBAR_WIDTH};
 
     #[test]
     fn login_error_messages_localize_known_codes() {
@@ -177,6 +212,10 @@ mod tests {
             Some(en.login_denied)
         );
         assert_eq!(
+            status_message(&LoginUiState::Expired("incomplete_session".into()), es),
+            Some(es.login_incomplete)
+        );
+        assert_eq!(
             status_message(&LoginUiState::Expired("network error".into()), en),
             Some("network error")
         );
@@ -190,6 +229,8 @@ mod tests {
         );
         assert_eq!(status_message(&LoginUiState::Idle, en), None);
         assert_eq!(status_message(&LoginUiState::Requesting, en), None);
+        assert_eq!(status_message(&LoginUiState::Cancelling, en), None);
+        assert_eq!(status_message(&LoginUiState::Saving, en), None);
         assert_eq!(
             status_message(
                 &LoginUiState::Waiting {
@@ -200,5 +241,65 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn login_view_reports_worker_unavailable_instead_of_staying_requesting() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::at(
+            dir.path().join("roaming").join(crate::config::APP_DIR),
+            dir.path().join("local").join(crate::config::APP_DIR),
+        );
+        let (cmds, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_event_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let config_writer = crate::config::ConfigWriter::spawn(paths.clone());
+        let mut app = App::new_for_tests(
+            paths,
+            crate::config::Config::default(),
+            Language::En,
+            crate::api::ApiHandle { cmds },
+            api_rx,
+            config_writer,
+            LoginUiState::Idle,
+        );
+        // Simulate a dead worker: its command receiver is gone.
+        drop(cmd_rx);
+
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| app.show_login(ui));
+        output.drop_without_applying_deltas();
+
+        assert_eq!(
+            app.login,
+            LoginUiState::Failed(strings(Language::En).login_worker_unavailable.to_owned())
+        );
+        assert_eq!(app.login_attempt, None);
+    }
+
+    #[test]
+    fn login_card_fits_the_minimum_window_and_wide_windows() {
+        let central_at_1024 =
+            1024.0 - SIDEBAR_WIDTH - RIGHT_PANEL_WIDTH - 2.0 * CONTENT_MARGIN as f32;
+        assert_eq!(central_at_1024, 456.0);
+        let (inner, padding) = login_card_layout(central_at_1024);
+        assert!(inner + 2.0 * padding as f32 <= central_at_1024);
+        assert_eq!(padding, LOGIN_CARD_NARROW_PADDING_X);
+        assert!(inner >= 400.0, "code and buttons still fit at 1024 px");
+
+        let central_at_1280 =
+            1280.0 - SIDEBAR_WIDTH - RIGHT_PANEL_WIDTH - 2.0 * CONTENT_MARGIN as f32;
+        let (inner, padding) = login_card_layout(central_at_1280);
+        assert_eq!(inner, LOGIN_CARD_MAX_INNER_WIDTH);
+        assert_eq!(padding, LOGIN_CARD_WIDE_PADDING_X);
+        assert!(inner + 2.0 * padding as f32 <= central_at_1280);
+
+        for available in [320.0_f32, 400.0, 456.0, 600.0, 2000.0] {
+            let (inner, padding) = login_card_layout(available);
+            assert!(
+                inner + 2.0 * padding as f32 <= available.max(0.0) + 0.001,
+                "card must fit within {available} pt"
+            );
+            assert!(inner > 0.0);
+        }
     }
 }

@@ -19,8 +19,30 @@ pub const RIGHT_PANEL_WIDTH: f32 = 280.0;
 pub const TOP_BAR_HEIGHT: f32 = 56.0;
 
 const SIDEBAR_MARGIN: i8 = 16;
-const CONTENT_MARGIN: i8 = 28;
+pub(crate) const CONTENT_MARGIN: i8 = 28;
 const NAV_ROW_HEIGHT: f32 = 38.0;
+
+pub(crate) const COVER_GRID_GAP: f32 = 18.0;
+const COVER_GRID_MIN_TILE: f32 = 96.0;
+const COVER_GRID_MAX_TILE: f32 = 190.0;
+const COVER_GRID_MAX_COLS: usize = 6;
+
+/// Returns `(columns, tile_size)` for the cover grid so every tile stays inside
+/// `available_width`: up to 6 columns of 96-190 pt with 18 pt gaps, using fewer
+/// columns when the row cannot fit.
+pub(crate) fn cover_grid_layout(available_width: f32) -> (usize, f32) {
+    let available = available_width.max(0.0);
+    let mut columns = COVER_GRID_MAX_COLS;
+    while columns > 1 {
+        let needed = columns as f32 * COVER_GRID_MIN_TILE + (columns as f32 - 1.0) * COVER_GRID_GAP;
+        if needed <= available {
+            break;
+        }
+        columns -= 1;
+    }
+    let tile = (available - COVER_GRID_GAP * (columns as f32 - 1.0)) / columns as f32;
+    (columns, tile.clamp(0.0, COVER_GRID_MAX_TILE))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavItem {
@@ -414,23 +436,23 @@ fn placeholder_content(ui: &mut egui::Ui, title: &str) {
         .rect_filled(underline, CornerRadius::same(2), theme::ACCENT);
     ui.add_space(16.0);
 
-    // Cover grid placeholder (6 tiles).
-    let gap = 18.0_f32;
-    let cols = 6.0_f32;
+    // Cover grid placeholder (up to 6 tiles, fewer when the width is narrow).
     let avail_w = ui.available_width();
-    let tile = ((avail_w - gap * (cols - 1.0)) / cols).clamp(96.0, 190.0);
+    let (columns, tile) = cover_grid_layout(avail_w);
     let row_h = tile + 34.0;
     let (grid_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
     let p = ui.painter();
-    for i in 0..6 {
-        let x = grid_rect.left() + i as f32 * (tile + gap);
-        let cover = Rect::from_min_size(Pos2::new(x, grid_rect.top()), Vec2::splat(tile));
-        p.rect_filled(cover, CornerRadius::same(theme::RADIUS_LG), theme::SURFACE);
-        // Disc motif so the placeholder reads as a cover.
-        p.circle_filled(cover.center(), tile * 0.20, theme::SURFACE_ELEVATED);
-        p.circle_filled(cover.center(), tile * 0.055, theme::skeleton());
-        skeleton(p, x, cover.bottom() + 12.0, tile * 0.72, 10.0, 5);
-        skeleton(p, x, cover.bottom() + 28.0, tile * 0.45, 8.0, 4);
+    if tile > 0.0 {
+        for i in 0..columns {
+            let x = grid_rect.left() + i as f32 * (tile + COVER_GRID_GAP);
+            let cover = Rect::from_min_size(Pos2::new(x, grid_rect.top()), Vec2::splat(tile));
+            p.rect_filled(cover, CornerRadius::same(theme::RADIUS_LG), theme::SURFACE);
+            // Disc motif so the placeholder reads as a cover.
+            p.circle_filled(cover.center(), tile * 0.20, theme::SURFACE_ELEVATED);
+            p.circle_filled(cover.center(), tile * 0.055, theme::skeleton());
+            skeleton(p, x, cover.bottom() + 12.0, tile * 0.72, 10.0, 5);
+            skeleton(p, x, cover.bottom() + 28.0, tile * 0.45, 8.0, 4);
+        }
     }
     ui.add_space(22.0);
 
@@ -816,37 +838,119 @@ mod tests {
         );
     }
 
-    #[test]
-    fn signed_out_shell_renders_login_and_auto_starts_device_flow() {
-        let dir = tempfile::tempdir().unwrap();
+    fn test_app(
+        dir: &tempfile::TempDir,
+        login: LoginUiState,
+    ) -> (
+        App,
+        tokio::sync::mpsc::UnboundedReceiver<crate::api::worker::WorkerCmd>,
+    ) {
         let paths = crate::config::Paths::at(
             dir.path().join("roaming").join(crate::config::APP_DIR),
             dir.path().join("local").join(crate::config::APP_DIR),
         );
-        let (cmds, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmds, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_event_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App {
+        let config_writer = crate::config::ConfigWriter::spawn(paths.clone());
+        let app = App::new_for_tests(
             paths,
-            config: crate::config::Config::default(),
-            lang: Language::En,
-            offline: false,
-            view: View::Home,
-            nav_stack: Vec::new(),
-            api: crate::api::ApiHandle { cmds },
+            crate::config::Config::default(),
+            Language::En,
+            crate::api::ApiHandle { cmds },
             api_rx,
-            next_request_id: 1,
-            pending: std::collections::HashMap::new(),
-            login: LoginUiState::Idle,
-        };
+            config_writer,
+            login,
+        );
+        (app, cmd_rx)
+    }
+
+    #[test]
+    fn signed_out_shell_renders_login_and_auto_starts_device_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir, LoginUiState::Idle);
 
         let ctx = egui::Context::default();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui, &mut app));
         output.drop_without_applying_deltas();
 
         assert_eq!(app.login, LoginUiState::Requesting);
+        assert_eq!(app.login_attempt, Some(1));
         assert!(matches!(
             cmd_rx.try_recv(),
-            Ok(crate::api::worker::WorkerCmd::StartLogin)
+            Ok(crate::api::worker::WorkerCmd::StartLogin { attempt_id: 1 })
         ));
+    }
+
+    #[test]
+    fn cover_grid_fits_narrow_and_wide_widths() {
+        // 1024 px window leaves 456 pt for the content area.
+        let narrow = 456.0_f32;
+        let (cols, tile) = cover_grid_layout(narrow);
+        assert!(cols < 6, "six columns cannot fit in {narrow} pt");
+        assert!(cols >= 1);
+        let used = cols as f32 * tile + (cols as f32 - 1.0) * COVER_GRID_GAP;
+        assert!(used <= narrow + 0.001, "grid overflows: used {used}");
+        assert!(tile >= 96.0, "tiles keep the 96 pt minimum");
+
+        // 1280 px window leaves 712 pt: six columns fit.
+        let (cols, tile) = cover_grid_layout(712.0);
+        assert_eq!(cols, 6);
+        let used = cols as f32 * tile + (cols as f32 - 1.0) * COVER_GRID_GAP;
+        assert!(used <= 712.0 + 0.001);
+
+        for available in [120.0_f32, 240.0, 300.0, 456.0, 712.0, 1400.0] {
+            let (cols, tile) = cover_grid_layout(available);
+            assert!((1..=6).contains(&cols));
+            let used = cols as f32 * tile + (cols as f32 - 1.0) * COVER_GRID_GAP;
+            assert!(
+                used <= available + 0.001,
+                "grid of {cols} x {tile} overflows {available}"
+            );
+            assert!(tile <= 190.0);
+            if available >= 96.0 {
+                assert!(
+                    tile >= 96.0 - 0.001,
+                    "tile {tile} below minimum at {available}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn login_waiting_state_renders_at_minimum_window_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(
+            &dir,
+            LoginUiState::Waiting {
+                user_code: "ABCD-1234".into(),
+                url: "https://link.tidal.com/ABCD-1234".into(),
+            },
+        );
+        app.login_attempt = Some(1);
+
+        let ctx = egui::Context::default();
+        for (width, height) in [(1024.0_f32, 680.0_f32), (1280.0, 800.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| show(ui, &mut app));
+            output.drop_without_applying_deltas();
+
+            assert_eq!(
+                app.login,
+                LoginUiState::Waiting {
+                    user_code: "ABCD-1234".into(),
+                    url: "https://link.tidal.com/ABCD-1234".into(),
+                }
+            );
+            assert!(
+                cmd_rx.try_recv().is_err(),
+                "waiting state must not start a new flow"
+            );
+        }
     }
 }

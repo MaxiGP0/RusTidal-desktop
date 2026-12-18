@@ -29,6 +29,8 @@ const USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 12; wv) AppleWebKit/537.36
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
+/// Conservative fallback when `/device_authorization` omits `expiresIn`.
+const DEFAULT_DEVICE_EXPIRES_IN_SECS: u64 = 300;
 const ERROR_SNIPPET_MAX_CHARS: usize = 200;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +39,8 @@ pub struct DeviceAuthStart {
     pub user_code: String,
     pub verification_uri_complete: String,
     pub interval: u64,
+    /// Lifetime of the device code in seconds (`expiresIn`).
+    pub expires_in: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -79,7 +83,9 @@ pub enum AuthError {
 pub enum DevicePoll {
     Authorized(TokenResponse),
     Pending,
-    SlowDown(u64),
+    /// RFC 8628 `slow_down`: `Some(interval)` when the server supplied a new
+    /// interval, `None` when the caller must apply the default +5 s backoff.
+    SlowDown(Option<u64>),
     Expired,
     AccessDenied,
     Failed(String),
@@ -97,6 +103,8 @@ struct DeviceAuthWire {
     verification_uri_complete: String,
     #[serde(default)]
     interval: Option<Value>,
+    #[serde(rename = "expiresIn", default)]
+    expires_in: Option<Value>,
 }
 
 /// Client id override from config, or the built-in TV client id.
@@ -179,6 +187,11 @@ pub async fn start_device_flow(
             .as_ref()
             .and_then(json_u64)
             .unwrap_or(DEFAULT_POLL_INTERVAL_SECS),
+        expires_in: wire
+            .expires_in
+            .as_ref()
+            .and_then(json_u64)
+            .unwrap_or(DEFAULT_DEVICE_EXPIRES_IN_SECS),
     })
 }
 
@@ -229,10 +242,7 @@ pub async fn poll_device_token(
             match value.get("error").and_then(Value::as_str).map(str::trim) {
                 Some("authorization_pending") => return DevicePoll::Pending,
                 Some("slow_down") => {
-                    let interval = value
-                        .get("interval")
-                        .and_then(json_u64)
-                        .unwrap_or(DEFAULT_POLL_INTERVAL_SECS);
+                    let interval = value.get("interval").and_then(json_u64);
                     return DevicePoll::SlowDown(interval);
                 }
                 Some("expired_token") => return DevicePoll::Expired,
@@ -554,6 +564,7 @@ mod tests {
                 user_code: "ABCDEF".into(),
                 verification_uri_complete: "https://link.tidal.com/ABCDEF".into(),
                 interval: 5,
+                expires_in: 300,
             }
         );
 
@@ -692,11 +703,11 @@ mod tests {
         ));
         assert!(matches!(
             poll_case(400, json!({"error": "slow_down", "interval": 12})).await,
-            DevicePoll::SlowDown(12)
+            DevicePoll::SlowDown(Some(12))
         ));
         assert!(matches!(
             poll_case(400, json!({"error": "slow_down"})).await,
-            DevicePoll::SlowDown(5)
+            DevicePoll::SlowDown(None)
         ));
         assert!(matches!(
             poll_case(400, json!({"error": "expired_token"})).await,
@@ -1128,7 +1139,27 @@ mod tests {
                 user_code: "UC".into(),
                 verification_uri_complete: "https://link.tidal.com/UC".into(),
                 interval: 5,
+                expires_in: 300,
             }
         );
+
+        // String-encoded expires_in is parsed leniently.
+        let expires_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/device_authorization"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "deviceCode": "dc2",
+                "userCode": "UC2",
+                "verificationUriComplete": "https://link.tidal.com/UC2",
+                "interval": "2",
+                "expiresIn": "120"
+            })))
+            .mount(&expires_server)
+            .await;
+        let start = start_device_flow(&http_client(), &expires_server.uri(), "cid")
+            .await
+            .expect("string lifetimes must parse");
+        assert_eq!(start.interval, 2);
+        assert_eq!(start.expires_in, 120);
     }
 }
