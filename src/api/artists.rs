@@ -199,6 +199,19 @@ impl ApiClient {
             .await?;
         Ok(parse_artist_bio(&resp))
     }
+
+    pub async fn set_follow_artist(&self, artist_id: u64, follow: bool) -> Result<(), ApiError> {
+        let body = serde_json::json!({"data": [{"id": artist_id.to_string(), "type": "artists"}]});
+        let path = "/userCollectionArtists/me/relationships/items";
+        if follow {
+            self.post_openapi_json(path, &body).await?;
+            tracing::debug!(artist_id, "followed artist");
+        } else {
+            self.delete_openapi_json(path, &body).await?;
+            tracing::debug!(artist_id, "unfollowed artist");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

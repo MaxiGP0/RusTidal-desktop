@@ -9,6 +9,7 @@ mod mixes;
 mod playlists;
 mod radio;
 mod search;
+mod streaming;
 mod tracks;
 
 use std::collections::{HashMap, HashSet};

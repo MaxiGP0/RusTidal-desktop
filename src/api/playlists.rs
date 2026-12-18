@@ -259,6 +259,84 @@ fn parse_owned_ids_page(resp: &Value) -> (Vec<String>, Option<NextPage>) {
     (ids, parse_next_page(resp, None))
 }
 
+/// Parses the `POST /playlists` response into the newly created playlist.
+/// The create response carries no item count, so a fresh playlist reports 0.
+fn parse_created_playlist(resp: &Value) -> Result<Playlist, ApiError> {
+    let Some(data) = resp.get("data").filter(|data| data.is_object()) else {
+        return Err(ApiError::Transport(
+            "invalid response: created playlist missing data".to_owned(),
+        ));
+    };
+    let Some(uuid) = data.get("id").and_then(Value::as_str) else {
+        return Err(ApiError::Transport(
+            "invalid response: created playlist missing data.id".to_owned(),
+        ));
+    };
+    let attrs = data.get("attributes");
+    let text = |key: &str| {
+        attrs
+            .and_then(|attrs| attrs.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    Ok(Playlist {
+        uuid: uuid.to_owned(),
+        title: text("name").unwrap_or_default(),
+        number_of_tracks: Some(0),
+        description: text("description"),
+        cover: None,
+        // Stands in for the collection's addedAt so "last added" sorts it first.
+        added_at: text("createdAt"),
+        playlist_type: text("playlistType"),
+    })
+}
+
+/// Reads the outcome of a single-track add. `skipped` is checked first because
+/// Tidal answers 200 whether or not it accepted the track.
+fn parse_add_outcome(resp: &Value) -> Result<AddOutcome, ApiError> {
+    if let Some(skipped) = resp
+        .pointer("/meta/skipped")
+        .and_then(Value::as_array)
+        .and_then(|skipped| skipped.first())
+    {
+        let reason = skipped
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("UNKNOWN");
+        return Ok(AddOutcome::Skipped {
+            reason: reason.to_owned(),
+        });
+    }
+    match resp.pointer("/data/0/meta/itemId").and_then(Value::as_str) {
+        Some(item_id) => Ok(AddOutcome::Added {
+            item_id: item_id.to_owned(),
+        }),
+        None => Err(ApiError::Transport(
+            "invalid response: add to playlist carries neither an itemId nor a skipped entry"
+                .to_owned(),
+        )),
+    }
+}
+
+fn remove_item_body(track_id: u64, item_id: &str) -> Value {
+    serde_json::json!({"data": [{"id": track_id.to_string(), "type": "tracks",
+        "meta": {"itemId": item_id}}]})
+}
+
+/// Move-to-end omits the whole top-level `meta`, the form verified live.
+fn move_body(track_id: u64, item_id: &str, before: Option<&str>) -> Value {
+    let mut body = serde_json::json!({"data": [{"id": track_id.to_string(), "type": "tracks",
+        "meta": {"itemId": item_id}}]});
+    if let Some(before) = before {
+        body["meta"] = serde_json::json!({"positionBefore": before});
+    }
+    body
+}
+
+fn rename_body(uuid: &str, name: &str) -> Value {
+    serde_json::json!({"data": {"id": uuid, "type": "playlists", "attributes": {"name": name}}})
+}
+
 impl ApiClient {
     /// Drains every page of the user's playlist collection (owned + followed).
     pub async fn get_user_playlists(&self) -> Result<Vec<Playlist>, ApiError> {
@@ -319,6 +397,106 @@ impl ApiClient {
         };
         Ok(parse_playlist_page(&resp, Some(uuid)))
     }
+
+    pub async fn create_playlist(&self, name: &str) -> Result<Playlist, ApiError> {
+        let body = serde_json::json!({"data": {"type": "playlists", "attributes": {
+            "name": name, "description": "", "accessType": "UNLISTED"
+        }}});
+        let resp = self
+            .send_openapi_json(Method::POST, "/playlists", Some(&body))
+            .await?;
+        let playlist = parse_created_playlist(&resp)?;
+        tracing::debug!("created playlist {}", playlist.uuid);
+        Ok(playlist)
+    }
+
+    pub async fn rename_playlist(&self, uuid: &str, name: &str) -> Result<(), ApiError> {
+        self.send_openapi_json(
+            Method::PATCH,
+            &format!("/playlists/{uuid}"),
+            Some(&rename_body(uuid, name)),
+        )
+        .await?;
+        tracing::debug!("renamed playlist {uuid}");
+        Ok(())
+    }
+
+    /// Sent with no body, matching the form verified against the live API.
+    pub async fn delete_playlist(&self, uuid: &str) -> Result<(), ApiError> {
+        self.send_openapi_json(Method::DELETE, &format!("/playlists/{uuid}"), None)
+            .await?;
+        tracing::debug!("deleted playlist {uuid}");
+        Ok(())
+    }
+
+    pub async fn add_to_playlist(&self, uuid: &str, track_id: u64) -> Result<AddOutcome, ApiError> {
+        let body = serde_json::json!({"data": [{"id": track_id.to_string(), "type": "tracks"}]});
+        let resp = self
+            .send_openapi_json(
+                Method::POST,
+                &format!("/playlists/{uuid}/relationships/items"),
+                Some(&body),
+            )
+            .await?;
+        let outcome = parse_add_outcome(&resp)?;
+        match &outcome {
+            AddOutcome::Added { item_id } => {
+                tracing::debug!("added track {track_id} to playlist {uuid} as item {item_id}");
+            }
+            AddOutcome::Skipped { reason } => {
+                tracing::warn!("Tidal skipped track {track_id} for playlist {uuid}: {reason}");
+            }
+        }
+        Ok(outcome)
+    }
+
+    pub async fn remove_from_playlist(
+        &self,
+        uuid: &str,
+        track_id: u64,
+        item_id: &str,
+    ) -> Result<(), ApiError> {
+        self.send_openapi_json(
+            Method::DELETE,
+            &format!("/playlists/{uuid}/relationships/items"),
+            Some(&remove_item_body(track_id, item_id)),
+        )
+        .await?;
+        tracing::debug!("removed item {item_id} (track {track_id}) from playlist {uuid}");
+        Ok(())
+    }
+
+    /// `before_item_id` is the entry this one lands in front of; `None` moves
+    /// it to the end.
+    pub async fn move_in_playlist(
+        &self,
+        uuid: &str,
+        track_id: u64,
+        item_id: &str,
+        before_item_id: Option<&str>,
+    ) -> Result<(), ApiError> {
+        self.send_openapi_json(
+            Method::PATCH,
+            &format!("/playlists/{uuid}/relationships/items"),
+            Some(&move_body(track_id, item_id, before_item_id)),
+        )
+        .await?;
+        tracing::debug!("moved item {item_id} in playlist {uuid} before {before_item_id:?}");
+        Ok(())
+    }
+
+    pub async fn set_playlist_saved(&self, uuid: &str, saved: bool) -> Result<(), ApiError> {
+        let body = serde_json::json!({"data": [{"id": uuid, "type": "playlists"}]});
+        let path = "/userCollectionPlaylists/me/relationships/items";
+        if saved {
+            self.post_openapi_json(path, &body).await?;
+            tracing::debug!("saved playlist {uuid}");
+        } else {
+            self.delete_openapi_json(path, &body).await?;
+            tracing::debug!("unsaved playlist {uuid}");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -326,7 +504,9 @@ mod tests {
     use super::*;
     use crate::api::test_support::*;
     use serde_json::json;
-    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+    use wiremock::matchers::{
+        bearer_token, body_json, method, path, query_param, query_param_is_missing,
+    };
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const USER_PLAYLISTS_PAGE_1: &str = r#"{
@@ -1101,5 +1281,342 @@ mod tests {
                 .is_empty(),
             "no cursor request is sent for the playlist relationship path"
         );
+    }
+
+    #[tokio::test]
+    async fn playlist_create_rename_delete_request_shapes() {
+        let server = MockServer::start().await;
+
+        let created_body = json!({
+            "data": {
+                "type": "playlists",
+                "attributes": { "name": "Road Trip", "description": "", "accessType": "UNLISTED" }
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/v2/playlists"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .and(body_json(created_body.clone()))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "data": {
+                    "id": "pl-new",
+                    "type": "playlists",
+                    "attributes": {
+                        "name": "Road Trip",
+                        "description": "",
+                        "createdAt": "2026-10-15T18:20:19.824299Z",
+                        "accessType": "UNLISTED",
+                        "playlistType": "USER"
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let rename_body = json!({
+            "data": {
+                "id": "pl-new",
+                "type": "playlists",
+                "attributes": { "name": "New Name" }
+            }
+        });
+        Mock::given(method("PATCH"))
+            .and(path("/v2/playlists/pl-new"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .and(body_json(rename_body.clone()))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/v2/playlists/pl-new"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let playlist = client
+            .create_playlist("Road Trip")
+            .await
+            .expect("create playlist should parse");
+        assert_eq!(playlist.uuid, "pl-new");
+        assert_eq!(playlist.title, "Road Trip");
+        assert_eq!(playlist.number_of_tracks, Some(0));
+        assert_eq!(playlist.description.as_deref(), Some(""));
+        assert_eq!(playlist.cover, None);
+        assert_eq!(
+            playlist.added_at.as_deref(),
+            Some("2026-10-15T18:20:19.824299Z")
+        );
+        assert_eq!(playlist.playlist_type.as_deref(), Some("USER"));
+
+        client
+            .rename_playlist("pl-new", "New Name")
+            .await
+            .expect("rename playlist");
+        client
+            .delete_playlist("pl-new")
+            .await
+            .expect("delete playlist");
+
+        let posts = requests_to(&server, "/v2/playlists").await;
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].method.as_str(), "POST");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&posts[0].body).unwrap(),
+            created_body
+        );
+
+        let patches = requests_to(&server, "/v2/playlists/pl-new")
+            .await
+            .into_iter()
+            .filter(|request| request.method.as_str() == "PATCH")
+            .collect::<Vec<_>>();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&patches[0].body).unwrap(),
+            rename_body
+        );
+
+        let deletes = requests_to(&server, "/v2/playlists/pl-new")
+            .await
+            .into_iter()
+            .filter(|request| request.method.as_str() == "DELETE")
+            .collect::<Vec<_>>();
+        assert_eq!(deletes.len(), 1);
+        assert!(
+            deletes[0].body.is_empty(),
+            "delete playlist is sent with no body"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_returns_added_and_skipped() {
+        let server = MockServer::start().await;
+
+        let added_body = json!({"data": [{"id": "431291038", "type": "tracks"}]});
+        Mock::given(method("POST"))
+            .and(path("/v2/playlists/uuid-added/relationships/items"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .and(body_json(added_body.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "431291038",
+                    "type": "tracks",
+                    "meta": {
+                        "itemId": "item-added",
+                        "addedAt": "2026-10-15T18:20:28.091909Z"
+                    }
+                }],
+                "meta": { "skipped": [] }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let skipped_body = json!({"data": [{"id": "189681882", "type": "tracks"}]});
+        Mock::given(method("POST"))
+            .and(path("/v2/playlists/uuid-skipped/relationships/items"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .and(body_json(skipped_body.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "189681882",
+                    "type": "tracks",
+                    "meta": { "itemId": "item-ignored" }
+                }],
+                "meta": {
+                    "skipped": [{
+                        "id": "189681882",
+                        "type": "tracks",
+                        "reason": "NOT_FOUND"
+                    }]
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        assert_eq!(
+            client
+                .add_to_playlist("uuid-added", 431291038)
+                .await
+                .expect("add should return Added"),
+            AddOutcome::Added {
+                item_id: "item-added".to_owned()
+            }
+        );
+        assert_eq!(
+            client
+                .add_to_playlist("uuid-skipped", 189681882)
+                .await
+                .expect("add should return Skipped"),
+            AddOutcome::Skipped {
+                reason: "NOT_FOUND".to_owned()
+            }
+        );
+
+        let requests = recorded(&server).await;
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.method.as_str(), "POST");
+            assert_eq!(
+                query_pairs(request),
+                vec![("countryCode".to_owned(), "US".to_owned())]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_and_move_playlist_item_include_item_ids() {
+        let server = MockServer::start().await;
+
+        let remove_body = json!({
+            "data": [{
+                "id": "555",
+                "type": "tracks",
+                "meta": { "itemId": "item-r" }
+            }]
+        });
+        Mock::given(method("DELETE"))
+            .and(path("/v2/playlists/uuid-r/relationships/items"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .and(body_json(remove_body.clone()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let move_body = json!({
+            "data": [{
+                "id": "666",
+                "type": "tracks",
+                "meta": { "itemId": "item-m" }
+            }],
+            "meta": { "positionBefore": "item-before" }
+        });
+        Mock::given(method("PATCH"))
+            .and(path("/v2/playlists/uuid-m/relationships/items"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .and(body_json(move_body.clone()))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let move_end_body = json!({
+            "data": [{
+                "id": "777",
+                "type": "tracks",
+                "meta": { "itemId": "item-end" }
+            }]
+        });
+        Mock::given(method("PATCH"))
+            .and(path("/v2/playlists/uuid-m2/relationships/items"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .and(body_json(move_end_body.clone()))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        client
+            .remove_from_playlist("uuid-r", 555, "item-r")
+            .await
+            .expect("remove should send item id");
+        client
+            .move_in_playlist("uuid-m", 666, "item-m", Some("item-before"))
+            .await
+            .expect("move before item");
+        client
+            .move_in_playlist("uuid-m2", 777, "item-end", None)
+            .await
+            .expect("move to end");
+
+        let removes = requests_to(&server, "/v2/playlists/uuid-r/relationships/items").await;
+        assert_eq!(removes.len(), 1);
+        assert_eq!(removes[0].method.as_str(), "DELETE");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&removes[0].body).unwrap(),
+            remove_body
+        );
+
+        let moves = requests_to(&server, "/v2/playlists/uuid-m/relationships/items").await;
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].method.as_str(), "PATCH");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&moves[0].body).unwrap(),
+            move_body
+        );
+
+        let end_moves = requests_to(&server, "/v2/playlists/uuid-m2/relationships/items").await;
+        assert_eq!(end_moves.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&end_moves[0].body).unwrap(),
+            move_end_body,
+            "moving to the end omits the top-level meta"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_and_unsave_playlist_request_shapes() {
+        let server = MockServer::start().await;
+        let body = json!({"data": [{"id": "uuid-save", "type": "playlists"}]});
+
+        Mock::given(method("POST"))
+            .and(path("/v2/userCollectionPlaylists/me/relationships/items"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .and(body_json(body.clone()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v2/userCollectionPlaylists/me/relationships/items"))
+            .and(bearer_token("test-token"))
+            .and(query_param("countryCode", "US"))
+            .and(body_json(body.clone()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        client
+            .set_playlist_saved("uuid-save", true)
+            .await
+            .expect("save playlist POST");
+        client
+            .set_playlist_saved("uuid-save", false)
+            .await
+            .expect("save playlist DELETE");
+
+        let requests = recorded(&server).await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method.as_str(), "POST");
+        assert_eq!(requests[1].method.as_str(), "DELETE");
+        for request in &requests {
+            assert_eq!(
+                request.url.path(),
+                "/v2/userCollectionPlaylists/me/relationships/items"
+            );
+            let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(sent, body);
+        }
     }
 }

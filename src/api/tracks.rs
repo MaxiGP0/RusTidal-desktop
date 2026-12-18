@@ -177,6 +177,19 @@ impl ApiClient {
             Err(err) => Err(err),
         }
     }
+
+    pub async fn set_favorite_track(&self, track_id: u64, favorite: bool) -> Result<(), ApiError> {
+        let body = serde_json::json!({"data": [{"id": track_id.to_string(), "type": "tracks"}]});
+        let path = "/userCollectionTracks/me/relationships/items";
+        if favorite {
+            self.post_openapi_json(path, &body).await?;
+            tracing::debug!(track_id, "favorited track");
+        } else {
+            self.delete_openapi_json(path, &body).await?;
+            tracing::debug!(track_id, "unfavorited track");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -184,7 +197,9 @@ mod tests {
     use super::*;
     use crate::api::test_support::*;
     use serde_json::json;
-    use wiremock::matchers::{bearer_token, method, path, query_param, query_param_is_missing};
+    use wiremock::matchers::{
+        bearer_token, body_json, method, path, query_param, query_param_is_missing,
+    };
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Trimmed capture of `GET /userCollectionTracks/me?include=items,items.artists`.
@@ -714,5 +729,94 @@ mod tests {
         }));
         assert!(parsed.lyrics.is_none());
         assert!(parsed.subtitles.is_none());
+    }
+
+    #[tokio::test]
+    async fn favorite_track_album_follow_add_and_remove_request_shapes() {
+        let server = MockServer::start().await;
+
+        let cases = [
+            (
+                "POST",
+                "/v2/userCollectionTracks/me/relationships/items",
+                json!({"data": [{"id": "101", "type": "tracks"}]}),
+            ),
+            (
+                "DELETE",
+                "/v2/userCollectionTracks/me/relationships/items",
+                json!({"data": [{"id": "101", "type": "tracks"}]}),
+            ),
+            (
+                "POST",
+                "/v2/userCollectionAlbums/me/relationships/items",
+                json!({"data": [{"id": "202", "type": "albums"}]}),
+            ),
+            (
+                "DELETE",
+                "/v2/userCollectionAlbums/me/relationships/items",
+                json!({"data": [{"id": "202", "type": "albums"}]}),
+            ),
+            (
+                "POST",
+                "/v2/userCollectionArtists/me/relationships/items",
+                json!({"data": [{"id": "303", "type": "artists"}]}),
+            ),
+            (
+                "DELETE",
+                "/v2/userCollectionArtists/me/relationships/items",
+                json!({"data": [{"id": "303", "type": "artists"}]}),
+            ),
+        ];
+        for (method_name, path_value, body) in &cases {
+            Mock::given(method(*method_name))
+                .and(path(*path_value))
+                .and(bearer_token("test-token"))
+                .and(query_param("countryCode", "US"))
+                .and(body_json((*body).clone()))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let (client, _rx) = test_client(&server);
+        client
+            .set_favorite_track(101, true)
+            .await
+            .expect("favorite track POST");
+        client
+            .set_favorite_track(101, false)
+            .await
+            .expect("favorite track DELETE");
+        client
+            .set_favorite_album(202, true)
+            .await
+            .expect("favorite album POST");
+        client
+            .set_favorite_album(202, false)
+            .await
+            .expect("favorite album DELETE");
+        client
+            .set_follow_artist(303, true)
+            .await
+            .expect("follow artist POST");
+        client
+            .set_follow_artist(303, false)
+            .await
+            .expect("follow artist DELETE");
+
+        let requests = recorded(&server).await;
+        assert_eq!(requests.len(), 6);
+        for (request, (method_name, path_value, body)) in requests.iter().zip(cases.iter()) {
+            assert_eq!(request.method.as_str(), *method_name);
+            assert_eq!(request.url.path(), *path_value);
+            assert_eq!(
+                query_pairs(request),
+                vec![("countryCode".to_owned(), "US".to_owned())]
+            );
+            let sent: serde_json::Value =
+                serde_json::from_slice(&request.body).expect("JSON request body");
+            assert_eq!(&sent, body);
+        }
     }
 }

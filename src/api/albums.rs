@@ -159,6 +159,19 @@ impl ApiClient {
         )
         .await
     }
+
+    pub async fn set_favorite_album(&self, album_id: u64, favorite: bool) -> Result<(), ApiError> {
+        let body = serde_json::json!({"data": [{"id": album_id.to_string(), "type": "albums"}]});
+        let path = "/userCollectionAlbums/me/relationships/items";
+        if favorite {
+            self.post_openapi_json(path, &body).await?;
+            tracing::debug!(album_id, "favorited album");
+        } else {
+            self.delete_openapi_json(path, &body).await?;
+            tracing::debug!(album_id, "unfavorited album");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
