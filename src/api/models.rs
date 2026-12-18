@@ -290,6 +290,9 @@ pub struct SearchPage<T> {
 pub struct PlaylistPage {
     pub tracks: Vec<Track>,
     pub total: u32,
+    /// Continuation link for the next page. Pass this value back unchanged as
+    /// the `next` argument of `get_playlist_tracks`; it is a link (playlist
+    /// relationship path, possibly carrying `page[cursor]`), never a raw cursor.
     pub next: Option<String>,
     pub description: Option<String>,
     pub cover: Option<String>,

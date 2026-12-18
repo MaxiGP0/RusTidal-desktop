@@ -3,6 +3,15 @@
 pub mod models;
 pub use models::*;
 
+mod albums;
+mod artists;
+mod mixes;
+mod playlists;
+mod radio;
+mod search;
+mod tracks;
+
+use std::collections::{HashMap, HashSet};
 use std::sync::RwLock as StdRwLock;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -518,6 +527,798 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+// ── Shared helpers for the catalog read modules ─────────────────────────────
+
+/// Next-page reference found in a JSON:API response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NextPage {
+    /// `links.next`: a v2 path (usually carrying its own query) or absolute URL.
+    Link(String),
+    /// `links.meta.nextCursor`: opaque cursor sent back as `page[cursor]`.
+    Cursor(String),
+}
+
+impl NextPage {
+    fn is_empty(&self) -> bool {
+        match self {
+            NextPage::Link(link) => link.trim().is_empty(),
+            NextPage::Cursor(cursor) => cursor.trim().is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PageSource {
+    Initial,
+    Cursor(String),
+    Link(String),
+}
+
+impl ApiClient {
+    /// Builds the URL for a v2 `path` + params, mirroring [`get_openapi`]'s
+    /// query (`countryCode` first, then the caller params).
+    fn openapi_url(&self, path: &str, params: &[(&str, String)]) -> Result<reqwest::Url, ApiError> {
+        let raw = join_url(&self.endpoints.v2, path);
+        let mut url = reqwest::Url::parse(&raw)
+            .map_err(|err| ApiError::Transport(format!("invalid API URL: {err}")))?;
+        let country = self.country_code();
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("countryCode", &country);
+            for (key, value) in params {
+                query.append_pair(key, value);
+            }
+        }
+        Ok(url)
+    }
+
+    /// Resolves a continuation link against the configured v2 base and rejects
+    /// any destination outside the configured API origin (scheme, host and
+    /// effective port must match; embedded credentials are refused) so the
+    /// bearer token is never attached to an arbitrary link. Missing `include`
+    /// and `countryCode` params are then appended.
+    fn build_openapi_link_url(
+        &self,
+        link: &str,
+        ensure_include: Option<&str>,
+    ) -> Result<reqwest::Url, ApiError> {
+        let base = reqwest::Url::parse(&self.endpoints.v2)
+            .map_err(|err| ApiError::Transport(format!("invalid API base URL: {err}")))?;
+        if !matches!(base.scheme(), "http" | "https") {
+            return Err(ApiError::Transport(
+                "unsupported API base URL scheme".to_owned(),
+            ));
+        }
+        let trimmed = link.trim();
+        let mut url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            reqwest::Url::parse(trimmed)
+                .map_err(|_| ApiError::Transport("invalid continuation URL".to_owned()))?
+        } else {
+            let base_str = base.as_str().trim_end_matches('/');
+            let joined = if let Some(rest) = trimmed.strip_prefix("/v2/") {
+                format!("{base_str}/{rest}")
+            } else {
+                format!("{base_str}/{}", trimmed.trim_start_matches('/'))
+            };
+            reqwest::Url::parse(&joined)
+                .map_err(|_| ApiError::Transport("invalid continuation URL".to_owned()))?
+        };
+        let same_origin = url.scheme() == base.scheme()
+            && url.host_str() == base.host_str()
+            && url.port_or_known_default() == base.port_or_known_default()
+            && url.username().is_empty()
+            && url.password().is_none();
+        if !same_origin {
+            return Err(ApiError::Transport(format!(
+                "refusing authenticated continuation outside the configured API origin: {}",
+                url.origin().ascii_serialization()
+            )));
+        }
+        let has_include = url.query_pairs().any(|(key, _)| key == "include");
+        let has_country = url.query_pairs().any(|(key, _)| key == "countryCode");
+        let country = self.country_code();
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(include) = ensure_include.map(str::trim).filter(|inc| !inc.is_empty())
+                && !has_include
+            {
+                query.append_pair("include", include);
+            }
+            if !has_country {
+                query.append_pair("countryCode", &country);
+            }
+        }
+        Ok(url)
+    }
+
+    /// GETs an arbitrary v2 link (`links.next` path or same-origin URL), adding
+    /// `include` and `countryCode` when the link does not carry them already.
+    pub(crate) async fn get_openapi_link(
+        &self,
+        link: &str,
+        ensure_include: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let url = self.build_openapi_link_url(link, ensure_include)?;
+        let text = self
+            .send_checked(Method::GET, url.as_str(), &[], None)
+            .await?;
+        parse_json(&text)
+    }
+
+    /// Drains every page of a paginated v2 endpoint, following `links.next`
+    /// and `links.meta.nextCursor` from `parse` until a page has no next page.
+    ///
+    /// Every request (initial, cursor or link; normalized as origin + path +
+    /// query pairs) is checked against the previously requested pages before
+    /// being fetched. A repeated request means pagination looped, so the drain
+    /// fails with `ApiError::Api { status: 508, .. }` instead of returning the
+    /// partial rows collected so far as if the list were complete.
+    pub(crate) async fn fetch_openapi_all<T>(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+        include_hint: Option<&str>,
+        parse: impl Fn(&Value) -> (Vec<T>, Option<NextPage>),
+    ) -> Result<Vec<T>, ApiError> {
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        let mut source = PageSource::Initial;
+        loop {
+            let url = match &source {
+                PageSource::Initial => self.openapi_url(path, params)?,
+                PageSource::Cursor(cursor) => {
+                    let mut all: Vec<(&str, String)> = params.to_vec();
+                    all.push(("page[cursor]", cursor.clone()));
+                    self.openapi_url(path, &all)?
+                }
+                PageSource::Link(link) => self.build_openapi_link_url(link, include_hint)?,
+            };
+            if !seen.insert(request_identity(&url)) {
+                return Err(ApiError::Api {
+                    status: 508,
+                    message: format!(
+                        "pagination loop detected: repeated request to {}",
+                        url.path()
+                    ),
+                });
+            }
+            let text = self
+                .send_checked(Method::GET, url.as_str(), &[], None)
+                .await?;
+            let resp: Value = parse_json(&text)?;
+            let (page_items, next) = parse(&resp);
+            items.extend(page_items);
+            let Some(next) = next.filter(|next| !next.is_empty()) else {
+                break;
+            };
+            source = match next {
+                NextPage::Link(link) => PageSource::Link(link),
+                NextPage::Cursor(cursor) => PageSource::Cursor(cursor),
+            };
+        }
+        Ok(items)
+    }
+}
+
+/// Normalized identity of an authenticated GET (origin + path + sorted query
+/// pairs) used to detect pagination loops across cursor and link forms.
+fn request_identity(url: &reqwest::Url) -> String {
+    let mut pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    pairs.sort();
+    let mut identity = format!(
+        "{}://{}:{}{}",
+        url.scheme(),
+        url.host_str().unwrap_or_default(),
+        url.port_or_known_default().unwrap_or_default(),
+        url.path().trim_end_matches('/')
+    );
+    for (key, value) in pairs {
+        identity.push('\u{1f}');
+        identity.push_str(&key);
+        identity.push('=');
+        identity.push_str(&value);
+    }
+    identity
+}
+
+fn non_empty_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn next_from_links(links: &Value) -> Option<NextPage> {
+    if let Some(link) = non_empty_string(links.get("next")) {
+        return Some(NextPage::Link(link));
+    }
+    if let Some(cursor) = non_empty_string(links.pointer("/meta/nextCursor"))
+        .or_else(|| non_empty_string(links.get("nextCursor")))
+    {
+        return Some(NextPage::Cursor(cursor));
+    }
+    None
+}
+
+/// Extracts the next-page reference from a JSON:API response: first the
+/// named relationship's links (collection responses), then top-level links,
+/// `data.links` and finally a top-level `meta.nextCursor`.
+pub(crate) fn parse_next_page(resp: &Value, relationship: Option<&str>) -> Option<NextPage> {
+    if let Some(rel) = relationship {
+        let rel_obj = resp.pointer(&format!("/data/relationships/{rel}"));
+        if let Some(next) = rel_obj
+            .and_then(|rel| rel.get("links"))
+            .and_then(next_from_links)
+        {
+            return Some(next);
+        }
+        if let Some(cursor) =
+            rel_obj.and_then(|rel| non_empty_string(rel.pointer("/meta/nextCursor")))
+        {
+            return Some(NextPage::Cursor(cursor));
+        }
+    }
+    if let Some(next) = resp.get("links").and_then(next_from_links) {
+        return Some(next);
+    }
+    if let Some(next) = resp.pointer("/data/links").and_then(next_from_links) {
+        return Some(next);
+    }
+    non_empty_string(resp.pointer("/meta/nextCursor")).map(NextPage::Cursor)
+}
+
+/// `PT5M10S` → 310, `PT1M2.5S` → 62, `PT2.05M` → 123. Components are scaled
+/// with exact integer decimal arithmetic and truncated to whole seconds only
+/// once at the end (no binary floating point). Clamped to `u32::MAX` so absurd
+/// inputs never overflow.
+pub(crate) fn parse_iso_duration(raw: &str) -> u32 {
+    // Fractional digits beyond this are truncated: they can only shrink the
+    // value and 18 digits is far beyond anything Tidal emits.
+    const MAX_FRACTION_DIGITS: usize = 18;
+
+    let trimmed = raw.trim();
+    let body = trimmed.strip_prefix('P').unwrap_or(trimmed);
+    let body = body.strip_prefix('T').unwrap_or(body);
+
+    // (whole, fraction numerator, fraction digit count, multiplier in seconds)
+    let mut components: Vec<(u128, u128, usize, u128)> = Vec::new();
+    let mut digits = String::new();
+    let mut fraction_digits = String::new();
+    let mut after_point = false;
+    for ch in body.chars() {
+        match ch {
+            '0'..='9' => {
+                if after_point {
+                    if fraction_digits.len() < MAX_FRACTION_DIGITS {
+                        fraction_digits.push(ch);
+                    }
+                } else {
+                    digits.push(ch);
+                }
+            }
+            '.' | ',' => {
+                if !after_point {
+                    after_point = true;
+                }
+            }
+            'H' | 'M' | 'S' => {
+                let multiplier = match ch {
+                    'H' => 3600,
+                    'M' => 60,
+                    _ => 1,
+                };
+                let whole = digits.parse::<u128>().unwrap_or(0);
+                let (fraction, fraction_len) = if fraction_digits.is_empty() {
+                    (0, 0)
+                } else {
+                    (
+                        fraction_digits.parse::<u128>().unwrap_or(0),
+                        fraction_digits.len(),
+                    )
+                };
+                components.push((whole, fraction, fraction_len, multiplier));
+                digits.clear();
+                fraction_digits.clear();
+                after_point = false;
+            }
+            'T' | 'D' => {
+                digits.clear();
+                fraction_digits.clear();
+                after_point = false;
+            }
+            _ => {}
+        }
+    }
+    let Some(max_fraction_len) = components.iter().map(|component| component.2).max() else {
+        return 0;
+    };
+    let scale = 10_u128.saturating_pow(max_fraction_len as u32);
+    let mut total_scaled = 0_u128;
+    for (whole, fraction, fraction_len, multiplier) in components {
+        let fraction_scale = 10_u128.saturating_pow((max_fraction_len - fraction_len) as u32);
+        let component_scaled = whole
+            .saturating_mul(scale)
+            .saturating_add(fraction.saturating_mul(fraction_scale));
+        total_scaled = total_scaled.saturating_add(component_scaled.saturating_mul(multiplier));
+    }
+    let seconds = total_scaled / scale;
+    u32::try_from(seconds).unwrap_or(u32::MAX)
+}
+
+/// Duration from track attributes: ISO-8601 strings (`PT3M58S`) or plain
+/// seconds (numeric or numeric string). Missing/null → 0.
+pub(crate) fn parse_track_duration(attrs: &serde_json::Map<String, Value>) -> u32 {
+    match attrs.get("duration") {
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|secs| u32::try_from(secs).ok())
+            .unwrap_or(0),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            trimmed
+                .parse::<u32>()
+                .unwrap_or_else(|_| parse_iso_duration(trimmed))
+        }
+        _ => 0,
+    }
+}
+
+fn value_u64(value: Option<&Value>) -> Option<u64> {
+    match value? {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+pub(crate) fn value_u32(value: Option<&Value>) -> Option<u32> {
+    value_u64(value).and_then(|value| u32::try_from(value).ok())
+}
+
+/// Track count for a playlist object. V2 `numberOfTrackItems` counts tracks
+/// only, while `numberOfItems` also includes videos; fall back to
+/// `numberOfItems` and then `numberOfTracks` when the track count is absent.
+pub(crate) fn playlist_track_count(attrs: &serde_json::Map<String, Value>) -> Option<u32> {
+    value_u32(attrs.get("numberOfTrackItems"))
+        .or_else(|| value_u32(attrs.get("numberOfItems")))
+        .or_else(|| value_u32(attrs.get("numberOfTracks")))
+}
+
+pub(crate) fn extract_media_metadata(
+    attrs: &serde_json::Map<String, Value>,
+) -> Option<MediaMetadata> {
+    attrs
+        .get("mediaTags")
+        .and_then(Value::as_array)
+        .map(|tags| MediaMetadata {
+            tags: tags
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        })
+}
+
+/// True when a JSON:API resource or reference declares the given `type`.
+pub(crate) fn is_resource_type(obj: &Value, ty: &str) -> bool {
+    obj.get("type").and_then(Value::as_str) == Some(ty)
+}
+
+/// Indexes one `type` out of `included` by id, for relationships that only
+/// carry ids. A missing or null `included` yields an empty map.
+pub(crate) fn build_included_map(resp: &Value, ty: &str) -> HashMap<String, Value> {
+    let mut map = HashMap::new();
+    if let Some(included) = resp.get("included").and_then(Value::as_array) {
+        for item in included {
+            if item.get("type").and_then(Value::as_str) == Some(ty)
+                && let Some(id) = item.get("id").and_then(Value::as_str)
+            {
+                map.insert(id.to_owned(), item.clone());
+            }
+        }
+    }
+    map
+}
+
+pub(crate) fn build_artist_map(resp: &Value) -> HashMap<String, Value> {
+    build_included_map(resp, "artists")
+}
+
+/// Every artist credited on a track, in relationship order. Ids absent from
+/// `included` are skipped rather than rendered blank.
+pub(crate) fn extract_artists_from_track(
+    track_obj: &Value,
+    artist_map: &HashMap<String, Value>,
+) -> Vec<ArtistRef> {
+    let Some(refs) = track_obj
+        .pointer("/relationships/artists/data")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    refs.iter()
+        .filter_map(|artist_ref| artist_ref.get("id").and_then(Value::as_str))
+        .filter_map(|id| artist_map.get(id))
+        .filter_map(|artist_obj| {
+            artist_obj
+                .pointer("/attributes/name")
+                .and_then(Value::as_str)
+        })
+        .map(|name| ArtistRef {
+            name: name.to_owned(),
+        })
+        .collect()
+}
+
+pub(crate) fn extract_artist_from_album(
+    album_obj: &Value,
+    artist_map: &HashMap<String, Value>,
+) -> Option<String> {
+    let artist_id = album_obj
+        .pointer("/relationships/artists/data/0/id")
+        .and_then(Value::as_str)?;
+    artist_map
+        .get(artist_id)
+        .and_then(|artist_obj| artist_obj.pointer("/attributes/name"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+pub(crate) fn extract_album_id_from_track(track_obj: &Value) -> u64 {
+    track_obj
+        .pointer("/relationships/albums/data/0/id")
+        .and_then(Value::as_str)
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn parse_track_numbers(attrs: &serde_json::Map<String, Value>) -> (Option<u32>, Option<u32>) {
+    let track_number = value_u32(attrs.get("trackNumber"));
+    let disc_number =
+        value_u32(attrs.get("discNumber")).or_else(|| value_u32(attrs.get("volumeNumber")));
+    (track_number, disc_number)
+}
+
+/// Largest artwork width worth resolving (Tidal serves identical bytes for
+/// 160/320/480; 1080 is a genuinely bigger download).
+const COVER_MAX_WIDTH: u64 = 480;
+
+fn artwork_is_still(artwork: &Value) -> bool {
+    !matches!(
+        artwork
+            .pointer("/attributes/mediaType")
+            .and_then(Value::as_str),
+        Some("VIDEO")
+    )
+}
+
+fn pick_artwork_file_href(files: &[Value]) -> Option<String> {
+    let candidates: Vec<(u64, &str)> = files
+        .iter()
+        .filter_map(|file| {
+            let href = file.get("href").and_then(Value::as_str)?;
+            let width = file
+                .pointer("/meta/width")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            Some((width, href))
+        })
+        .collect();
+    if let Some((_, href)) = candidates.iter().find(|(width, _)| *width == 320) {
+        return Some((*href).to_owned());
+    }
+    let mut best: Option<(u64, &str)> = None;
+    for &(width, href) in &candidates {
+        let better = match best {
+            None => true,
+            Some((best_width, _)) => {
+                let width_under = width <= COVER_MAX_WIDTH;
+                let best_under = best_width <= COVER_MAX_WIDTH;
+                if width_under && best_under {
+                    width > best_width
+                } else if !width_under && !best_under {
+                    width < best_width
+                } else {
+                    width_under
+                }
+            }
+        };
+        if better {
+            best = Some((width, href));
+        }
+    }
+    best.map(|(_, href)| href.to_owned())
+}
+
+fn artwork_href(artwork: &Value) -> Option<String> {
+    if !artwork_is_still(artwork) {
+        return None;
+    }
+    let files = artwork.pointer("/attributes/files")?.as_array()?;
+    pick_artwork_file_href(files)
+}
+
+fn relationship_ids(obj: &Value, rel: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(refs) = obj
+        .pointer(&format!("/relationships/{rel}/data"))
+        .and_then(Value::as_array)
+    {
+        for item_ref in refs {
+            if let Some(id) = item_ref.get("id").and_then(Value::as_str) {
+                ids.push(id.to_owned());
+            }
+        }
+    } else if let Some(id) = obj
+        .pointer(&format!("/relationships/{rel}/data/id"))
+        .and_then(Value::as_str)
+    {
+        ids.push(id.to_owned());
+    }
+    ids
+}
+
+/// Resolves an artwork relationship to a still-image href. Referenced still
+/// artworks always win over animated (VIDEO) ones; if only a video artwork is
+/// referenced its first file is returned as a last resort.
+fn resolve_relationship_artwork(
+    obj: &Value,
+    rel: &str,
+    artwork_map: &HashMap<String, Value>,
+) -> Option<String> {
+    let ids = relationship_ids(obj, rel);
+    for id in &ids {
+        if let Some(artwork) = artwork_map.get(id)
+            && let Some(href) = artwork_href(artwork)
+        {
+            return Some(href);
+        }
+    }
+    for id in &ids {
+        if let Some(artwork) = artwork_map.get(id)
+            && let Some(href) = artwork
+                .pointer("/attributes/files/0/href")
+                .and_then(Value::as_str)
+        {
+            return Some(href.to_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_cover_art(
+    obj: &Value,
+    artwork_map: &HashMap<String, Value>,
+) -> Option<String> {
+    resolve_relationship_artwork(obj, "coverArt", artwork_map)
+}
+
+pub(crate) fn resolve_profile_art(
+    obj: &Value,
+    artwork_map: &HashMap<String, Value>,
+) -> Option<String> {
+    resolve_relationship_artwork(obj, "profileArt", artwork_map)
+}
+
+/// Riptide-style fallback: scans `included` artworks for a still image when
+/// the object did not carry a resolvable artwork relationship. Keys are sorted
+/// so the choice is deterministic.
+pub(crate) fn first_still_artwork_href(artwork_map: &HashMap<String, Value>) -> Option<String> {
+    let mut keys: Vec<&String> = artwork_map.keys().collect();
+    keys.sort();
+    let mut fallback = None;
+    for key in keys {
+        let artwork = &artwork_map[key];
+        if artwork_is_still(artwork) {
+            if let Some(href) = artwork_href(artwork) {
+                return Some(href);
+            }
+        } else if fallback.is_none() {
+            fallback = artwork
+                .pointer("/attributes/files/0/href")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+    }
+    fallback
+}
+
+/// Builds a [`Track`] from an `included` `tracks` object. Returns `None` only
+/// when `track_id` is not numeric. Missing/null attributes take defaults.
+pub(crate) fn build_track(
+    track_id: &str,
+    track_obj: &Value,
+    artist_map: &HashMap<String, Value>,
+) -> Option<Track> {
+    let id = track_id.parse::<u64>().ok()?;
+    let empty = serde_json::Map::new();
+    let attrs = track_obj
+        .get("attributes")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let artists = extract_artists_from_track(track_obj, artist_map);
+    let attr_album = attrs.get("album").and_then(Value::as_object);
+    let attr_album_id = attr_album
+        .and_then(|album| value_u64(album.get("id")))
+        .unwrap_or(0);
+    let rel_album_id = extract_album_id_from_track(track_obj);
+    let album_id = if rel_album_id != 0 {
+        rel_album_id
+    } else {
+        attr_album_id
+    };
+    let album_title = attr_album
+        .and_then(|album| album.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let album = (album_id != 0 || !album_title.is_empty() || attr_album.is_some()).then(|| Album {
+        id: album_id,
+        title: album_title,
+        artist: artists.first().cloned(),
+        ..Album::default()
+    });
+    let (track_number, disc_number) = parse_track_numbers(attrs);
+    Some(Track {
+        id,
+        title: attrs
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        duration: parse_track_duration(attrs),
+        artist: artists.first().cloned(),
+        artists,
+        album,
+        media_metadata: extract_media_metadata(attrs),
+        added_at: None,
+        playlist_item_id: None,
+        track_number,
+        disc_number,
+    })
+}
+
+/// Builds an [`Album`] from an `included` `albums` object. `album_id` defaults
+/// to the object's own `id`. The cover is the resolved still-artwork href from
+/// the included artwork (the `coverArt` relationship id alone is opaque and
+/// must not be stored: `cover_art_url` would turn it into a broken CDN URL).
+pub(crate) fn build_album(
+    album_id: Option<&str>,
+    album_obj: &Value,
+    artist_map: &HashMap<String, Value>,
+    artwork_map: &HashMap<String, Value>,
+) -> Option<Album> {
+    let id = match album_id {
+        Some(raw) => raw.parse::<u64>().ok()?,
+        None => album_obj
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|raw| raw.parse::<u64>().ok())?,
+    };
+    let empty = serde_json::Map::new();
+    let attrs = album_obj
+        .get("attributes")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let cover = resolve_cover_art(album_obj, artwork_map);
+    Some(Album {
+        id,
+        title: attrs
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        number_of_tracks: value_u32(attrs.get("numberOfTrackItems"))
+            .or_else(|| value_u32(attrs.get("numberOfTracks")))
+            .or_else(|| value_u32(attrs.get("numberOfItems"))),
+        release_date: attrs
+            .get("releaseDate")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        cover,
+        artist: extract_artist_from_album(album_obj, artist_map).map(|name| ArtistRef { name }),
+        media_metadata: extract_media_metadata(attrs),
+        added_at: None,
+        album_type: attrs
+            .get("albumType")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+/// Percent-encodes a query value (used when synthesising a `links.next` path
+/// from an opaque `meta.nextCursor`).
+pub(crate) fn encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Shared helpers for the domain modules' wiremock tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{ApiClient, Endpoints, TokenUpdate};
+    use crate::config::Config;
+    use chrono::{TimeDelta, Utc};
+    use serde_json::Value;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use wiremock::MockServer;
+
+    pub fn fixture(raw: &str) -> Value {
+        serde_json::from_str(raw).expect("valid fixture JSON")
+    }
+
+    pub fn endpoints_for(server: &MockServer) -> Endpoints {
+        Endpoints {
+            auth: format!("{}/oauth2", server.uri()),
+            v1: format!("{}/v1", server.uri()),
+            v2: format!("{}/v2", server.uri()),
+        }
+    }
+
+    pub fn test_config() -> Config {
+        Config {
+            access_token: Some("test-token".to_owned()),
+            refresh_token: Some("refresh-1".to_owned()),
+            expires_at: Some((Utc::now() + TimeDelta::seconds(3600)).to_rfc3339()),
+            session_id: Some("sess".to_owned()),
+            user_id: Some(7),
+            country_code: "US".to_owned(),
+            client_id: Some("cid".to_owned()),
+            client_secret: Some("csecret".to_owned()),
+            ..Config::default()
+        }
+    }
+
+    pub fn test_client(server: &MockServer) -> (ApiClient, UnboundedReceiver<TokenUpdate>) {
+        let (tx, rx) = unbounded_channel();
+        let client = ApiClient::new(&test_config(), endpoints_for(server), tx);
+        (client, rx)
+    }
+
+    pub async fn recorded(server: &MockServer) -> Vec<wiremock::Request> {
+        server
+            .received_requests()
+            .await
+            .expect("wiremock records requests")
+    }
+
+    pub async fn requests_to(server: &MockServer, path: &str) -> Vec<wiremock::Request> {
+        recorded(server)
+            .await
+            .into_iter()
+            .filter(|request| request.url.path() == path)
+            .collect()
+    }
+
+    pub fn query_pairs(request: &wiremock::Request) -> Vec<(String, String)> {
+        request
+            .url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect()
+    }
+
+    pub fn query_values(request: &wiremock::Request, key: &str) -> Vec<String> {
+        query_pairs(request)
+            .into_iter()
+            .filter(|(candidate, _)| candidate == key)
+            .map(|(_, value)| value)
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -1419,5 +2220,140 @@ mod tests {
         assert_eq!(cover_art_url(full, 320), full);
         let plain_http = "http://example.com/custom-cover.png";
         assert_eq!(cover_art_url(plain_http, 640), plain_http);
+    }
+
+    #[tokio::test]
+    async fn continuation_links_must_stay_on_configured_origin() {
+        let server = MockServer::start().await;
+        let foreign = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+            .mount(&foreign)
+            .await;
+
+        let cfg = fresh_config("fresh-token");
+        let (client, _rx) = client_for(&cfg, &server);
+
+        // (a) An absolute link on another origin is rejected before any bearer token is sent.
+        let off_origin = format!(
+            "{}/v2/searchResults/abc/relationships/albums?countryCode=AR&page%5Bcursor%5D=x",
+            foreign.uri()
+        );
+        let err = client
+            .search_albums("q", Some(&off_origin))
+            .await
+            .expect_err("off-origin continuation must be rejected");
+        assert!(
+            matches!(&err, ApiError::Transport(message) if message.contains("origin")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            foreign
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "foreign origin must never receive the authenticated request"
+        );
+        assert!(
+            recorded(&server).await.is_empty(),
+            "a rejected continuation must not trigger auth or API requests"
+        );
+
+        // (b) An HTTPS base with a plain-HTTP continuation on the same host:port is a
+        // downgrade and must be rejected before sending the token.
+        let foreign_port = foreign.uri().rsplit(':').next().expect("port").to_owned();
+        let https_endpoints = Endpoints {
+            auth: format!("https://127.0.0.1:{foreign_port}/oauth2"),
+            v1: format!("https://127.0.0.1:{foreign_port}/v1"),
+            v2: format!("https://127.0.0.1:{foreign_port}/v2"),
+        };
+        let (tx, _rx2) = unbounded_channel();
+        let https_client = ApiClient::new(&cfg, https_endpoints, tx);
+        let downgrade = format!("http://127.0.0.1:{foreign_port}/v2/steal");
+        let err = https_client
+            .search_albums("q", Some(&downgrade))
+            .await
+            .expect_err("scheme downgrade must be rejected");
+        assert!(
+            matches!(&err, ApiError::Transport(message) if message.contains("origin")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            foreign
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "downgraded continuation must never be sent"
+        );
+
+        // (c) A same-origin absolute link is still followed and gets the missing
+        // include/countryCode params appended.
+        Mock::given(method("GET"))
+            .and(path("/v2/searchResults/2Lem3lJg/relationships/albums"))
+            .and(bearer_token("fresh-token"))
+            .and(query_param("countryCode", "AR"))
+            .and(query_param("page[cursor]", "c1"))
+            .and(query_param("include", "albums.artists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "60258234", "type": "albums"}],
+                "included": [{"id": "60258234", "type": "albums", "attributes": {"title": "Discovery"}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let same_origin = format!(
+            "{}/v2/searchResults/2Lem3lJg/relationships/albums?countryCode=AR&page%5Bcursor%5D=c1",
+            server.uri()
+        );
+        let page = client
+            .search_albums("q", Some(&same_origin))
+            .await
+            .expect("same-origin absolute link must be followed");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].title, "Discovery");
+        assert!(
+            foreign
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn iso_duration_parses_whole_and_fractional_seconds() {
+        assert_eq!(parse_iso_duration("PT3M58S"), 238);
+        assert_eq!(parse_iso_duration("PT1M2S"), 62);
+        assert_eq!(
+            parse_iso_duration("PT1M2.5S"),
+            62,
+            "fractional seconds must not be concatenated into the whole part"
+        );
+        assert_eq!(parse_iso_duration("PT0.5S"), 0);
+        assert_eq!(
+            parse_iso_duration("PT2.05M"),
+            123,
+            "exact decimal scaling must not lose a second to binary floating point"
+        );
+        assert_eq!(parse_iso_duration("PT2M3S"), 123);
+        assert_eq!(parse_iso_duration("PT1.5M"), 90);
+        assert_eq!(parse_iso_duration("PT1.5H"), 5400);
+        assert_eq!(parse_iso_duration("PT1H2M3.9S"), 3723);
+        assert_eq!(parse_iso_duration("PT5M"), 300);
+        assert_eq!(parse_iso_duration("PT45S"), 45);
+        assert_eq!(parse_iso_duration("P0DT1H"), 3600);
+        assert_eq!(parse_iso_duration(""), 0);
+        let attrs = serde_json::from_value::<serde_json::Map<String, Value>>(
+            json!({"duration": "PT1M2.5S"}),
+        )
+        .unwrap();
+        assert_eq!(parse_track_duration(&attrs), 62);
+        let attrs = serde_json::from_value::<serde_json::Map<String, Value>>(
+            json!({"duration": "PT2.05M"}),
+        )
+        .unwrap();
+        assert_eq!(parse_track_duration(&attrs), 123);
     }
 }
