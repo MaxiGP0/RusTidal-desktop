@@ -28,10 +28,20 @@
 //!   distinctly as [`WriteOutcome::SkippedBindingMismatch`], never as applied.
 //! - Fresh device-login commits overwrite the profile unconditionally under the
 //!   lock.
+//! - Known v1 single-active-instance scope limitation (parked, not
+//!   reconciled): the profile lock serializes writes but not remote TIDAL
+//!   grants. Two instances refreshing the same starting credential pair can
+//!   both reach TIDAL; the first accepted save wins on disk and the later
+//!   conditional renewal save is skipped (`SkippedBindingMismatch`) without
+//!   adopting/reconciling the other instance's remote result. Likewise a
+//!   binding-mismatch clear leaves disk credentials revised by another
+//!   instance untouched and reports the skip distinctly. v1 assumes one active
+//!   app instance per profile.
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -561,6 +571,15 @@ pub struct ConfigWriter {
     tx: Option<std::sync::mpsc::Sender<ConfigWriteCmd>>,
     handle: Option<std::thread::JoinHandle<()>>,
     deadline: WriterDeadline,
+    /// True while the writer thread executes a filesystem write closure (the
+    /// profile lock is already held, so a shutdown timeout here is
+    /// indeterminate rather than a definite "not written").
+    in_progress: Arc<AtomicBool>,
+    /// Test synchronization: count of commands the writer finished servicing
+    /// (ack delivery attempted), so tests can observe a failed write without
+    /// consuming the App's unread acknowledgement or sleeping.
+    #[allow(dead_code)] // Written in production, read by test synchronization.
+    processed: Arc<AtomicUsize>,
 }
 
 impl ConfigWriter {
@@ -568,15 +587,34 @@ impl ConfigWriter {
         let (tx, rx) = std::sync::mpsc::channel::<ConfigWriteCmd>();
         let deadline = WriterDeadline::default();
         let writer_deadline = deadline.clone();
+        let in_progress = Arc::new(AtomicBool::new(false));
+        let processed = Arc::new(AtomicUsize::new(0));
+        let writer_progress = in_progress.clone();
+        let writer_processed = processed.clone();
         let handle = std::thread::Builder::new()
             .name("tidal-config-writer".to_owned())
-            .spawn(move || run_config_writer(paths, rx, writer_deadline))
+            .spawn(move || {
+                run_config_writer(
+                    paths,
+                    rx,
+                    writer_deadline,
+                    writer_progress,
+                    writer_processed,
+                )
+            })
             .expect("failed to spawn config writer thread");
         Self {
             tx: Some(tx),
             handle: Some(handle),
             deadline,
+            in_progress,
+            processed,
         }
+    }
+
+    #[cfg(test)]
+    pub fn processed_count(&self) -> usize {
+        self.processed.load(Ordering::SeqCst)
     }
 
     /// Bounds subsequent profile-lock waits performed by the writer thread.
@@ -663,26 +701,29 @@ impl ConfigWriter {
         let Some(tx) = &self.tx else {
             return Err("config writer unavailable".to_owned());
         };
+        // Never enqueue a barrier whose deadline already passed: its receiver
+        // would be abandoned and an abandoned barrier must not be the one that
+        // consumes/clears a stored write error.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(shutdown_timeout_message(self.is_write_in_progress()).to_owned());
+        }
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         tx.send(ConfigWriteCmd::Flush { ack: ack_tx })
             .map_err(|_| "config writer unavailable".to_owned())?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(
-                "límite de cierre alcanzado antes de vaciar la configuración; cambios sin guardar"
-                    .to_owned(),
-            );
-        }
         match ack_rx.recv_timeout(remaining) {
             Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(
-                "no se pudo vaciar la configuración antes del límite de cierre; cambios sin guardar"
-                    .to_owned(),
-            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(shutdown_timeout_message(self.is_write_in_progress()).to_owned())
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Err("config writer stopped".to_owned())
             }
         }
+    }
+
+    fn is_write_in_progress(&self) -> bool {
+        self.in_progress.load(Ordering::SeqCst)
     }
 }
 
@@ -703,9 +744,15 @@ impl Drop for ConfigWriter {
             Some(limit) => {
                 while !handle.is_finished() {
                     if Instant::now() >= limit {
-                        tracing::error!(
-                            "el escritor de configuración no terminó antes del límite de cierre; pueden quedar cambios sin guardar"
-                        );
+                        if self.is_write_in_progress() {
+                            tracing::error!(
+                                "el escritor de configuración sigue con una escritura en curso al alcanzar el límite de cierre; resultado indeterminado (pueden quedar cambios sin guardar)"
+                            );
+                        } else {
+                            tracing::error!(
+                                "el escritor de configuración no terminó antes del límite de cierre; pueden quedar cambios sin guardar"
+                            );
+                        }
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(2));
@@ -733,39 +780,81 @@ fn record_unflushed_error(accumulated: &mut Option<String>, result: &Result<Writ
     }
 }
 
+/// Message for a shutdown deadline that expired around the writer. A write
+/// already inside the filesystem closure may still commit after the App stops
+/// waiting, so it is reported as indeterminate; a command that could not even
+/// acquire the lock/profile has not written and is reported as unsaved.
+fn shutdown_timeout_message(in_progress: bool) -> &'static str {
+    if in_progress {
+        "límite de cierre alcanzado con una escritura de configuración en curso: estado indeterminado (puede haberse escrito o quedar sin guardar)"
+    } else {
+        "no se pudo vaciar la configuración antes del límite de cierre; cambios sin guardar"
+    }
+}
+
+fn with_write_progress<T>(
+    in_progress: &AtomicBool,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    in_progress.store(true, Ordering::SeqCst);
+    let result = f();
+    in_progress.store(false, Ordering::SeqCst);
+    result
+}
+
 fn run_config_writer(
     paths: Paths,
     rx: std::sync::mpsc::Receiver<ConfigWriteCmd>,
     deadline: WriterDeadline,
+    in_progress: Arc<AtomicBool>,
+    processed: Arc<AtomicUsize>,
 ) {
     let mut unflushed_error: Option<String> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             ConfigWriteCmd::SaveFresh { cfg, ack } => {
                 let result = with_profile_lock(&paths, &deadline, || {
-                    write_config_unlocked(&paths, &cfg)
-                        .map(|()| WriteOutcome::Applied)
-                        .map_err(|err| err.to_string())
+                    with_write_progress(&in_progress, || {
+                        write_config_unlocked(&paths, &cfg)
+                            .map(|()| WriteOutcome::Applied)
+                            .map_err(|err| err.to_string())
+                    })
                 });
                 record_unflushed_error(&mut unflushed_error, &result);
                 let _ = ack.send(result);
+                processed.fetch_add(1, Ordering::SeqCst);
             }
             ConfigWriteCmd::SaveConditional { cfg, expected, ack } => {
                 let result = with_profile_lock(&paths, &deadline, || {
-                    conditional_save_locked(&paths, &cfg, &expected)
+                    with_write_progress(&in_progress, || {
+                        conditional_save_locked(&paths, &cfg, &expected)
+                    })
                 });
                 record_unflushed_error(&mut unflushed_error, &result);
                 let _ = ack.send(result);
+                processed.fetch_add(1, Ordering::SeqCst);
             }
             ConfigWriteCmd::ClearSessionIfMatches { expected, ack } => {
                 let result = with_profile_lock(&paths, &deadline, || {
-                    clear_session_locked(&paths, &expected)
+                    with_write_progress(&in_progress, || clear_session_locked(&paths, &expected))
                 });
                 record_unflushed_error(&mut unflushed_error, &result);
                 let _ = ack.send(result);
+                processed.fetch_add(1, Ordering::SeqCst);
             }
             ConfigWriteCmd::Flush { ack } => {
-                let _ = ack.send(unflushed_error.take().map_or(Ok(()), Err));
+                let result = match &unflushed_error {
+                    Some(err) => Err(err.clone()),
+                    None => Ok(()),
+                };
+                if ack.send(result).is_ok() {
+                    // The caller received the error (or Ok): consume it once.
+                    unflushed_error = None;
+                }
+                // On delivery failure the receiver was abandoned
+                // (timeout/unwind): retain the stored write error for the next
+                // barrier that can deliver it.
+                processed.fetch_add(1, Ordering::SeqCst);
             }
         }
     }
@@ -1546,5 +1635,68 @@ mod tests {
             "no write may land while another instance holds the lock"
         );
         drop(held);
+    }
+
+    #[test]
+    fn expired_flush_until_does_not_consume_pending_write_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        let session = sample_config();
+        save_config(&paths, &session).unwrap();
+        std::fs::create_dir_all(tmp_dir_blocker(&paths)).unwrap();
+        let writer = ConfigWriter::spawn(paths.clone());
+        let _save_ack = writer.save_conditional(session.clone(), session.credential_binding());
+        let expired = Instant::now() - Duration::from_millis(1);
+        assert!(
+            writer.flush_until(expired).is_err(),
+            "an already-expired barrier reports the shutdown limit"
+        );
+        assert!(
+            writer.flush().is_err(),
+            "the queued write error must still be reported once when the abandoned barrier was never enqueued"
+        );
+        assert_eq!(writer.flush(), Ok(()), "the error is reported once");
+        std::fs::remove_dir_all(tmp_dir_blocker(&paths)).unwrap();
+    }
+
+    #[test]
+    fn abandoned_flush_barrier_retains_write_error_for_later_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        let session = sample_config();
+        save_config(&paths, &session).unwrap();
+        let held = ProfileLock::acquire(&paths).expect("hold profile lock");
+        let writer = ConfigWriter::spawn(paths.clone());
+        // Writer lock wait is bounded later than the flush barrier, so the
+        // barrier's receiver is definitely gone before the writer services it.
+        let deadline = Instant::now() + Duration::from_millis(260);
+        writer.set_shutdown_deadline(deadline);
+        let _save_ack = writer.save_conditional(session.clone(), session.credential_binding());
+        let early_barrier = Instant::now() + Duration::from_millis(70);
+        assert!(
+            writer.flush_until(early_barrier).is_err(),
+            "the early barrier times out while the save is still blocked"
+        );
+        let retained = writer.flush();
+        assert!(
+            retained.is_err(),
+            "a barrier whose acknowledgement receiver disappeared must retain the write error"
+        );
+        assert_eq!(
+            writer.flush(),
+            Ok(()),
+            "a delivered barrier reports it once"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn shutdown_timeout_message_distinguishes_write_in_progress() {
+        let in_progress = shutdown_timeout_message(true);
+        assert!(in_progress.contains("indeterminado"), "{in_progress}");
+        assert!(in_progress.contains("sin guardar"), "{in_progress}");
+        let waiting = shutdown_timeout_message(false);
+        assert!(waiting.contains("sin guardar"), "{waiting}");
+        assert!(!waiting.contains("indeterminado"), "{waiting}");
     }
 }

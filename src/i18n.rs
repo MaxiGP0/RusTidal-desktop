@@ -44,6 +44,7 @@ pub struct Strings {
     pub login_incomplete: &'static str,
     pub login_invalid_lifetime: &'static str,
     pub login_worker_unavailable: &'static str,
+    pub login_reconnect_failed: &'static str,
     pub storage_save_failed: &'static str,
     pub storage_clear_failed: &'static str,
     pub back: &'static str,
@@ -107,6 +108,7 @@ pub static STRINGS_ES: Strings = Strings {
     login_incomplete: "Tidal no devolvió una sesión completa. Vuelve a intentarlo.",
     login_invalid_lifetime: "La duración del código de dispositivo no es válida. Vuelve a intentarlo.",
     login_worker_unavailable: "El servicio de red no está disponible. Vuelve a intentarlo.",
+    login_reconnect_failed: "Se perdió la conexión con el servicio de red. Vuelve a intentarlo.",
     storage_save_failed: "No se pudo guardar la configuración. Reintentar.",
     storage_clear_failed: "No se pudo limpiar la sesión en disco. Reintentar.",
     back: "Volver",
@@ -148,6 +150,7 @@ pub static STRINGS_EN: Strings = Strings {
     login_incomplete: "Tidal did not return a complete session. Please try again.",
     login_invalid_lifetime: "The device code lifetime is invalid. Please try again.",
     login_worker_unavailable: "The network worker is unavailable. Please try again.",
+    login_reconnect_failed: "Lost connection to the network worker. Please try again.",
     storage_save_failed: "Could not save the configuration. Retry.",
     storage_clear_failed: "Could not clear the session on disk. Retry.",
     back: "Back",
@@ -222,6 +225,7 @@ mod tests {
             login_incomplete,
             login_invalid_lifetime,
             login_worker_unavailable,
+            login_reconnect_failed,
             storage_save_failed,
             storage_clear_failed,
             back,
@@ -262,6 +266,7 @@ mod tests {
             ("login_incomplete", login_incomplete),
             ("login_invalid_lifetime", login_invalid_lifetime),
             ("login_worker_unavailable", login_worker_unavailable),
+            ("login_reconnect_failed", login_reconnect_failed),
             ("storage_save_failed", storage_save_failed),
             ("storage_clear_failed", storage_clear_failed),
             ("back", back),
@@ -286,7 +291,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 38, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 39, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
@@ -326,6 +331,10 @@ mod tests {
         assert_eq!(en["settings_title"], "Settings");
         assert_eq!(es["offline_banner"], "Sin conexión");
         assert_eq!(en["offline_banner"], "You're offline");
+        assert!(
+            es["login_reconnect_failed"].contains("conexión")
+                && en["login_reconnect_failed"].contains("connection")
+        );
     }
 
     #[test]

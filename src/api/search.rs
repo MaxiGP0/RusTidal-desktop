@@ -223,18 +223,23 @@ impl ApiClient {
         next: Option<&str>,
         include: &str,
     ) -> Result<Value, ApiError> {
-        // Wait for any pending post-grant session lookup before reading the
-        // session id for the search query (avoids stale metadata pairing).
-        self.wait_for_metadata_ready().await?;
         match next {
+            // Continuation origin is validated inside get_openapi_link before
+            // any token selection/refresh or API work.
             Some(next) => self.get_openapi_link(next, Some(include)).await,
             None => {
-                let mut params: Vec<(&str, String)> = vec![("filter[query]", query.to_owned())];
-                if let Some(session) = self.session_id() {
-                    params.push(("sessionId", session));
-                }
-                params.push(("include", include.to_owned()));
-                self.get_openapi("/searchResults", &params).await
+                // The initial search query (countryCode + sessionId + include)
+                // is rebuilt from the selected token's metadata snapshot for
+                // every attempt, including the retry after a 401 refresh.
+                self.get_openapi_with_query("/searchResults", |auth| {
+                    let mut params: Vec<(&str, String)> = vec![("filter[query]", query.to_owned())];
+                    if let Some(session) = &auth.session_id {
+                        params.push(("sessionId", session.clone()));
+                    }
+                    params.push(("include", include.to_owned()));
+                    auth.openapi_query(&params)
+                })
+                .await
             }
         }
     }

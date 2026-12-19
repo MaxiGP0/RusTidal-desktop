@@ -310,6 +310,27 @@ pub(crate) fn spawn_api_worker_with_options_and_clock(
     retry_initial_backoff: Duration,
     clock: ClockFn,
 ) -> (ApiHandle, UnboundedReceiver<ApiEvent>) {
+    spawn_api_worker_with_options_clock_gate(
+        cfg,
+        endpoints,
+        ctx,
+        retry_initial_backoff,
+        clock,
+        None,
+    )
+}
+
+/// Test seam: controlled clock plus an optional retry gate. The first offline
+/// retry waits for one semaphore permit before synchronizing, letting tests
+/// advance the injected clock before the retry can run.
+pub(crate) fn spawn_api_worker_with_options_clock_gate(
+    cfg: Config,
+    endpoints: Endpoints,
+    ctx: egui::Context,
+    retry_initial_backoff: Duration,
+    clock: ClockFn,
+    retry_gate: Option<Arc<tokio::sync::Semaphore>>,
+) -> (ApiHandle, UnboundedReceiver<ApiEvent>) {
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (event_tx, event_rx) = unbounded_channel();
     std::thread::Builder::new()
@@ -323,6 +344,7 @@ pub(crate) fn spawn_api_worker_with_options_and_clock(
                 ctx,
                 retry_initial_backoff,
                 clock,
+                retry_gate,
             )
         })
         .expect("failed to spawn API worker thread");
@@ -371,6 +393,7 @@ struct WorkerState {
     session_generation: u64,
     active_login: Option<ActiveLogin>,
     clock: ClockFn,
+    retry_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 fn lock_state(state: &Mutex<WorkerState>) -> MutexGuard<'_, WorkerState> {
@@ -470,6 +493,7 @@ pub(crate) fn slow_down_interval(current_secs: u64, server_interval: Option<u64>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_main(
     cfg: Config,
     endpoints: Endpoints,
@@ -478,6 +502,7 @@ fn worker_main(
     ctx: egui::Context,
     retry_initial_backoff: Duration,
     clock: ClockFn,
+    retry_gate: Option<Arc<tokio::sync::Semaphore>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -497,6 +522,7 @@ fn worker_main(
         ctx,
         retry_initial_backoff,
         clock,
+        retry_gate,
     ));
     // Cancel every spawned task first: after this returns no task can emit
     // events, so an acknowledgement is a true "worker stopped" barrier.
@@ -506,6 +532,7 @@ fn worker_main(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn worker_loop(
     initial_cfg: Config,
     endpoints: Endpoints,
@@ -514,6 +541,7 @@ async fn worker_loop(
     ctx: egui::Context,
     retry_initial_backoff: Duration,
     clock: ClockFn,
+    retry_gate: Option<Arc<tokio::sync::Semaphore>>,
 ) -> Option<std::sync::mpsc::Sender<()>> {
     let state = Arc::new(Mutex::new(WorkerState {
         cfg: initial_cfg,
@@ -521,6 +549,7 @@ async fn worker_loop(
         session_generation: 0,
         active_login: None,
         clock,
+        retry_gate,
     }));
 
     // Startup probe runs concurrently with the command loop so login/cancel
@@ -611,6 +640,9 @@ async fn worker_loop(
             WorkerCmd::SignOut => {
                 let handle = {
                     let mut guard = lock_state(&state);
+                    if let Some(old) = guard.client.as_ref() {
+                        old.client.close_token_publication();
+                    }
                     guard.session_generation = guard.session_generation.wrapping_add(1);
                     if let Some(old) = guard.client.take() {
                         old.forwarder.task.abort();
@@ -689,24 +721,33 @@ async fn worker_loop(
                 });
             }
             WorkerCmd::Shutdown { ack } => {
-                // Stop accepting new work (this command loop is done) and
-                // complete the active generation's queued token handoff BEFORE
-                // invalidating the generation, so renewals already published
-                // to the client channel reach the App regardless of forwarder
-                // timing. Grants without a published update are not waited for.
+                // Atomic cutoff: under the state lock close the active
+                // client's publication gate (no token update can be sent after
+                // this boundary; everything committed before it is already in
+                // the token channel) and detach/cancel the active login so it
+                // cannot commit a fresh login after the cutoff either.
+                let login_handle = {
+                    let mut guard = lock_state(&state);
+                    if let Some(slot) = guard.client.as_ref() {
+                        slot.client.close_token_publication();
+                    }
+                    guard.active_login.take().map(|active| active.task)
+                };
+                if let Some(handle) = login_handle {
+                    handle.abort();
+                }
+                // Complete the active generation's token handoff: every update
+                // committed before the cutoff is drained and forwarded before
+                // the generation is invalidated. Uncommitted grants are not
+                // waited for (their later publication is discarded by the gate).
                 flush_active_token_forwarder(&state).await;
-                let (old_client, login_handle) = {
+                let old_client = {
                     let mut guard = lock_state(&state);
                     guard.session_generation = guard.session_generation.wrapping_add(1);
-                    let old_client = guard.client.take();
-                    let login = guard.active_login.take().map(|active| active.task);
-                    (old_client, login)
+                    guard.client.take()
                 };
                 if let Some(slot) = old_client {
                     slot.forwarder.task.abort();
-                }
-                if let Some(handle) = login_handle {
-                    handle.abort();
                 }
                 shutdown_ack = ack;
                 break;
@@ -857,6 +898,7 @@ fn install_client_locked(
         clock,
     ));
     if let Some(old) = guard.client.take() {
+        old.client.close_token_publication();
         old.forwarder.task.abort();
     }
     let forwarder = spawn_token_forwarder(state, generation, token_rx, event_tx, ctx);
@@ -884,6 +926,7 @@ fn expire_session(
         return false;
     }
     if let Some(old) = guard.client.take() {
+        old.client.close_token_publication();
         old.forwarder.task.abort();
     }
     guard.cfg.clear_auth();
@@ -1056,6 +1099,18 @@ async fn run_offline_retry(
         tokio::time::sleep(backoff).await;
         if !client_is_active(&state, &client, generation) {
             return;
+        }
+        // Optional test gate: the first retry cannot run until the test has
+        // advanced the controlled clock (only gated for the first attempt).
+        let retry_gate = lock_state(&state).retry_gate.take();
+        if let Some(gate) = retry_gate {
+            let Ok(permit) = gate.acquire().await else {
+                return;
+            };
+            permit.forget();
+            if !client_is_active(&state, &client, generation) {
+                return;
+            }
         }
         match client.sync_session_startup().await {
             Ok(()) => {
@@ -2766,6 +2821,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_while_grant_uncommitted_acks_bounded_without_tokens() {
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let gate = Gate::new();
+        let handler_gate = gate.clone();
+        let server = GatedServer::start(vec![gate.clone()], move |request| {
+            if request.path.ends_with("/oauth2/token") {
+                let _ = arrived_tx.send(());
+                handler_gate.wait();
+                return (200, token_json("late-access", "late-refresh").to_string());
+            }
+            if request.path.ends_with("/v1/sessions") {
+                return (503, "down".to_owned());
+            }
+            (404, "{}".to_owned())
+        });
+        let endpoints = Endpoints {
+            auth: format!("{}/oauth2", server.base()),
+            v1: format!("{}/v1", server.base()),
+            v2: format!("{}/v2", server.base()),
+        };
+        let cfg = Config {
+            access_token: Some("expired-access".to_owned()),
+            refresh_token: Some("old-refresh".to_owned()),
+            expires_at: Some("2020-01-01T00:00:00Z".to_owned()),
+            ..Config::default()
+        };
+        let ctx = egui::Context::default();
+        let (handle, mut rx) = spawn_api_worker_with(cfg, endpoints, ctx);
+        tokio::task::spawn_blocking(move || {
+            arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("uncommitted grant request arrived")
+        })
+        .await
+        .unwrap();
+
+        // Shutdown must not wait for the blocked (uncommitted) grant.
+        let started = Instant::now();
+        let acked = handle.shutdown_and_wait(Duration::from_secs(3));
+        let elapsed = started.elapsed();
+        gate.release();
+        assert!(
+            acked,
+            "shutdown must acknowledge even with a grant in flight"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown must be bounded and not wait for the uncommitted grant: {elapsed:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "an uncommitted grant must not publish tokens or expiry during shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_grant_rejection_redacts_echoed_credentials_in_session_expired() {
+        let server = MockServer::start().await;
+        let refresh_token = "refresh-echo-worker-secret";
+        let client_secret = "client-echo-worker-secret";
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "invalid_grant",
+                "error_description": format!("echoed {refresh_token} and {client_secret}")
+            })))
+            .mount(&server)
+            .await;
+        let cfg = Config {
+            access_token: Some("stale-access".to_owned()),
+            refresh_token: Some(refresh_token.to_owned()),
+            expires_at: Some("2020-01-01T00:00:00Z".to_owned()),
+            client_secret: Some(client_secret.to_owned()),
+            ..Config::default()
+        };
+        let ctx = egui::Context::default();
+        let (handle, mut rx) = spawn_api_worker_with_options(
+            cfg,
+            mock_endpoints(&server),
+            ctx,
+            Duration::from_millis(25),
+        );
+        let (event, _) = wait_for(&mut rx, |event| {
+            matches!(event, ApiEvent::SessionExpired { .. })
+        })
+        .await;
+        match event {
+            ApiEvent::SessionExpired { detail, .. } => {
+                assert!(detail.contains("invalid_grant"), "{detail}");
+                assert!(
+                    !detail.contains(refresh_token),
+                    "leaked refresh token: {detail}"
+                );
+                assert!(
+                    !detail.contains(client_secret),
+                    "leaked client secret: {detail}"
+                );
+            }
+            other => panic!("expected SessionExpired, got {other:?}"),
+        }
+        handle.shutdown();
+    }
+
+    #[tokio::test]
     async fn token_forwarder_flush_drains_queued_updates_before_generation_change() {
         let state = Arc::new(Mutex::new(WorkerState {
             cfg: Config::default(),
@@ -2773,6 +2932,7 @@ mod tests {
             session_generation: 7,
             active_login: None,
             clock: system_clock(),
+            retry_gate: None,
         }));
         let (token_tx, token_rx) = unbounded_channel::<TokenUpdate>();
         let (event_tx, mut event_rx) = unbounded_channel::<ApiEvent>();
@@ -2929,9 +3089,9 @@ mod tests {
             .await;
 
         // Controlled clock: the cached token is fresh for the first lookup
-        // regardless of worker startup timing; only after Connectivity offline
-        // is observed do we advance the clock past the refresh margin so the
-        // retry triggers the rejected grant.
+        // regardless of worker startup timing; the first retry is additionally
+        // gated until this test advances the clock past the refresh margin, so
+        // the retry deterministically performs the rejected grant.
         let clock_now = Arc::new(StdMutex::new(Utc::now()));
         let mut cfg = Config::default();
         valid_cfg(&mut cfg);
@@ -2942,13 +3102,15 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         });
+        let retry_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let ctx = egui::Context::default();
-        let (handle, mut rx) = spawn_api_worker_with_options_and_clock(
+        let (handle, mut rx) = spawn_api_worker_with_options_clock_gate(
             cfg,
             mock_endpoints(&server),
             ctx,
-            Duration::from_millis(600),
+            Duration::from_millis(20),
             clock,
+            Some(retry_gate.clone()),
         );
 
         wait_for(&mut rx, |event| {
@@ -2966,10 +3128,24 @@ mod tests {
             0,
             "the fresh cached token must only run the lookup, no grant yet"
         );
+        // Even after the retry backoff elapsed, the gate keeps the retry from
+        // running until the test has advanced the clock.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            request_paths(&recorded(&server).await, "/v1/sessions").len(),
+            1,
+            "first retry must wait for the test gate"
+        );
+        assert_eq!(
+            request_paths(&recorded(&server).await, "/oauth2/token").len(),
+            0,
+            "no grant may happen before the clock is advanced"
+        );
 
-        // Advance token time before the retry fires: the retry now uses an
+        // Advance token time, then release the gated first retry: it uses an
         // in-margin token and performs the rejected grant.
         *clock_now.lock().unwrap() = Utc::now() + TimeDelta::hours(3);
+        retry_gate.add_permits(1);
         let (event, skipped) = wait_for(&mut rx, |event| {
             matches!(event, ApiEvent::SessionExpired { .. })
         })

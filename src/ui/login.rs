@@ -61,6 +61,7 @@ enum LoginAction {
 /// Paints the Login view. Auto-starts the device flow the first time the view
 /// is shown while idle and signed out.
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
+    let _ = app.poll_session_expiry();
     let s = i18n::strings(app.lang);
 
     // While a stored session is reconnecting/validating (e.g. expired token

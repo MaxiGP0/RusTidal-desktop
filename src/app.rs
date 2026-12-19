@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::api::{
-    ApiError, ApiEvent, ApiHandle, ApiRequest, INITIAL_SESSION_GENERATION, LOGIN_CANCELLED_CODE,
-    PlaylistKind, RequestId, TokenUpdate, spawn_api_worker,
+    ApiError, ApiEvent, ApiHandle, ApiRequest, ClockFn, INITIAL_SESSION_GENERATION,
+    LOGIN_CANCELLED_CODE, PlaylistKind, RequestId, TokenUpdate, spawn_api_worker, system_clock,
 };
 use crate::config::{self, Config, ConfigWriter, CredentialBinding, Paths, WriteOutcome};
 use crate::i18n::{self, Language, LanguagePref};
@@ -78,6 +78,9 @@ pub enum StorageErrorKind {
 enum ClearPurpose {
     SessionExpiry,
     SignOut,
+    /// Conditional cleanup of the first fresh-login snapshot after the worker
+    /// expired a staged login generation before/while App adopted it.
+    StagedLoginExpiry,
 }
 
 /// How a failed persistence operation can be retried: by re-evaluating the
@@ -97,20 +100,27 @@ pub struct StorageError {
     retry: PersistenceRetry,
 }
 
+#[derive(Clone)]
+struct CommittedLogin {
+    config: Config,
+    binding: CredentialBinding,
+}
+
 struct PendingLoginSave {
     attempt_id: u64,
     session_generation: u64,
+    /// Latest desired configuration for this fresh login (including background
+    /// metadata/token updates merged during the staged login).
     staged_config: Config,
+    /// Exact snapshot submitted in the first (unconditional) fresh save.
+    save_snapshot: Config,
+    /// First fresh-login snapshot actually confirmed on disk by the writer.
+    committed: Option<CommittedLogin>,
     ack: Option<Receiver<Result<WriteOutcome, String>>>,
-    saved: bool,
     worker_finished: bool,
     /// Offline state reported by the worker for this new generation while the
     /// login save was still staged (e.g. fresh-login `/sessions` timeout).
     offline: bool,
-    /// A background metadata update for the new generation arrived while the
-    /// first fresh save was in flight; re-save the latest staged config once
-    /// that acknowledgement lands.
-    needs_resave: bool,
 }
 
 struct InFlightSessionWrite {
@@ -125,6 +135,7 @@ enum SessionOpKind {
     },
     Clear {
         purpose: ClearPurpose,
+        expected: CredentialBinding,
     },
 }
 
@@ -173,12 +184,15 @@ pub struct App {
     retry_requested: bool,
     renewal_desired: bool,
     clear_desired: Option<ClearPurpose>,
+    /// Expected candidate binding for a StagedLoginExpiry conditional clear.
+    staged_clear_binding: Option<CredentialBinding>,
     shutting_down: bool,
     shutdown_timeout: Duration,
     shutdown_flush_timeout: Duration,
     next_login_attempt_id: u64,
     pending_login_save: Option<PendingLoginSave>,
     config_writer: ConfigWriter,
+    clock: ClockFn,
 }
 
 const FIRST_REQUEST_ID: RequestId = 1;
@@ -191,9 +205,9 @@ const TEST_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 /// credential pair whose access token is still beyond the refresh margin can be
 /// used offline with its cached metadata; an expired/refresh-only profile is
 /// inactive and marked reconnect-pending until the worker renews it.
-fn initial_session_state(config: &Config) -> (bool, bool) {
+fn initial_session_state(config: &Config, now: DateTime<Utc>) -> (bool, bool) {
     let has_stored_session = config.access_token.is_some() || config.refresh_token.is_some();
-    let token_valid = config.token_valid_at(Utc::now());
+    let token_valid = config.token_valid_at(now);
     (
         has_stored_session && token_valid,
         has_stored_session && !token_valid,
@@ -210,7 +224,7 @@ impl App {
         let lang = i18n::resolve_language(config.prefs.language, system_locale.as_deref());
         let has_stored_session = config.access_token.is_some() || config.refresh_token.is_some();
         let session_generation = has_stored_session.then_some(INITIAL_SESSION_GENERATION);
-        let (session_active, session_reconnecting) = initial_session_state(&config);
+        let (session_active, session_reconnecting) = initial_session_state(&config, Utc::now());
         let persisted_binding = config.credential_binding();
         let (api, api_rx) = spawn_api_worker(config.clone(), cc.egui_ctx.clone());
         let config_writer = ConfigWriter::spawn(paths.clone());
@@ -239,12 +253,14 @@ impl App {
             retry_requested: false,
             renewal_desired: false,
             clear_desired: None,
+            staged_clear_binding: None,
             shutting_down: false,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             shutdown_flush_timeout: DEFAULT_SHUTDOWN_FLUSH_TIMEOUT,
             next_login_attempt_id: 1,
             pending_login_save: None,
             config_writer,
+            clock: system_clock(),
         }
     }
 
@@ -263,7 +279,7 @@ impl App {
     ) -> Self {
         let session_generation = (config.access_token.is_some() || config.refresh_token.is_some())
             .then_some(INITIAL_SESSION_GENERATION);
-        let (session_active, session_reconnecting) = initial_session_state(&config);
+        let (session_active, session_reconnecting) = initial_session_state(&config, Utc::now());
         let persisted_binding = config.credential_binding();
         Self {
             paths,
@@ -289,13 +305,104 @@ impl App {
             retry_requested: false,
             renewal_desired: false,
             clear_desired: None,
+            staged_clear_binding: None,
             shutting_down: false,
             shutdown_timeout: Duration::ZERO,
             shutdown_flush_timeout: TEST_SHUTDOWN_FLUSH_TIMEOUT,
             next_login_attempt_id: 1,
             pending_login_save: None,
             config_writer,
+            clock: system_clock(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_clock_for_tests(&mut self, clock: ClockFn) {
+        self.clock = clock;
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        (self.clock)()
+    }
+
+    /// Polls the offline cached-token boundary. While a session is active,
+    /// offline and backed by a still-fresh cached token, returns the time until
+    /// the token enters the 60 s refresh margin; once it crosses that boundary
+    /// the shell moves to reconnect-pending WITHOUT clearing the stored
+    /// credentials or starting a device login (background retry can recover).
+    pub fn poll_session_expiry(&mut self) -> Option<Duration> {
+        if !(self.offline
+            && self.session_active
+            && self.session_generation.is_some()
+            && self.signed_in())
+        {
+            return None;
+        }
+        let now = self.now();
+        if !self.config.token_valid_at(now) {
+            self.session_active = false;
+            self.session_reconnecting = true;
+            return None;
+        }
+        let expiry = self
+            .config
+            .expires_at
+            .as_deref()
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|parsed| parsed.with_timezone(&Utc));
+        let Some(expiry) = expiry else {
+            self.session_active = false;
+            self.session_reconnecting = true;
+            return None;
+        };
+        let boundary = expiry - TimeDelta::seconds(60);
+        let remaining = boundary.signed_duration_since(now);
+        if remaining <= TimeDelta::zero() {
+            self.session_active = false;
+            self.session_reconnecting = true;
+            None
+        } else {
+            Some(remaining.to_std().unwrap_or(Duration::ZERO))
+        }
+    }
+
+    /// Drains all currently queued worker events and detects a disconnected
+    /// event channel (worker thread exited without a terminal event).
+    pub fn drain_api_events(&mut self) {
+        loop {
+            match self.api_rx.try_recv() {
+                Ok(ev) => self.handle_api_event(ev),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    self.handle_worker_disconnected();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handle_worker_disconnected(&mut self) {
+        if !self.session_reconnecting {
+            return;
+        }
+        self.session_reconnecting = false;
+        self.login_attempt = None;
+        self.pending_login_save = None;
+        self.login =
+            LoginUiState::Failed(i18n::strings(self.lang).login_reconnect_failed.to_owned());
+    }
+
+    fn redact_detail_for_log(config: &Config, detail: &str) -> String {
+        let client_secret = crate::auth::client_secret(config).to_owned();
+        let secrets: Vec<&str> = [
+            config.access_token.as_deref(),
+            config.refresh_token.as_deref(),
+            Some(client_secret.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        crate::auth::redact_sensitive_detail(detail, &secrets)
     }
 
     /// A usable session needs both tokens, no uncommitted (staged) login save,
@@ -312,10 +419,15 @@ impl App {
 
     /// Confirmed session usability for the shell: signed in AND the session was
     /// validated/renewed (stored token still fresh, fresh login saved, or
-    /// background renewal succeeded). An expired token pair while offline stays
-    /// inactive so Login + Descargas/Ajustes remain shown until reconnect.
+    /// background renewal succeeded). While offline, a cached token that has
+    /// crossed the 60 s refresh margin/expiry is no longer usable (Login +
+    /// Descargas/Ajustes) until background recovery succeeds.
     pub fn session_usable(&self) -> bool {
-        self.signed_in() && self.session_active
+        self.signed_in()
+            && self.session_active
+            && !(self.offline
+                && self.session_generation.is_some()
+                && !self.config.token_valid_at(self.now()))
     }
 
     /// True while a session-owned write/clear is in flight (the persistence
@@ -477,6 +589,7 @@ impl App {
         self.sign_out_result = None;
         self.retry_requested = false;
         self.renewal_desired = false;
+        self.staged_clear_binding = None;
         self.clear_desired = Some(ClearPurpose::SignOut);
         if let Err(err) = self.api.sign_out() {
             tracing::warn!("worker de API no disponible al cerrar sesión: {err}");
@@ -567,16 +680,17 @@ impl App {
                     let mut candidate = self.config.clone();
                     candidate.clear_auth();
                     merge_token_update_into(&mut candidate, update);
+                    let save_snapshot = candidate.clone();
                     let ack = self.config_writer.save_fresh(candidate.clone());
                     self.pending_login_save = Some(PendingLoginSave {
                         attempt_id,
                         session_generation,
                         staged_config: candidate,
+                        save_snapshot,
+                        committed: None,
                         ack: Some(ack),
-                        saved: false,
                         worker_finished: false,
                         offline: false,
-                        needs_resave: false,
                     });
                     self.login = LoginUiState::Saving;
                 }
@@ -585,27 +699,13 @@ impl App {
                     // session: late renewals of the session it supersedes are
                     // ignored, while untagged updates belonging to the NEW
                     // generation (fresh-login background `/sessions` recovery)
-                    // merge into the staged config and are re-saved after the
-                    // in-flight fresh save acknowledges.
-                    if self.pending_login_save.is_some() {
-                        let mut resave = None;
-                        if let Some(pending) = self.pending_login_save.as_mut()
-                            && pending.session_generation == session_generation
-                        {
+                    // merge into the latest staged config. Once the first fresh
+                    // save is committed and the login adopted, those updates
+                    // are persisted through the retryable conditional session
+                    // write path against the first applied binding.
+                    if let Some(pending) = self.pending_login_save.as_mut() {
+                        if pending.session_generation == session_generation {
                             merge_token_update_into(&mut pending.staged_config, update);
-                            if pending.ack.is_some() {
-                                pending.needs_resave = true;
-                            } else {
-                                resave = Some(pending.staged_config.clone());
-                            }
-                        }
-                        if let Some(cfg) = resave {
-                            let ack = self.config_writer.save_fresh(cfg);
-                            if let Some(pending) = self.pending_login_save.as_mut() {
-                                pending.saved = false;
-                                pending.needs_resave = false;
-                                pending.ack = Some(ack);
-                            }
                         }
                         return;
                     }
@@ -632,6 +732,12 @@ impl App {
             } => {
                 if self.session_generation == Some(session_generation) {
                     self.offline = offline;
+                    if offline {
+                        // If the cached token is already inside/past its refresh
+                        // margin, transition to reconnect-pending immediately;
+                        // otherwise poll_session_expiry schedules the boundary.
+                        let _ = self.poll_session_expiry();
+                    }
                 } else if let Some(pending) = self.pending_login_save.as_mut()
                     && pending.session_generation == session_generation
                 {
@@ -645,24 +751,31 @@ impl App {
                 session_generation,
                 detail,
             } => {
-                if self.session_generation != Some(session_generation) {
-                    return;
+                if self.session_generation == Some(session_generation) {
+                    let safe_detail = Self::redact_detail_for_log(&self.config, &detail);
+                    tracing::warn!(reason = %safe_detail, "sesión expirada");
+                    self.config.clear_auth();
+                    self.session_generation = None;
+                    self.session_active = false;
+                    self.session_reconnecting = false;
+                    self.pending.clear();
+                    self.offline = false;
+                    self.renewal_desired = false;
+                    self.staged_clear_binding = None;
+                    self.clear_desired = Some(ClearPurpose::SessionExpiry);
+                    // The clear compares against the last binding actually
+                    // persisted, not newer in-memory tokens whose save may have
+                    // failed, so a prior persisted revision is still removed.
+                    self.sync_session_disk();
+                    // Keep any active or cancelled login form untouched; an idle
+                    // form stays Idle and the Login view auto-starts on render.
+                } else if self
+                    .pending_login_save
+                    .as_ref()
+                    .is_some_and(|pending| pending.session_generation == session_generation)
+                {
+                    self.handle_staged_login_expired(&detail);
                 }
-                tracing::warn!(reason = %detail, "sesión expirada");
-                self.config.clear_auth();
-                self.session_generation = None;
-                self.session_active = false;
-                self.session_reconnecting = false;
-                self.pending.clear();
-                self.offline = false;
-                self.renewal_desired = false;
-                self.clear_desired = Some(ClearPurpose::SessionExpiry);
-                // The clear compares against the last binding actually
-                // persisted, not newer in-memory tokens whose save may have
-                // failed, so a prior persisted revision is still removed.
-                self.sync_session_disk();
-                // Keep any active or cancelled login form untouched; an idle
-                // form stays Idle and the Login view auto-starts on render.
             }
             ApiEvent::Response {
                 id,
@@ -686,6 +799,8 @@ impl App {
 
     /// Delegates painting of the Login view to [`ui::login::show`].
     pub fn show_login(&mut self, ui: &mut egui::Ui) {
+        self.drain_api_events();
+        let _ = self.poll_session_expiry();
         ui::login::show(ui, self);
     }
 
@@ -732,16 +847,27 @@ impl App {
     /// flight. The desired state is re-evaluated from the latest clear/renewal
     /// intent whenever a command completes, so an obsolete snapshot is never
     /// replayed. Conditional commands always expect the LAST PERSISTED binding.
+    ///
+    /// Known v1 single-active-instance scope limitation (parked): if two
+    /// instances refresh the same credential pair concurrently and TIDAL
+    /// accepts both, the skipped conditional save is not reconciled across
+    /// processes; another instance's revised credentials are preserved as-is.
     fn sync_session_disk(&mut self) {
         if self.session_write.is_some() {
             self.session_write_dirty = true;
             return;
         }
         if let Some(purpose) = self.clear_desired {
-            let expected = self.persisted_binding.clone();
-            let ack = self.config_writer.clear_session_if_matches(expected);
+            let expected = if purpose == ClearPurpose::StagedLoginExpiry {
+                self.staged_clear_binding.clone().unwrap_or_default()
+            } else {
+                self.persisted_binding.clone()
+            };
+            let ack = self
+                .config_writer
+                .clear_session_if_matches(expected.clone());
             self.session_write = Some(InFlightSessionWrite {
-                kind: SessionOpKind::Clear { purpose },
+                kind: SessionOpKind::Clear { purpose, expected },
                 ack,
             });
             return;
@@ -828,13 +954,18 @@ impl App {
                     }
                 }
             }
-            SessionOpKind::Clear { purpose } => {
-                let matches_desired = self.clear_desired == Some(purpose);
+            SessionOpKind::Clear { purpose, expected } => {
+                let matches_desired = self.clear_desired == Some(purpose)
+                    && (purpose != ClearPurpose::StagedLoginExpiry
+                        || self.staged_clear_binding.as_ref() == Some(&expected));
                 match outcome {
                     Ok(WriteOutcome::Applied) => {
                         self.persisted_binding = CredentialBinding::default();
                         if matches_desired {
                             self.clear_desired = None;
+                            if purpose == ClearPurpose::StagedLoginExpiry {
+                                self.staged_clear_binding = None;
+                            }
                         }
                         self.dismiss_session_sync_errors();
                         if purpose == ClearPurpose::SignOut {
@@ -849,6 +980,9 @@ impl App {
                         // profile or a newer login owned it).
                         if matches_desired {
                             self.clear_desired = None;
+                            if purpose == ClearPurpose::StagedLoginExpiry {
+                                self.staged_clear_binding = None;
+                            }
                         }
                         self.dismiss_session_sync_errors();
                         if purpose == ClearPurpose::SignOut {
@@ -914,29 +1048,18 @@ impl App {
         };
         match outcome {
             Ok(WriteOutcome::Applied) => {
-                let resave = if let Some(pending) = self.pending_login_save.as_mut() {
-                    if pending.needs_resave {
-                        pending.needs_resave = false;
-                        Some(pending.staged_config.clone())
-                    } else {
-                        pending.ack = None;
-                        pending.saved = true;
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(cfg) = resave {
-                    // A fresh-login background metadata update arrived while
-                    // the first save was in flight; persist the latest staged
-                    // config before allowing Home.
-                    let ack = self.config_writer.save_fresh(cfg);
-                    if let Some(pending) = self.pending_login_save.as_mut() {
-                        pending.ack = Some(ack);
-                    }
-                } else {
-                    self.try_finish_login_success();
+                // Record the exact first fresh-login snapshot that was applied;
+                // later updates are persisted conditionally against its binding
+                // through the normal retryable session-write path.
+                if let Some(pending) = self.pending_login_save.as_mut() {
+                    let committed_config = pending.save_snapshot.clone();
+                    pending.committed = Some(CommittedLogin {
+                        binding: committed_config.credential_binding(),
+                        config: committed_config,
+                    });
+                    pending.ack = None;
                 }
+                self.try_finish_login_success();
             }
             Ok(WriteOutcome::SkippedBindingMismatch) => {
                 // Fresh-login writes are unconditional; treat like an error.
@@ -956,7 +1079,7 @@ impl App {
         if pending.attempt_id != self.login_attempt.unwrap_or(0) {
             return;
         }
-        if pending.saved && pending.worker_finished {
+        if pending.committed.is_some() && pending.ack.is_none() && pending.worker_finished {
             self.finish_login_success();
         }
     }
@@ -965,8 +1088,14 @@ impl App {
         let Some(pending) = self.pending_login_save.take() else {
             return;
         };
+        let Some(committed) = pending.committed else {
+            return;
+        };
+        let follow_up_needed = pending.staged_config != committed.config;
         self.config = pending.staged_config;
-        self.persisted_binding = self.config.credential_binding();
+        // Disk holds the first committed snapshot; follow-up writes must be
+        // conditional on that binding (never unconditional save_fresh).
+        self.persisted_binding = committed.binding;
         self.session_generation = Some(pending.session_generation);
         self.session_active = true;
         self.session_reconnecting = false;
@@ -978,13 +1107,54 @@ impl App {
         // clear ack (the writer processed that clear before this fresh save).
         self.dismiss_session_sync_errors();
         self.retry_requested = false;
-        self.renewal_desired = false;
+        self.renewal_desired = follow_up_needed;
         self.clear_desired = None;
+        self.staged_clear_binding = None;
         self.session_write = None;
         self.session_write_dirty = false;
         self.login = LoginUiState::Idle;
         self.login_attempt = None;
         self.replace_view(View::Home);
+        if follow_up_needed {
+            // Metadata/token updates merged while login was staged are now
+            // persisted conditionally against the first applied binding; a
+            // failure surfaces as a retryable Save error without undoing the
+            // committed login or signing out the worker.
+            self.sync_session_disk();
+        }
+    }
+
+    fn handle_staged_login_expired(&mut self, detail: &str) {
+        let safe_detail = Self::redact_detail_for_log(&self.config, detail);
+        tracing::warn!(
+            reason = %safe_detail,
+            "sesión expirada durante el guardado del inicio de sesión"
+        );
+        let Some(pending) = self.pending_login_save.take() else {
+            return;
+        };
+        // Reconcile the first snapshot that may already be on disk using its
+        // exact binding (conditional clear preserves another instance's newer
+        // login). If the first save is still in flight, the writer processes
+        // it before this queued clear; a failed save makes the clear skip.
+        let expected = pending
+            .committed
+            .as_ref()
+            .map(|committed| committed.binding.clone())
+            .unwrap_or_else(|| pending.save_snapshot.credential_binding());
+        self.login_attempt = None;
+        self.config.clear_auth();
+        self.session_generation = None;
+        self.session_active = false;
+        self.session_reconnecting = false;
+        self.pending.clear();
+        self.offline = false;
+        self.renewal_desired = false;
+        self.retry_requested = false;
+        self.staged_clear_binding = Some(expected);
+        self.clear_desired = Some(ClearPurpose::StagedLoginExpiry);
+        self.login = LoginUiState::Expired(safe_detail);
+        self.sync_session_disk();
     }
 
     /// The newly authorized session could not be persisted: never enter Home,
@@ -1060,7 +1230,7 @@ impl App {
             let login_done = self
                 .pending_login_save
                 .as_ref()
-                .is_none_or(|pending| pending.ack.is_none() || pending.saved);
+                .is_none_or(|pending| pending.committed.is_some() && pending.ack.is_none());
             if self.session_write.is_none() && !self.session_write_dirty && login_done {
                 return;
             }
@@ -1098,14 +1268,16 @@ impl eframe::App for App {
     // eframe 0.38 replaced the old `App::update(ctx, frame)` hook with
     // `App::ui(ui, frame)`; the shell is painted into the root `ui`.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        while let Ok(ev) = self.api_rx.try_recv() {
-            self.handle_api_event(ev);
-        }
+        self.drain_api_events();
         self.poll_persistence();
         self.poll_login_persistence();
+        let expiry_repaint = self.poll_session_expiry();
         if self.session_write.is_some() || self.pending_login_save.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
+        } else if let Some(remaining) = expiry_repaint {
+            ui.ctx()
+                .request_repaint_after(remaining.max(std::time::Duration::from_millis(1)));
         }
         ui::show(ui, self);
     }
@@ -1145,7 +1317,7 @@ mod tests {
         let persisted_binding = config.credential_binding();
         let session_generation = (config.access_token.is_some() || config.refresh_token.is_some())
             .then_some(INITIAL_SESSION_GENERATION);
-        let (session_active, session_reconnecting) = initial_session_state(&config);
+        let (session_active, session_reconnecting) = initial_session_state(&config, Utc::now());
         let app = App {
             paths,
             config,
@@ -1170,12 +1342,14 @@ mod tests {
             retry_requested: false,
             renewal_desired: false,
             clear_desired: None,
+            staged_clear_binding: None,
             shutting_down: false,
             shutdown_timeout: Duration::ZERO,
             shutdown_flush_timeout: TEST_SHUTDOWN_FLUSH_TIMEOUT,
             next_login_attempt_id: 1,
             pending_login_save: None,
             config_writer,
+            clock: system_clock(),
         };
         (app, cmd_rx, event_tx)
     }
@@ -1235,6 +1409,40 @@ mod tests {
                 app.login
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Waits until the background writer finished servicing another command
+    /// (ack sent, but not yet consumed by the App's persistence poll).
+    fn wait_for_writer_processed(app: &App, previous: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.config_writer.processed_count() <= previous {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for config writer to process the pending command"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Waits until the first fresh-login save ack was applied and recorded,
+    /// without completing the login (LoginFinished not sent yet).
+    fn wait_for_first_login_commit(app: &mut App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            app.poll_login_persistence();
+            if app
+                .pending_login_save
+                .as_ref()
+                .is_some_and(|pending| pending.committed.is_some() && pending.ack.is_none())
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the first login snapshot commit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
@@ -2573,6 +2781,7 @@ mod tests {
         assert!(app.persistence_error.is_some());
 
         // A newer renewal starts a write while the error banner remains visible.
+        let processed_before = app.config_writer.processed_count();
         app.handle_api_event(ApiEvent::TokensUpdated {
             session_generation: 1,
             login_attempt: None,
@@ -2590,9 +2799,9 @@ mod tests {
             "pending renewal write with the error banner visible"
         );
         assert!(app.persistence_error.is_some());
-        // Let the writer fail the pending command while its ack stays unread
-        // (blocker still present; the App has not polled persistence yet).
-        std::thread::sleep(Duration::from_millis(100));
+        // Wait for an explicit writer signal proving the pending command failed
+        // while the App has not consumed its acknowledgement yet.
+        wait_for_writer_processed(&app, processed_before);
 
         // User clicks Retry while that write is pending; storage recovers before
         // the app consumes the pending write's failure acknowledgement.
@@ -2640,11 +2849,13 @@ mod tests {
 
         // First Retry click queues a new clear; the banner remains visible while
         // the write is pending.
+        let processed_before = app.config_writer.processed_count();
         app.retry_persistence();
         assert!(app.session_write.is_some());
         assert!(app.persistence_error.is_some());
-        // Let the writer fail that clear while its ack stays unread.
-        std::thread::sleep(Duration::from_millis(100));
+        // Wait for an explicit writer signal proving the clear already failed
+        // while its acknowledgement is still unprocessed by the App.
+        wait_for_writer_processed(&app, processed_before);
         // Second click while that clear is pending must not be discarded.
         app.retry_persistence();
         std::fs::remove_dir_all(&blocker).unwrap();
@@ -2780,7 +2991,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut expired = signed_in_config();
         expired.expires_at = Some("2020-01-01T00:00:00Z".to_owned());
-        let (mut app, mut cmd_rx) = test_app_with_config(&dir, expired.clone());
+        // Keep the event sender alive so the channel is not treated as a dead
+        // worker while reconnect-pending.
+        let (mut app, mut cmd_rx, _event_tx) = test_app_parts(&dir, expired.clone());
         config::save_config(&app.paths, &expired).unwrap();
         app.handle_api_event(ApiEvent::Connectivity {
             session_generation: 1,
@@ -2858,7 +3071,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut expired = signed_in_config();
         expired.expires_at = Some("2020-01-01T00:00:00Z".to_owned());
-        let (mut app, mut cmd_rx) = test_app_with_config(&dir, expired.clone());
+        let (mut app, mut cmd_rx, _event_tx) = test_app_parts(&dir, expired.clone());
         config::save_config(&app.paths, &expired).unwrap();
         app.handle_api_event(ApiEvent::Connectivity {
             session_generation: 1,
@@ -3033,5 +3246,414 @@ mod tests {
         assert_eq!(disk.refresh_token.as_deref(), Some("renewed-refresh"));
         assert_eq!(app.persistence_error, None);
         assert_eq!(app.persisted_binding, disk.credential_binding());
+    }
+
+    #[test]
+    fn staged_generation_expiry_before_save_ack_never_unlocks_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx, _event_tx) = test_app_parts(&dir, Config::default());
+        config::save_config(&app.paths, &Config::default()).unwrap();
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(app.paths.config_lock_file())
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        app.login = LoginUiState::Requesting;
+        app.login_attempt = Some(1);
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 7,
+            login_attempt: Some(1),
+            update: login_token_update("staged-access", "staged-refresh"),
+        });
+        app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: 1,
+            result: Ok(()),
+        });
+        assert_eq!(app.login, LoginUiState::Saving);
+        assert!(app.pending_login_save.is_some());
+        assert!(app.session_write.is_none());
+
+        // Worker expires the staged generation before the first save ack has
+        // been consumed (the writer is still blocked on config.lock).
+        app.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 7,
+            detail: "invalid_grant".to_owned(),
+        });
+        assert!(app.pending_login_save.is_none(), "staged candidate cleared");
+        assert_eq!(app.session_generation, None);
+        assert!(!app.session_active);
+        assert!(!app.signed_in());
+        assert!(!app.session_usable());
+        assert_ne!(app.login, LoginUiState::Saving);
+        assert!(matches!(app.login, LoginUiState::Expired(_)));
+        assert_eq!(app.clear_desired, Some(ClearPurpose::StagedLoginExpiry));
+        assert!(app.staged_clear_binding.is_some());
+
+        // Releasing the lock lets the queued save + conditional clear process:
+        // the candidate snapshot is reconciled off disk and cannot unlock Home.
+        drop(lock_file);
+        app.flush_config().unwrap();
+        app.poll_login_persistence();
+        app.flush_config().unwrap();
+        let disk = config::load_config(&app.paths);
+        assert!(disk.access_token.is_none());
+        assert!(disk.refresh_token.is_none());
+        assert!(app.pending_login_save.is_none());
+        assert!(!app.signed_in());
+        assert!(!app.session_usable());
+        assert_eq!(app.clear_desired, None);
+        assert_eq!(app.staged_clear_binding, None);
+        assert_eq!(app.persistence_error, None);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "no SignOut needed on staged expiry"
+        );
+    }
+
+    #[test]
+    fn staged_generation_expiry_reconciles_applied_snapshot_without_erasing_newer_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx, _event_tx) = test_app_parts(&dir, Config::default());
+        app.login = LoginUiState::Requesting;
+        app.login_attempt = Some(1);
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 5,
+            login_attempt: Some(1),
+            update: login_token_update("staged-access", "staged-refresh"),
+        });
+        // First fresh save applies while LoginFinished has not arrived yet, so
+        // App knows the committed snapshot without adopting it.
+        wait_for_first_login_commit(&mut app);
+        assert_eq!(app.login, LoginUiState::Saving);
+
+        let mut newer = signed_in_config();
+        newer.access_token = Some("newer-access".to_owned());
+        newer.refresh_token = Some("newer-refresh".to_owned());
+        newer.session_id = Some("newer-session".to_owned());
+        newer.prefs.volume = 66;
+        config::save_config(&app.paths, &newer).unwrap();
+
+        app.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 5,
+            detail: "invalid_grant".to_owned(),
+        });
+        app.flush_config().unwrap();
+
+        assert!(
+            app.pending_login_save.is_none(),
+            "staged candidate invalidated"
+        );
+        assert!(!app.signed_in());
+        assert!(!app.session_usable());
+        assert_eq!(
+            config::load_config(&app.paths),
+            newer,
+            "conditional reconciliation must not erase another instance's newer login"
+        );
+        assert_eq!(app.persistence_error, None);
+        assert_eq!(app.clear_desired, None);
+        assert_eq!(app.staged_clear_binding, None);
+    }
+
+    #[test]
+    fn follow_up_save_failure_keeps_committed_login_adopted_and_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx, _event_tx) = test_app_parts(&dir, Config::default());
+        app.login = LoginUiState::Requesting;
+        app.login_attempt = Some(1);
+        let initial = login_token_update("first-access", "first-refresh");
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 5,
+            login_attempt: Some(1),
+            update: initial.clone(),
+        });
+        wait_for_first_login_commit(&mut app);
+
+        // Background lookup metadata arrives after the first save committed.
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 5,
+            login_attempt: None,
+            update: TokenUpdate {
+                access_token: "first-access".to_owned(),
+                refresh_token: Some("first-refresh".to_owned()),
+                expires_at: initial.expires_at.clone(),
+                session_id: Some("sess-updated".to_owned()),
+                user_id: Some(999),
+                country_code: Some("UY".to_owned()),
+            },
+        });
+        let blocker = tmp_dir_blocker(&app.paths);
+        std::fs::create_dir_all(&blocker).unwrap();
+        app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: 1,
+            result: Ok(()),
+        });
+        let flush = app.flush_config();
+        assert!(
+            flush.is_err(),
+            "follow-up metadata save failure must surface through the barrier"
+        );
+        assert_eq!(
+            app.persistence_error.as_ref().map(|error| error.kind),
+            Some(StorageErrorKind::Save)
+        );
+        assert!(app.signed_in(), "committed login stays adopted");
+        assert!(app.session_usable());
+        assert_eq!(app.view, View::Home);
+        assert_eq!(app.login, LoginUiState::Idle);
+        assert!(app.pending_login_save.is_none());
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "follow-up save failure must not sign out the worker"
+        );
+        let disk = config::load_config(&app.paths);
+        assert_eq!(
+            disk.access_token.as_deref(),
+            Some("first-access"),
+            "disk keeps the first committed credential pair"
+        );
+        assert_eq!(disk.session_id.as_deref(), Some("sess-login"));
+
+        std::fs::remove_dir_all(&blocker).unwrap();
+        app.retry_persistence();
+        app.flush_config().unwrap();
+        assert_eq!(app.persistence_error, None);
+        assert!(app.session_usable());
+        let disk = config::load_config(&app.paths);
+        assert_eq!(disk.session_id.as_deref(), Some("sess-updated"));
+        assert_eq!(disk.user_id, Some(999));
+        assert_eq!(disk.country_code, "UY");
+        assert_eq!(disk.access_token.as_deref(), Some("first-access"));
+    }
+
+    #[test]
+    fn follow_up_login_save_uses_first_applied_binding_and_preserves_newer_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx, _event_tx) = test_app_parts(&dir, Config::default());
+        app.login = LoginUiState::Requesting;
+        app.login_attempt = Some(1);
+        let initial = login_token_update("first-access", "first-refresh");
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 5,
+            login_attempt: Some(1),
+            update: initial.clone(),
+        });
+        wait_for_first_login_commit(&mut app);
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 5,
+            login_attempt: None,
+            update: TokenUpdate {
+                access_token: "first-access".to_owned(),
+                refresh_token: Some("first-refresh".to_owned()),
+                expires_at: initial.expires_at.clone(),
+                session_id: Some("sess-updated".to_owned()),
+                user_id: Some(999),
+                country_code: Some("UY".to_owned()),
+            },
+        });
+        // Another instance replaces the login before the follow-up save.
+        let mut newer = signed_in_config();
+        newer.access_token = Some("newer-access".to_owned());
+        newer.refresh_token = Some("newer-refresh".to_owned());
+        newer.session_id = Some("newer-session".to_owned());
+        newer.prefs.volume = 66;
+        config::save_config(&app.paths, &newer).unwrap();
+
+        app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: 1,
+            result: Ok(()),
+        });
+        app.flush_config().unwrap();
+
+        assert!(app.pending_login_save.is_none());
+        assert!(app.signed_in());
+        assert_eq!(app.config.session_id.as_deref(), Some("sess-updated"));
+        assert_eq!(
+            config::load_config(&app.paths),
+            newer,
+            "follow-up must be conditional and preserve the newer disk login"
+        );
+        assert_eq!(
+            app.persisted_binding.access_token.as_deref(),
+            Some("first-access"),
+            "skipped follow-up must not be recorded as persisted"
+        );
+        assert_eq!(app.persistence_error, None);
+    }
+
+    #[test]
+    fn offline_cached_token_moves_to_reconnect_pending_at_margin_boundary() {
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let start = Utc::now();
+        let mut cfg = signed_in_config();
+        cfg.expires_at = Some((start + TimeDelta::seconds(120)).to_rfc3339());
+        let (mut app, mut cmd_rx, _event_tx) = test_app_parts(&dir, cfg.clone());
+        config::save_config(&app.paths, &cfg).unwrap();
+        let clock_now = Arc::new(StdMutex::new(start));
+        let clock_value = clock_now.clone();
+        let clock: ClockFn = Arc::new(move || {
+            *clock_value
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+        app.set_clock_for_tests(clock);
+        app.handle_api_event(ApiEvent::Connectivity {
+            session_generation: 1,
+            offline: true,
+        });
+        assert!(app.offline);
+        assert!(app.session_usable());
+        let remaining = app
+            .poll_session_expiry()
+            .expect("offline expiry boundary is scheduled");
+        assert!(
+            remaining > Duration::from_secs(30) && remaining <= Duration::from_secs(60),
+            "boundary should be ~60s away: {remaining:?}"
+        );
+
+        *clock_now
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = start + TimeDelta::seconds(59);
+        assert!(app.session_usable());
+        assert!(app.poll_session_expiry().is_some());
+
+        *clock_now
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = start + TimeDelta::seconds(60);
+        assert!(
+            !app.session_usable(),
+            "cached token inside the margin is not usable offline"
+        );
+        assert_eq!(app.poll_session_expiry(), None);
+        assert!(!app.session_active);
+        assert!(app.session_reconnecting);
+        assert_eq!(app.config.access_token.as_deref(), Some("old-access"));
+        assert_eq!(app.config.refresh_token.as_deref(), Some("old-refresh"));
+
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::ui::shell::show(ui, &mut app);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.login,
+            LoginUiState::Idle,
+            "expired offline cached token must not start device flow"
+        );
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(crate::ui::shell::shows_login(
+            &app.view,
+            app.session_usable()
+        ));
+
+        // Background renewal still recovers the protected shell.
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: None,
+            update: TokenUpdate {
+                access_token: "renewed-access".to_owned(),
+                refresh_token: Some("renewed-refresh".to_owned()),
+                expires_at: "2036-01-01T00:00:00Z".to_owned(),
+                session_id: Some("old-session".to_owned()),
+                user_id: Some(1),
+                country_code: Some("US".to_owned()),
+            },
+        });
+        app.handle_api_event(ApiEvent::Connectivity {
+            session_generation: 1,
+            offline: false,
+        });
+        assert!(!app.offline);
+        assert!(app.session_active);
+        assert!(!app.session_reconnecting);
+        assert!(app.session_usable());
+        app.flush_config().unwrap();
+        let disk = config::load_config(&app.paths);
+        assert_eq!(disk.access_token.as_deref(), Some("renewed-access"));
+        assert_eq!(disk.refresh_token.as_deref(), Some("renewed-refresh"));
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::ui::shell::show(ui, &mut app);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.login, LoginUiState::Idle);
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(!crate::ui::shell::shows_login(
+            &app.view,
+            app.session_usable()
+        ));
+    }
+
+    #[test]
+    fn worker_channel_disconnect_during_reconnect_shows_localized_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut expired = signed_in_config();
+        expired.expires_at = Some("2020-01-01T00:00:00Z".to_owned());
+        let (mut app, mut cmd_rx, event_tx) = test_app_parts(&dir, expired);
+        app.handle_api_event(ApiEvent::Connectivity {
+            session_generation: 1,
+            offline: true,
+        });
+        let ctx = egui::Context::default();
+        // Live worker retrying transiently: reconnect spinner stays, no flow.
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::ui::shell::show(ui, &mut app);
+        });
+        output.drop_without_applying_deltas();
+        assert!(app.session_reconnecting);
+        assert_eq!(app.login, LoginUiState::Idle);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Worker event channel closes (e.g. runtime failed to start): the
+        // spinner must end with the localized reconnect error, not hang.
+        drop(event_tx);
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::ui::shell::show(ui, &mut app);
+        });
+        output.drop_without_applying_deltas();
+        assert!(!app.session_reconnecting);
+        assert_eq!(
+            app.login,
+            LoginUiState::Failed(i18n::strings(app.lang).login_reconnect_failed.to_owned())
+        );
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Spanish copy for the same transition.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut expired2 = signed_in_config();
+        expired2.expires_at = Some("2020-01-01T00:00:00Z".to_owned());
+        let (mut app2, _cmd_rx2, event_tx2) = test_app_parts(&dir2, expired2);
+        app2.lang = Language::Es;
+        drop(event_tx2);
+        app2.drain_api_events();
+        assert_eq!(
+            app2.login,
+            LoginUiState::Failed(
+                i18n::strings(Language::Es)
+                    .login_reconnect_failed
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn session_expired_log_detail_redacts_known_credentials() {
+        let cfg = Config {
+            access_token: Some("access-log-secret".to_owned()),
+            refresh_token: Some("refresh-log-secret".to_owned()),
+            client_secret: Some("client-log-secret".to_owned()),
+            ..Config::default()
+        };
+        let detail =
+            format!("invalid_grant: echoed refresh-log-secret access-log-secret client-log-secret");
+        let safe = App::redact_detail_for_log(&cfg, &detail);
+        assert!(!safe.contains("refresh-log-secret"), "{safe}");
+        assert!(!safe.contains("access-log-secret"), "{safe}");
+        assert!(!safe.contains("client-log-secret"), "{safe}");
+        assert!(safe.contains("invalid_grant"), "{safe}");
     }
 }

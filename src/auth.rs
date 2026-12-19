@@ -298,7 +298,11 @@ pub async fn refresh_access_token(
         return Err(AuthError::Transport(format!("server error {status}")));
     }
     if status.is_client_error() {
-        return Err(AuthError::Rejected(rejection_detail(status, &body)));
+        let detail = redact_sensitive_detail(
+            &rejection_detail(status, &body),
+            &[refresh_token, client_secret],
+        );
+        return Err(AuthError::Rejected(detail));
     }
     Err(AuthError::Transport(format!("unexpected HTTP {status}")))
 }
@@ -337,7 +341,8 @@ pub async fn fetch_session(
         return Err(AuthError::Transport(format!("server error {status}")));
     }
     if status.is_client_error() {
-        return Err(AuthError::Rejected(rejection_detail(status, &body)));
+        let detail = redact_sensitive_detail(&rejection_detail(status, &body), &[access_token]);
+        return Err(AuthError::Rejected(detail));
     }
     Err(AuthError::Transport(format!("unexpected HTTP {status}")))
 }
@@ -447,6 +452,53 @@ fn snippet(body: &str) -> String {
         out.push('…');
         out
     }
+}
+
+/// Redacts every occurrence of the supplied credentials (raw and
+/// form-url-encoded) from a server-provided diagnostic before it can reach
+/// logs, events or UI error states. OAuth rejection bodies are untrusted and
+/// may echo the submitted refresh/access token or client secret.
+pub(crate) fn redact_sensitive_detail(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets {
+        let secret = secret.trim();
+        // Real tokens/secrets are long; ignoring tiny values avoids mangling
+        // normal error words (e.g. a one-character token "r" inside "grant").
+        if secret.chars().count() < 3 {
+            continue;
+        }
+        let mut variants = vec![secret.to_owned()];
+        let encoded = form_urlencode(secret);
+        if encoded != secret {
+            variants.push(encoded);
+        }
+        for variant in variants {
+            if !variant.is_empty() && out.contains(&variant) {
+                out = out.replace(&variant, "[redacted]");
+            }
+        }
+    }
+    out
+}
+
+fn form_urlencode(value: &str) -> String {
+    fn push_hex(out: &mut String, byte: u8) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        out.push('%');
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'*' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            _ => push_hex(&mut out, byte),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1201,5 +1253,101 @@ mod tests {
             .expect("string lifetimes must parse");
         assert_eq!(start.interval, 2);
         assert_eq!(start.expires_in, 120);
+    }
+
+    #[tokio::test]
+    async fn refresh_rejection_redacts_echoed_refresh_token_and_secret() {
+        let http = http_client();
+        let refresh_token = "refresh-echo-secret-123";
+        let client_secret = "client-echo-secret-456";
+
+        // JSON OAuth error fields echoing the submitted credentials.
+        let json_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "invalid_grant",
+                "error_description": format!("rejected {refresh_token} with {client_secret}")
+            })))
+            .mount(&json_server)
+            .await;
+        match refresh_access_token(
+            &http,
+            &json_server.uri(),
+            "cid",
+            client_secret,
+            refresh_token,
+        )
+        .await
+        {
+            Err(AuthError::Rejected(detail)) => {
+                assert!(
+                    !detail.contains(refresh_token),
+                    "leaked refresh token: {detail}"
+                );
+                assert!(
+                    !detail.contains(client_secret),
+                    "leaked client secret: {detail}"
+                );
+                assert!(detail.contains("invalid_grant"), "{detail}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+
+        // Raw body echoing a credential (no JSON error fields).
+        let raw_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_string(format!("bad token {refresh_token}")),
+            )
+            .mount(&raw_server)
+            .await;
+        match refresh_access_token(
+            &http,
+            &raw_server.uri(),
+            "cid",
+            client_secret,
+            refresh_token,
+        )
+        .await
+        {
+            Err(AuthError::Rejected(detail)) => {
+                assert!(
+                    !detail.contains(refresh_token),
+                    "leaked raw refresh token: {detail}"
+                );
+                assert!(
+                    !detail.contains(client_secret),
+                    "leaked raw secret: {detail}"
+                );
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_session_rejection_redacts_echoed_access_token() {
+        let http = http_client();
+        let access_token = "access-echo-secret-789";
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "error": "invalid_token",
+                "error_description": format!("invalid bearer {access_token}")
+            })))
+            .mount(&server)
+            .await;
+        match fetch_session(&http, &server.uri(), access_token).await {
+            Err(AuthError::Rejected(detail)) => {
+                assert!(
+                    !detail.contains(access_token),
+                    "leaked access token: {detail}"
+                );
+                assert!(detail.contains("invalid_token"), "{detail}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
     }
 }
