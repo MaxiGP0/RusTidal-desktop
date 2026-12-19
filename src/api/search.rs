@@ -223,6 +223,9 @@ impl ApiClient {
         next: Option<&str>,
         include: &str,
     ) -> Result<Value, ApiError> {
+        // Wait for any pending post-grant session lookup before reading the
+        // session id for the search query (avoids stale metadata pairing).
+        self.wait_for_metadata_ready().await?;
         match next {
             Some(next) => self.get_openapi_link(next, Some(include)).await,
             None => {

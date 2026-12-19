@@ -29,6 +29,8 @@ const USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 12; wv) AppleWebKit/537.36
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
+/// Conservative fallback when `/device_authorization` omits `expiresIn`.
+const DEFAULT_DEVICE_EXPIRES_IN_SECS: u64 = 300;
 const ERROR_SNIPPET_MAX_CHARS: usize = 200;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +39,8 @@ pub struct DeviceAuthStart {
     pub user_code: String,
     pub verification_uri_complete: String,
     pub interval: u64,
+    /// Lifetime of the device code in seconds (`expiresIn`).
+    pub expires_in: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -79,7 +83,9 @@ pub enum AuthError {
 pub enum DevicePoll {
     Authorized(TokenResponse),
     Pending,
-    SlowDown(u64),
+    /// RFC 8628 `slow_down`: `Some(interval)` when the server supplied a new
+    /// interval, `None` when the caller must apply the default +5 s backoff.
+    SlowDown(Option<u64>),
     Expired,
     AccessDenied,
     Failed(String),
@@ -97,6 +103,8 @@ struct DeviceAuthWire {
     verification_uri_complete: String,
     #[serde(default)]
     interval: Option<Value>,
+    #[serde(rename = "expiresIn", default)]
+    expires_in: Option<Value>,
 }
 
 /// Client id override from config, or the built-in TV client id.
@@ -179,6 +187,11 @@ pub async fn start_device_flow(
             .as_ref()
             .and_then(json_u64)
             .unwrap_or(DEFAULT_POLL_INTERVAL_SECS),
+        expires_in: wire
+            .expires_in
+            .as_ref()
+            .and_then(json_u64)
+            .unwrap_or(DEFAULT_DEVICE_EXPIRES_IN_SECS),
     })
 }
 
@@ -229,10 +242,7 @@ pub async fn poll_device_token(
             match value.get("error").and_then(Value::as_str).map(str::trim) {
                 Some("authorization_pending") => return DevicePoll::Pending,
                 Some("slow_down") => {
-                    let interval = value
-                        .get("interval")
-                        .and_then(json_u64)
-                        .unwrap_or(DEFAULT_POLL_INTERVAL_SECS);
+                    let interval = value.get("interval").and_then(json_u64);
                     return DevicePoll::SlowDown(interval);
                 }
                 Some("expired_token") => return DevicePoll::Expired,
@@ -279,6 +289,11 @@ pub async fn refresh_access_token(
         return serde_json::from_str::<TokenResponse>(&body)
             .map_err(|err| AuthError::Transport(format!("invalid token response: {err}")));
     }
+    // Request Timeout is transient (like 5xx/429): never treat it as an
+    // authorization rejection, or automatic retries would drop credentials.
+    if status == StatusCode::REQUEST_TIMEOUT {
+        return Err(AuthError::Transport(format!("request timeout {status}")));
+    }
     if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
         return Err(AuthError::Transport(format!("server error {status}")));
     }
@@ -313,6 +328,10 @@ pub async fn fetch_session(
     if status.is_success() {
         return serde_json::from_str::<SessionInfo>(&body)
             .map_err(|err| AuthError::Transport(format!("invalid session response: {err}")));
+    }
+    // 408 Request Timeout is transient, like 5xx/429: never a rejection.
+    if status == StatusCode::REQUEST_TIMEOUT {
+        return Err(AuthError::Transport(format!("request timeout {status}")));
     }
     if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
         return Err(AuthError::Transport(format!("server error {status}")));
@@ -554,6 +573,7 @@ mod tests {
                 user_code: "ABCDEF".into(),
                 verification_uri_complete: "https://link.tidal.com/ABCDEF".into(),
                 interval: 5,
+                expires_in: 300,
             }
         );
 
@@ -692,11 +712,11 @@ mod tests {
         ));
         assert!(matches!(
             poll_case(400, json!({"error": "slow_down", "interval": 12})).await,
-            DevicePoll::SlowDown(12)
+            DevicePoll::SlowDown(Some(12))
         ));
         assert!(matches!(
             poll_case(400, json!({"error": "slow_down"})).await,
-            DevicePoll::SlowDown(5)
+            DevicePoll::SlowDown(None)
         ));
         assert!(matches!(
             poll_case(400, json!({"error": "expired_token"})).await,
@@ -842,6 +862,22 @@ mod tests {
             "429 must be Transport, got {err:?}"
         );
 
+        // 408 Request Timeout -> Transport as well (a timeout must never sign
+        // the user out; automatic retries keep the stored credentials).
+        let timed_out = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(408).set_body_string("request timeout"))
+            .mount(&timed_out)
+            .await;
+        let err = refresh_access_token(&http_client(), &timed_out.uri(), "cid", "csecret", "r")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AuthError::Transport(_)),
+            "408 must be Transport, got {err:?}"
+        );
+
         // Closed server -> Transport. Dropping a `wiremock::MockServer` only
         // signals its background thread, which can still answer with a 404
         // before shutting down, so use a loopback port that was just released.
@@ -922,6 +958,21 @@ mod tests {
         assert!(
             matches!(err, AuthError::Rejected(_)),
             "403 must be Rejected, got {err:?}"
+        );
+
+        // 408 Request Timeout -> Transport (transient; 401 stays Rejected).
+        let timed_out = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions"))
+            .respond_with(ResponseTemplate::new(408).set_body_string("request timeout"))
+            .mount(&timed_out)
+            .await;
+        let err = fetch_session(&http_client(), &timed_out.uri(), "token")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AuthError::Transport(_)),
+            "408 on /sessions must be Transport, got {err:?}"
         );
 
         // 503 -> Transport.
@@ -1128,7 +1179,27 @@ mod tests {
                 user_code: "UC".into(),
                 verification_uri_complete: "https://link.tidal.com/UC".into(),
                 interval: 5,
+                expires_in: 300,
             }
         );
+
+        // String-encoded expires_in is parsed leniently.
+        let expires_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/device_authorization"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "deviceCode": "dc2",
+                "userCode": "UC2",
+                "verificationUriComplete": "https://link.tidal.com/UC2",
+                "interval": "2",
+                "expiresIn": "120"
+            })))
+            .mount(&expires_server)
+            .await;
+        let start = start_device_flow(&http_client(), &expires_server.uri(), "cid")
+            .await
+            .expect("string lifetimes must parse");
+        assert_eq!(start.interval, 2);
+        assert_eq!(start.expires_in, 120);
     }
 }
