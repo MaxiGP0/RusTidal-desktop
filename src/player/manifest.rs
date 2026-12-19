@@ -2,27 +2,33 @@
 //!
 //! TIDAL entrega el FLAC lossless en segmentos consecutivos; mpv los reproduce
 //! sin cortes si recibe una playlist HLS (`m3u8`) que liste todas las URLs en
-//! orden. Este módulo arma esa playlist, guarda una copia en
-//! `<cache_dir>/manifests/<track_id>.m3u8` y la sirve en un puerto efímero de
-//! loopback para que mpv la descargue sin salir de localhost.
+//! orden. Este módulo arma esa playlist, guarda una copia en disco y la sirve
+//! en un puerto efímero de loopback para que mpv la descargue sin salir de
+//! localhost.
 //!
 //! Modelo de amenaza: el servidor escucha sólo en `127.0.0.1` y no usa token
-//! (un solo usuario local). Los manifiestos se retiran apenas dejan de ser
-//! necesarios (`unregister`/`cleanup`) para no exponer URLs de segmentos más
-//! tiempo del necesario.
+//! (un solo usuario local). Cada registro tiene una URL propia por carga y se
+//! retira (`unregister`/`cleanup`) apenas deja de ser necesario para no exponer
+//! URLs de segmentos más tiempo del necesario.
 //!
-//! Instancias (v1): se asume una sola instancia activa de la app por usuario.
-//! Los archivos `<track_id>.m3u8` no llevan el PID en el nombre, así que dos
-//! instancias concurrentes que compartan `cache_dir` podrían pisarse o
-//! borrarse los manifiestos entre sí; al arrancar, [`ManifestServer::start`]
-//! reconcilia el directorio borrando `.m3u8`/`.m3u8.tmp` huérfanos de
-//! ejecuciones anteriores.
+//! Aislamiento entre workers/instancias: cada [`ManifestServer`] crea su propio
+//! directorio `<cache_dir>/manifests/<scope_id>/` y sus archivos se llaman
+//! `<registration_id>.m3u8` (id único por carga, no por `track_id`). Un worker
+//! nuevo nunca borra ni toca archivos de otro worker vivo, así que un archivo
+//! bloqueado de otra instancia no puede deshabilitarle el playback multiparte.
+//!
+//! Nota (v1, parkeado): no hay reconciliación global de directorios de otros
+//! workers; los restos de una ejecución caída (`manifests/w-.../`) pueden
+//! quedar en disco hasta limpieza manual o del sistema. Tampoco se asume nada
+//! sobre la duración real de los segmentos BTS: se declaran 10.0 s fijos
+//! (contrato del brief) y mpv deriva la duración real del FLAC.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -31,13 +37,30 @@ use tokio::task::JoinHandle;
 use crate::api::models::StreamInfo;
 
 const SEGMENT_DURATION: &str = "10.0";
+/// Entero ≥ el mayor `EXTINF` redondeado (10.0 s), requerido por RFC 8216.
+/// Asume segmentos de hasta 10 s (ver nota de parkeo en el doc del módulo).
+const TARGET_DURATION: u32 = 10;
 const M3U8_CONTENT_TYPE: &str = "application/vnd.apple.mpegurl";
 const MAX_REQUEST_HEAD: usize = 8 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+static SCOPE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Id único por instancia de servidor/worker.
+fn new_scope_id() -> String {
+    let counter = SCOPE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!("w-{}-{nanos:x}-{counter}", std::process::id())
+}
+
 /// Playlist HLS que concatena los segmentos FLAC en orden.
 pub fn build_flac_m3u8(segment_urls: &[String]) -> String {
-    let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
+    let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:");
+    playlist.push_str(&TARGET_DURATION.to_string());
+    playlist.push('\n');
     for url in segment_urls {
         playlist.push_str("#EXTINF:");
         playlist.push_str(SEGMENT_DURATION);
@@ -49,34 +72,66 @@ pub fn build_flac_m3u8(segment_urls: &[String]) -> String {
     playlist
 }
 
+/// Resultado de registrar una carga multiparte: id de registro único (por
+/// carga, aunque sea el mismo `track_id`) y URL local para mpv.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestRegistration {
+    pub id: u64,
+    pub url: String,
+}
+
+struct ManifestState {
+    /// Registros vivos servidos por HTTP: `registration_id` → contenido.
+    live: HashMap<u64, String>,
+    /// Registros cuya URL ya se revocó pero cuyo archivo no se pudo borrar; se
+    /// reintenta el borrado en `unregister`/`cleanup_checked` y, si sigue
+    /// fallando, se informa en el resultado del apagado.
+    pending_deletions: BTreeSet<u64>,
+    next_id: u64,
+}
+
 struct Shared {
-    manifests: Mutex<HashMap<u64, String>>,
-    dir: PathBuf,
+    state: Mutex<ManifestState>,
+    scope_dir: PathBuf,
     port: u16,
+    #[cfg(test)]
+    unregister_delay_ms: AtomicU64,
 }
 
 /// Servidor HTTP mínimo en `127.0.0.1:<puerto efímero>` que sirve
-/// `GET /{track_id}.m3u8` para los manifiestos registrados.
+/// `GET /{registration_id}.m3u8` para los manifiestos registrados por este
+/// worker.
 pub struct ManifestServer {
     shared: Arc<Shared>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ManifestServer {
-    /// Reconcilia restos de ejecuciones anteriores, bindea el listener en
+    /// Crea el directorio propio de este worker, bindea el listener en
     /// loopback y lanza la tarea de aceptación en el runtime tokio actual
     /// (debe llamarse dentro de un runtime).
     pub fn start(cache_dir: PathBuf) -> anyhow::Result<Self> {
-        let dir = cache_dir.join("manifests");
-        reconcile_manifests_dir(&dir)?;
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
+        let scope_dir = cache_dir.join("manifests").join(new_scope_id());
+        std::fs::create_dir_all(&scope_dir).map_err(|err| {
+            anyhow::anyhow!(
+                "no se pudo crear la carpeta de manifiestos {}: {err}",
+                scope_dir.display()
+            )
+        })?;
         let listener = TcpListener::from_std(listener)?;
         let shared = Arc::new(Shared {
-            manifests: Mutex::new(HashMap::new()),
-            dir,
+            state: Mutex::new(ManifestState {
+                live: HashMap::new(),
+                pending_deletions: BTreeSet::new(),
+                next_id: 1,
+            }),
+            scope_dir,
             port,
+            #[cfg(test)]
+            unregister_delay_ms: AtomicU64::new(0),
         });
         let task = tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
         Ok(Self {
@@ -85,44 +140,66 @@ impl ManifestServer {
         })
     }
 
-    /// Registra la playlist de `track_id`: la escribe en
-    /// `<cache_dir>/manifests/<track_id>.m3u8`, la guarda en memoria y devuelve
-    /// la URL local para mpv.
-    pub fn register(&self, track_id: u64, urls: &[String]) -> String {
+    /// Registra una playlist multiparte en un registro nuevo (id único por
+    /// llamada): escribe `<scope_dir>/<id>.m3u8`, la guarda en memoria y
+    /// devuelve el id y la URL local para mpv.
+    pub fn register(&self, urls: &[String]) -> ManifestRegistration {
         let content = build_flac_m3u8(urls);
-        let path = self.manifest_path(track_id);
+        let id = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let id = state.next_id;
+            state.next_id += 1;
+            state.live.insert(id, content.clone());
+            id
+        };
+        let path = self.manifest_path(id);
         if let Err(err) = crate::config::atomic_write(&path, content.as_bytes()) {
             tracing::warn!(
                 "no se pudo escribir el manifiesto {}: {err:#}",
                 path.display()
             );
         }
-        self.shared
-            .manifests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(track_id, content);
-        format!("http://127.0.0.1:{}/{track_id}.m3u8", self.shared.port)
+        ManifestRegistration {
+            id,
+            url: format!("http://127.0.0.1:{}/{id}.m3u8", self.shared.port),
+        }
     }
 
-    /// Da de baja un manifiesto: deja de servirse (404), lo quita del mapa y
-    /// borra `<cache_dir>/manifests/<track_id>.m3u8`. Idempotente.
-    pub fn unregister(&self, track_id: u64) -> Result<(), String> {
-        let removed = self
-            .shared
-            .manifests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&track_id);
-        if removed.is_none() {
-            return Ok(());
+    /// Da de baja un registro: la URL deja de servirse (404) de inmediato y se
+    /// borra `<scope_dir>/<id>.m3u8`. Si el borrado falla, el archivo queda en
+    /// una lista de borrados pendientes (la URL ya está revocada) y se
+    /// devuelve el error; se reintenta en la próxima baja o en el apagado.
+    pub fn unregister(&self, registration_id: u64) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            let delay = self.shared.unregister_delay_ms.load(Ordering::Relaxed);
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
         }
-        remove_manifest_file(&self.manifest_path(track_id))
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let was_live = state.live.remove(&registration_id).is_some();
+            let was_pending = state.pending_deletions.contains(&registration_id);
+            if !was_live && !was_pending {
+                return Ok(());
+            }
+        }
+        self.delete_registration_file(registration_id)
     }
 
     /// Olvida los manifiestos registrados (las peticiones posteriores reciben
-    /// 404) y borra los archivos creados por este servidor. El listener sigue
-    /// vivo hasta que se suelta el `ManifestServer`.
+    /// 404) y borra los archivos creados por este servidor, logueando si algo
+    /// no se pudo borrar. El listener sigue vivo hasta que se suelta el
+    /// `ManifestServer`.
     pub fn cleanup(&self) {
         if let Err(err) = self.cleanup_checked() {
             tracing::warn!("{err}");
@@ -130,29 +207,49 @@ impl ManifestServer {
     }
 
     /// Como [`cleanup`](Self::cleanup) pero devuelve el error si algún archivo
-    /// no se pudo borrar (esos manifiestos quedan registrados para reintentar).
+    /// (vivo o pendiente de borrado) no se pudo eliminar; los pendientes se
+    /// reintentan y quedan retenidos para el próximo intento.
     pub fn cleanup_checked(&self) -> Result<(), String> {
-        let ids: Vec<u64> = self
-            .shared
-            .manifests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .keys()
-            .copied()
-            .collect();
+        let to_delete: BTreeSet<u64> = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Todas las URLs vivas quedan revocadas ya.
+            let live_ids: Vec<u64> = state.live.drain().map(|(id, _)| id).collect();
+            state.pending_deletions.extend(live_ids);
+            state.pending_deletions.iter().copied().collect()
+        };
+
         let mut errors = Vec::new();
-        for track_id in ids {
-            match remove_manifest_file(&self.manifest_path(track_id)) {
-                Ok(()) => {
-                    self.shared
-                        .manifests
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&track_id);
-                }
-                Err(err) => errors.push(err),
+        for id in to_delete {
+            if let Err(err) = self.delete_registration_file(id) {
+                errors.push(err);
             }
         }
+
+        let fully_clean = {
+            let state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.live.is_empty() && state.pending_deletions.is_empty()
+        };
+        if fully_clean {
+            // El directorio propio de este worker quedó vacío: se retira. Si
+            // otro archivo ajeno lo ocupara, remove_dir falla y se ignora.
+            if let Err(err) = std::fs::remove_dir(&self.shared.scope_dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::debug!(
+                    "no se pudo borrar la carpeta de manifiestos {}: {err}",
+                    self.shared.scope_dir.display()
+                );
+            }
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
@@ -165,8 +262,50 @@ impl ManifestServer {
         self.shared.port
     }
 
-    fn manifest_path(&self, track_id: u64) -> PathBuf {
-        self.shared.dir.join(format!("{track_id}.m3u8"))
+    /// Directorio propio de este servidor (`<cache_dir>/manifests/<scope_id>`).
+    #[allow(dead_code)] // Seam de tests.
+    pub(crate) fn scope_dir(&self) -> &Path {
+        &self.shared.scope_dir
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_unregister_delay(&self, delay: Option<Duration>) {
+        self.shared.unregister_delay_ms.store(
+            delay.map(|value| value.as_millis() as u64).unwrap_or(0),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn manifest_path(&self, registration_id: u64) -> PathBuf {
+        self.shared
+            .scope_dir
+            .join(format!("{registration_id}.m3u8"))
+    }
+
+    /// Intenta borrar el archivo de un registro; si falla lo deja en
+    /// `pending_deletions` (la URL ya no se sirve) y devuelve el error.
+    fn delete_registration_file(&self, registration_id: u64) -> Result<(), String> {
+        let path = self.manifest_path(registration_id);
+        match remove_manifest_file(&path) {
+            Ok(()) => {
+                self.shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pending_deletions
+                    .remove(&registration_id);
+                Ok(())
+            }
+            Err(err) => {
+                self.shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pending_deletions
+                    .insert(registration_id);
+                Err(err)
+            }
+        }
     }
 }
 
@@ -193,50 +332,6 @@ fn remove_manifest_file(path: &Path) -> Result<(), String> {
             path.display()
         )),
     }
-}
-
-/// Borra `.m3u8` y `.m3u8.tmp` que hayan quedado en `dir` de una ejecución
-/// anterior caída (los manifiestos no sobreviven al proceso). No toca otros
-/// archivos ni directorios.
-fn reconcile_manifests_dir(dir: &Path) -> anyhow::Result<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(anyhow::anyhow!(
-                "no se pudo leer la carpeta de manifiestos {}: {err}",
-                dir.display()
-            ));
-        }
-    };
-    for entry in entries {
-        let entry = entry.map_err(|err| {
-            anyhow::anyhow!(
-                "no se pudo leer una entrada de la carpeta de manifiestos {}: {err}",
-                dir.display()
-            )
-        })?;
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        if !(name.ends_with(".m3u8") || name.ends_with(".m3u8.tmp")) {
-            continue;
-        }
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(anyhow::anyhow!(
-                    "no se pudo borrar el manifiesto huérfano {}: {err}",
-                    path.display()
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
@@ -292,18 +387,19 @@ fn build_response(request_head: &str, shared: &Shared) -> String {
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     let path = target.split('?').next().unwrap_or("");
-    let track_id = if method == "GET" {
+    let registration_id = if method == "GET" {
         path.strip_prefix('/')
             .and_then(|name| name.strip_suffix(".m3u8"))
             .and_then(|id| id.parse::<u64>().ok())
     } else {
         None
     };
-    let body = track_id.and_then(|id| {
+    let body = registration_id.and_then(|id| {
         shared
-            .manifests
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .live
             .get(&id)
             .cloned()
     });
@@ -324,15 +420,18 @@ fn build_response(request_head: &str, shared: &Shared) -> String {
 
 /// URL que se le pasa a mpv: URL directa si el stream tiene un solo archivo;
 /// si es FLAC multiparte, registro en el servidor local y devuelvo su URL.
+/// (`track_id` se conserva por contrato; el nombre del manifiesto usa un id de
+/// registro único por carga.)
 pub fn resolve_playable_uri(
     track_id: u64,
     stream: &StreamInfo,
     manifests: &ManifestServer,
 ) -> String {
+    let _ = track_id;
     if stream.urls.len() == 1 {
         stream.urls[0].clone()
     } else {
-        manifests.register(track_id, &stream.urls)
+        manifests.register(&stream.urls).url
     }
 }
 
@@ -340,7 +439,6 @@ pub fn resolve_playable_uri(
 mod tests {
     use super::*;
     use crate::api::models::{DeliveredQuality, StreamCodec, StreamInfo, StreamTier};
-    use std::path::Path;
 
     fn stream(urls: &[&str], codec: StreamCodec) -> StreamInfo {
         StreamInfo {
@@ -349,6 +447,24 @@ mod tests {
             tier: StreamTier::Lossless,
             delivered: DeliveredQuality::default(),
         }
+    }
+
+    #[cfg(windows)]
+    fn lock_file_exclusively(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        // share_mode(0): sin FILE_SHARE_DELETE, el borrado falla mientras siga abierto.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .expect("abrir archivo en exclusiva")
+    }
+
+    fn segments(prefix: &str) -> Vec<String> {
+        vec![
+            format!("https://cdn.example/{prefix}a.flac"),
+            format!("https://cdn.example/{prefix}b.flac"),
+        ]
     }
 
     #[test]
@@ -361,7 +477,7 @@ mod tests {
         let playlist = build_flac_m3u8(&urls);
         assert_eq!(
             playlist,
-            "#EXTM3U\n#EXT-X-VERSION:3\n\
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n\
              #EXTINF:10.0,\nhttps://cdn.example/part-1.flac\n\
              #EXTINF:10.0,\nhttps://cdn.example/part-2.flac\n\
              #EXTINF:10.0,\nhttps://cdn.example/part-3.flac\n\
@@ -374,13 +490,14 @@ mod tests {
             assert!(pos >= last, "los segmentos deben respetar el orden");
             last = pos;
         }
-        assert!(playlist.starts_with("#EXTM3U\n#EXT-X-VERSION:3\n"));
+        assert!(playlist.starts_with("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n"));
         assert!(playlist.ends_with("#EXT-X-ENDLIST\n"));
         assert_eq!(playlist.matches("#EXTINF:10.0,").count(), urls.len());
+        assert_eq!(playlist.matches("#EXT-X-TARGETDURATION:").count(), 1);
 
         assert_eq!(
             build_flac_m3u8(&[]),
-            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-ENDLIST\n"
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-ENDLIST\n"
         );
     }
 
@@ -389,20 +506,29 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let server = ManifestServer::start(cache.path().to_path_buf()).unwrap();
         assert_ne!(server.port(), 0);
+        assert!(
+            server
+                .scope_dir()
+                .starts_with(cache.path().join("manifests"))
+        );
 
-        let segments = vec![
-            "https://cdn.example/a.flac".to_owned(),
-            "https://cdn.example/b.flac".to_owned(),
-        ];
+        let segments = segments("42");
         let expected = build_flac_m3u8(&segments);
-        let url = server.register(42, &segments);
-        assert_eq!(url, format!("http://127.0.0.1:{}/42.m3u8", server.port()));
+        let registration = server.register(&segments);
+        assert_eq!(
+            registration.url,
+            format!(
+                "http://127.0.0.1:{}/{}.m3u8",
+                server.port(),
+                registration.id
+            )
+        );
 
-        let manifest_file = cache.path().join("manifests").join("42.m3u8");
+        let manifest_file = server.scope_dir().join(format!("{}.m3u8", registration.id));
         assert_eq!(std::fs::read_to_string(&manifest_file).unwrap(), expected);
 
         let client = reqwest::Client::new();
-        let response = client.get(&url).send().await.unwrap();
+        let response = client.get(&registration.url).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let content_type = response
             .headers()
@@ -434,7 +560,7 @@ mod tests {
         );
         // El servidor sigue escuchando hasta que se suelta, pero ya sin
         // manifiestos en memoria: responde 404.
-        let after_cleanup = reqwest::get(&url).await.unwrap();
+        let after_cleanup = reqwest::get(&registration.url).await.unwrap();
         assert_eq!(after_cleanup.status(), reqwest::StatusCode::NOT_FOUND);
     }
 
@@ -458,84 +584,132 @@ mod tests {
             StreamCodec::Flac,
         );
         let uri = resolve_playable_uri(7, &multipart, &server);
-        assert_eq!(uri, format!("http://127.0.0.1:{}/7.m3u8", server.port()));
+        assert!(uri.starts_with(&format!("http://127.0.0.1:{}/", server.port())));
+        assert!(uri.ends_with(".m3u8"));
         let expected = build_flac_m3u8(&multipart.urls);
-        let manifest_file = cache.path().join("manifests").join("7.m3u8");
-        assert_eq!(std::fs::read_to_string(&manifest_file).unwrap(), expected);
         let served = reqwest::get(&uri).await.unwrap().text().await.unwrap();
         assert_eq!(served, expected);
 
         server.cleanup();
-        assert!(!Path::new(&manifest_file).exists());
+        assert_eq!(
+            reqwest::get(&uri).await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
     async fn unregister_removes_manifest_file_and_serves_404() {
         let cache = tempfile::tempdir().unwrap();
         let server = ManifestServer::start(cache.path().to_path_buf()).unwrap();
-        let url_a = server.register(1, &["https://cdn.example/a.flac".to_owned()]);
-        let url_b = server.register(2, &["https://cdn.example/b.flac".to_owned()]);
-        let file_a = cache.path().join("manifests").join("1.m3u8");
+        let first = server.register(&segments("a"));
+        let second = server.register(&segments("b"));
+        let file_a = server.scope_dir().join(format!("{}.m3u8", first.id));
         assert!(file_a.is_file());
 
-        assert!(server.unregister(1).is_ok());
+        assert!(server.unregister(first.id).is_ok());
         assert!(!file_a.exists(), "unregister debe borrar el archivo");
         assert_eq!(
-            reqwest::get(&url_a).await.unwrap().status(),
+            reqwest::get(&first.url).await.unwrap().status(),
             reqwest::StatusCode::NOT_FOUND
         );
         assert_eq!(
-            reqwest::get(&url_b).await.unwrap().status(),
+            reqwest::get(&second.url).await.unwrap().status(),
             reqwest::StatusCode::OK
         );
         // Idempotente: dar de baja dos veces no es error.
-        assert!(server.unregister(1).is_ok());
+        assert!(server.unregister(first.id).is_ok());
     }
 
     #[tokio::test]
-    async fn manifest_server_start_reconciles_stale_manifests() {
+    async fn same_playlist_registered_twice_gets_distinct_registrations() {
         let cache = tempfile::tempdir().unwrap();
-        let manifests_dir = cache.path().join("manifests");
-        std::fs::create_dir_all(&manifests_dir).unwrap();
-        let stale = manifests_dir.join("123.m3u8");
-        let stale_tmp = manifests_dir.join("456.m3u8.tmp");
-        let unrelated = manifests_dir.join("nota.txt");
-        let elsewhere = cache.path().join("789.m3u8");
-        for path in [&stale, &stale_tmp, &unrelated, &elsewhere] {
-            std::fs::write(path, b"restos").unwrap();
-        }
-
         let server = ManifestServer::start(cache.path().to_path_buf()).unwrap();
-        assert!(
-            !stale.exists(),
-            "debe borrar .m3u8 huérfanos de ejecuciones previas"
-        );
-        assert!(!stale_tmp.exists(), "debe borrar .m3u8.tmp huérfanos");
-        assert!(unrelated.exists(), "no debe tocar archivos ajenos");
-        assert!(
-            elsewhere.exists(),
-            "no debe tocar archivos fuera de manifests/"
-        );
+        let urls = segments("same-track");
+        let first = server.register(&urls);
+        let second = server.register(&urls);
+        assert_ne!(first.id, second.id);
+        assert_ne!(first.url, second.url);
+        let file_first = server.scope_dir().join(format!("{}.m3u8", first.id));
+        let file_second = server.scope_dir().join(format!("{}.m3u8", second.id));
+        assert!(file_first.is_file() && file_second.is_file());
+
+        // Retirar la primera carga no afecta a la segunda (misma pista).
+        assert!(server.unregister(first.id).is_ok());
+        assert!(!file_first.exists());
+        assert!(file_second.is_file());
         assert_eq!(
-            reqwest::get(format!("http://127.0.0.1:{}/123.m3u8", server.port()))
-                .await
-                .unwrap()
-                .status(),
+            reqwest::get(&first.url).await.unwrap().status(),
             reqwest::StatusCode::NOT_FOUND
         );
-        drop(server);
-        assert!(unrelated.exists());
+        assert_eq!(
+            reqwest::get(&second.url).await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn two_live_manifest_servers_in_same_cache_do_not_interfere() {
+        let cache = tempfile::tempdir().unwrap();
+        let server_a = ManifestServer::start(cache.path().to_path_buf()).unwrap();
+        let server_b = ManifestServer::start(cache.path().to_path_buf()).unwrap();
+        assert_ne!(server_a.scope_dir(), server_b.scope_dir());
+
+        let reg_a = server_a.register(&segments("a"));
+        let file_a = server_a.scope_dir().join(format!("{}.m3u8", reg_a.id));
+        assert!(file_a.is_file());
+
+        // Arrancar/registrar en B no toca los archivos de A.
+        let reg_b = server_b.register(&segments("b"));
+        let file_b = server_b.scope_dir().join(format!("{}.m3u8", reg_b.id));
+        assert!(file_a.is_file());
+        assert!(file_b.is_file());
+        assert_eq!(
+            reqwest::get(&reg_a.url).await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            reqwest::get(&reg_b.url).await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+
+        // El cleanup/apagado de B no borra nada de A.
+        drop(server_b);
+        assert!(!file_b.exists());
+        assert!(file_a.is_file());
+        assert_eq!(
+            reqwest::get(&reg_a.url).await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
     }
 
     #[cfg(windows)]
-    fn lock_file_exclusively(path: &Path) -> std::fs::File {
-        use std::os::windows::fs::OpenOptionsExt;
-        // share_mode(0): sin FILE_SHARE_DELETE, el borrado falla mientras siga abierto.
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(path)
-            .expect("abrir archivo en exclusiva")
+    #[tokio::test]
+    async fn manifest_server_start_ignores_locked_stale_files_from_other_scopes() {
+        let cache = tempfile::tempdir().unwrap();
+        let stale_dir = cache.path().join("manifests").join("w-otro-worker-caido");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        let stale_locked = stale_dir.join("123.m3u8");
+        let stale_tmp = stale_dir.join("456.m3u8.tmp");
+        let unrelated = stale_dir.join("nota.txt");
+        for path in [&stale_locked, &stale_tmp, &unrelated] {
+            std::fs::write(path, b"restos").unwrap();
+        }
+        let lock = lock_file_exclusively(&stale_locked);
+
+        // Un archivo bloqueado de otro scope no impide arrancar ni reproducir multiparte.
+        let server = ManifestServer::start(cache.path().to_path_buf()).unwrap();
+        let reg = server.register(&segments("nuevo"));
+        let file = server.scope_dir().join(format!("{}.m3u8", reg.id));
+        assert!(file.is_file());
+        assert_eq!(
+            reqwest::get(&reg.url).await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+        // Los restos de otro worker quedan intactos (v1: sin barrido global).
+        assert!(stale_locked.is_file());
+        assert!(stale_tmp.is_file());
+        assert!(unrelated.is_file());
+        drop(lock);
     }
 
     #[cfg(windows)]
@@ -544,8 +718,8 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let server = ManifestServer::start(cache.path().to_path_buf()).unwrap();
         assert!(server.cleanup_checked().is_ok(), "sin manifiestos es Ok");
-        server.register(5, &["https://cdn.example/a.flac".to_owned()]);
-        let file = cache.path().join("manifests").join("5.m3u8");
+        let registration = server.register(&segments("lock"));
+        let file = server.scope_dir().join(format!("{}.m3u8", registration.id));
         assert!(file.is_file());
 
         // En Windows un archivo abierto sin FILE_SHARE_DELETE no se puede borrar.
@@ -553,19 +727,59 @@ mod tests {
         let error = server
             .cleanup_checked()
             .expect_err("un archivo bloqueado debe reportar error de limpieza");
-        assert!(error.contains("5.m3u8"), "mensaje poco claro: {error}");
+        assert!(
+            error.contains(&format!("{}.m3u8", registration.id)),
+            "mensaje poco claro: {error}"
+        );
         assert!(file.exists(), "el archivo bloqueado sigue en disco");
         assert_eq!(
-            reqwest::get(format!("http://127.0.0.1:{}/5.m3u8", server.port()))
-                .await
-                .unwrap()
-                .status(),
-            reqwest::StatusCode::OK,
-            "si no se pudo borrar, sigue registrado para reintentar"
+            reqwest::get(&registration.url).await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "la URL queda revocada aunque el archivo no se haya podido borrar"
         );
 
         drop(lock);
         assert!(server.cleanup_checked().is_ok());
         assert!(!file.exists());
+        assert!(!server.scope_dir().exists(), "el scope vacío se retira");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failed_unregistration_stays_pending_and_retries_at_cleanup() {
+        let cache = tempfile::tempdir().unwrap();
+        let server = ManifestServer::start(cache.path().to_path_buf()).unwrap();
+        let locked = server.register(&segments("locked"));
+        let other = server.register(&segments("other"));
+        let locked_file = server.scope_dir().join(format!("{}.m3u8", locked.id));
+
+        let lock = lock_file_exclusively(&locked_file);
+        let error = server
+            .unregister(locked.id)
+            .expect_err("el borrado bloqueado debe informarse");
+        assert!(error.contains(&format!("{}.m3u8", locked.id)), "{error}");
+        // La URL ya está revocada, pero el archivo queda pendiente de borrado.
+        assert_eq!(
+            reqwest::get(&locked.url).await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert!(locked_file.exists());
+        assert_eq!(
+            reqwest::get(&other.url).await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+
+        // El apagado reintenta el pendiente; si sigue bloqueado, informa error.
+        let error = server
+            .cleanup_checked()
+            .expect_err("el pendiente bloqueado debe seguir informándose");
+        assert!(error.contains(&format!("{}.m3u8", locked.id)), "{error}");
+        assert!(locked_file.exists());
+
+        // Al soltar el lock, el siguiente intento borra el pendiente y el scope.
+        drop(lock);
+        assert!(server.cleanup_checked().is_ok());
+        assert!(!locked_file.exists());
+        assert!(!server.scope_dir().exists());
     }
 }

@@ -24,21 +24,49 @@ pub(crate) const PROP_PAUSE: u64 = 3;
 pub(crate) const PROP_AUDIO_PARAMS: u64 = 4;
 pub(crate) const PROP_AUDIO_CODEC: u64 = 5;
 pub(crate) const PROP_VOLUME: u64 = 6;
-/// `request_id` de la respuesta al `loadfile <uri> append` de `SetNext`.
-pub(crate) const CMD_SET_NEXT: u64 = 7;
-/// `request_id` de la respuesta al `loadfile <uri> replace` de `Play`.
+/// `request_id` fijo de la respuesta al `loadfile <uri> replace` de `Play`.
 pub(crate) const CMD_PLAY: u64 = 8;
+/// Primer `request_id` de los intentos de `SetNext` (incrementa por intento;
+/// no colisiona con las propiedades 1..6 ni con `Play` 8).
+pub(crate) const CMD_SET_NEXT_BASE: u64 = 9;
+
+/// Mensaje IPC ya interpretado. Además del [`PlayerEvent`] público conserva
+/// los datos que el worker necesita para correlacionar la cola de mpv:
+/// `playlist_entry_id` de eventos y replies de `loadfile`, y el `request_id`
+/// de cada intento de carga.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum IpcMessage {
+    /// Evento de mpv mapeado a [`PlayerEvent`], con `playlist_entry_id` si vino.
+    Event {
+        event: PlayerEvent,
+        playlist_entry_id: Option<u64>,
+    },
+    /// `loadfile` aceptado (`error == "success"`): `data.playlist_entry_id`
+    /// identifica la entrada creada en la playlist de mpv.
+    LoadAccepted {
+        request_id: u64,
+        playlist_entry_id: Option<u64>,
+    },
+    /// `loadfile` rechazado (`error != "success"`).
+    LoadRejected { request_id: u64, error: String },
+}
+
+fn is_load_request_id(request_id: u64) -> bool {
+    request_id == CMD_PLAY || request_id >= CMD_SET_NEXT_BASE
+}
 
 /// Nombre por defecto del pipe: `\\.\pipe\tidal-desktop-mpv-{pid}` (incluye el
-/// PID de la app para permitir varias instancias simultáneas).
+/// PID de la app para permitir varias instancias simultáneas; el nombre está
+/// fijado por contrato).
 ///
-/// Modelo de amenaza (v1): el pipe es local y de un solo usuario. Windows
-/// aísla el namespace de named pipes por sesión de usuario y el DACL por
-/// defecto de `CreateNamedPipe` limita el acceso a la misma cuenta; además el
-/// worker lanza mpv y abre el pipe inmediatamente. No se agrega token ni
-/// autenticación: otro proceso del mismo usuario podría conectarse, el mismo
-/// nivel de confianza que la carpeta de caché del usuario. El nombre está
-/// fijado por contrato y no se cambia.
+/// Modelo de amenaza (v1): el aislamiento del pipe NO depende del DACL por
+/// defecto de Windows (que no está restringido a la cuenta creadora), ni del
+/// nombre basado en PID, ni de cuán rápido el worker abra el pipe. Depende de
+/// los controles de seguridad que aplique el binario de mpv seleccionado al
+/// crear el servidor de named pipe (mpv 0.41+ usa un descriptor restringido y
+/// rechaza clientes remotos). El worker sólo lanza el mpv elegido y se conecta
+/// como cliente local; si se reemplaza `mpv.exe` por otro binario, esa garantía
+/// pasa a ser responsabilidad de ese binario.
 pub(crate) fn default_pipe_name() -> String {
     pipe_name_for(std::process::id())
 }
@@ -187,15 +215,13 @@ pub(crate) fn play_lines(uri: &str) -> Vec<String> {
     ]
 }
 
-/// `SetNext`: limpia la cola y agrega la pista como siguiente (con
-/// `request_id` 7 para reportar el fallo como `NextFailed`).
-pub(crate) fn set_next_lines(uri: &str) -> Vec<String> {
+/// `SetNext`: limpia la cola y agrega la pista como siguiente, con el
+/// `request_id` incremental del intento (`>= CMD_SET_NEXT_BASE`) para poder
+/// ignorar replies viejos y reportar el fallo como `NextFailed`.
+pub(crate) fn set_next_lines(uri: &str, request_id: u64) -> Vec<String> {
     vec![
         clear_next_line(),
-        encode_command_with_request_id(
-            serde_json::json!(["loadfile", uri, "append"]),
-            CMD_SET_NEXT,
-        ),
+        encode_command_with_request_id(serde_json::json!(["loadfile", uri, "append"]), request_id),
     ]
 }
 
@@ -257,9 +283,13 @@ pub(crate) fn poll_lines(active: bool, paused: bool) -> Vec<String> {
     .collect()
 }
 
-/// Traduce una línea JSON de mpv a un [`PlayerEvent`]. Líneas malformadas,
-/// eventos desconocidos, respuestas de error o `request_id` desconocidos → `None`.
-pub(crate) fn parse_ipc_line(line: &str) -> Option<PlayerEvent> {
+/// Traduce una línea JSON de mpv a un [`IpcMessage`]. Líneas malformadas,
+/// eventos desconocidos, respuestas de error de propiedades o `request_id`
+/// desconocidos → `None`.
+///
+/// `end-file` lee el detalle de fallo de `file_error` (mpv 0.41/0.42); el
+/// campo `error` es sólo para replies de comandos.
+pub(crate) fn parse_ipc_message(line: &str) -> Option<IpcMessage> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -268,48 +298,52 @@ pub(crate) fn parse_ipc_line(line: &str) -> Option<PlayerEvent> {
     let object = value.as_object()?;
 
     if let Some(event) = object.get("event").and_then(|value| value.as_str()) {
-        return match event {
-            "file-loaded" => Some(PlayerEvent::Started),
+        let playlist_entry_id = object
+            .get("playlist_entry_id")
+            .and_then(|value| value.as_u64());
+        let event = match event {
+            "file-loaded" => PlayerEvent::Started,
             "end-file" => match object.get("reason").and_then(|value| value.as_str()) {
-                Some("eof") => Some(PlayerEvent::TrackEnded),
-                Some("error") | Some("unknown") => Some(PlayerEvent::Error(
+                Some("eof") => PlayerEvent::TrackEnded,
+                Some("error") | Some("unknown") => PlayerEvent::Error(
                     match object
-                        .get("error")
+                        .get("file_error")
                         .and_then(|value| value.as_str())
                         .filter(|detail| !detail.is_empty())
                     {
                         Some(detail) => format!("mpv failed to play the track: {detail}"),
                         None => "mpv failed to play the track".to_owned(),
                     },
-                )),
+                ),
                 // `stop`/`quit`/`redirect` (transiciones de playlist/HLS) y
                 // cualquier otro motivo se ignoran.
-                _ => None,
+                _ => return None,
             },
-            _ => None,
+            _ => return None,
         };
+        return Some(IpcMessage::Event {
+            event,
+            playlist_entry_id,
+        });
     }
 
     let request_id = object.get("request_id")?.as_u64()?;
     let error = object.get("error").and_then(|value| value.as_str());
-    match request_id {
-        CMD_SET_NEXT => {
-            return match error {
-                Some("success") | None => None,
-                Some(detail) => Some(PlayerEvent::NextFailed(format!(
-                    "mpv failed to queue the next track: {detail}"
-                ))),
-            };
-        }
-        CMD_PLAY => {
-            return match error {
-                Some("success") | None => None,
-                Some(detail) => Some(PlayerEvent::Error(format!(
-                    "mpv failed to load the track: {detail}"
-                ))),
-            };
-        }
-        _ => {}
+    if is_load_request_id(request_id) {
+        return match error {
+            Some("success") => Some(IpcMessage::LoadAccepted {
+                request_id,
+                playlist_entry_id: object
+                    .get("data")
+                    .and_then(|data| data.get("playlist_entry_id"))
+                    .and_then(|value| value.as_u64()),
+            }),
+            Some(detail) => Some(IpcMessage::LoadRejected {
+                request_id,
+                error: detail.to_owned(),
+            }),
+            None => None,
+        };
     }
     if let Some(error) = error
         && error != "success"
@@ -317,10 +351,10 @@ pub(crate) fn parse_ipc_line(line: &str) -> Option<PlayerEvent> {
         return None;
     }
     let data = object.get("data")?;
-    match request_id {
-        PROP_TIME_POS => Some(PlayerEvent::Position(data.as_f64()?)),
-        PROP_DURATION => Some(PlayerEvent::Duration(data.as_f64()?)),
-        PROP_PAUSE => Some(PlayerEvent::Paused(data.as_bool()?)),
+    let event = match request_id {
+        PROP_TIME_POS => PlayerEvent::Position(data.as_f64()?),
+        PROP_DURATION => PlayerEvent::Duration(data.as_f64()?),
+        PROP_PAUSE => PlayerEvent::Paused(data.as_bool()?),
         PROP_AUDIO_PARAMS => {
             let samplerate = data.get("samplerate")?;
             let samplerate = samplerate.as_u64().or_else(|| {
@@ -329,17 +363,38 @@ pub(crate) fn parse_ipc_line(line: &str) -> Option<PlayerEvent> {
                     .filter(|rate| *rate >= 0.0)
                     .map(|rate| rate as u64)
             })?;
-            Some(PlayerEvent::SampleRate(u32::try_from(samplerate).ok()?))
+            PlayerEvent::SampleRate(u32::try_from(samplerate).ok()?)
         }
-        PROP_AUDIO_CODEC => Some(PlayerEvent::Codec(data.as_str()?.to_owned())),
+        PROP_AUDIO_CODEC => PlayerEvent::Codec(data.as_str()?.to_owned()),
         PROP_VOLUME => {
             let volume = data.as_f64()?;
             if !volume.is_finite() {
                 return None;
             }
-            Some(PlayerEvent::Volume(volume.round().clamp(0.0, 100.0) as u8))
+            PlayerEvent::Volume(volume.round().clamp(0.0, 100.0) as u8)
         }
-        _ => None,
+        _ => return None,
+    };
+    Some(IpcMessage::Event {
+        event,
+        playlist_entry_id: None,
+    })
+}
+
+/// Traduce una línea JSON de mpv a un [`PlayerEvent`] (helper puro del
+/// contrato). Los `loadfile` aceptados no emiten evento; los rechazados se
+/// mapean a `Error` (Play) o `NextFailed` (intentos de SetNext).
+#[allow(dead_code)] // Contrato de pruebas; el worker usa `parse_ipc_message`.
+pub(crate) fn parse_ipc_line(line: &str) -> Option<PlayerEvent> {
+    match parse_ipc_message(line)? {
+        IpcMessage::Event { event, .. } => Some(event),
+        IpcMessage::LoadAccepted { .. } => None,
+        IpcMessage::LoadRejected { request_id, error } if request_id == CMD_PLAY => Some(
+            PlayerEvent::Error(format!("mpv failed to load the track: {error}")),
+        ),
+        IpcMessage::LoadRejected { error, .. } => Some(PlayerEvent::NextFailed(format!(
+            "mpv failed to queue the next track: {error}"
+        ))),
     }
 }
 
@@ -442,10 +497,17 @@ mod tests {
         );
         assert_eq!(
             parse_ipc_line(
-                r#"{"event":"end-file","reason":"error","error":"unrecognized file format"}"#
+                r#"{"event":"end-file","reason":"error","file_error":"unrecognized file format"}"#
             ),
             Some(PlayerEvent::Error(
                 "mpv failed to play the track: unrecognized file format".to_owned()
+            ))
+        );
+        // El detalle se lee de `file_error`; `error` es sólo para replies de comandos.
+        assert_eq!(
+            parse_ipc_line(r#"{"event":"end-file","reason":"error","error":"no leer esto"}"#),
+            Some(PlayerEvent::Error(
+                "mpv failed to play the track".to_owned()
             ))
         );
         assert_eq!(
@@ -466,24 +528,30 @@ mod tests {
             assert_eq!(parse_ipc_line(ignored), None, "debe ignorar {ignored}");
         }
 
-        // Respuestas a los comandos con request_id 7 (SetNext) y 8 (Play):
-        // éxito → sin evento; error → NextFailed / Error.
+        // Respuestas a los comandos de carga: Play usa request_id 8 fijo y
+        // cada intento de SetNext usa un request_id incremental >= 9.
         assert_eq!(
-            parse_ipc_line(r#"{"data":null,"error":"success","request_id":7}"#),
+            parse_ipc_line(r#"{"data":null,"error":"success","request_id":9}"#),
             None
         );
         assert_eq!(
-            parse_ipc_line(r#"{"error":"success","request_id":7}"#),
+            parse_ipc_line(r#"{"error":"success","request_id":10}"#),
             None
         );
         assert_eq!(
-            parse_ipc_line(r#"{"data":null,"error":"loading failed","request_id":7}"#),
+            parse_ipc_line(r#"{"data":null,"error":"loading failed","request_id":9}"#),
             Some(PlayerEvent::NextFailed(
                 "mpv failed to queue the next track: loading failed".to_owned()
             ))
         );
         assert_eq!(
-            parse_ipc_line(r#"{"data":null,"error":"success","request_id":8}"#),
+            parse_ipc_line(r#"{"data":null,"error":"loading failed","request_id":10}"#),
+            Some(PlayerEvent::NextFailed(
+                "mpv failed to queue the next track: loading failed".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_ipc_line(r#"{"data":{"playlist_entry_id":4},"request_id":8,"error":"success"}"#),
             None
         );
         assert_eq!(
@@ -496,8 +564,13 @@ mod tests {
                 "mpv failed to load the track: unrecognized file format".to_owned()
             ))
         );
-        assert_eq!(parse_ipc_line(r#"{"data":null,"request_id":7}"#), None);
+        assert_eq!(parse_ipc_line(r#"{"data":null,"request_id":9}"#), None);
         assert_eq!(parse_ipc_line(r#"{"data":null,"request_id":8}"#), None);
+        // El viejo id 7 de SetNext ya no se usa: se ignora.
+        assert_eq!(
+            parse_ipc_line(r#"{"data":null,"error":"loading failed","request_id":7}"#),
+            None
+        );
 
         assert_eq!(
             parse_ipc_line(r#"{"data":12.5,"error":"success","request_id":1}"#),
@@ -547,8 +620,7 @@ mod tests {
             "\"texto\"",
             "{}",
             r#"{"data":1.0,"error":"success","request_id":0}"#,
-            r#"{"data":1.0,"error":"success","request_id":9}"#,
-            r#"{"data":1.0,"error":"otro error","request_id":9}"#,
+            r#"{"data":1.0,"error":"success","request_id":7}"#,
             r#"{"error":"success"}"#,
             r#"{"request_id":1,"error":"property unavailable"}"#,
             r#"{"data":null,"error":"success","request_id":1}"#,
@@ -642,12 +714,22 @@ mod tests {
             ]
         );
         assert_eq!(
-            parse(set_next_lines("https://cdn.example/x.flac")),
+            parse(set_next_lines("https://cdn.example/x.flac", 9)),
             vec![
                 serde_json::json!({"command": ["playlist-clear"]}),
                 serde_json::json!({
                     "command": ["loadfile", "https://cdn.example/x.flac", "append"],
-                    "request_id": 7
+                    "request_id": 9
+                }),
+            ]
+        );
+        assert_eq!(
+            parse(set_next_lines("https://cdn.example/y.flac", 10)),
+            vec![
+                serde_json::json!({"command": ["playlist-clear"]}),
+                serde_json::json!({
+                    "command": ["loadfile", "https://cdn.example/y.flac", "append"],
+                    "request_id": 10
                 }),
             ]
         );
@@ -720,5 +802,90 @@ mod tests {
                 &serde_json::json!({"command": ["get_property", prop], "request_id": id})
             );
         }
+    }
+
+    #[test]
+    fn parse_ipc_message_exposes_entry_ids_and_load_replies() {
+        assert_eq!(
+            parse_ipc_message(
+                r#"{"data":{"playlist_entry_id":7},"request_id":8,"error":"success"}"#
+            ),
+            Some(IpcMessage::LoadAccepted {
+                request_id: 8,
+                playlist_entry_id: Some(7),
+            })
+        );
+        assert_eq!(
+            parse_ipc_message(r#"{"data":null,"error":"success","request_id":9}"#),
+            Some(IpcMessage::LoadAccepted {
+                request_id: 9,
+                playlist_entry_id: None,
+            })
+        );
+        assert_eq!(
+            parse_ipc_message(r#"{"data":null,"error":"loading failed","request_id":9}"#),
+            Some(IpcMessage::LoadRejected {
+                request_id: 9,
+                error: "loading failed".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_ipc_message(r#"{"data":null,"error":"nope","request_id":8}"#),
+            Some(IpcMessage::LoadRejected {
+                request_id: 8,
+                error: "nope".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_ipc_message(r#"{"event":"end-file","reason":"eof","playlist_entry_id":4}"#),
+            Some(IpcMessage::Event {
+                event: PlayerEvent::TrackEnded,
+                playlist_entry_id: Some(4),
+            })
+        );
+        assert_eq!(
+            parse_ipc_message(
+                r#"{"event":"end-file","reason":"error","playlist_entry_id":5,"file_error":"failed"}"#
+            ),
+            Some(IpcMessage::Event {
+                event: PlayerEvent::Error("mpv failed to play the track: failed".to_owned()),
+                playlist_entry_id: Some(5),
+            })
+        );
+        assert_eq!(
+            parse_ipc_message(r#"{"event":"file-loaded","playlist_entry_id":6}"#),
+            Some(IpcMessage::Event {
+                event: PlayerEvent::Started,
+                playlist_entry_id: Some(6),
+            })
+        );
+        assert_eq!(
+            parse_ipc_message(r#"{"event":"file-loaded"}"#),
+            Some(IpcMessage::Event {
+                event: PlayerEvent::Started,
+                playlist_entry_id: None,
+            })
+        );
+        assert_eq!(
+            parse_ipc_message(r#"{"data":12.5,"error":"success","request_id":1}"#),
+            Some(IpcMessage::Event {
+                event: PlayerEvent::Position(12.5),
+                playlist_entry_id: None,
+            })
+        );
+        // Eventos no mapeados (start-file trae id pero no se usa) y basura → None.
+        assert_eq!(
+            parse_ipc_message(r#"{"event":"start-file","playlist_entry_id":4}"#),
+            None
+        );
+        assert_eq!(parse_ipc_message("no es json"), None);
+        assert_eq!(
+            parse_ipc_message(r#"{"data":null,"error":"loading failed","request_id":7}"#),
+            None
+        );
+        assert_eq!(
+            parse_ipc_message(r#"{"event":"file-loaded"} trailing"#),
+            None
+        );
     }
 }
