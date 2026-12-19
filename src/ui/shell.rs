@@ -210,11 +210,18 @@ fn persistence_banner(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                         .font(theme::semibold(13.5))
                         .color(theme::ERROR),
                 );
+                // The error banner stays visible while a session write is
+                // pending, but Retry is disabled until its outcome resolves so
+                // a click cannot race the acknowledgement.
+                let retry_enabled = !app.session_write_pending();
                 if ui
-                    .button(
-                        RichText::new(s.common_retry)
-                            .font(theme::regular(13.0))
-                            .color(theme::TEXT),
+                    .add_enabled(
+                        retry_enabled,
+                        egui::Button::new(
+                            RichText::new(s.common_retry)
+                                .font(theme::regular(13.0))
+                                .color(theme::TEXT),
+                        ),
                     )
                     .clicked()
                 {
@@ -304,7 +311,7 @@ fn logo(ui: &mut egui::Ui, s: &'static Strings) {
 }
 
 fn nav_item(ui: &mut egui::Ui, app: &mut App, item: NavItem, label: &'static str) {
-    let enabled = item.enabled(app.signed_in());
+    let enabled = item.enabled(app.session_usable());
     let selected = item.selected(&app.view) && enabled;
     let width = ui.available_width();
     let sense = if enabled {
@@ -455,7 +462,7 @@ fn paint_nav_icon(p: &egui::Painter, rect: Rect, item: NavItem, color: Color32) 
 // ---------------------------------------------------------------------------
 
 fn content(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
-    if shows_login(&app.view, app.signed_in()) {
+    if shows_login(&app.view, app.session_usable()) {
         app.show_login(ui);
         return;
     }

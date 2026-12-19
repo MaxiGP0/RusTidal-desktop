@@ -292,11 +292,39 @@ pub(crate) fn spawn_api_worker_with_options(
     ctx: egui::Context,
     retry_initial_backoff: Duration,
 ) -> (ApiHandle, UnboundedReceiver<ApiEvent>) {
+    spawn_api_worker_with_options_and_clock(
+        cfg,
+        endpoints,
+        ctx,
+        retry_initial_backoff,
+        system_clock(),
+    )
+}
+
+/// Test seam: same as [`spawn_api_worker_with_options`] with an injectable
+/// token-expiry clock so retry-margin tests do not depend on wall-clock timing.
+pub(crate) fn spawn_api_worker_with_options_and_clock(
+    cfg: Config,
+    endpoints: Endpoints,
+    ctx: egui::Context,
+    retry_initial_backoff: Duration,
+    clock: ClockFn,
+) -> (ApiHandle, UnboundedReceiver<ApiEvent>) {
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (event_tx, event_rx) = unbounded_channel();
     std::thread::Builder::new()
         .name("tidal-api-worker".to_owned())
-        .spawn(move || worker_main(cfg, endpoints, cmd_rx, event_tx, ctx, retry_initial_backoff))
+        .spawn(move || {
+            worker_main(
+                cfg,
+                endpoints,
+                cmd_rx,
+                event_tx,
+                ctx,
+                retry_initial_backoff,
+                clock,
+            )
+        })
         .expect("failed to spawn API worker thread");
     (ApiHandle { cmds: cmd_tx }, event_rx)
 }
@@ -315,9 +343,21 @@ const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const MIN_RETRY_BACKOFF: Duration = Duration::from_millis(1);
 
+enum ForwarderCmd {
+    /// Drain every token update already queued for the active generation,
+    /// forward them, and acknowledge on the oneshot.
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+struct TokenForwarderHandle {
+    flush_tx: UnboundedSender<ForwarderCmd>,
+    task: JoinHandle<()>,
+}
+
 struct ClientSlot {
     client: Arc<ApiClient>,
     generation: u64,
+    forwarder: TokenForwarderHandle,
 }
 
 struct ActiveLogin {
@@ -330,6 +370,7 @@ struct WorkerState {
     client: Option<ClientSlot>,
     session_generation: u64,
     active_login: Option<ActiveLogin>,
+    clock: ClockFn,
 }
 
 fn lock_state(state: &Mutex<WorkerState>) -> MutexGuard<'_, WorkerState> {
@@ -436,6 +477,7 @@ fn worker_main(
     event_tx: UnboundedSender<ApiEvent>,
     ctx: egui::Context,
     retry_initial_backoff: Duration,
+    clock: ClockFn,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -454,6 +496,7 @@ fn worker_main(
         event_tx,
         ctx,
         retry_initial_backoff,
+        clock,
     ));
     // Cancel every spawned task first: after this returns no task can emit
     // events, so an acknowledgement is a true "worker stopped" barrier.
@@ -470,12 +513,14 @@ async fn worker_loop(
     event_tx: UnboundedSender<ApiEvent>,
     ctx: egui::Context,
     retry_initial_backoff: Duration,
+    clock: ClockFn,
 ) -> Option<std::sync::mpsc::Sender<()>> {
     let state = Arc::new(Mutex::new(WorkerState {
         cfg: initial_cfg,
         client: None,
         session_generation: 0,
         active_login: None,
+        clock,
     }));
 
     // Startup probe runs concurrently with the command loop so login/cancel
@@ -531,6 +576,7 @@ async fn worker_loop(
                     event_tx.clone(),
                     ctx.clone(),
                     attempt_id,
+                    retry_initial_backoff,
                 ));
                 guard.active_login = Some(ActiveLogin { attempt_id, task });
             }
@@ -566,7 +612,9 @@ async fn worker_loop(
                 let handle = {
                     let mut guard = lock_state(&state);
                     guard.session_generation = guard.session_generation.wrapping_add(1);
-                    guard.client = None;
+                    if let Some(old) = guard.client.take() {
+                        old.forwarder.task.abort();
+                    }
                     guard.cfg.clear_auth();
                     guard.active_login.take().map(|active| {
                         emit(
@@ -591,14 +639,11 @@ async fn worker_loop(
                 let ready = {
                     let guard = lock_state(&state);
                     match guard.client.as_ref() {
-                        Some(slot) => Ok(ClientSlot {
-                            client: slot.client.clone(),
-                            generation: slot.generation,
-                        }),
+                        Some(slot) => Ok((slot.client.clone(), slot.generation)),
                         None => Err(guard.session_generation),
                     }
                 };
-                let slot = match ready {
+                let (client, generation) = match ready {
                     Ok(slot) => slot,
                     Err(generation) => {
                         emit(
@@ -617,8 +662,6 @@ async fn worker_loop(
                 let task_events = event_tx.clone();
                 let task_ctx = ctx.clone();
                 tokio::spawn(async move {
-                    let client = slot.client;
-                    let generation = slot.generation;
                     let result = execute_request(&client, req).await;
                     let expired = match &result {
                         Err(ApiError::Unauthorized(detail)) => Some(detail.clone()),
@@ -646,13 +689,23 @@ async fn worker_loop(
                 });
             }
             WorkerCmd::Shutdown { ack } => {
-                let handle = {
+                // Stop accepting new work (this command loop is done) and
+                // complete the active generation's queued token handoff BEFORE
+                // invalidating the generation, so renewals already published
+                // to the client channel reach the App regardless of forwarder
+                // timing. Grants without a published update are not waited for.
+                flush_active_token_forwarder(&state).await;
+                let (old_client, login_handle) = {
                     let mut guard = lock_state(&state);
                     guard.session_generation = guard.session_generation.wrapping_add(1);
-                    guard.client = None;
-                    guard.active_login.take().map(|active| active.task)
+                    let old_client = guard.client.take();
+                    let login = guard.active_login.take().map(|active| active.task);
+                    (old_client, login)
                 };
-                if let Some(handle) = handle {
+                if let Some(slot) = old_client {
+                    slot.forwarder.task.abort();
+                }
+                if let Some(handle) = login_handle {
                     handle.abort();
                 }
                 shutdown_ack = ack;
@@ -670,37 +723,117 @@ async fn worker_loop(
     shutdown_ack
 }
 
+/// Forwards one token update if `generation` is still the active session;
+/// returns `false` once the generation moved on (stale updates are discarded).
+fn forward_token_update(
+    state: &Mutex<WorkerState>,
+    generation: u64,
+    event_tx: &UnboundedSender<ApiEvent>,
+    ctx: &egui::Context,
+    update: TokenUpdate,
+) -> bool {
+    let guard = lock_state(state);
+    if guard.session_generation != generation {
+        return false;
+    }
+    emit(
+        event_tx,
+        ctx,
+        ApiEvent::TokensUpdated {
+            session_generation: generation,
+            login_attempt: None,
+            update,
+        },
+    );
+    drop(guard);
+    true
+}
+
 /// Forwards `TokenUpdate`s from one client generation; once the session
 /// generation moves on (sign-out, re-login, expiry) the forwarder stops so a
-/// stale refresh can never resurrect old tokens in the UI.
+/// stale refresh can never resurrect old tokens in the UI. A `Flush` command
+/// drains every already-queued update before acknowledging so worker shutdown
+/// can hand off renewals published before the generation is invalidated.
 fn spawn_token_forwarder(
     state: &Arc<Mutex<WorkerState>>,
     generation: u64,
     mut token_rx: UnboundedReceiver<TokenUpdate>,
     event_tx: &UnboundedSender<ApiEvent>,
     ctx: &egui::Context,
-) {
+) -> TokenForwarderHandle {
+    let (flush_tx, mut flush_rx) = unbounded_channel::<ForwarderCmd>();
     let forward_state = state.clone();
     let forward_events = event_tx.clone();
     let forward_ctx = ctx.clone();
-    tokio::spawn(async move {
-        while let Some(update) = token_rx.recv().await {
-            let guard = lock_state(&forward_state);
-            if guard.session_generation != generation {
-                break;
+    let task = tokio::spawn(async move {
+        let mut token_open = true;
+        let mut flush_open = true;
+        while token_open || flush_open {
+            tokio::select! {
+                biased;
+                update = token_rx.recv(), if token_open => {
+                    match update {
+                        Some(update) => {
+                            if !forward_token_update(
+                                &forward_state,
+                                generation,
+                                &forward_events,
+                                &forward_ctx,
+                                update,
+                            ) {
+                                return;
+                            }
+                        }
+                        None => token_open = false,
+                    }
+                }
+                cmd = flush_rx.recv(), if flush_open => {
+                    match cmd {
+                        Some(ForwarderCmd::Flush(done)) => {
+                            let mut still_active = true;
+                            while let Ok(update) = token_rx.try_recv() {
+                                if !forward_token_update(
+                                    &forward_state,
+                                    generation,
+                                    &forward_events,
+                                    &forward_ctx,
+                                    update,
+                                ) {
+                                    still_active = false;
+                                    break;
+                                }
+                            }
+                            let _ = done.send(());
+                            if !still_active {
+                                return;
+                            }
+                        }
+                        None => flush_open = false,
+                    }
+                }
             }
-            emit(
-                &forward_events,
-                &forward_ctx,
-                ApiEvent::TokensUpdated {
-                    session_generation: generation,
-                    login_attempt: None,
-                    update,
-                },
-            );
-            drop(guard);
         }
     });
+    TokenForwarderHandle { flush_tx, task }
+}
+
+/// Asks the active generation's forwarder to drain and forward all token
+/// updates already queued on the client→worker channel, bounded so a dead
+/// forwarder can never block shutdown.
+async fn flush_active_token_forwarder(state: &Arc<Mutex<WorkerState>>) {
+    let flush_tx = {
+        let guard = lock_state(state);
+        guard
+            .client
+            .as_ref()
+            .map(|slot| slot.forwarder.flush_tx.clone())
+    };
+    if let Some(flush_tx) = flush_tx {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        if flush_tx.send(ForwarderCmd::Flush(done_tx)).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_millis(750), done_rx).await;
+        }
+    }
 }
 
 /// Installs a new client and its token forwarder under a fresh session
@@ -716,12 +849,22 @@ fn install_client_locked(
     guard.session_generation = guard.session_generation.wrapping_add(1);
     let generation = guard.session_generation;
     let (token_tx, token_rx) = unbounded_channel::<TokenUpdate>();
-    let client = Arc::new(ApiClient::new(cfg, endpoints.clone(), token_tx));
+    let clock = guard.clock.clone();
+    let client = Arc::new(ApiClient::new_with_clock(
+        cfg,
+        endpoints.clone(),
+        token_tx,
+        clock,
+    ));
+    if let Some(old) = guard.client.take() {
+        old.forwarder.task.abort();
+    }
+    let forwarder = spawn_token_forwarder(state, generation, token_rx, event_tx, ctx);
     guard.client = Some(ClientSlot {
         client: client.clone(),
         generation,
+        forwarder,
     });
-    spawn_token_forwarder(state, generation, token_rx, event_tx, ctx);
     (generation, client)
 }
 
@@ -740,7 +883,9 @@ fn expire_session(
     if !slot_matches(&guard, client, generation) {
         return false;
     }
-    guard.client = None;
+    if let Some(old) = guard.client.take() {
+        old.forwarder.task.abort();
+    }
     guard.cfg.clear_auth();
     guard.session_generation = guard.session_generation.wrapping_add(1);
     emit(
@@ -805,6 +950,19 @@ async fn run_startup_probe(
                 retry_initial_backoff,
             );
         }
+        Err(SessionSyncError::Superseded) => {
+            tracing::debug!(
+                "consulta de sesión obsoleta al arrancar; se reintentará con el token actual"
+            );
+            schedule_offline_retry(
+                &state,
+                &client,
+                generation,
+                &event_tx,
+                &ctx,
+                retry_initial_backoff,
+            );
+        }
     }
 }
 
@@ -846,14 +1004,17 @@ fn schedule_offline_retry(
 }
 
 /// Emits `Connectivity { offline: false }` if the client is still the active
-/// session; returns whether the client is still active.
-fn emit_online_if_active(
-    state: &Mutex<WorkerState>,
+/// session; returns whether the client is still active. Any token update just
+/// published by the successful sync is forwarded first so the App receives the
+/// recovered metadata before the online transition.
+async fn emit_online_if_active(
+    state: &Arc<Mutex<WorkerState>>,
     client: &Arc<ApiClient>,
     generation: u64,
     event_tx: &UnboundedSender<ApiEvent>,
     ctx: &egui::Context,
 ) -> bool {
+    flush_active_token_forwarder(state).await;
     let guard = lock_state(state);
     if !slot_matches(&guard, client, generation) {
         return false;
@@ -898,7 +1059,7 @@ async fn run_offline_retry(
         }
         match client.sync_session_startup().await {
             Ok(()) => {
-                emit_online_if_active(&state, &client, generation, &event_tx, &ctx);
+                emit_online_if_active(&state, &client, generation, &event_tx, &ctx).await;
                 return;
             }
             Err(SessionSyncError::GrantRejected(err)) => {
@@ -914,7 +1075,7 @@ async fn run_offline_retry(
                     reason = %detail,
                     "consulta de sesión rechazada tras reintento; se conserva la sesión"
                 );
-                emit_online_if_active(&state, &client, generation, &event_tx, &ctx);
+                emit_online_if_active(&state, &client, generation, &event_tx, &ctx).await;
                 return;
             }
             Err(SessionSyncError::GrantTransport(err)) => {
@@ -923,6 +1084,12 @@ async fn run_offline_retry(
             }
             Err(SessionSyncError::LookupFailed(err)) => {
                 tracing::debug!(reason = %err, "reintento de consulta de sesión fallido");
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+            }
+            Err(SessionSyncError::Superseded) => {
+                tracing::debug!(
+                    "consulta de sesión obsoleta durante reintento; se repite con el token actual"
+                );
                 backoff = backoff.saturating_mul(2).min(max_backoff);
             }
         }
@@ -935,6 +1102,7 @@ async fn run_login(
     event_tx: UnboundedSender<ApiEvent>,
     ctx: egui::Context,
     attempt_id: u64,
+    retry_initial_backoff: Duration,
 ) {
     let base_cfg = {
         let guard = lock_state(&state);
@@ -1052,7 +1220,15 @@ async fn run_login(
             }
             DevicePoll::Authorized(token) => {
                 complete_authorized_login(
-                    &state, &endpoints, &event_tx, &ctx, attempt_id, &base_cfg, &http, token,
+                    &state,
+                    &endpoints,
+                    &event_tx,
+                    &ctx,
+                    attempt_id,
+                    &base_cfg,
+                    &http,
+                    token,
+                    retry_initial_backoff,
                 )
                 .await;
                 return;
@@ -1071,6 +1247,7 @@ async fn complete_authorized_login(
     base_cfg: &Config,
     http: &reqwest::Client,
     token: auth::TokenResponse,
+    retry_initial_backoff: Duration,
 ) {
     if !login_is_active(state, attempt_id) {
         return;
@@ -1103,6 +1280,7 @@ async fn complete_authorized_login(
     }
 
     let access_token = next_cfg.access_token.clone().unwrap_or_default();
+    let mut lookup_failed_transport = false;
     match auth::fetch_session(http, &endpoints.v1, &access_token).await {
         Ok(session) => auth::apply_session(&mut next_cfg, &session),
         Err(auth::AuthError::Rejected(detail)) => {
@@ -1110,10 +1288,16 @@ async fn complete_authorized_login(
             return;
         }
         Err(err) => {
+            // Transport failure (including HTTP 408, classified as Transport
+            // by `fetch_session`): persist the new credentials, but do not
+            // treat the session lookup as successful. Once the new generation
+            // is installed it stays offline and retries `/sessions` in the
+            // background with the cached fresh token (no repeated grant).
             tracing::debug!(
                 reason = %err,
-                "no se pudo consultar la sesión tras el login; se conservan los datos del token"
+                "no se pudo consultar la sesión tras el login; se conservan los datos del token y se reintentará sin conexión"
             );
+            lookup_failed_transport = true;
         }
     }
     if !login_is_active(state, attempt_id) {
@@ -1141,7 +1325,7 @@ async fn complete_authorized_login(
     }
     guard.active_login = None;
     guard.cfg = next_cfg.clone();
-    let (generation, _client) =
+    let (generation, client) =
         install_client_locked(state, &mut guard, &next_cfg, endpoints, event_tx, ctx);
     emit(
         event_tx,
@@ -1161,6 +1345,19 @@ async fn complete_authorized_login(
         },
     );
     drop(guard);
+    if lookup_failed_transport {
+        // Emits Connectivity { offline: true } for the new generation and
+        // spawns the background `/sessions` retry loop; lookup success later
+        // emits the metadata update + online transition.
+        schedule_offline_retry(
+            state,
+            &client,
+            generation,
+            event_tx,
+            ctx,
+            retry_initial_backoff,
+        );
+    }
 }
 
 async fn execute_request(client: &ApiClient, request: ApiRequest) -> Result<ApiPayload, ApiError> {
@@ -2162,12 +2359,38 @@ mod tests {
             unreachable!();
         };
         assert_eq!(update.refresh_token.as_deref(), Some("fresh-refresh"));
-        assert_eq!(update.session_id.as_deref(), Some("sess-fresh"));
-        assert_eq!(update.user_id, Some(4242));
-        assert_eq!(update.country_code.as_deref(), Some("AR"));
+        assert_eq!(
+            update.session_id.as_deref(),
+            Some("old-session"),
+            "grant publication happens before /sessions with cached metadata"
+        );
         let expiry = chrono::DateTime::parse_from_rfc3339(&update.expires_at)
             .expect("expires_at must be RFC 3339");
         assert!(expiry.with_timezone(&Utc) > Utc::now());
+
+        // /sessions success publishes the follow-up metadata update.
+        let (metadata_event, skipped) = wait_for(&mut rx, |event| {
+            matches!(
+                event,
+                ApiEvent::TokensUpdated { session_generation: 1, login_attempt: None, update }
+                    if update.session_id.as_deref() == Some("sess-fresh")
+            )
+        })
+        .await;
+        assert!(
+            !skipped
+                .iter()
+                .any(|event| matches!(event, ApiEvent::SessionExpired { .. })),
+            "session metadata update must not expire the session: {skipped:?}"
+        );
+        let ApiEvent::TokensUpdated { update, .. } = metadata_event else {
+            unreachable!();
+        };
+        assert_eq!(update.access_token, "fresh-access");
+        assert_eq!(update.refresh_token.as_deref(), Some("fresh-refresh"));
+        assert_eq!(update.session_id.as_deref(), Some("sess-fresh"));
+        assert_eq!(update.user_id, Some(4242));
+        assert_eq!(update.country_code.as_deref(), Some("AR"));
 
         // The refreshed client serves requests with the new token.
         handle.request(7, ApiRequest::FavoriteArtists);
@@ -2472,6 +2695,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_after_grant_publication_delivers_tokens_before_ack() {
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let gate = Gate::new();
+        let handler_gate = gate.clone();
+        let server = GatedServer::start(vec![gate.clone()], move |request| {
+            if request.path.ends_with("/oauth2/token") {
+                return (
+                    200,
+                    token_json("renewed-access", "renewed-refresh").to_string(),
+                );
+            }
+            if request.path.ends_with("/v1/sessions") {
+                let _ = arrived_tx.send(());
+                handler_gate.wait();
+                return (
+                    200,
+                    json!({"sessionId": "sess-after", "userId": 42, "countryCode": "AR"})
+                        .to_string(),
+                );
+            }
+            (404, "{}".to_owned())
+        });
+        let endpoints = Endpoints {
+            auth: format!("{}/oauth2", server.base()),
+            v1: format!("{}/v1", server.base()),
+            v2: format!("{}/v2", server.base()),
+        };
+        let cfg = Config {
+            access_token: Some("expired-access".to_owned()),
+            refresh_token: Some("old-refresh".to_owned()),
+            expires_at: Some("2020-01-01T00:00:00Z".to_owned()),
+            session_id: Some("old-session".to_owned()),
+            ..Config::default()
+        };
+        let ctx = egui::Context::default();
+        let (handle, mut rx) = spawn_api_worker_with(cfg, endpoints, ctx);
+        // The lookup request being observed means the grant already committed
+        // and published its TokenUpdate into the client→worker token channel.
+        tokio::task::spawn_blocking(move || {
+            arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("pending session lookup arrived")
+        })
+        .await
+        .unwrap();
+
+        let acked = handle.shutdown_and_wait(Duration::from_secs(3));
+        gate.release();
+        assert!(acked, "worker must acknowledge shutdown within the timeout");
+
+        let mut updates = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let ApiEvent::TokensUpdated {
+                session_generation: 1,
+                login_attempt: None,
+                update,
+            } = event
+            {
+                updates.push(update);
+            }
+        }
+        assert!(
+            updates.iter().any(|update| {
+                update.access_token == "renewed-access"
+                    && update.refresh_token.as_deref() == Some("renewed-refresh")
+            }),
+            "the renewal published right before shutdown must reach the App before the ack: {updates:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_forwarder_flush_drains_queued_updates_before_generation_change() {
+        let state = Arc::new(Mutex::new(WorkerState {
+            cfg: Config::default(),
+            client: None,
+            session_generation: 7,
+            active_login: None,
+            clock: system_clock(),
+        }));
+        let (token_tx, token_rx) = unbounded_channel::<TokenUpdate>();
+        let (event_tx, mut event_rx) = unbounded_channel::<ApiEvent>();
+        let ctx = egui::Context::default();
+        let forwarder = spawn_token_forwarder(&state, 7, token_rx, &event_tx, &ctx);
+        let update = |access: &str| TokenUpdate {
+            access_token: access.to_owned(),
+            refresh_token: Some("refresh".to_owned()),
+            expires_at: "2035-01-01T00:00:00Z".to_owned(),
+            session_id: None,
+            user_id: None,
+            country_code: None,
+        };
+
+        // Queue renewals before the forwarder gets a chance to run, then ask
+        // for the same flush worker Shutdown performs before invalidating.
+        token_tx.send(update("queued-1")).unwrap();
+        token_tx.send(update("queued-2")).unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        forwarder
+            .flush_tx
+            .send(ForwarderCmd::Flush(done_tx))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("forwarder must acknowledge flush")
+            .unwrap();
+
+        let mut seen = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                ApiEvent::TokensUpdated {
+                    session_generation: 7,
+                    login_attempt: None,
+                    update,
+                } => seen.push(update.access_token),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(seen, vec!["queued-1".to_owned(), "queued-2".to_owned()]);
+
+        // Updates from a replaced/signed-out generation are discarded.
+        lock_state(&state).session_generation = 8;
+        token_tx.send(update("stale-generation")).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            event_rx.try_recv().is_err(),
+            "stale generation updates must not reach the App"
+        );
+        forwarder.task.abort();
+    }
+
+    #[tokio::test]
     async fn startup_grant_success_lookup_failure_retries_lookup_without_regrant() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2574,19 +2928,27 @@ mod tests {
             .mount(&server)
             .await;
 
+        // Controlled clock: the cached token is fresh for the first lookup
+        // regardless of worker startup timing; only after Connectivity offline
+        // is observed do we advance the clock past the refresh margin so the
+        // retry triggers the rejected grant.
+        let clock_now = Arc::new(StdMutex::new(Utc::now()));
         let mut cfg = Config::default();
         valid_cfg(&mut cfg);
-        // Cached token is valid now but enters the 60 s refresh margin during
-        // the offline lookup retry backoff.
-        cfg.expires_at = Some(
-            (Utc::now() + TimeDelta::seconds(60) + TimeDelta::milliseconds(1200)).to_rfc3339(),
-        );
+        cfg.expires_at = Some((*clock_now.lock().unwrap() + TimeDelta::hours(2)).to_rfc3339());
+        let clock_value = clock_now.clone();
+        let clock: ClockFn = Arc::new(move || {
+            *clock_value
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
         let ctx = egui::Context::default();
-        let (handle, mut rx) = spawn_api_worker_with_options(
+        let (handle, mut rx) = spawn_api_worker_with_options_and_clock(
             cfg,
             mock_endpoints(&server),
             ctx,
-            Duration::from_millis(1800),
+            Duration::from_millis(600),
+            clock,
         );
 
         wait_for(&mut rx, |event| {
@@ -2599,6 +2961,15 @@ mod tests {
             )
         })
         .await;
+        assert_eq!(
+            request_paths(&recorded(&server).await, "/oauth2/token").len(),
+            0,
+            "the fresh cached token must only run the lookup, no grant yet"
+        );
+
+        // Advance token time before the retry fires: the retry now uses an
+        // in-margin token and performs the rejected grant.
+        *clock_now.lock().unwrap() = Utc::now() + TimeDelta::hours(3);
         let (event, skipped) = wait_for(&mut rx, |event| {
             matches!(event, ApiEvent::SessionExpired { .. })
         })
@@ -2672,13 +3043,22 @@ mod tests {
                     login_attempt: None,
                     update,
                 } if update.access_token == "recovered-access" => {
-                    assert_eq!(update.session_id.as_deref(), Some("sess-recovered"));
-                    saw_tokens = true;
+                    // The grant commit publishes the credentials with cached
+                    // metadata first; /sessions success follows with metadata.
+                    if update.session_id.as_deref() == Some("sess-recovered") {
+                        saw_tokens = true;
+                    }
                 }
                 ApiEvent::Connectivity {
                     session_generation: 1,
                     offline: false,
-                } => saw_online = true,
+                } => {
+                    assert!(
+                        saw_tokens,
+                        "online transition must follow the recovered metadata update"
+                    );
+                    saw_online = true;
+                }
                 other => panic!("unexpected event while retrying: {other:?}"),
             }
         }
@@ -3729,6 +4109,184 @@ mod tests {
             request_paths(&requests, "/v1/sessions").is_empty(),
             "incomplete token pair must be rejected before fetching the session"
         );
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn fresh_login_lookup_timeout_persists_tokens_offline_then_retries_lookup() {
+        let server = MockServer::start().await;
+        device_auth_mock(1).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(body_string_contains("device_code="))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(token_json("login-access", "login-refresh")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(sequence(vec![
+                ResponseTemplate::new(408).set_body_string("request timeout"),
+                session_ok("sess-login", 4242, "AR"),
+            ]))
+            .mount(&server)
+            .await;
+
+        let ctx = egui::Context::default();
+        let (handle, mut rx) = spawn_api_worker_with_options(
+            Config::default(),
+            mock_endpoints(&server),
+            ctx,
+            Duration::from_millis(25),
+        );
+        handle.start_login(1).expect("worker running");
+
+        let mut saw_login_tokens = false;
+        let mut saw_finished_ok = false;
+        let mut saw_offline = false;
+        let mut saw_recovered_metadata = false;
+        let mut saw_online = false;
+        let mut generation = None;
+        while !(saw_login_tokens
+            && saw_finished_ok
+            && saw_offline
+            && saw_recovered_metadata
+            && saw_online)
+        {
+            match next_event(&mut rx).await {
+                ApiEvent::LoginCode { .. } => {}
+                ApiEvent::TokensUpdated {
+                    session_generation,
+                    login_attempt,
+                    update,
+                } => {
+                    if login_attempt == Some(1) {
+                        assert_eq!(update.access_token, "login-access");
+                        assert_eq!(update.refresh_token.as_deref(), Some("login-refresh"));
+                        assert_eq!(
+                            update.session_id, None,
+                            "timed-out lookup must not invent session metadata"
+                        );
+                        generation = Some(session_generation);
+                        saw_login_tokens = true;
+                    } else {
+                        assert_eq!(
+                            Some(session_generation),
+                            generation,
+                            "background lookup retry belongs to the new generation"
+                        );
+                        if update.access_token == "login-access"
+                            && update.session_id.as_deref() == Some("sess-login")
+                        {
+                            assert!(
+                                saw_offline,
+                                "lookup recovery metadata must come after the offline state"
+                            );
+                            saw_recovered_metadata = true;
+                        }
+                    }
+                }
+                ApiEvent::LoginFinished { attempt_id, result } => {
+                    assert_eq!(attempt_id, 1);
+                    assert_eq!(result, Ok(()));
+                    saw_finished_ok = true;
+                }
+                ApiEvent::Connectivity {
+                    session_generation,
+                    offline,
+                } => {
+                    assert_eq!(Some(session_generation), generation);
+                    if offline {
+                        saw_offline = true;
+                    } else {
+                        assert!(
+                            saw_recovered_metadata,
+                            "must not report online before the session lookup recovers"
+                        );
+                        saw_online = true;
+                    }
+                }
+                ApiEvent::SessionExpired { .. } => {
+                    panic!("408 on /sessions after login must not expire the fresh session")
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        let requests = recorded(&server).await;
+        assert_eq!(
+            request_paths(&requests, "/oauth2/token").len(),
+            1,
+            "background lookup retry must reuse the fresh login token, no regrant"
+        );
+        assert_eq!(
+            request_paths(&requests, "/v1/sessions").len(),
+            2,
+            "the timed-out lookup is retried once it succeeds"
+        );
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn fresh_login_lookup_401_rejects_attempt_without_offline_retry() {
+        let server = MockServer::start().await;
+        device_auth_mock(1).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(body_string_contains("device_code="))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(token_json("login-access", "login-refresh")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_json(json!({"error": "invalid_token"})),
+            )
+            .mount(&server)
+            .await;
+
+        let ctx = egui::Context::default();
+        let (handle, mut rx) = spawn_api_worker_with_options(
+            Config::default(),
+            mock_endpoints(&server),
+            ctx,
+            Duration::from_millis(25),
+        );
+        handle.start_login(1).expect("worker running");
+
+        let finished = loop {
+            match next_event(&mut rx).await {
+                ApiEvent::LoginCode { .. } => {}
+                ApiEvent::LoginFinished { attempt_id, result } => {
+                    assert_eq!(attempt_id, 1);
+                    break result;
+                }
+                ApiEvent::TokensUpdated { .. } => {
+                    panic!("401 session rejection must not emit login tokens")
+                }
+                ApiEvent::Connectivity { .. } => {
+                    panic!("401 session rejection must not enter offline retry")
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        };
+        assert!(
+            matches!(finished, Err(ref detail) if detail.contains("invalid_token")),
+            "401 session lookup rejection must fail the login attempt: {finished:?}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rx.recv())
+                .await
+                .is_err(),
+            "rejected login must not start a background retry"
+        );
+        let requests = recorded(&server).await;
+        assert_eq!(request_paths(&requests, "/v1/sessions").len(), 1);
+        assert_eq!(request_paths(&requests, "/oauth2/token").len(), 1);
         handle.shutdown();
     }
 }

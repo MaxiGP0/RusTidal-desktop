@@ -63,7 +63,11 @@ enum LoginAction {
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let s = i18n::strings(app.lang);
 
-    if !app.signed_in() && app.login == LoginUiState::Idle {
+    // While a stored session is reconnecting/validating (e.g. expired token
+    // offline), do not auto-start a new device flow: background recovery signs
+    // in without re-login. Once a rejection is confirmed the session is no
+    // longer reconnect-pending and the normal flow/Retry starts.
+    if !app.session_usable() && app.login == LoginUiState::Idle && !app.session_reconnecting {
         app.begin_login();
     }
 
@@ -85,7 +89,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             .show(ui, |ui| {
                 ui.set_width(card_inner_width);
                 ui.vertical_centered(|ui| match &app.login {
-                    LoginUiState::Idle => {}
+                    LoginUiState::Idle => {
+                        if app.session_reconnecting {
+                            spinner_row(ui, s.common_loading);
+                        }
+                    }
                     LoginUiState::Requesting => {
                         spinner_row(ui, s.common_loading);
                         ui.add_space(18.0);

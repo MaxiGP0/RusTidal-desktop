@@ -18,16 +18,22 @@
 //!   sharing a profile cannot interleave a binding check with a replacement.
 //! - Writes that belong to an existing session (token renewals/startup refresh
 //!   updates, expiry and sign-out clears) are compare-and-swap on the on-disk
-//!   credential binding ([`CredentialBinding`] = access token + refresh token +
-//!   session id) against the session's last-known binding. If the disk profile
-//!   belongs to a different/newer login, the write is skipped and the disk
-//!   profile (newer login and its prefs) is left untouched.
+//!   credential binding ([`CredentialBinding`] = access token + refresh token)
+//!   against the session's last-known binding. The ephemeral session id is
+//!   metadata and is deliberately excluded: another instance refreshing
+//!   `/sessions` for the same login must not turn a token renewal or clear into
+//!   a binding mismatch. If the disk profile belongs to a different/newer login
+//!   (different credential pair), the write is skipped and the disk profile
+//!   (newer login and its prefs) is left untouched; a skipped clear is reported
+//!   distinctly as [`WriteOutcome::SkippedBindingMismatch`], never as applied.
 //! - Fresh device-login commits overwrite the profile unconditionally under the
 //!   lock.
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -217,7 +223,9 @@ impl Default for Config {
 impl Config {
     /// True when a non-empty access token exists and its RFC 3339 expiry lies
     /// more than 60 seconds in the future (proactive refresh margin).
-    #[allow(dead_code)] // Public startup helper; the worker now checks validity via ApiClient.
+    /// Startup/App shell gate helper: the worker validates the live token in
+    /// `ApiClient`; the App uses this to decide whether a stored session is
+    /// initially usable or must reconnect through Login while offline.
     pub fn token_valid_at(&self, now: DateTime<Utc>) -> bool {
         let Some(token) = self.access_token.as_deref() else {
             return false;
@@ -319,13 +327,18 @@ fn read_config_file(paths: &Paths) -> Result<Option<Config>, String> {
 /// invalid file is quarantined (best effort) as `config.json.corrupt` and
 /// defaults are returned so startup never fails.
 ///
-/// The per-profile lock is held across the read and the quarantine decision so
-/// a profile saved by another instance after our read can never be renamed by
-/// path. If the lock cannot be acquired (e.g. read-only directory) the file is
-/// read without mutating/quarantining it.
+/// The per-profile lock is acquired nonblocking and held across the read and
+/// the quarantine decision so a profile saved by another instance after our
+/// read can never be renamed by path, while a stalled lock holder can never
+/// block startup. If the lock is busy or cannot be acquired (e.g. read-only
+/// directory) the file is read without mutating/quarantining it.
 pub fn load_config(paths: &Paths) -> Config {
-    let lock = match ProfileLock::acquire(paths) {
-        Ok(lock) => Some(lock),
+    let lock = match ProfileLock::try_acquire(paths) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            tracing::debug!("config.lock ocupado por otra instancia; lectura sin cuarentena");
+            None
+        }
         Err(err) => {
             tracing::warn!(
                 reason = %err,
@@ -340,7 +353,7 @@ pub fn load_config(paths: &Paths) -> Config {
         Err(reason) => {
             tracing::warn!(
                 reason = %reason,
-                "config.json ilegible o inválido, se mueve a cuarentena"
+                "config.json ilegible o inválido"
             );
             if lock.is_some() {
                 let _ = quarantine(&paths.config_file());
@@ -371,8 +384,35 @@ struct ProfileLock {
     file: std::fs::File,
 }
 
+/// Shared shutdown deadline observed by the writer thread's lock wait and by
+/// [`ConfigWriter::drop`]. `None` keeps the normal blocking behavior.
+#[derive(Clone, Default)]
+struct WriterDeadline {
+    limit: Arc<Mutex<Option<Instant>>>,
+}
+
+impl WriterDeadline {
+    fn set(&self, limit: Instant) {
+        *self
+            .limit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(limit);
+    }
+
+    fn current(&self) -> Option<Instant> {
+        *self
+            .limit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn expired(&self) -> bool {
+        self.current().is_some_and(|limit| Instant::now() >= limit)
+    }
+}
+
 impl ProfileLock {
-    fn acquire(paths: &Paths) -> Result<Self, String> {
+    fn open_lock_file(paths: &Paths) -> Result<std::fs::File, String> {
         let lock_path = paths.config_lock_file();
         if let Some(parent) = lock_path.parent()
             && !parent.as_os_str().is_empty()
@@ -381,15 +421,66 @@ impl ProfileLock {
                 format!("no se pudo crear la carpeta del lock de configuración: {err}")
             })?;
         }
-        let file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .open(&lock_path)
-            .map_err(|err| format!("no se pudo abrir config.lock: {err}"))?;
+            .map_err(|err| format!("no se pudo abrir config.lock: {err}"))
+    }
+
+    /// Blocking exclusive acquisition (direct writes that must wait for the
+    /// lock).
+    fn acquire(paths: &Paths) -> Result<Self, String> {
+        let file = Self::open_lock_file(paths)?;
         file.lock()
             .map_err(|err| format!("no se pudo bloquear config.lock: {err}"))?;
         Ok(Self { file })
+    }
+
+    /// Nonblocking acquisition for startup reads: `Ok(None)` means another
+    /// handle currently holds the profile lock, so the caller must read
+    /// without mutating/quarantining the profile.
+    fn try_acquire(paths: &Paths) -> Result<Option<Self>, String> {
+        let file = Self::open_lock_file(paths)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(err)) => {
+                Err(format!("no se pudo bloquear config.lock: {err}"))
+            }
+        }
+    }
+
+    /// Writer acquisition: polls with a short backoff so the shared shutdown
+    /// deadline can abort the lock wait instead of hanging the flush and
+    /// [`ConfigWriter::drop`]. Without a shutdown deadline it waits until the
+    /// lock is released (normal flush behavior).
+    fn acquire_until(paths: &Paths, deadline: &WriterDeadline) -> Result<Self, String> {
+        let file = Self::open_lock_file(paths)?;
+        let deadline_error =
+            || "config.lock ocupado: límite de cierre alcanzado; cambios sin guardar".to_owned();
+        loop {
+            if deadline.expired() {
+                return Err(deadline_error());
+            }
+            match file.try_lock() {
+                Ok(()) => {
+                    // Never start a write once the shutdown deadline has passed,
+                    // even if the lock became free at the last moment.
+                    if deadline.expired() {
+                        return Err(deadline_error());
+                    }
+                    return Ok(Self { file });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(format!("no se pudo bloquear config.lock: {err}"));
+                }
+            }
+        }
     }
 }
 
@@ -400,22 +491,24 @@ impl Drop for ProfileLock {
 }
 
 /// Credential identity of a session, used as the compare-and-swap key for
-/// session-owned writes/clears owned by an existing session. `Default` is the
-/// binding of a signed-out profile (all fields `None`).
+/// session-owned writes/clears owned by an existing session. Only the
+/// credential pair (access + refresh token) identifies the session: the
+/// ephemeral `session_id` and other account metadata are deliberately excluded
+/// so another instance's `/sessions` refresh for the same login cannot block a
+/// token renewal or clear. `Default` is the binding of a signed-out profile
+/// (all fields `None`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct CredentialBinding {
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
-    pub session_id: Option<String>,
 }
 
 impl Config {
-    /// Snapshot of the fields that identify the active session on disk.
+    /// Snapshot of the credential pair identifying the active session on disk.
     pub fn credential_binding(&self) -> CredentialBinding {
         CredentialBinding {
             access_token: self.access_token.clone(),
             refresh_token: self.refresh_token.clone(),
-            session_id: self.session_id.clone(),
         }
     }
 }
@@ -467,19 +560,32 @@ enum ConfigWriteCmd {
 pub struct ConfigWriter {
     tx: Option<std::sync::mpsc::Sender<ConfigWriteCmd>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    deadline: WriterDeadline,
 }
 
 impl ConfigWriter {
     pub fn spawn(paths: Paths) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<ConfigWriteCmd>();
+        let deadline = WriterDeadline::default();
+        let writer_deadline = deadline.clone();
         let handle = std::thread::Builder::new()
             .name("tidal-config-writer".to_owned())
-            .spawn(move || run_config_writer(paths, rx))
+            .spawn(move || run_config_writer(paths, rx, writer_deadline))
             .expect("failed to spawn config writer thread");
         Self {
             tx: Some(tx),
             handle: Some(handle),
+            deadline,
         }
+    }
+
+    /// Bounds subsequent profile-lock waits performed by the writer thread.
+    /// Used by App shutdown so a lock held by another instance cannot hang the
+    /// flush nor [`ConfigWriter::drop`]; commands that cannot acquire the lock
+    /// before `deadline` fail with an "unsaved changes" error instead of
+    /// writing. Normal flushes are unchanged when writes complete on time.
+    pub fn set_shutdown_deadline(&self, deadline: Instant) {
+        self.deadline.set(deadline);
     }
 
     /// Fresh device-login commit: overwrites auth unconditionally under the
@@ -547,21 +653,75 @@ impl ConfigWriter {
             .recv()
             .map_err(|_| "config writer stopped".to_owned())?
     }
-}
 
-impl Drop for ConfigWriter {
-    fn drop(&mut self) {
-        // Closing the channel lets the writer drain all queued writes and exit;
-        // joining waits for the last change to reach disk.
-        self.tx = None;
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+    /// Deadline-bounded barrier used during shutdown: waits for queued
+    /// commands only until `deadline`. If the writer is still blocked (e.g., on
+    /// `config.lock` held by another instance) the flush reports unsaved
+    /// changes instead of hanging. When writes complete on time this returns
+    /// the same result as [`ConfigWriter::flush`].
+    pub fn flush_until(&self, deadline: Instant) -> Result<(), String> {
+        let Some(tx) = &self.tx else {
+            return Err("config writer unavailable".to_owned());
+        };
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        tx.send(ConfigWriteCmd::Flush { ack: ack_tx })
+            .map_err(|_| "config writer unavailable".to_owned())?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(
+                "límite de cierre alcanzado antes de vaciar la configuración; cambios sin guardar"
+                    .to_owned(),
+            );
+        }
+        match ack_rx.recv_timeout(remaining) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(
+                "no se pudo vaciar la configuración antes del límite de cierre; cambios sin guardar"
+                    .to_owned(),
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("config writer stopped".to_owned())
+            }
         }
     }
 }
 
-fn with_profile_lock<T>(paths: &Paths, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let _lock = ProfileLock::acquire(paths)?;
+impl Drop for ConfigWriter {
+    fn drop(&mut self) {
+        // Closing the channel lets the writer drain all queued writes and exit.
+        // Without a shutdown deadline, joining waits for the last change to
+        // reach disk. With one, cleanup observes the same deadline as the
+        // flush instead of hanging on a profile lock held by another instance.
+        self.tx = None;
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        match self.deadline.current() {
+            None => {
+                let _ = handle.join();
+            }
+            Some(limit) => {
+                while !handle.is_finished() {
+                    if Instant::now() >= limit {
+                        tracing::error!(
+                            "el escritor de configuración no terminó antes del límite de cierre; pueden quedar cambios sin guardar"
+                        );
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn with_profile_lock<T>(
+    paths: &Paths,
+    deadline: &WriterDeadline,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = ProfileLock::acquire_until(paths, deadline)?;
     f()
 }
 
@@ -573,12 +733,16 @@ fn record_unflushed_error(accumulated: &mut Option<String>, result: &Result<Writ
     }
 }
 
-fn run_config_writer(paths: Paths, rx: std::sync::mpsc::Receiver<ConfigWriteCmd>) {
+fn run_config_writer(
+    paths: Paths,
+    rx: std::sync::mpsc::Receiver<ConfigWriteCmd>,
+    deadline: WriterDeadline,
+) {
     let mut unflushed_error: Option<String> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             ConfigWriteCmd::SaveFresh { cfg, ack } => {
-                let result = with_profile_lock(&paths, || {
+                let result = with_profile_lock(&paths, &deadline, || {
                     write_config_unlocked(&paths, &cfg)
                         .map(|()| WriteOutcome::Applied)
                         .map_err(|err| err.to_string())
@@ -587,13 +751,16 @@ fn run_config_writer(paths: Paths, rx: std::sync::mpsc::Receiver<ConfigWriteCmd>
                 let _ = ack.send(result);
             }
             ConfigWriteCmd::SaveConditional { cfg, expected, ack } => {
-                let result =
-                    with_profile_lock(&paths, || conditional_save_locked(&paths, &cfg, &expected));
+                let result = with_profile_lock(&paths, &deadline, || {
+                    conditional_save_locked(&paths, &cfg, &expected)
+                });
                 record_unflushed_error(&mut unflushed_error, &result);
                 let _ = ack.send(result);
             }
             ConfigWriteCmd::ClearSessionIfMatches { expected, ack } => {
-                let result = with_profile_lock(&paths, || clear_session_locked(&paths, &expected));
+                let result = with_profile_lock(&paths, &deadline, || {
+                    clear_session_locked(&paths, &expected)
+                });
                 record_unflushed_error(&mut unflushed_error, &result);
                 let _ = ack.send(result);
             }
@@ -1263,5 +1430,121 @@ mod tests {
 
         assert_eq!(quarantine(&file), None, "missing source yields None");
         assert!(Path::new(&expected).is_file());
+    }
+
+    #[test]
+    fn startup_load_returns_promptly_without_quarantine_when_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let corrupt = b"{not json";
+        std::fs::write(paths.config_file(), corrupt).unwrap();
+        let held = ProfileLock::acquire(&paths).expect("hold profile lock");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let load_paths = paths.clone();
+        let loader = std::thread::spawn(move || {
+            let _ = tx.send(load_config(&load_paths));
+        });
+        let loaded = rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .expect("startup read must not block on the profile lock");
+        assert_eq!(loaded, Config::default());
+        assert_eq!(
+            std::fs::read(paths.config_file()).unwrap(),
+            corrupt,
+            "corrupt profile must not be quarantined while another handle holds the lock"
+        );
+        assert!(!cfg_path_corrupt(&paths).exists());
+        drop(held);
+        loader.join().unwrap();
+
+        // Once the lock is free a later startup load can quarantine and recover.
+        let _ = load_config(&paths);
+        assert!(cfg_path_corrupt(&paths).exists());
+        assert!(!paths.config_file().exists());
+    }
+
+    #[test]
+    fn metadata_only_session_change_does_not_block_renewal_or_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        let session = sample_config();
+        save_config(&paths, &session).unwrap();
+        // Another instance persists a fresh /sessions lookup: same tokens and
+        // login, only the ephemeral session id changed.
+        let mut metadata_only = session.clone();
+        metadata_only.session_id = Some("session-from-other-instance".into());
+        save_config(&paths, &metadata_only).unwrap();
+
+        let writer = ConfigWriter::spawn(paths.clone());
+        let mut renewed = session.clone();
+        renewed.access_token = Some("renewed-access".into());
+        renewed.refresh_token = Some("renewed-refresh".into());
+        renewed.expires_at = Some("2031-01-01T00:00:00Z".into());
+        assert_eq!(
+            wait_ack(writer.save_conditional(renewed.clone(), session.credential_binding())),
+            Ok(WriteOutcome::Applied),
+            "metadata-only session id change must not reject the renewal CAS"
+        );
+        assert_eq!(writer.flush(), Ok(()));
+        assert_eq!(load_config(&paths), renewed);
+
+        // A later metadata-only change must not block clearing the credentials.
+        let mut metadata_only_again = renewed.clone();
+        metadata_only_again.session_id = Some("another-ephemeral-session".into());
+        save_config(&paths, &metadata_only_again).unwrap();
+        assert_eq!(
+            wait_ack(writer.clear_session_if_matches(renewed.credential_binding())),
+            Ok(WriteOutcome::Applied),
+            "metadata-only session id change must not reject the clear CAS"
+        );
+        assert_eq!(writer.flush(), Ok(()));
+        let disk = load_config(&paths);
+        assert!(disk.access_token.is_none());
+        assert!(disk.refresh_token.is_none());
+        assert!(disk.session_id.is_none());
+    }
+
+    #[test]
+    fn config_writer_shutdown_deadline_aborts_lock_wait_and_bounds_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        let session = sample_config();
+        save_config(&paths, &session).unwrap();
+        // Another instance holds config.lock for the whole shutdown window.
+        let held = ProfileLock::acquire(&paths).expect("hold profile lock");
+        let writer = ConfigWriter::spawn(paths.clone());
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(180);
+        writer.set_shutdown_deadline(deadline);
+        let _save_ack = writer.save_conditional(session.clone(), session.credential_binding());
+        let flush = writer.flush_until(deadline);
+        assert!(
+            flush.is_err(),
+            "a lock wait that cannot finish by the deadline must report unsaved changes"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "flush must wait until the deadline before giving up: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "flush must be bounded by the shutdown deadline: {elapsed:?}"
+        );
+
+        let dropped = Instant::now();
+        drop(writer);
+        assert!(
+            dropped.elapsed() < Duration::from_secs(1),
+            "ConfigWriter::drop must observe the same shutdown deadline"
+        );
+        assert_eq!(
+            load_config(&paths),
+            session,
+            "no write may land while another instance holds the lock"
+        );
+        drop(held);
     }
 }
