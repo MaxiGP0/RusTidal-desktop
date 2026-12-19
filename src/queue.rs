@@ -128,10 +128,44 @@ pub struct Queue {
     rng: StdRng,
 }
 
+/// Fixed seed used when seeding from OS entropy fails, so queue creation and
+/// restoration never panic and shuffle keeps working.
+const FALLBACK_RNG_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Seeds a [`StdRng`] from OS entropy through the fallible API.
+fn os_entropy() -> Result<StdRng, rand::Error> {
+    StdRng::from_rng(rand::rngs::OsRng)
+}
+
+/// Builds the queue RNG from a fallible seed source. If seeding fails (for
+/// example when OS entropy is unavailable), falls back to a fixed seed instead
+/// of panicking: shuffle order is not security-sensitive and playback keeps
+/// working. A successful source is always used as-is.
+fn seeded_rng_with<F>(source: F) -> StdRng
+where
+    F: FnOnce() -> Result<StdRng, rand::Error>,
+{
+    source().unwrap_or_else(|_| StdRng::seed_from_u64(FALLBACK_RNG_SEED))
+}
+
 impl Queue {
-    /// Creates an empty queue with system-seeded randomness.
+    /// Creates an empty queue with OS-seeded randomness.
     pub fn new(shuffle: bool, repeat: RepeatMode) -> Self {
-        Self::with_rng(shuffle, repeat, StdRng::from_entropy())
+        Self::new_with_rng_source(shuffle, repeat, os_entropy)
+    }
+
+    fn new_with_rng_source<F>(shuffle: bool, repeat: RepeatMode, source: F) -> Self
+    where
+        F: FnOnce() -> Result<StdRng, rand::Error>,
+    {
+        Self {
+            items: Vec::new(),
+            order: Vec::new(),
+            cursor: None,
+            shuffle,
+            repeat,
+            rng: seeded_rng_with(source),
+        }
     }
 
     /// Creates an empty queue with an explicit RNG (deterministic tests).
@@ -288,15 +322,14 @@ impl Queue {
         }
     }
 
-    /// "Previous" button behaviour: after 3 s of playback it restarts the
-    /// current track; otherwise it goes back one entry in `order` (restarting
-    /// the current one when already at `order[0]`, or stopping if there is no
-    /// current entry).
+    /// "Previous" button behaviour: stops when there is no current entry.
+    /// Otherwise, after 3 s of playback it restarts the current track; before
+    /// that it goes back one entry in `order` (restarting the current one when
+    /// already at `order[0]`).
     pub fn previous(&mut self, position_secs: f64) -> NextAction {
-        if position_secs > 3.0 {
-            return NextAction::ReplayCurrent;
-        }
         match self.cursor {
+            None => NextAction::Stop,
+            Some(_) if position_secs > 3.0 => NextAction::ReplayCurrent,
             Some(cursor) if cursor > 0 => {
                 self.cursor = Some(cursor - 1);
                 match self.current() {
@@ -305,7 +338,6 @@ impl Queue {
                 }
             }
             Some(_) => NextAction::ReplayCurrent,
-            None => NextAction::Stop,
         }
     }
 
@@ -452,14 +484,21 @@ impl Queue {
     /// Rebuilds a queue from a snapshot. If `order` is not a valid permutation
     /// of `0..tracks.len()` or `cursor` is out of range (including `Some` for
     /// an empty order), returns an empty queue with `shuffle`/`repeat` still
-    /// taken from the snapshot. Never panics.
+    /// taken from the snapshot. Never panics, even if OS entropy is unavailable.
     pub fn restore(snap: QueueSnapshot) -> Self {
+        Self::restore_with_rng_source(snap, os_entropy)
+    }
+
+    fn restore_with_rng_source<F>(snap: QueueSnapshot, source: F) -> Self
+    where
+        F: FnOnce() -> Result<StdRng, rand::Error>,
+    {
         let valid_order = is_permutation(&snap.order, snap.tracks.len());
         let valid_cursor = match snap.cursor {
             Some(cursor) => cursor < snap.order.len(),
             None => true,
         };
-        let rng = StdRng::from_entropy();
+        let rng = seeded_rng_with(source);
         if valid_order && valid_cursor {
             Self {
                 items: snap.tracks,
@@ -546,6 +585,8 @@ fn is_permutation(order: &[usize], len: usize) -> bool {
 mod tests {
     use super::*;
     use crate::api::models::{Album, ArtistRef, MediaMetadata, Track};
+    use rand::RngCore;
+    use rand::seq::SliceRandom;
 
     const SEED: u64 = 0x5EED_2026;
 
@@ -595,6 +636,37 @@ mod tests {
             queue.current_order_index(),
             upcoming_ids(queue),
         )
+    }
+
+    /// Deterministic helper: shuffles `indices` with `rng` (reference mirror of
+    /// the queue's shuffle calls, independent from the queue's own RNG).
+    fn shuffle_reference(indices: &mut [usize], rng: &mut StdRng) {
+        indices.shuffle(rng);
+    }
+
+    /// RNG source that always fails, simulating an unavailable OS entropy source.
+    struct FailingRng;
+
+    impl RngCore for FailingRng {
+        fn next_u32(&mut self) -> u32 {
+            unreachable!("a failing entropy source must not produce random data")
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            unreachable!("a failing entropy source must not produce random data")
+        }
+
+        fn fill_bytes(&mut self, _dest: &mut [u8]) {
+            unreachable!("a failing entropy source must not fill bytes")
+        }
+
+        fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), rand::Error> {
+            Err(rand::Error::new("entropy unavailable"))
+        }
+    }
+
+    fn failing_entropy() -> Result<StdRng, rand::Error> {
+        StdRng::from_rng(FailingRng)
     }
 
     #[test]
@@ -650,9 +722,10 @@ mod tests {
         let input = tracks(&[11, 12, 13, 14, 15]);
         let mut expected_ids: Vec<u64> = input.iter().map(|t| t.id).collect();
         expected_ids.sort_unstable();
+        let mut saw_non_reverse = false;
 
         for start in 0..input.len() {
-            let mut queue = seeded(true, RepeatMode::Queue);
+            let mut queue = Queue::with_rng(true, RepeatMode::Queue, seeded_rng(SEED));
             assert_eq!(queue.play_now(&input, start), Some(input[start].clone()));
             assert_eq!(queue.current_order_index(), Some(0));
             assert_eq!(current_id(&queue), Some(input[start].id));
@@ -663,7 +736,32 @@ mod tests {
             sorted.sort_unstable();
             assert_eq!(sorted, expected_ids);
             assert_eq!(upcoming_ids(&queue), order[1..].to_vec());
+
+            // Independent reference: `order[0] = start`, remaining canonical
+            // indices shuffled by a separate RNG seeded with the same seed.
+            let mut reference_rng = seeded_rng(SEED);
+            let mut reference_rest: Vec<usize> = (0..input.len()).filter(|&i| i != start).collect();
+            shuffle_reference(&mut reference_rest, &mut reference_rng);
+            let mut reference_ids = vec![input[start].id];
+            reference_ids.extend(reference_rest.iter().map(|&i| input[i].id));
+            assert_eq!(
+                order, reference_ids,
+                "play_now shuffle must follow the injected RNG (start={start})"
+            );
+            let mut reversed_rest: Vec<u64> = (0..input.len())
+                .filter(|&i| i != start)
+                .map(|i| input[i].id)
+                .collect();
+            reversed_rest.reverse();
+            if reference_ids[1..] != reversed_rest[..] {
+                saw_non_reverse = true;
+            }
         }
+        // At least one fixture must distinguish an RNG shuffle from reversing.
+        assert!(
+            saw_non_reverse,
+            "reference shuffle should not be a plain reversal for every start"
+        );
 
         // Out-of-range start clears even when shuffle is enabled.
         let mut queue = seeded(true, RepeatMode::Queue);
@@ -677,7 +775,15 @@ mod tests {
     fn advance_walks_order_and_stops_at_end_without_repeat() {
         let mut queue = seeded(true, RepeatMode::Off);
         queue.play_now(&tracks(&[1, 2, 3, 4]), 1);
+        // Independent reference for the shuffled order: start 1 first, rest
+        // (canonical indices 0, 2, 3) shuffled by a separate identically seeded RNG.
+        let mut reference_rng = seeded_rng(SEED);
+        let mut reference_rest = vec![0usize, 2, 3];
+        shuffle_reference(&mut reference_rest, &mut reference_rng);
+        let mut reference_ids = vec![2u64];
+        reference_ids.extend(reference_rest.iter().map(|&i| i as u64 + 1));
         let expected = order_ids(&queue);
+        assert_eq!(expected, reference_ids);
         assert_eq!(expected[0], 2);
         assert_eq!(current_id(&queue), Some(2));
 
@@ -837,14 +943,39 @@ mod tests {
         assert_eq!(current_id(&queue), Some(1));
         assert_eq!(upcoming_ids(&queue), vec![2, 3]);
 
-        // No current track: Stop instead of ReplayCurrent.
+        // No current track: Stop regardless of position, never ReplayCurrent.
         let mut empty = Queue::new(false, RepeatMode::Off);
         assert_eq!(empty.previous(0.5), NextAction::Stop);
+        assert_eq!(empty.previous(3.0), NextAction::Stop);
+        assert_eq!(empty.previous(3.001), NextAction::Stop);
+        assert_eq!(empty.previous(60.0), NextAction::Stop);
+        assert_eq!(empty.previous(f64::INFINITY), NextAction::Stop);
+        assert_eq!(empty.current(), None);
+        assert_eq!(empty.current_order_index(), None);
+
         let mut ended = Queue::new(false, RepeatMode::Off);
-        ended.play_now(&tracks(&[1]), 0);
+        ended.play_now(&tracks(&[1, 2, 3]), 2);
         assert_eq!(ended.advance(true), NextAction::Stop);
-        assert_eq!(ended.previous(1.0), NextAction::Stop);
+        assert_eq!(ended.current(), None);
+        assert_eq!(ended.previous(0.5), NextAction::Stop);
+        assert_eq!(ended.previous(3.001), NextAction::Stop);
+        assert_eq!(ended.previous(60.0), NextAction::Stop);
+        assert_eq!(ended.previous(f64::INFINITY), NextAction::Stop);
         assert_eq!(ended.current_order_index(), None);
+        assert_eq!(ended.len(), 3);
+
+        // A non-empty stopped queue under repeat-queue also stops on previous > 3 s.
+        let mut stopped = Queue::restore(QueueSnapshot {
+            tracks: tracks(&[1, 2, 3]),
+            order: vec![0, 1, 2],
+            cursor: None,
+            shuffle: false,
+            repeat: RepeatMode::Queue,
+        });
+        assert_eq!(stopped.previous(4.0), NextAction::Stop);
+        assert_eq!(stopped.current(), None);
+        assert_eq!(stopped.current_order_index(), None);
+        assert_eq!(order_ids(&stopped), vec![1, 2, 3]);
 
         // Goes back along the shuffled order.
         let mut shuffled = seeded(true, RepeatMode::Off);
@@ -947,13 +1078,25 @@ mod tests {
         let mut first_sorted = first_order.clone();
         first_sorted.sort_unstable();
         assert_eq!(first_sorted, vec![1, 2, 3, 4, 5, 6]);
+
+        // Independent reference: shuffle the six new canonical indices with a
+        // separate RNG seeded identically.
+        let mut reference_rng = seeded_rng(SEED);
+        let mut reference_new: Vec<usize> = (0..6).collect();
+        shuffle_reference(&mut reference_new, &mut reference_rng);
+        let reference_first: Vec<u64> = reference_new.iter().map(|&i| (i + 1) as u64).collect();
+        assert_eq!(
+            first_order, reference_first,
+            "enqueue shuffle must follow the injected RNG"
+        );
         assert_ne!(
-            first_order,
-            vec![1, 2, 3, 4, 5, 6],
-            "shuffle should reorder enqueued tracks"
+            reference_first,
+            vec![6, 5, 4, 3, 2, 1],
+            "fixture must distinguish an RNG shuffle from reversing"
         );
 
-        // Existing order is untouched; only the newly enqueued tail is shuffled.
+        // Existing order is untouched; only the newly enqueued tail is shuffled
+        // by the same RNG stream advanced through play_now's shuffle first.
         let mut mixed = Queue::with_rng(true, RepeatMode::Off, seeded_rng(SEED + 1));
         mixed.play_now(&tracks(&[1, 2, 3, 4]), 1);
         let before = order_ids(&mixed);
@@ -964,14 +1107,32 @@ mod tests {
         assert_eq!(mixed.len(), 9);
         assert_eq!(mixed.current_order_index(), cursor_before);
         assert_eq!(current_id(&mixed), current_before);
-        assert_eq!(after[..before.len()], before[..]);
+        assert_eq!(cursor_before, Some(0));
+        assert_eq!(current_before, Some(2));
         let mut tail = after[before.len()..].to_vec();
         tail.sort_unstable();
         assert_eq!(tail, vec![5, 6, 7, 8, 9]);
+
+        // Reference mirrors both shuffle calls on one independent RNG stream.
+        let mut mixed_rng = seeded_rng(SEED + 1);
+        let mut reference_rest: Vec<usize> = (0..4).filter(|&i| i != 1).collect();
+        shuffle_reference(&mut reference_rest, &mut mixed_rng);
+        let mut reference_before = vec![1usize];
+        reference_before.extend(reference_rest);
+        let mut reference_before_ids: Vec<u64> =
+            reference_before.iter().map(|&i| (i + 1) as u64).collect();
+        assert_eq!(before, reference_before_ids);
+        let mut reference_tail: Vec<usize> = (4..9).collect();
+        shuffle_reference(&mut reference_tail, &mut mixed_rng);
+        reference_before_ids.extend(reference_tail.iter().map(|&i| (i + 1) as u64));
+        assert_eq!(
+            after, reference_before_ids,
+            "enqueue must continue the RNG stream started by play_now shuffle"
+        );
         assert_ne!(
             after[before.len()..],
-            [5, 6, 7, 8, 9],
-            "new indices should be shuffled"
+            [9, 8, 7, 6, 5],
+            "new tail fixture must distinguish an RNG shuffle from reversing"
         );
     }
 
@@ -996,10 +1157,22 @@ mod tests {
         let mut sorted = shuffled_order.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // Independent reference: identity order with only order[4..] shuffled
+        // by a separate RNG seeded identically.
+        let mut reference_rng = seeded_rng(SEED);
+        let mut reference_order: Vec<usize> = (0..8).collect();
+        shuffle_reference(&mut reference_order[4..], &mut reference_rng);
+        let reference_ids: Vec<u64> = reference_order.iter().map(|&i| (i + 1) as u64).collect();
+        assert_eq!(
+            shuffled_order, reference_ids,
+            "off -> on must shuffle the future with the injected RNG"
+        );
+        // The fixture must distinguish an RNG shuffle from reversing the suffix.
         assert_ne!(
             shuffled_order[4..],
-            [5, 6, 7, 8],
-            "future entries should be shuffled"
+            [8, 7, 6, 5],
+            "future fixture must not be a plain reverse"
         );
         assert_eq!(upcoming_ids(&queue).len(), 4);
 
@@ -1011,6 +1184,23 @@ mod tests {
         assert_eq!(current_id(&queue), Some(4));
         assert_eq!(upcoming_ids(&queue), vec![5, 6, 7, 8]);
 
+        // Toggling on again continues the same RNG stream for the suffix shuffle.
+        queue.toggle_shuffle();
+        assert!(queue.shuffle_enabled());
+        let mut again_order: Vec<usize> = (0..8).collect();
+        shuffle_reference(&mut again_order[4..], &mut reference_rng);
+        let again_ids: Vec<u64> = again_order.iter().map(|&i| (i + 1) as u64).collect();
+        assert_eq!(
+            order_ids(&queue),
+            again_ids,
+            "second off -> on must continue the injected RNG stream"
+        );
+        queue.toggle_shuffle();
+        assert!(!queue.shuffle_enabled());
+        assert_eq!(order_ids(&queue), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(queue.current_order_index(), Some(3));
+        assert_eq!(current_id(&queue), Some(4));
+
         // On -> off after play_now in shuffle mode re-anchors the cursor to the canonical index.
         let mut replayed = Queue::with_rng(true, RepeatMode::Off, seeded_rng(SEED));
         replayed.play_now(&tracks(&[1, 2, 3, 4, 5, 6, 7, 8]), 5);
@@ -1018,10 +1208,25 @@ mod tests {
         assert_eq!(current_id(&replayed), Some(6));
         let shuffled = order_ids(&replayed);
         assert_eq!(shuffled[0], 6);
+
+        // Independent reference for play_now shuffle: start 5 first, rest shuffled.
+        let mut play_rng = seeded_rng(SEED);
+        let mut reference_rest: Vec<usize> = (0..8).filter(|&i| i != 5).collect();
+        shuffle_reference(&mut reference_rest, &mut play_rng);
+        let mut reference_play_order = vec![5usize];
+        reference_play_order.extend(reference_rest);
+        let reference_play: Vec<u64> = reference_play_order
+            .iter()
+            .map(|&i| (i + 1) as u64)
+            .collect();
+        assert_eq!(
+            shuffled, reference_play,
+            "play_now shuffle must follow the injected RNG"
+        );
         assert_ne!(
             shuffled[1..],
-            [1, 2, 3, 4, 5, 7, 8],
-            "rest should be shuffled"
+            [8, 7, 5, 4, 3, 2, 1],
+            "replayed fixture must not be a plain reverse"
         );
         replayed.toggle_shuffle();
         assert!(!replayed.shuffle_enabled());
@@ -1041,7 +1246,23 @@ mod tests {
         let mut whole_sorted = whole.clone();
         whole_sorted.sort_unstable();
         assert_eq!(whole_sorted, vec![1, 2, 3, 4, 5, 6, 7]);
-        assert_ne!(whole, vec![1, 2, 3, 4, 5, 6, 7]);
+
+        // Independent reference: enqueue with shuffle off consumes no RNG, so the
+        // whole-order shuffle starts from a fresh stream with the same seed.
+        let mut whole_rng = seeded_rng(SEED + 2);
+        let mut reference_whole: Vec<usize> = (0..7).collect();
+        shuffle_reference(&mut reference_whole, &mut whole_rng);
+        let reference_whole_ids: Vec<u64> =
+            reference_whole.iter().map(|&i| (i + 1) as u64).collect();
+        assert_eq!(
+            whole, reference_whole_ids,
+            "off -> on with no current entry must shuffle the whole order with the injected RNG"
+        );
+        assert_ne!(
+            whole,
+            vec![7, 6, 5, 4, 3, 2, 1],
+            "whole-order fixture must not be a plain reverse"
+        );
         stopped.toggle_shuffle();
         assert!(!stopped.shuffle_enabled());
         assert_eq!(order_ids(&stopped), vec![1, 2, 3, 4, 5, 6, 7]);
@@ -1964,5 +2185,104 @@ mod tests {
         queue.set_repeat(RepeatMode::Off);
         assert_eq!(queue.advance(false), NextAction::Play(track(2)));
         assert_eq!(queue.advance(false), NextAction::Stop);
+    }
+
+    #[test]
+    fn entropy_failure_falls_back_to_deterministic_seed() {
+        // The failing source really does fail through the fallible seeding API.
+        let error = StdRng::from_rng(FailingRng).expect_err("failing source must error");
+        assert!(error.to_string().contains("entropy unavailable"));
+        assert!(failing_entropy().is_err());
+
+        // `seeded_rng_with` falls back to the fixed seed and yields a working RNG.
+        let mut fallback = seeded_rng_with(failing_entropy);
+        let mut expected = StdRng::seed_from_u64(FALLBACK_RNG_SEED);
+        for _ in 0..8 {
+            assert_eq!(fallback.next_u32(), expected.next_u32());
+            assert_eq!(fallback.next_u64(), expected.next_u64());
+        }
+
+        // On success the supplied seed source is used as-is (no fallback).
+        let mut seeded = seeded_rng_with(|| StdRng::from_rng(StdRng::seed_from_u64(7)));
+        let mut seeded_expected =
+            StdRng::from_rng(StdRng::seed_from_u64(7)).expect("seeded source");
+        for _ in 0..4 {
+            assert_eq!(seeded.next_u64(), seeded_expected.next_u64());
+        }
+
+        // Queue::new works with a failing entropy source and shuffles with the fallback RNG.
+        let mut queue = Queue::new_with_rng_source(true, RepeatMode::Off, failing_entropy);
+        assert!(queue.is_empty());
+        queue.enqueue(&tracks(&[1, 2, 3, 4, 5, 6]));
+        let mut reference_rng = StdRng::seed_from_u64(FALLBACK_RNG_SEED);
+        let mut reference_order: Vec<usize> = (0..6).collect();
+        shuffle_reference(&mut reference_order, &mut reference_rng);
+        let reference_ids: Vec<u64> = reference_order.iter().map(|&i| (i + 1) as u64).collect();
+        assert_eq!(order_ids(&queue), reference_ids);
+
+        // Queue::restore still returns the valid restored state when entropy fails.
+        let mut seed_rng = seeded_rng(SEED);
+        let mut rest: Vec<usize> = (0..5).filter(|&i| i != 2).collect();
+        shuffle_reference(&mut rest, &mut seed_rng);
+        let mut order = vec![2usize];
+        order.extend(rest);
+        let snapshot = QueueSnapshot {
+            tracks: tracks(&[1, 2, 3, 4, 5]),
+            order: order.clone(),
+            cursor: Some(1),
+            shuffle: true,
+            repeat: RepeatMode::Queue,
+        };
+        let mut restored = Queue::restore_with_rng_source(snapshot, failing_entropy);
+        let restored_ids: Vec<u64> = order.iter().map(|&i| (i + 1) as u64).collect();
+        assert_eq!(order_ids(&restored), restored_ids);
+        assert_eq!(restored.current_order_index(), Some(1));
+        assert_eq!(current_id(&restored), Some(restored_ids[1]));
+        assert_eq!(upcoming_ids(&restored), restored_ids[2..].to_vec());
+        assert!(restored.shuffle_enabled());
+        assert_eq!(restored.repeat_mode(), RepeatMode::Queue);
+        assert_eq!(
+            restored.advance(true),
+            NextAction::Play(track(restored_ids[2]))
+        );
+        // The fallback RNG is live: shuffle operations continue from its state.
+        restored.toggle_shuffle();
+        restored.toggle_shuffle();
+        assert!(restored.shuffle_enabled());
+        assert_eq!(restored.len(), 5);
+
+        // Invalid snapshot + failing entropy: empty queue that keeps snapshot modes.
+        let invalid = QueueSnapshot {
+            tracks: tracks(&[1, 2]),
+            order: vec![0, 0],
+            cursor: Some(0),
+            shuffle: true,
+            repeat: RepeatMode::Track,
+        };
+        let mut fallback_empty = Queue::restore_with_rng_source(invalid, failing_entropy);
+        assert!(fallback_empty.is_empty());
+        assert_eq!(fallback_empty.current(), None);
+        assert_eq!(fallback_empty.current_order_index(), None);
+        assert!(fallback_empty.playback_order().is_empty());
+        assert!(fallback_empty.shuffle_enabled());
+        assert_eq!(fallback_empty.repeat_mode(), RepeatMode::Track);
+        fallback_empty.enqueue(&tracks(&[7, 8, 9, 10]));
+        assert_eq!(fallback_empty.len(), 4);
+        assert_eq!(fallback_empty.current(), None);
+
+        // Default/empty snapshot + failing entropy: empty queue, snapshot modes preserved.
+        let empty = Queue::restore_with_rng_source(
+            QueueSnapshot {
+                tracks: Vec::new(),
+                order: Vec::new(),
+                cursor: None,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            },
+            failing_entropy,
+        );
+        assert!(empty.is_empty());
+        assert!(!empty.shuffle_enabled());
+        assert_eq!(empty.repeat_mode(), RepeatMode::Off);
     }
 }
