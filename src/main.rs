@@ -6,6 +6,7 @@ mod app;
 mod auth;
 mod config;
 mod i18n;
+mod queue;
 mod ui;
 
 use std::path::Path;
