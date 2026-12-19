@@ -5,10 +5,22 @@
 //! orden. Este módulo arma esa playlist, guarda una copia en
 //! `<cache_dir>/manifests/<track_id>.m3u8` y la sirve en un puerto efímero de
 //! loopback para que mpv la descargue sin salir de localhost.
+//!
+//! Modelo de amenaza: el servidor escucha sólo en `127.0.0.1` y no usa token
+//! (un solo usuario local). Los manifiestos se retiran apenas dejan de ser
+//! necesarios (`unregister`/`cleanup`) para no exponer URLs de segmentos más
+//! tiempo del necesario.
+//!
+//! Instancias (v1): se asume una sola instancia activa de la app por usuario.
+//! Los archivos `<track_id>.m3u8` no llevan el PID en el nombre, así que dos
+//! instancias concurrentes que compartan `cache_dir` podrían pisarse o
+//! borrarse los manifiestos entre sí; al arrancar, [`ManifestServer::start`]
+//! reconcilia el directorio borrando `.m3u8`/`.m3u8.tmp` huérfanos de
+//! ejecuciones anteriores.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -51,16 +63,19 @@ pub struct ManifestServer {
 }
 
 impl ManifestServer {
-    /// Binda el listener en loopback y lanza la tarea de aceptación en el
-    /// runtime tokio actual (debe llamarse dentro de un runtime).
+    /// Reconcilia restos de ejecuciones anteriores, bindea el listener en
+    /// loopback y lanza la tarea de aceptación en el runtime tokio actual
+    /// (debe llamarse dentro de un runtime).
     pub fn start(cache_dir: PathBuf) -> anyhow::Result<Self> {
+        let dir = cache_dir.join("manifests");
+        reconcile_manifests_dir(&dir)?;
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let listener = TcpListener::from_std(listener)?;
         let shared = Arc::new(Shared {
             manifests: Mutex::new(HashMap::new()),
-            dir: cache_dir.join("manifests"),
+            dir,
             port,
         });
         let task = tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
@@ -90,29 +105,58 @@ impl ManifestServer {
         format!("http://127.0.0.1:{}/{track_id}.m3u8", self.shared.port)
     }
 
+    /// Da de baja un manifiesto: deja de servirse (404), lo quita del mapa y
+    /// borra `<cache_dir>/manifests/<track_id>.m3u8`. Idempotente.
+    pub fn unregister(&self, track_id: u64) -> Result<(), String> {
+        let removed = self
+            .shared
+            .manifests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&track_id);
+        if removed.is_none() {
+            return Ok(());
+        }
+        remove_manifest_file(&self.manifest_path(track_id))
+    }
+
     /// Olvida los manifiestos registrados (las peticiones posteriores reciben
     /// 404) y borra los archivos creados por este servidor. El listener sigue
     /// vivo hasta que se suelta el `ManifestServer`.
     pub fn cleanup(&self) {
-        let ids: Vec<u64> = {
-            let mut manifests = self
-                .shared
-                .manifests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let ids = manifests.keys().copied().collect();
-            manifests.clear();
-            ids
-        };
+        if let Err(err) = self.cleanup_checked() {
+            tracing::warn!("{err}");
+        }
+    }
+
+    /// Como [`cleanup`](Self::cleanup) pero devuelve el error si algún archivo
+    /// no se pudo borrar (esos manifiestos quedan registrados para reintentar).
+    pub fn cleanup_checked(&self) -> Result<(), String> {
+        let ids: Vec<u64> = self
+            .shared
+            .manifests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        let mut errors = Vec::new();
         for track_id in ids {
-            let path = self.manifest_path(track_id);
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    tracing::warn!("no se pudo borrar el manifiesto {}: {err}", path.display());
+            match remove_manifest_file(&self.manifest_path(track_id)) {
+                Ok(()) => {
+                    self.shared
+                        .manifests
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&track_id);
                 }
+                Err(err) => errors.push(err),
             }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
 
@@ -138,6 +182,61 @@ impl Drop for ManifestServer {
             task.abort();
         }
     }
+}
+
+fn remove_manifest_file(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "no se pudo borrar el manifiesto {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+/// Borra `.m3u8` y `.m3u8.tmp` que hayan quedado en `dir` de una ejecución
+/// anterior caída (los manifiestos no sobreviven al proceso). No toca otros
+/// archivos ni directorios.
+fn reconcile_manifests_dir(dir: &Path) -> anyhow::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "no se pudo leer la carpeta de manifiestos {}: {err}",
+                dir.display()
+            ));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            anyhow::anyhow!(
+                "no se pudo leer una entrada de la carpeta de manifiestos {}: {err}",
+                dir.display()
+            )
+        })?;
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if !(name.ends_with(".m3u8") || name.ends_with(".m3u8.tmp")) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "no se pudo borrar el manifiesto huérfano {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
@@ -368,5 +467,105 @@ mod tests {
 
         server.cleanup();
         assert!(!Path::new(&manifest_file).exists());
+    }
+
+    #[tokio::test]
+    async fn unregister_removes_manifest_file_and_serves_404() {
+        let cache = tempfile::tempdir().unwrap();
+        let server = ManifestServer::start(cache.path().to_path_buf()).unwrap();
+        let url_a = server.register(1, &["https://cdn.example/a.flac".to_owned()]);
+        let url_b = server.register(2, &["https://cdn.example/b.flac".to_owned()]);
+        let file_a = cache.path().join("manifests").join("1.m3u8");
+        assert!(file_a.is_file());
+
+        assert!(server.unregister(1).is_ok());
+        assert!(!file_a.exists(), "unregister debe borrar el archivo");
+        assert_eq!(
+            reqwest::get(&url_a).await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            reqwest::get(&url_b).await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+        // Idempotente: dar de baja dos veces no es error.
+        assert!(server.unregister(1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn manifest_server_start_reconciles_stale_manifests() {
+        let cache = tempfile::tempdir().unwrap();
+        let manifests_dir = cache.path().join("manifests");
+        std::fs::create_dir_all(&manifests_dir).unwrap();
+        let stale = manifests_dir.join("123.m3u8");
+        let stale_tmp = manifests_dir.join("456.m3u8.tmp");
+        let unrelated = manifests_dir.join("nota.txt");
+        let elsewhere = cache.path().join("789.m3u8");
+        for path in [&stale, &stale_tmp, &unrelated, &elsewhere] {
+            std::fs::write(path, b"restos").unwrap();
+        }
+
+        let server = ManifestServer::start(cache.path().to_path_buf()).unwrap();
+        assert!(
+            !stale.exists(),
+            "debe borrar .m3u8 huérfanos de ejecuciones previas"
+        );
+        assert!(!stale_tmp.exists(), "debe borrar .m3u8.tmp huérfanos");
+        assert!(unrelated.exists(), "no debe tocar archivos ajenos");
+        assert!(
+            elsewhere.exists(),
+            "no debe tocar archivos fuera de manifests/"
+        );
+        assert_eq!(
+            reqwest::get(format!("http://127.0.0.1:{}/123.m3u8", server.port()))
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        drop(server);
+        assert!(unrelated.exists());
+    }
+
+    #[cfg(windows)]
+    fn lock_file_exclusively(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        // share_mode(0): sin FILE_SHARE_DELETE, el borrado falla mientras siga abierto.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .expect("abrir archivo en exclusiva")
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cleanup_checked_reports_locked_manifest_and_retries_after_unlock() {
+        let cache = tempfile::tempdir().unwrap();
+        let server = ManifestServer::start(cache.path().to_path_buf()).unwrap();
+        assert!(server.cleanup_checked().is_ok(), "sin manifiestos es Ok");
+        server.register(5, &["https://cdn.example/a.flac".to_owned()]);
+        let file = cache.path().join("manifests").join("5.m3u8");
+        assert!(file.is_file());
+
+        // En Windows un archivo abierto sin FILE_SHARE_DELETE no se puede borrar.
+        let lock = lock_file_exclusively(&file);
+        let error = server
+            .cleanup_checked()
+            .expect_err("un archivo bloqueado debe reportar error de limpieza");
+        assert!(error.contains("5.m3u8"), "mensaje poco claro: {error}");
+        assert!(file.exists(), "el archivo bloqueado sigue en disco");
+        assert_eq!(
+            reqwest::get(format!("http://127.0.0.1:{}/5.m3u8", server.port()))
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK,
+            "si no se pudo borrar, sigue registrado para reintentar"
+        );
+
+        drop(lock);
+        assert!(server.cleanup_checked().is_ok());
+        assert!(!file.exists());
     }
 }

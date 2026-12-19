@@ -24,9 +24,21 @@ pub(crate) const PROP_PAUSE: u64 = 3;
 pub(crate) const PROP_AUDIO_PARAMS: u64 = 4;
 pub(crate) const PROP_AUDIO_CODEC: u64 = 5;
 pub(crate) const PROP_VOLUME: u64 = 6;
+/// `request_id` de la respuesta al `loadfile <uri> append` de `SetNext`.
+pub(crate) const CMD_SET_NEXT: u64 = 7;
+/// `request_id` de la respuesta al `loadfile <uri> replace` de `Play`.
+pub(crate) const CMD_PLAY: u64 = 8;
 
-/// Nombre por defecto del pipe: incluye el PID de la app para permitir varias
-/// instancias simultáneas.
+/// Nombre por defecto del pipe: `\\.\pipe\tidal-desktop-mpv-{pid}` (incluye el
+/// PID de la app para permitir varias instancias simultáneas).
+///
+/// Modelo de amenaza (v1): el pipe es local y de un solo usuario. Windows
+/// aísla el namespace de named pipes por sesión de usuario y el DACL por
+/// defecto de `CreateNamedPipe` limita el acceso a la misma cuenta; además el
+/// worker lanza mpv y abre el pipe inmediatamente. No se agrega token ni
+/// autenticación: otro proceso del mismo usuario podría conectarse, el mismo
+/// nivel de confianza que la carpeta de caché del usuario. El nombre está
+/// fijado por contrato y no se cambia.
 pub(crate) fn default_pipe_name() -> String {
     pipe_name_for(std::process::id())
 }
@@ -150,28 +162,40 @@ fn encode_command(command: serde_json::Value) -> String {
     line
 }
 
-fn get_property_line(property: &str, request_id: u64) -> String {
-    encode_command(serde_json::json!([
-        "get_property",
-        property,
-        "request_id",
-        request_id
-    ]))
+/// mpv exige `request_id` como campo hermano de `command`
+/// (`{"command":[...],"request_id":N}`), nunca dentro del array de comando.
+fn encode_command_with_request_id(command: serde_json::Value, request_id: u64) -> String {
+    let mut line = serde_json::json!({
+        "command": command,
+        "request_id": request_id,
+    })
+    .to_string();
+    line.push('\n');
+    line
 }
 
-/// `Play`: carga reemplazando lo actual y despausa.
+fn get_property_line(property: &str, request_id: u64) -> String {
+    encode_command_with_request_id(serde_json::json!(["get_property", property]), request_id)
+}
+
+/// `Play`: carga reemplazando lo actual (con `request_id` 8 para reportar
+/// errores de carga) y despausa.
 pub(crate) fn play_lines(uri: &str) -> Vec<String> {
     vec![
-        encode_command(serde_json::json!(["loadfile", uri, "replace"])),
+        encode_command_with_request_id(serde_json::json!(["loadfile", uri, "replace"]), CMD_PLAY),
         encode_command(serde_json::json!(["set_property", "pause", false])),
     ]
 }
 
-/// `SetNext`: limpia la cola y agrega la pista como siguiente.
+/// `SetNext`: limpia la cola y agrega la pista como siguiente (con
+/// `request_id` 7 para reportar el fallo como `NextFailed`).
 pub(crate) fn set_next_lines(uri: &str) -> Vec<String> {
     vec![
         clear_next_line(),
-        encode_command(serde_json::json!(["loadfile", uri, "append"])),
+        encode_command_with_request_id(
+            serde_json::json!(["loadfile", uri, "append"]),
+            CMD_SET_NEXT,
+        ),
     ]
 }
 
@@ -246,16 +270,48 @@ pub(crate) fn parse_ipc_line(line: &str) -> Option<PlayerEvent> {
     if let Some(event) = object.get("event").and_then(|value| value.as_str()) {
         return match event {
             "file-loaded" => Some(PlayerEvent::Started),
-            "end-file" => {
-                let eof = object.get("reason").and_then(|value| value.as_str()) == Some("eof");
-                eof.then_some(PlayerEvent::TrackEnded)
-            }
+            "end-file" => match object.get("reason").and_then(|value| value.as_str()) {
+                Some("eof") => Some(PlayerEvent::TrackEnded),
+                Some("error") | Some("unknown") => Some(PlayerEvent::Error(
+                    match object
+                        .get("error")
+                        .and_then(|value| value.as_str())
+                        .filter(|detail| !detail.is_empty())
+                    {
+                        Some(detail) => format!("mpv failed to play the track: {detail}"),
+                        None => "mpv failed to play the track".to_owned(),
+                    },
+                )),
+                // `stop`/`quit`/`redirect` (transiciones de playlist/HLS) y
+                // cualquier otro motivo se ignoran.
+                _ => None,
+            },
             _ => None,
         };
     }
 
     let request_id = object.get("request_id")?.as_u64()?;
-    if let Some(error) = object.get("error").and_then(|value| value.as_str())
+    let error = object.get("error").and_then(|value| value.as_str());
+    match request_id {
+        CMD_SET_NEXT => {
+            return match error {
+                Some("success") | None => None,
+                Some(detail) => Some(PlayerEvent::NextFailed(format!(
+                    "mpv failed to queue the next track: {detail}"
+                ))),
+            };
+        }
+        CMD_PLAY => {
+            return match error {
+                Some("success") | None => None,
+                Some(detail) => Some(PlayerEvent::Error(format!(
+                    "mpv failed to load the track: {detail}"
+                ))),
+            };
+        }
+        _ => {}
+    }
+    if let Some(error) = error
         && error != "success"
     {
         return None;
@@ -377,17 +433,71 @@ mod tests {
             parse_ipc_line(r#"{"event":"end-file","reason":"eof"}"#),
             Some(PlayerEvent::TrackEnded)
         );
+        // `end-file` con reason error/unknown es un fallo de carga, no un fin normal.
+        assert_eq!(
+            parse_ipc_line(r#"{"event":"end-file","reason":"error"}"#),
+            Some(PlayerEvent::Error(
+                "mpv failed to play the track".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_ipc_line(
+                r#"{"event":"end-file","reason":"error","error":"unrecognized file format"}"#
+            ),
+            Some(PlayerEvent::Error(
+                "mpv failed to play the track: unrecognized file format".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_ipc_line(r#"{"event":"end-file","reason":"unknown"}"#),
+            Some(PlayerEvent::Error(
+                "mpv failed to play the track".to_owned()
+            ))
+        );
         for ignored in [
             r#"{"event":"end-file","reason":"stop"}"#,
             r#"{"event":"end-file","reason":"quit"}"#,
-            r#"{"event":"end-file","reason":"error"}"#,
             r#"{"event":"end-file","reason":"redirect"}"#,
             r#"{"event":"end-file"}"#,
+            r#"{"event":"end-file","reason":""}"#,
             r#"{"event":"idle"}"#,
             r#"{"event":"pause"}"#,
         ] {
             assert_eq!(parse_ipc_line(ignored), None, "debe ignorar {ignored}");
         }
+
+        // Respuestas a los comandos con request_id 7 (SetNext) y 8 (Play):
+        // éxito → sin evento; error → NextFailed / Error.
+        assert_eq!(
+            parse_ipc_line(r#"{"data":null,"error":"success","request_id":7}"#),
+            None
+        );
+        assert_eq!(
+            parse_ipc_line(r#"{"error":"success","request_id":7}"#),
+            None
+        );
+        assert_eq!(
+            parse_ipc_line(r#"{"data":null,"error":"loading failed","request_id":7}"#),
+            Some(PlayerEvent::NextFailed(
+                "mpv failed to queue the next track: loading failed".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_ipc_line(r#"{"data":null,"error":"success","request_id":8}"#),
+            None
+        );
+        assert_eq!(
+            parse_ipc_line(r#"{"error":"success","request_id":8}"#),
+            None
+        );
+        assert_eq!(
+            parse_ipc_line(r#"{"data":null,"error":"unrecognized file format","request_id":8}"#),
+            Some(PlayerEvent::Error(
+                "mpv failed to load the track: unrecognized file format".to_owned()
+            ))
+        );
+        assert_eq!(parse_ipc_line(r#"{"data":null,"request_id":7}"#), None);
+        assert_eq!(parse_ipc_line(r#"{"data":null,"request_id":8}"#), None);
 
         assert_eq!(
             parse_ipc_line(r#"{"data":12.5,"error":"success","request_id":1}"#),
@@ -436,8 +546,9 @@ mod tests {
             "[]",
             "\"texto\"",
             "{}",
-            r#"{"data":1.0,"error":"success","request_id":7}"#,
             r#"{"data":1.0,"error":"success","request_id":0}"#,
+            r#"{"data":1.0,"error":"success","request_id":9}"#,
+            r#"{"data":1.0,"error":"otro error","request_id":9}"#,
             r#"{"error":"success"}"#,
             r#"{"request_id":1,"error":"property unavailable"}"#,
             r#"{"data":null,"error":"success","request_id":1}"#,
@@ -523,7 +634,10 @@ mod tests {
         assert_eq!(
             parse(play_lines(r"C:\music\a.wav")),
             vec![
-                serde_json::json!({"command": ["loadfile", r"C:\music\a.wav", "replace"]}),
+                serde_json::json!({
+                    "command": ["loadfile", r"C:\music\a.wav", "replace"],
+                    "request_id": 8
+                }),
                 serde_json::json!({"command": ["set_property", "pause", false]}),
             ]
         );
@@ -531,32 +645,36 @@ mod tests {
             parse(set_next_lines("https://cdn.example/x.flac")),
             vec![
                 serde_json::json!({"command": ["playlist-clear"]}),
-                serde_json::json!({"command": ["loadfile", "https://cdn.example/x.flac", "append"]}),
+                serde_json::json!({
+                    "command": ["loadfile", "https://cdn.example/x.flac", "append"],
+                    "request_id": 7
+                }),
             ]
         );
         assert_eq!(
             parse(vec![clear_next_line()]),
             vec![serde_json::json!({"command": ["playlist-clear"]})]
         );
+        // `request_id` va como campo hermano de `command` (no dentro del array).
         assert_eq!(
             parse(toggle_pause_lines()),
             vec![
                 serde_json::json!({"command": ["cycle", "pause"]}),
-                serde_json::json!({"command": ["get_property", "pause", "request_id", 3]}),
+                serde_json::json!({"command": ["get_property", "pause"], "request_id": 3}),
             ]
         );
         assert_eq!(
             parse(set_paused_lines(true)),
             vec![
                 serde_json::json!({"command": ["set_property", "pause", true]}),
-                serde_json::json!({"command": ["get_property", "pause", "request_id", 3]}),
+                serde_json::json!({"command": ["get_property", "pause"], "request_id": 3}),
             ]
         );
         assert_eq!(
             parse(seek_lines(42.5)),
             vec![
                 serde_json::json!({"command": ["seek", 42.5, "absolute"]}),
-                serde_json::json!({"command": ["get_property", "time-pos", "request_id", 1]}),
+                serde_json::json!({"command": ["get_property", "time-pos"], "request_id": 1}),
             ]
         );
         assert_eq!(
@@ -599,7 +717,7 @@ mod tests {
         for (value, (prop, id)) in parsed.iter().zip(expected) {
             assert_eq!(
                 value,
-                &serde_json::json!({"command": ["get_property", prop, "request_id", id]})
+                &serde_json::json!({"command": ["get_property", prop], "request_id": id})
             );
         }
     }
