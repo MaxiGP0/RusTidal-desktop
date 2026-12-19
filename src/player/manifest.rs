@@ -17,6 +17,20 @@
 //! nuevo nunca borra ni toca archivos de otro worker vivo, así que un archivo
 //! bloqueado de otra instancia no puede deshabilitarle el playback multiparte.
 //!
+//! Registros "lingering": un registro puede pasar de `live` a `lingering`
+//! ([`ManifestServer::linger`]) y volver con [`ManifestServer::revive`]. Mientras
+//! está en `lingering` la URL se sigue sirviendo y el archivo sigue en disco,
+//! pero ya no es una entrada activa de la cola; se usa para no revocar un
+//! manifiesto que mpv podría estar por buscar durante un reemplazo de cola. El
+//! worker los purga con `unregister` cuando confirma que ya no se necesitan
+//! (eventos de la entrada, Stop, apagado o tope de lingering).
+//!
+//! Publicación y limpieza: `register`, `unregister`, `linger`, `revive` y
+//! `cleanup_checked` se serializan con un mutex de operaciones; un registro se
+//! publica en `live` recién después de que la escritura en disco tuvo éxito. Si
+//! la escritura falla no se publica la URL y el archivo/staging que haya
+//! quedado se registra para borrarse o reintentarse en el apagado verificado.
+//!
 //! Nota (v1, parkeado): no hay reconciliación global de directorios de otros
 //! workers; los restos de una ejecución caída (`manifests/w-.../`) pueden
 //! quedar en disco hasta limpieza manual o del sistema. Tampoco se asume nada
@@ -27,7 +41,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -81,21 +95,29 @@ pub struct ManifestRegistration {
 }
 
 struct ManifestState {
-    /// Registros vivos servidos por HTTP: `registration_id` → contenido.
+    /// Registros vivos (entradas actual/siguiente de la cola) servidos por HTTP.
     live: HashMap<u64, String>,
-    /// Registros cuya URL ya se revocó pero cuyo archivo no se pudo borrar; se
-    /// reintenta el borrado en `unregister`/`cleanup_checked` y, si sigue
-    /// fallando, se informa en el resultado del apagado.
+    /// Registros retirados de la cola pero todavía servidos por si mpv los
+    /// necesita durante un reemplazo; se revocan con `unregister`/cleanup.
+    lingering: HashMap<u64, String>,
+    /// Registros cuya URL ya se revocó pero cuyo archivo (final o staging
+    /// `.m3u8.tmp`) no se pudo borrar; se reintenta y se informa en el apagado.
     pending_deletions: BTreeSet<u64>,
     next_id: u64,
 }
 
 struct Shared {
     state: Mutex<ManifestState>,
+    /// Serializa las operaciones que tocan estado + disco (`register`,
+    /// `unregister`, `linger`, `revive`, `cleanup_checked`) para que un cleanup
+    /// no pueda correr entre la publicación de un registro y su escritura.
+    ops: Mutex<()>,
     scope_dir: PathBuf,
     port: u16,
     #[cfg(test)]
-    unregister_delay_ms: AtomicU64,
+    register_delay_ms: AtomicU64,
+    #[cfg(test)]
+    fail_next_write: std::sync::atomic::AtomicBool,
 }
 
 /// Servidor HTTP mínimo en `127.0.0.1:<puerto efímero>` que sirve
@@ -125,13 +147,17 @@ impl ManifestServer {
         let shared = Arc::new(Shared {
             state: Mutex::new(ManifestState {
                 live: HashMap::new(),
+                lingering: HashMap::new(),
                 pending_deletions: BTreeSet::new(),
                 next_id: 1,
             }),
+            ops: Mutex::new(()),
             scope_dir,
             port,
             #[cfg(test)]
-            unregister_delay_ms: AtomicU64::new(0),
+            register_delay_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_next_write: std::sync::atomic::AtomicBool::new(false),
         });
         let task = tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
         Ok(Self {
@@ -140,65 +166,128 @@ impl ManifestServer {
         })
     }
 
-    /// Registra una playlist multiparte en un registro nuevo (id único por
-    /// llamada): escribe `<scope_dir>/<id>.m3u8`, la guarda en memoria y
-    /// devuelve el id y la URL local para mpv.
-    pub fn register(&self, urls: &[String]) -> ManifestRegistration {
-        let content = build_flac_m3u8(urls);
-        let id = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let id = state.next_id;
-            state.next_id += 1;
-            state.live.insert(id, content.clone());
-            id
-        };
-        let path = self.manifest_path(id);
-        if let Err(err) = crate::config::atomic_write(&path, content.as_bytes()) {
-            tracing::warn!(
-                "no se pudo escribir el manifiesto {}: {err:#}",
-                path.display()
-            );
-        }
-        ManifestRegistration {
-            id,
-            url: format!("http://127.0.0.1:{}/{id}.m3u8", self.shared.port),
-        }
+    fn lock_ops(&self) -> MutexGuard<'_, ()> {
+        self.shared
+            .ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Da de baja un registro: la URL deja de servirse (404) de inmediato y se
-    /// borra `<scope_dir>/<id>.m3u8`. Si el borrado falla, el archivo queda en
-    /// una lista de borrados pendientes (la URL ya está revocada) y se
-    /// devuelve el error; se reintenta en la próxima baja o en el apagado.
-    pub fn unregister(&self, registration_id: u64) -> Result<(), String> {
-        #[cfg(test)]
-        {
-            let delay = self.shared.unregister_delay_ms.load(Ordering::Relaxed);
-            if delay > 0 {
-                std::thread::sleep(Duration::from_millis(delay));
+    fn lock_state(&self) -> MutexGuard<'_, ManifestState> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Registra una playlist multiparte en un registro nuevo (id único por
+    /// llamada). La escritura en `<scope_dir>/<id>.m3u8` se hace bajo el lock de
+    /// operaciones y el registro se publica en `live` recién cuando el archivo
+    /// quedó escrito; si la escritura falla no se publica (la URL responde 404)
+    /// y los restos quedan registrados para el apagado verificado.
+    pub fn register(&self, urls: &[String]) -> ManifestRegistration {
+        let content = build_flac_m3u8(urls);
+        let _ops = self.lock_ops();
+        let id = {
+            let mut state = self.lock_state();
+            let id = state.next_id;
+            state.next_id += 1;
+            id
+        };
+        let url = format!("http://127.0.0.1:{}/{id}.m3u8", self.shared.port);
+        match self.write_manifest_file(id, &content) {
+            Ok(()) => {
+                #[cfg(test)]
+                {
+                    let delay = self.shared.register_delay_ms.load(Ordering::Relaxed);
+                    if delay > 0 {
+                        std::thread::sleep(Duration::from_millis(delay));
+                    }
+                }
+                self.lock_state().live.insert(id, content);
+            }
+            Err(err) => {
+                tracing::warn!("{err}");
+                self.lock_state().pending_deletions.insert(id);
             }
         }
+        ManifestRegistration { id, url }
+    }
+
+    /// Escribe el manifiesto final de forma atómica (`<id>.m3u8.tmp` →
+    /// `<id>.m3u8`). El staging lo borra `atomic_write`; si algo quedara, lo
+    /// recoge `delete_registration_file`/`cleanup_checked`.
+    fn write_manifest_file(&self, registration_id: u64, content: &str) -> Result<(), String> {
+        let path = self.manifest_path(registration_id);
+        #[cfg(test)]
+        if self.shared.fail_next_write.swap(false, Ordering::SeqCst) {
+            // Simula un fallo de atomic_write que deja el staging `.m3u8.tmp`.
+            let _ = std::fs::write(self.staging_path(registration_id), content.as_bytes());
+            return Err(format!(
+                "fallo simulado al escribir el manifiesto {}",
+                path.display()
+            ));
+        }
+        crate::config::atomic_write(&path, content.as_bytes()).map_err(|err| {
+            format!(
+                "no se pudo escribir el manifiesto {}: {err:#}",
+                path.display()
+            )
+        })
+    }
+
+    /// Da de baja un registro (vivo, lingering o pendiente): la URL deja de
+    /// servirse (404) de inmediato y se borra su archivo final y su staging. Si
+    /// el borrado falla, el archivo queda en la lista de pendientes (la URL ya
+    /// está revocada) y se devuelve el error; se reintenta en la próxima baja
+    /// o en el apagado verificado. Idempotente.
+    pub fn unregister(&self, registration_id: u64) -> Result<(), String> {
+        let _ops = self.lock_ops();
         {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.lock_state();
             let was_live = state.live.remove(&registration_id).is_some();
+            let was_lingering = state.lingering.remove(&registration_id).is_some();
             let was_pending = state.pending_deletions.contains(&registration_id);
-            if !was_live && !was_pending {
+            if !was_live && !was_lingering && !was_pending {
                 return Ok(());
             }
         }
         self.delete_registration_file(registration_id)
     }
 
-    /// Olvida los manifiestos registrados (las peticiones posteriores reciben
-    /// 404) y borra los archivos creados por este servidor, logueando si algo
-    /// no se pudo borrar. El listener sigue vivo hasta que se suelta el
+    /// Pasa un registro vivo a `lingering`: la URL se sigue sirviendo y el
+    /// archivo sigue en disco, pero deja de contar como registro activo de la
+    /// cola. Devuelve `false` si el registro no estaba vivo.
+    pub fn linger(&self, registration_id: u64) -> bool {
+        let _ops = self.lock_ops();
+        let mut state = self.lock_state();
+        match state.live.remove(&registration_id) {
+            Some(content) => {
+                state.lingering.insert(registration_id, content);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Vuelve a marcar como vivo un registro que estaba en `lingering` (p. ej.
+    /// mpv promovió a actual la entrada siguiente que se había retirado de la
+    /// cola). Devuelve `false` si no estaba en `lingering`.
+    pub fn revive(&self, registration_id: u64) -> bool {
+        let _ops = self.lock_ops();
+        let mut state = self.lock_state();
+        match state.lingering.remove(&registration_id) {
+            Some(content) => {
+                state.live.insert(registration_id, content);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Olvida todos los manifiestos (vivos, lingering y pendientes: las
+    /// peticiones posteriores reciben 404) y borra sus archivos, logueando si
+    /// algo no se pudo borrar. El listener sigue vivo hasta que se suelta el
     /// `ManifestServer`.
     pub fn cleanup(&self) {
         if let Err(err) = self.cleanup_checked() {
@@ -207,18 +296,18 @@ impl ManifestServer {
     }
 
     /// Como [`cleanup`](Self::cleanup) pero devuelve el error si algún archivo
-    /// (vivo o pendiente de borrado) no se pudo eliminar; los pendientes se
-    /// reintentan y quedan retenidos para el próximo intento.
+    /// (vivo, lingering, staging o pendiente) no se pudo eliminar, o si la
+    /// carpeta propia del worker quedó con restos y no se pudo retirar. Los
+    /// pendientes se reintentan y quedan retenidos para el próximo intento.
     pub fn cleanup_checked(&self) -> Result<(), String> {
+        let _ops = self.lock_ops();
         let to_delete: BTreeSet<u64> = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Todas las URLs vivas quedan revocadas ya.
+            let mut state = self.lock_state();
+            // Todas las URLs (vivas y lingering) quedan revocadas ya.
             let live_ids: Vec<u64> = state.live.drain().map(|(id, _)| id).collect();
+            let lingering_ids: Vec<u64> = state.lingering.drain().map(|(id, _)| id).collect();
             state.pending_deletions.extend(live_ids);
+            state.pending_deletions.extend(lingering_ids);
             state.pending_deletions.iter().copied().collect()
         };
 
@@ -230,23 +319,22 @@ impl ManifestServer {
         }
 
         let fully_clean = {
-            let state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.live.is_empty() && state.pending_deletions.is_empty()
+            let state = self.lock_state();
+            state.live.is_empty()
+                && state.lingering.is_empty()
+                && state.pending_deletions.is_empty()
         };
         if fully_clean {
-            // El directorio propio de este worker quedó vacío: se retira. Si
-            // otro archivo ajeno lo ocupara, remove_dir falla y se ignora.
-            if let Err(err) = std::fs::remove_dir(&self.shared.scope_dir)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::debug!(
+            // El directorio propio de este worker debe quedar vacío: si no se
+            // puede retirar (quedaron restos ajenos/staging), se informa como
+            // error de limpieza en vez de devolver Ok.
+            match std::fs::remove_dir(&self.shared.scope_dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => errors.push(format!(
                     "no se pudo borrar la carpeta de manifiestos {}: {err}",
                     self.shared.scope_dir.display()
-                );
+                )),
             }
         }
 
@@ -269,11 +357,16 @@ impl ManifestServer {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_unregister_delay(&self, delay: Option<Duration>) {
-        self.shared.unregister_delay_ms.store(
+    pub(crate) fn set_register_delay(&self, delay: Option<Duration>) {
+        self.shared.register_delay_ms.store(
             delay.map(|value| value.as_millis() as u64).unwrap_or(0),
             Ordering::Relaxed,
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_write(&self) {
+        self.shared.fail_next_write.store(true, Ordering::SeqCst);
     }
 
     fn manifest_path(&self, registration_id: u64) -> PathBuf {
@@ -282,29 +375,32 @@ impl ManifestServer {
             .join(format!("{registration_id}.m3u8"))
     }
 
-    /// Intenta borrar el archivo de un registro; si falla lo deja en
-    /// `pending_deletions` (la URL ya no se sirve) y devuelve el error.
+    fn staging_path(&self, registration_id: u64) -> PathBuf {
+        self.shared
+            .scope_dir
+            .join(format!("{registration_id}.m3u8.tmp"))
+    }
+
+    /// Intenta borrar el archivo final y el staging `.tmp` de un registro; si
+    /// algo falla lo deja en `pending_deletions` (la URL ya no se sirve) y
+    /// devuelve el error. El llamador debe tener tomado `ops`.
     fn delete_registration_file(&self, registration_id: u64) -> Result<(), String> {
-        let path = self.manifest_path(registration_id);
-        match remove_manifest_file(&path) {
-            Ok(()) => {
-                self.shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .pending_deletions
-                    .remove(&registration_id);
-                Ok(())
+        let mut errors = Vec::new();
+        for path in [
+            self.manifest_path(registration_id),
+            self.staging_path(registration_id),
+        ] {
+            if let Err(err) = remove_manifest_file(&path) {
+                errors.push(err);
             }
-            Err(err) => {
-                self.shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .pending_deletions
-                    .insert(registration_id);
-                Err(err)
-            }
+        }
+        let mut state = self.lock_state();
+        if errors.is_empty() {
+            state.pending_deletions.remove(&registration_id);
+            Ok(())
+        } else {
+            state.pending_deletions.insert(registration_id);
+            Err(errors.join("; "))
         }
     }
 }
@@ -395,12 +491,14 @@ fn build_response(request_head: &str, shared: &Shared) -> String {
         None
     };
     let body = registration_id.and_then(|id| {
-        shared
+        let state = shared
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
             .live
             .get(&id)
+            .or_else(|| state.lingering.get(&id))
             .cloned()
     });
     match body {
@@ -780,6 +878,126 @@ mod tests {
         drop(lock);
         assert!(server.cleanup_checked().is_ok());
         assert!(!locked_file.exists());
+        assert!(!server.scope_dir().exists());
+    }
+
+    #[tokio::test]
+    async fn linger_and_revive_keep_url_served_until_unregistered_or_cleaned() {
+        let cache = tempfile::tempdir().unwrap();
+        let server = ManifestServer::start(cache.path().to_path_buf()).unwrap();
+        let first = server.register(&segments("linger-a"));
+        let second = server.register(&segments("linger-b"));
+        let first_file = server.scope_dir().join(format!("{}.m3u8", first.id));
+        let second_file = server.scope_dir().join(format!("{}.m3u8", second.id));
+
+        // Pasar a lingering mantiene URL 200 y archivo en disco.
+        assert!(server.linger(first.id));
+        assert!(first_file.is_file());
+        assert_eq!(
+            reqwest::get(&first.url).await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+        // No se puede pasar a lingering dos veces (ya no está vivo).
+        assert!(!server.linger(first.id));
+
+        // Revive lo devuelve a live; linger + unregister lo revoca y borra.
+        assert!(server.revive(first.id));
+        assert!(!server.revive(first.id));
+        assert!(server.linger(first.id));
+        assert!(server.unregister(first.id).is_ok());
+        assert!(!first_file.exists());
+        assert_eq!(
+            reqwest::get(&first.url).await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+
+        // cleanup_checked drena también los lingering.
+        assert!(server.linger(second.id));
+        assert!(second_file.is_file());
+        assert!(server.cleanup_checked().is_ok());
+        assert!(!second_file.exists());
+        assert!(!server.scope_dir().exists());
+        assert_eq!(
+            reqwest::get(&second.url).await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn register_write_failure_does_not_publish_url_and_cleans_staging() {
+        let cache = tempfile::tempdir().unwrap();
+        let server = ManifestServer::start(cache.path().to_path_buf()).unwrap();
+        server.fail_next_write();
+        let registration = server.register(&segments("fallo"));
+        // La escritura falló: la URL no se publica (404) y el archivo final no existe.
+        assert_eq!(
+            reqwest::get(&registration.url).await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        let final_file = server.scope_dir().join(format!("{}.m3u8", registration.id));
+        let staging_file = server
+            .scope_dir()
+            .join(format!("{}.m3u8.tmp", registration.id));
+        assert!(!final_file.exists());
+        // El hook dejó un staging `.tmp` simulado; cleanup_checked lo borra y retira el scope.
+        assert!(staging_file.is_file());
+        assert!(server.cleanup_checked().is_ok());
+        assert!(!staging_file.exists());
+        assert!(!server.scope_dir().exists());
+    }
+
+    #[tokio::test]
+    async fn cleanup_checked_reports_leftover_scope_dir_files() {
+        let cache = tempfile::tempdir().unwrap();
+        let server = ManifestServer::start(cache.path().to_path_buf()).unwrap();
+        let stray = server.scope_dir().join("huerfano.m3u8.tmp");
+        std::fs::write(&stray, b"resto").unwrap();
+
+        // Sin registros vivos pero con un resto en el scope: no puede reportar Ok.
+        let error = server
+            .cleanup_checked()
+            .expect_err("un scope no vacío debe reportarse como error de limpieza");
+        assert!(
+            error.contains("carpeta de manifiestos"),
+            "mensaje poco claro: {error}"
+        );
+        assert!(stray.is_file());
+
+        std::fs::remove_file(&stray).unwrap();
+        assert!(server.cleanup_checked().is_ok());
+        assert!(!server.scope_dir().exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn register_serializes_with_cleanup_checked() {
+        let cache = tempfile::tempdir().unwrap();
+        let server = Arc::new(ManifestServer::start(cache.path().to_path_buf()).unwrap());
+        server.set_register_delay(Some(Duration::from_millis(250)));
+
+        let registering = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || server.register(&segments("serial")))
+        };
+        // Esperar a que el registro esté en curso (retraso entre escribir y publicar).
+        std::thread::sleep(Duration::from_millis(60));
+        let cleanup_started = std::time::Instant::now();
+        let cleanup_result = server.cleanup_checked();
+        let waited = cleanup_started.elapsed();
+        let registration = registering.join().unwrap();
+        server.set_register_delay(None);
+
+        // cleanup_checked esperó al lock de operaciones hasta que el registro
+        // terminó de publicarse, y luego lo revocó y borró: nunca queda una URL
+        // publicada después del cleanup ni un archivo huérfano.
+        assert!(
+            waited >= Duration::from_millis(140),
+            "cleanup_checked debe serializarse con register (esperó {waited:?})"
+        );
+        assert!(cleanup_result.is_ok(), "{cleanup_result:?}");
+        assert_eq!(
+            reqwest::get(&registration.url).await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
         assert!(!server.scope_dir().exists());
     }
 }

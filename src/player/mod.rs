@@ -6,21 +6,28 @@
 //! envía [`PlayerCmd`] por el canal de comandos y recibe [`PlayerEvent`] por el
 //! canal de eventos (con `ctx.request_repaint()` después de cada uno).
 //!
-//! Identidad de entradas de la playlist: cada `loadfile` lleva `request_id`
-//! (`Play` fijo 8; cada intento de `SetNext`, incremental desde 9) y mpv
-//! responde `data.playlist_entry_id`. Los eventos `end-file` traen
-//! `playlist_entry_id`, que se compara con la entrada actual para ignorar
-//! eventos vencidos de entradas reemplazadas. Si el evento no trae id (o el
-//! reply todavía no llegó), se cae a la semántica de generación actual.
+//! Identidad de entradas de la playlist: cada intento de `Play` y de `SetNext`
+//! lleva su propio `request_id` incremental (`>= CMD_LOAD_BASE`), y mpv responde
+//! `data.playlist_entry_id`; cada reply se aplica sólo al intento que coincide
+//! (los replies viejos se ignoran). `start-file` trae `playlist_entry_id` y se
+//! asocia al siguiente `file-loaded` (que en mpv 0.41/0.42 no trae id). Los
+//! `end-file` traen `playlist_entry_id` y los redirects de playlists (`.m3u`)
+//! traen `playlist_entry_id` + `playlist_insert_id`: el worker actualiza la
+//! identidad de la entrada actual y descarta eventos de entradas reemplazadas.
+//! Si un evento no trae id, se cae a la semántica de generación actual.
 //!
-//! Confirmación de `SetNext`: mpv responde al `loadfile append` con el
-//! `request_id` del intento; el éxito no emite evento (el controlador confirma
-//! la precarga cuando llega `Started` para la pista siguiente). Si mpv rechaza
-//! el `append`, el worker retira el registro de manifiesto de ese intento y
-//! emite [`PlayerEvent::NextFailed`] sólo si el reply corresponde al intento
-//! pendiente vigente (los replies viejos se ignoran). El controlador debe
-//! escuchar `NextFailed` para descartar su estado de precarga y resolver/`Play`
-//! la pista siguiente de forma explícita.
+//! Confirmación de `SetNext`: el éxito no emite evento (el controlador confirma
+//! la precarga cuando llega `Started`); un rechazo del intento vigente emite
+//! [`PlayerEvent::NextFailed`] y retira su registro.
+//!
+//! Manifiestos lingering: cuando se retira la entrada siguiente de la cola
+//! (`ClearNext`, `SetNext` que reemplaza), su registro de manifiesto no se
+//! revoca de inmediato sino que pasa a `lingering` (la URL se sigue sirviendo)
+//! porque mpv conserva la entrada actual en `playlist-clear` y pudo haber
+//! avanzado a ella antes de que el worker procesara el EOF anterior. Si un
+//! evento (`start-file`/`end-file`/redirect) referencia el id de una entrada
+//! lingering, se la promueve a actual; los lingering se purgan al confirmarse
+//! que no se necesitan, en `Stop`/apagado o al superar un tope chico.
 
 mod manifest;
 mod mpv;
@@ -48,6 +55,9 @@ const CHILD_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Cada cuánto se chequea la bandera de apagado durante una escritura pendiente.
 const WRITE_CANCEL_TICK: Duration = Duration::from_millis(50);
+/// Tope de entradas retiradas de la cola que se conservan servidas
+/// (`lingering`) por si mpv las necesita durante un reemplazo.
+const MAX_LINGERING_ENTRIES: usize = 4;
 /// `CREATE_NO_WINDOW` de Win32: evita que parpadee una consola al lanzar mpv.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const UNEXPECTED_CLOSE_MESSAGE: &str = "mpv closed unexpectedly";
@@ -98,6 +108,41 @@ pub enum PlayerEvent {
     Volume(u8),
     /// mpv murió, el IPC se cortó o mpv no pudo cargar/reproducir la pista.
     Error(String),
+}
+
+/// Estado compartido entre `PlayerHandle` y el worker para el apagado. En
+/// tests además cuenta las escrituras que quedaron pendientes para poder
+/// sincronizar el test de cancelación.
+#[derive(Default)]
+struct ShutdownControl {
+    requested: AtomicBool,
+    #[cfg(test)]
+    pending_writes: std::sync::atomic::AtomicUsize,
+}
+
+impl ShutdownControl {
+    fn request(&self) {
+        self.requested.store(true, Ordering::Relaxed);
+    }
+
+    fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn enter_pending_write(&self) {
+        self.pending_writes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn leave_pending_write(&self) {
+        self.pending_writes.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn pending_writes(&self) -> usize {
+        self.pending_writes.load(Ordering::SeqCst)
+    }
 }
 
 /// Ack de apagado: el worker publica el resultado de la limpieza (matar mpv +
@@ -174,7 +219,7 @@ impl Drop for AckGuard {
 pub struct PlayerHandle {
     pub cmds: UnboundedSender<PlayerCmd>,
     shutdown: Arc<ShutdownAck>,
-    shutdown_requested: Arc<AtomicBool>,
+    shutdown_control: Arc<ShutdownControl>,
 }
 
 #[allow(dead_code)] // Lo llama el cierre de la app (Tasks 10/21).
@@ -185,7 +230,7 @@ impl PlayerHandle {
     /// venció el timeout. La bandera compartida permite abortar también una
     /// conexión o escritura al pipe de mpv en curso.
     pub fn shutdown_blocking(&self, timeout: Duration) -> Result<(), String> {
-        self.shutdown_requested.store(true, Ordering::Relaxed);
+        self.shutdown_control.request();
         let _ = self.cmds.send(PlayerCmd::Shutdown);
         self.shutdown.wait(timeout).unwrap_or_else(|| {
             Err(format!(
@@ -236,9 +281,9 @@ pub(crate) fn spawn_player_with_options(
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (event_tx, event_rx) = unbounded_channel();
     let shutdown = Arc::new(ShutdownAck::default());
-    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    let shutdown_control = Arc::new(ShutdownControl::default());
     let ack = Arc::clone(&shutdown);
-    let shutdown_flag = Arc::clone(&shutdown_requested);
+    let shutdown_flag = Arc::clone(&shutdown_control);
     std::thread::Builder::new()
         .name("tidal-player-worker".to_owned())
         .spawn(move || {
@@ -259,7 +304,7 @@ pub(crate) fn spawn_player_with_options(
         PlayerHandle {
             cmds: cmd_tx,
             shutdown,
-            shutdown_requested,
+            shutdown_control,
         },
         event_rx,
     )
@@ -275,7 +320,7 @@ fn worker_thread(
     event_tx: UnboundedSender<PlayerEvent>,
     ctx: egui::Context,
     ack: Arc<ShutdownAck>,
-    shutdown_requested: Arc<AtomicBool>,
+    shutdown_control: Arc<ShutdownControl>,
 ) {
     // Se declara antes que `runtime` para publicar el resultado recién cuando
     // el runtime ya se apagó (limpieza completa).
@@ -302,7 +347,7 @@ fn worker_thread(
             cache_dir,
             event_tx,
             ctx,
-            shutdown_requested,
+            shutdown_control,
         );
         worker.run(cmd_rx).await
     });
@@ -331,6 +376,23 @@ struct NextEntry {
     manifest: Option<u64>,
 }
 
+/// Intento de `Play` vigente esperando el reply de su `loadfile replace`.
+struct PendingPlay {
+    request_id: u64,
+    /// `request_id` del `next` vigente al enviar este Play: si el replace se
+    /// acepta y `next` sigue siendo ese mismo intento, mpv descartó la cola.
+    clears_next: Option<u64>,
+}
+
+/// Entrada retirada de la cola (`next` pasado a lingering) que se conserva
+/// servida/identificada por si mpv ya la había hecho actual.
+struct LingeringEntry {
+    /// `request_id` del `append` si su reply aún no llegó al retirarla.
+    request_id: Option<u64>,
+    entry_id: Option<u64>,
+    registration: Option<u64>,
+}
+
 /// Hijo cuya salida no se pudo confirmar todavía. Se retiene para reintentar
 /// la confirmación en el apagado verificado.
 struct UnconfirmedChild {
@@ -338,22 +400,30 @@ struct UnconfirmedChild {
     error: String,
 }
 
+/// Error de `launch_session`: si el hijo llegó a lanzarse pero el pipe no
+/// conectó, se devuelve para terminarlo de forma acotada y retenerlo si su
+/// salida no se confirma.
+enum LaunchError {
+    Message(String),
+    ChildNotConnected { message: String, child: Box<Child> },
+}
+
 async fn launch_session(
     mpv_path: &Path,
     pipe_name: &str,
     connect_timeout: Duration,
-    shutdown_requested: &AtomicBool,
-) -> Result<Session, String> {
+    shutdown_control: &ShutdownControl,
+) -> Result<Session, LaunchError> {
     if mpv_path.as_os_str().is_empty() {
-        return Err(
+        return Err(LaunchError::Message(
             "no se encontró mpv; instalá mpv o colocá mpv.exe en la carpeta de la app".to_owned(),
-        );
+        ));
     }
     if !mpv_path.is_file() {
-        return Err(format!(
+        return Err(LaunchError::Message(format!(
             "no se encontró el ejecutable de mpv en {}",
             mpv_path.display()
-        ));
+        )));
     }
 
     let mut command = Command::new(mpv_path);
@@ -366,15 +436,19 @@ async fn launch_session(
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("no se pudo iniciar mpv ({}): {err}", mpv_path.display()))?;
-    let client = match connect_or_cancel(pipe_name, connect_timeout, shutdown_requested).await {
+    let child = command.spawn().map_err(|err| {
+        LaunchError::Message(format!(
+            "no se pudo iniciar mpv ({}): {err}",
+            mpv_path.display()
+        ))
+    })?;
+    let client = match connect_or_cancel(pipe_name, connect_timeout, shutdown_control).await {
         Ok(client) => client,
-        Err(err) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err(err);
+        Err(message) => {
+            return Err(LaunchError::ChildNotConnected {
+                message,
+                child: Box::new(child),
+            });
         }
     };
 
@@ -420,7 +494,7 @@ async fn recv_ipc(session: &mut Option<Session>) -> Option<IpcMsg> {
 async fn connect_or_cancel(
     pipe_name: &str,
     connect_timeout: Duration,
-    shutdown_requested: &AtomicBool,
+    shutdown_control: &ShutdownControl,
 ) -> Result<PipeClient, String> {
     let connect = mpv::connect_pipe(pipe_name, connect_timeout);
     tokio::pin!(connect);
@@ -428,7 +502,7 @@ async fn connect_or_cancel(
         tokio::select! {
             result = &mut connect => return result,
             _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                if shutdown_requested.load(Ordering::Relaxed) {
+                if shutdown_control.is_requested() {
                     return Err("apagado solicitado mientras se conectaba mpv".to_owned());
                 }
             }
@@ -440,7 +514,7 @@ async fn connect_or_cancel(
 #[derive(Debug)]
 enum WriteFailure {
     Io(std::io::Error),
-    /// mpv dejó de drenar el pipe y se agotó `WRITE_TIMEOUT`.
+    /// mpv dejó de drenar el pipe y se agotó el deadline de escritura.
     TimedOut,
     /// Se pidió el apagado mientras la escritura seguía pendiente.
     Shutdown,
@@ -460,13 +534,32 @@ impl std::fmt::Display for WriteFailure {
     }
 }
 
-/// Escribe `lines` en el pipe con deadline (`WRITE_TIMEOUT`) y cancelación si
-/// se activa la bandera de apagado, para que un mpv que dejó de leer no
-/// bloquee el loop del worker (ni el `Shutdown` encolado) para siempre.
+/// Escribe `lines` con deadline absoluto (`now + WRITE_TIMEOUT`).
 async fn write_all_lines(
     writer: &mut WriteHalf<PipeClient>,
     lines: &[String],
-    shutdown_requested: &AtomicBool,
+    shutdown_control: &ShutdownControl,
+) -> Result<(), WriteFailure> {
+    write_all_lines_until(
+        writer,
+        lines,
+        shutdown_control,
+        tokio::time::Instant::now() + WRITE_TIMEOUT,
+    )
+    .await
+}
+
+/// Escribe `lines` en el pipe con deadline absoluto `deadline` y cancelación
+/// por apagado. La expiración tiene prioridad sobre el éxito: un lote ya
+/// vencido nunca devuelve `Ok(())`, aunque el pipe se vuelva escribible en ese
+/// instante; un lote que completa antes del deadline sí devuelve `Ok(())`.
+/// Un timeout con escritura parcial lo trata el llamador igual que un error
+/// (cierra la sesión).
+async fn write_all_lines_until(
+    writer: &mut WriteHalf<PipeClient>,
+    lines: &[String],
+    shutdown_control: &ShutdownControl,
+    deadline: tokio::time::Instant,
 ) -> Result<(), WriteFailure> {
     let write = async {
         for line in lines {
@@ -478,23 +571,62 @@ async fn write_all_lines(
         writer.flush().await.map_err(WriteFailure::Io)
     };
     tokio::pin!(write);
-    let deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+    #[cfg(test)]
+    let mut counted_pending = false;
     loop {
-        tokio::select! {
-            result = &mut write => return result,
-            _ = tokio::time::sleep(WRITE_CANCEL_TICK) => {}
+        if tokio::time::Instant::now() >= deadline {
+            #[cfg(test)]
+            if counted_pending {
+                shutdown_control.leave_pending_write();
+            }
+            return Err(WriteFailure::TimedOut);
         }
-        if shutdown_requested.load(Ordering::Relaxed) {
+        if shutdown_control.is_requested() {
+            #[cfg(test)]
+            if counted_pending {
+                shutdown_control.leave_pending_write();
+            }
             return Err(WriteFailure::Shutdown);
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(WriteFailure::TimedOut);
+        let wake_at = (tokio::time::Instant::now() + WRITE_CANCEL_TICK).min(deadline);
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(wake_at) => {
+                // El write sigue pendiente al despertar por el tick: queda
+                // registrado como escritura bloqueada para los tests.
+                #[cfg(test)]
+                if !counted_pending {
+                    shutdown_control.enter_pending_write();
+                    counted_pending = true;
+                }
+            }
+            result = &mut write => {
+                #[cfg(test)]
+                if counted_pending {
+                    shutdown_control.leave_pending_write();
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(WriteFailure::TimedOut);
+                }
+                return result;
+            }
         }
     }
 }
 
 fn apply_volume_delta(base: u8, delta: i8) -> u8 {
     (i16::from(base) + i16::from(delta)).clamp(0, 100) as u8
+}
+
+/// Resultado de escribir un lote de comandos al pipe de mpv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendOutcome {
+    Sent,
+    /// Fallo real de pipe/sesión: la sesión ya se cerró como inesperada.
+    Failed,
+    /// El apagado canceló la escritura pendiente: la sesión se cerró en
+    /// silencio y el intento en curso no debe reintentarse.
+    Cancelled,
 }
 
 struct Worker {
@@ -527,25 +659,29 @@ struct Worker {
     current_pending_load: Option<u64>,
     /// Entrada siguiente encolada con `SetNext` (si hay).
     next: Option<NextEntry>,
-    /// Próximo `request_id` para un intento de `SetNext` (incremental, >= 9).
-    next_request_seq: u64,
-    /// `request_id` del `next` que existía al enviar el último `Play`: si el
-    /// `loadfile replace` es aceptado y `next` sigue siendo ese mismo intento,
-    /// mpv descartó la cola y hay que retirarlo.
-    play_clears_next: Option<u64>,
-    /// Hay un `Play` esperando el reply de `loadfile replace`.
-    play_pending: bool,
+    /// Próximo `request_id` para un intento de `Play` o `SetNext` (incremental).
+    request_seq: u64,
+    /// Intento de `Play` vigente esperando el reply de su `loadfile replace`.
+    play_pending: Option<PendingPlay>,
+    /// `playlist_entry_id` del último `start-file`: identifica al próximo
+    /// `file-loaded` (que en mpv 0.41/0.42 no trae id).
+    start_hint: Option<u64>,
+    /// Entradas retiradas de la cola que se conservan servidas/identificadas.
+    lingering_entries: Vec<LingeringEntry>,
     /// `playlist_entry_id` de entradas reemplazadas/terminadas: sus eventos
     /// encolados se ignoran.
     stale_entries: HashSet<u64>,
     /// Hijos cuya salida no se pudo confirmar; el apagado verificado los
     /// reintenta y no devuelve `Ok` hasta confirmarlos.
     unconfirmed_children: Vec<UnconfirmedChild>,
-    /// Lo activa `shutdown_blocking` para abortar conexión/escrituras en curso.
-    shutdown_requested: Arc<AtomicBool>,
+    /// Bandera de apagado compartida (y hook de escrituras pendientes en tests).
+    shutdown_control: Arc<ShutdownControl>,
     /// Hook de test: hace fallar una única confirmación de salida de hijo.
     #[cfg(test)]
     fail_next_termination: AtomicBool,
+    /// Hook de test: cuántas veces se intentó lanzar mpv desde `ensure_session`.
+    #[cfg(test)]
+    launch_attempts: usize,
 }
 
 impl Worker {
@@ -557,7 +693,7 @@ impl Worker {
         cache_dir: PathBuf,
         event_tx: UnboundedSender<PlayerEvent>,
         ctx: egui::Context,
-        shutdown_requested: Arc<AtomicBool>,
+        shutdown_control: Arc<ShutdownControl>,
     ) -> Self {
         let manifests = match ManifestServer::start(cache_dir) {
             Ok(server) => Some(server),
@@ -583,20 +719,29 @@ impl Worker {
             current_live: false,
             current_pending_load: None,
             next: None,
-            next_request_seq: mpv::CMD_SET_NEXT_BASE,
-            play_clears_next: None,
-            play_pending: false,
+            request_seq: mpv::CMD_LOAD_BASE,
+            play_pending: None,
+            start_hint: None,
+            lingering_entries: Vec::new(),
             stale_entries: HashSet::new(),
             unconfirmed_children: Vec::new(),
-            shutdown_requested,
+            shutdown_control,
             #[cfg(test)]
             fail_next_termination: AtomicBool::new(false),
+            #[cfg(test)]
+            launch_attempts: 0,
         }
     }
 
     fn emit(&self, event: PlayerEvent) {
         let _ = self.event_tx.send(event);
         self.ctx.request_repaint();
+    }
+
+    fn allocate_request_id(&mut self) -> u64 {
+        let request_id = self.request_seq;
+        self.request_seq = self.request_seq.saturating_add(1);
+        request_id
     }
 
     /// Corre el loop de comandos/IPC/polling y devuelve el resultado de la
@@ -622,7 +767,9 @@ impl Worker {
                 }
                 _ = poll_tick.tick() => {
                     if self.session.is_some() && self.active && !self.paused {
-                        self.send_lines(&mpv::poll_lines(self.active, self.paused)).await;
+                        let _ = self
+                            .send_lines(&mpv::poll_lines(self.active, self.paused))
+                            .await;
                     }
                 }
             }
@@ -647,6 +794,13 @@ impl Worker {
                 event,
                 playlist_entry_id,
             } => self.handle_ipc_event(event, playlist_entry_id),
+            mpv::IpcMessage::StartFile { playlist_entry_id } => {
+                self.handle_start_file(playlist_entry_id);
+            }
+            mpv::IpcMessage::Redirect {
+                playlist_entry_id,
+                playlist_insert_id,
+            } => self.handle_redirect(playlist_entry_id, playlist_insert_id),
             mpv::IpcMessage::LoadAccepted {
                 request_id,
                 playlist_entry_id,
@@ -675,31 +829,127 @@ impl Worker {
         }
     }
 
+    /// `start-file`: mpv anuncia qué entrada va a cargar (con su
+    /// `playlist_entry_id`); si es una siguiente que habíamos retirado de la
+    /// cola (o la siguiente encolada), se promueve a actual.
+    fn handle_start_file(&mut self, playlist_entry_id: Option<u64>) {
+        if self.stop_requested {
+            return;
+        }
+        let Some(id) = playlist_entry_id else {
+            self.start_hint = None;
+            return;
+        };
+        if self.stale_entries.contains(&id) {
+            self.start_hint = None;
+            return;
+        }
+        if self
+            .lingering_entries
+            .iter()
+            .any(|entry| entry.entry_id == Some(id))
+        {
+            self.promote_lingering(id);
+        } else if self
+            .next
+            .as_ref()
+            .is_some_and(|next| next.entry_id == Some(id))
+        {
+            self.promote_next(Some(id));
+        } else if !self.current_live
+            && self.current_entry != Some(id)
+            && self
+                .next
+                .as_ref()
+                .is_some_and(|next| next.entry_id.is_none())
+        {
+            // La siguiente encolada arrancó y su reply aún no nos dio el id.
+            self.promote_next(Some(id));
+        }
+        self.start_hint = Some(id);
+    }
+
+    /// `end-file` con `reason == "redirect"`: mpv expandió una playlist (p. ej.
+    /// un `.m3u`) y reemplazó la entrada `original` por `replacement`. Si el
+    /// redirect corresponde a la carga actual, se actualiza la identidad de la
+    /// entrada actual para que el EOF del reemplazo sea aceptado. Un redirect
+    /// no termina la pista: no se emite `TrackEnded`.
+    fn handle_redirect(&mut self, original: Option<u64>, replacement: Option<u64>) {
+        if self.stop_requested {
+            return;
+        }
+        let matches_current = match original {
+            Some(id) => {
+                if self.stale_entries.contains(&id) {
+                    return;
+                }
+                if self
+                    .lingering_entries
+                    .iter()
+                    .any(|entry| entry.entry_id == Some(id))
+                {
+                    self.promote_lingering(id);
+                }
+                match self.current_entry {
+                    Some(current) => self.current_live && current == id,
+                    None => {
+                        if !self.current_live || self.play_pending.is_some() {
+                            false
+                        } else {
+                            self.current_entry = Some(id);
+                            true
+                        }
+                    }
+                }
+            }
+            None => self.current_live,
+        };
+        if !matches_current || !self.current_live {
+            return;
+        }
+        if let Some(original_id) = self.current_entry.take() {
+            self.stale_entries.insert(original_id);
+        }
+        self.current_entry = replacement;
+        self.current_pending_load = None;
+    }
+
     fn handle_started(&mut self, playlist_entry_id: Option<u64>) {
+        // Identidad efectiva: el id del propio evento o el del `start-file`
+        // inmediatamente anterior (mpv 0.41/0.42 no manda id en `file-loaded`).
+        let hint = self.start_hint.take();
+        let effective_entry = playlist_entry_id.or(hint);
         // Un `file-loaded` encolado después de Stop no debe reactivar el polling.
         if self.stop_requested {
             return;
         }
-        match playlist_entry_id {
+        match effective_entry {
             Some(id) => {
                 if self.stale_entries.contains(&id) {
                     return;
+                }
+                if self
+                    .lingering_entries
+                    .iter()
+                    .any(|entry| entry.entry_id == Some(id))
+                {
+                    self.promote_lingering(id);
                 }
                 match self.current_entry {
                     Some(current) if current == id => {}
                     // Id distinto a la entrada actual viva: evento viejo/superado.
                     Some(_) => return,
                     None => {
-                        let next_matches = self
+                        if self.play_pending.is_some() {
+                            // Esperando el reply del Play: este id no es la entrada nueva.
+                            return;
+                        }
+                        if self
                             .next
                             .as_ref()
-                            .is_some_and(|next| next.entry_id == Some(id));
-                        if next_matches {
-                            if !self.current_live {
-                                self.promote_next(Some(id));
-                            } else {
-                                return;
-                            }
+                            .is_some_and(|next| next.entry_id == Some(id))
+                        {
+                            self.promote_next(Some(id));
                         } else {
                             self.current_entry = Some(id);
                         }
@@ -707,7 +957,7 @@ impl Worker {
                 }
             }
             None => {
-                // Sin playlist_entry_id: semántica de generación actual.
+                // Sin playlist_entry_id ni start-file: semántica de generación actual.
                 if !self.current_live {
                     if self.next.is_some() {
                         // mpv avanzó a la siguiente encolada (p. ej. tras un fallo).
@@ -725,21 +975,38 @@ impl Worker {
 
     /// ¿El evento (`end-file`) corresponde a la entrada actual viva? Si el
     /// evento trae `playlist_entry_id`, debe coincidir con la entrada actual
-    /// (o adoptarse si aún no la conocíamos); los ids de entradas
+    /// (o con una lingering, que se promueve; o adoptarse si aún no la
+    /// conocíamos y no hay un Play esperando reply). Los ids de entradas
     /// reemplazadas/terminadas se ignoran.
     fn event_targets_current(&mut self, playlist_entry_id: Option<u64>) -> bool {
-        if self.stop_requested || !self.current_live {
+        if self.stop_requested {
             return false;
         }
         match playlist_entry_id {
-            None => true,
+            None => self.current_live,
             Some(id) => {
                 if self.stale_entries.contains(&id) {
+                    return false;
+                }
+                if self
+                    .lingering_entries
+                    .iter()
+                    .any(|entry| entry.entry_id == Some(id))
+                {
+                    self.promote_lingering(id);
+                    return true;
+                }
+                if !self.current_live {
                     return false;
                 }
                 match self.current_entry {
                     Some(current) => current == id,
                     None => {
+                        if self.play_pending.is_some() {
+                            // Esperando el id del reply de Play: un id
+                            // desconocido pertenece a una entrada anterior.
+                            return false;
+                        }
                         self.current_entry = Some(id);
                         true
                     }
@@ -761,6 +1028,35 @@ impl Worker {
         self.current_pending_load = next.entry_id.is_none().then_some(next.request_id);
     }
 
+    /// Promueve a actual una entrada que estaba en `lingering`, reviviendo su
+    /// registro de manifiesto (vuelve de lingering a vivo).
+    fn promote_lingering(&mut self, entry_id: u64) -> bool {
+        let Some(index) = self
+            .lingering_entries
+            .iter()
+            .position(|entry| entry.entry_id == Some(entry_id))
+        else {
+            return false;
+        };
+        let lingering = self.lingering_entries.remove(index);
+        self.retire_current_manifest();
+        if let Some(old_entry) = self.current_entry.take()
+            && old_entry != entry_id
+        {
+            self.stale_entries.insert(old_entry);
+        }
+        let revived = lingering.registration.filter(|registration_id| {
+            self.manifests
+                .as_ref()
+                .is_some_and(|manifests| manifests.revive(*registration_id))
+        });
+        self.current_manifest = revived;
+        self.current_entry = Some(entry_id);
+        self.current_live = true;
+        self.current_pending_load = None;
+        true
+    }
+
     fn handle_track_ended(&mut self, playlist_entry_id: Option<u64>) {
         if !self.event_targets_current(playlist_entry_id) {
             return;
@@ -771,7 +1067,13 @@ impl Worker {
             self.stale_entries.insert(finished);
         }
         self.current_pending_load = None;
-        if self.next.is_some() {
+        self.start_hint = None;
+        if !self.lingering_entries.is_empty() {
+            // mpv pudo haber avanzado ya a una siguiente que retiramos de la
+            // cola (lingering): no se promueve a ciegas el slot `next`; el
+            // próximo `start-file`/`end-file` con id decide (lingering o next).
+            self.current_live = false;
+        } else if self.next.is_some() {
             self.promote_next(None);
         } else {
             self.current_live = false;
@@ -791,22 +1093,30 @@ impl Worker {
         self.current_pending_load = None;
         self.retire_current_manifest();
         // La siguiente encolada (si hay) queda en su slot: si mpv avanza a
-        // ella, `Started` la promueve; si no, se retira en Stop/ClearNext/apagado.
+        // ella, `start-file`/`Started` la promueve; si no, se retira en
+        // Stop/ClearNext/apagado.
         self.emit(PlayerEvent::Error(message));
     }
 
     fn handle_load_accepted(&mut self, request_id: u64, playlist_entry_id: Option<u64>) {
-        if request_id == mpv::CMD_PLAY {
+        if self
+            .play_pending
+            .as_ref()
+            .is_some_and(|pending| pending.request_id == request_id)
+        {
+            let pending = self
+                .play_pending
+                .take()
+                .expect("play_pending coincide con el request_id");
             if self.stop_requested || !self.current_live {
                 return;
             }
-            self.play_pending = false;
             if playlist_entry_id.is_some() {
                 self.current_entry = playlist_entry_id;
             }
             // mpv aceptó `loadfile replace`: descartó la cola previa, incluida
-            // la siguiente que existiera al enviar el Play.
-            if let Some(cleared_request) = self.play_clears_next.take()
+            // la siguiente que existiera al enviar este Play.
+            if let Some(cleared_request) = pending.clears_next
                 && self
                     .next
                     .as_ref()
@@ -814,6 +1124,8 @@ impl Worker {
             {
                 self.retire_next_entry();
             }
+            // Los registros lingering de la cola anterior ya no los necesita mpv.
+            self.purge_lingering_entries();
             // Los playlist_entry_id de mpv son crecientes: los anteriores ya
             // no pueden aparecer en eventos futuros.
             if let Some(current) = self.current_entry {
@@ -827,6 +1139,17 @@ impl Worker {
             next.entry_id = playlist_entry_id;
             return;
         }
+        if let Some(lingering) = self
+            .lingering_entries
+            .iter_mut()
+            .find(|entry| entry.request_id == Some(request_id))
+        {
+            if playlist_entry_id.is_some() {
+                lingering.entry_id = playlist_entry_id;
+            }
+            lingering.request_id = None;
+            return;
+        }
         if self.current_pending_load == Some(request_id) {
             if self.current_entry.is_none() && playlist_entry_id.is_some() {
                 self.current_entry = playlist_entry_id;
@@ -837,13 +1160,12 @@ impl Worker {
     }
 
     fn handle_load_rejected(&mut self, request_id: u64, error: &str) {
-        if request_id == mpv::CMD_PLAY {
-            // Un reply viejo de un Play ya resuelto no debe afectar la entrada actual.
-            if !self.play_pending {
-                return;
-            }
-            self.play_pending = false;
-            self.play_clears_next = None;
+        if self
+            .play_pending
+            .as_ref()
+            .is_some_and(|pending| pending.request_id == request_id)
+        {
+            self.play_pending = None;
             if self.stop_requested || !self.current_live {
                 return;
             }
@@ -869,6 +1191,23 @@ impl Worker {
             )));
             return;
         }
+        // Reply de una siguiente que ya pasó a lingering: mpv rechazó su
+        // append, así que se purga su registro/identidad sin emitir NextFailed
+        // (era un intento viejo; la siguiente vigente no se toca).
+        if let Some(index) = self
+            .lingering_entries
+            .iter()
+            .position(|entry| entry.request_id == Some(request_id))
+        {
+            let lingering = self.lingering_entries.remove(index);
+            if let Some(entry_id) = lingering.entry_id {
+                self.stale_entries.insert(entry_id);
+            }
+            if let Some(registration_id) = lingering.registration {
+                self.unregister_manifest(registration_id);
+            }
+            return;
+        }
         if self.current_pending_load == Some(request_id) {
             // La siguiente promovida fue rechazada antes de cargar.
             self.current_pending_load = None;
@@ -880,8 +1219,7 @@ impl Worker {
                 "mpv failed to queue the next track: {error}"
             )));
         }
-        // Reply de un intento de SetNext viejo: se ignora (no retira ni
-        // invalida la siguiente vigente).
+        // Reply de un intento viejo: se ignora (no retira ni invalida nada).
     }
 
     async fn handle_cmd(&mut self, cmd: PlayerCmd) -> bool {
@@ -889,10 +1227,21 @@ impl Worker {
             PlayerCmd::Play { track_id, source } => {
                 self.paused = false;
                 self.stop_requested = false;
+                // Cualquier Play anterior pendiente queda superado: su reply se ignora.
+                self.play_pending = None;
+                // Un `start-file` cuyo `file-loaded` todavía no llegó pertenece
+                // a una carga que este Play reemplaza: su id queda superado,
+                // pero se conserva el hint para reconocer ese `file-loaded`
+                // encolado si llega después (el `start-file` del Play nuevo lo
+                // pisa antes de su propio `file-loaded`).
+                if let Some(hint) = self.start_hint {
+                    self.stale_entries.insert(hint);
+                }
                 for attempt in 0..2 {
+                    let request_id = self.allocate_request_id();
                     if let Err(message) = self.ensure_session().await {
                         self.active = false;
-                        if !self.shutdown_requested.load(Ordering::Relaxed) {
+                        if !self.shutdown_control.is_requested() {
                             self.emit(PlayerEvent::Unavailable(message));
                         }
                         return true;
@@ -909,20 +1258,33 @@ impl Worker {
                         self.stale_entries.insert(replaced);
                     }
                     self.current_pending_load = None;
-                    self.play_clears_next = self.next.as_ref().map(|next| next.request_id);
-                    if self.send_lines(&mpv::play_lines(&uri)).await {
-                        self.active = true;
-                        self.current_live = true;
-                        self.play_pending = true;
-                        return true;
-                    }
-                    // La sesión existente estaba obsoleta (el pipe se rompió
-                    // antes de procesar `Closed`): `send_lines` ya la cerró,
-                    // emitió `Error` y liberó los manifiestos. Se reintenta una
-                    // sola vez con una sesión nueva.
-                    self.active = false;
-                    if attempt == 1 {
-                        return true;
+                    let clears_next = self.next.as_ref().map(|next| next.request_id);
+                    match self.send_lines(&mpv::play_lines(&uri, request_id)).await {
+                        SendOutcome::Sent => {
+                            self.active = true;
+                            self.current_live = true;
+                            self.play_pending = Some(PendingPlay {
+                                request_id,
+                                clears_next,
+                            });
+                            return true;
+                        }
+                        SendOutcome::Cancelled => {
+                            // Apagado en curso: no se relanza mpv ni se reintenta.
+                            self.active = false;
+                            return true;
+                        }
+                        SendOutcome::Failed => {
+                            // La sesión existente estaba obsoleta (el pipe se
+                            // rompió antes de procesar `Closed`): `send_lines`
+                            // ya la cerró, emitió `Error` y liberó los
+                            // manifiestos. Se reintenta una sola vez con una
+                            // sesión nueva, salvo que el apagado esté en curso.
+                            self.active = false;
+                            if attempt == 1 || self.shutdown_control.is_requested() {
+                                return true;
+                            }
+                        }
                     }
                 }
             }
@@ -937,10 +1299,10 @@ impl Worker {
                         return true;
                     }
                 };
-                // Reemplaza cualquier siguiente anterior (retira sólo ese registro).
-                self.retire_next_entry();
-                let request_id = self.next_request_seq;
-                self.next_request_seq = self.next_request_seq.saturating_add(1);
+                // La siguiente anterior pasa a lingering (no se revoca todavía:
+                // mpv pudo haberla hecho actual antes de procesar el clear).
+                self.linger_next_entry();
+                let request_id = self.allocate_request_id();
                 self.next = Some(NextEntry {
                     request_id,
                     entry_id: None,
@@ -948,45 +1310,46 @@ impl Worker {
                 });
                 // Re-arma el avance automático si venía de un Stop.
                 self.stop_requested = false;
-                self.send_lines(&mpv::set_next_lines(&uri, request_id))
+                let _ = self
+                    .send_lines(&mpv::set_next_lines(&uri, request_id))
                     .await;
             }
             PlayerCmd::ClearNext => {
                 if self.session.is_some() {
                     // Primero sacar la siguiente de la cola de mpv; recién
-                    // después retirar su manifiesto para que mpv no reciba un
-                    // 404 si ya estaba por buscarlo.
-                    self.send_lines(&[mpv::clear_next_line()]).await;
+                    // después se retira del slot activo (pasa a lingering, no
+                    // se revoca: mpv conserva la actual en `playlist-clear`).
+                    let _ = self.send_lines(&[mpv::clear_next_line()]).await;
                 }
-                self.retire_next_entry();
+                self.linger_next_entry();
             }
             PlayerCmd::TogglePause => {
                 if self.session.is_some() && self.active {
-                    self.send_lines(&mpv::toggle_pause_lines()).await;
+                    let _ = self.send_lines(&mpv::toggle_pause_lines()).await;
                 }
             }
             PlayerCmd::SetPaused(paused) => {
                 if self.session.is_some() && self.active {
                     self.paused = paused;
-                    self.send_lines(&mpv::set_paused_lines(paused)).await;
+                    let _ = self.send_lines(&mpv::set_paused_lines(paused)).await;
                 }
             }
             PlayerCmd::Seek(secs) => {
                 if self.session.is_some() && self.active && secs.is_finite() {
-                    self.send_lines(&mpv::seek_lines(secs.max(0.0))).await;
+                    let _ = self.send_lines(&mpv::seek_lines(secs.max(0.0))).await;
                 }
             }
             PlayerCmd::ChangeVolume(delta) => {
                 let base = self.desired_volume.unwrap_or(100);
                 self.desired_volume = Some(apply_volume_delta(base, delta));
                 if self.session.is_some() {
-                    self.send_lines(&[mpv::change_volume_line(delta)]).await;
+                    let _ = self.send_lines(&[mpv::change_volume_line(delta)]).await;
                 }
             }
             PlayerCmd::SetVolume(volume) => {
                 self.desired_volume = Some(volume);
                 if self.session.is_some() {
-                    self.send_lines(&[mpv::set_volume_line(volume)]).await;
+                    let _ = self.send_lines(&[mpv::set_volume_line(volume)]).await;
                 }
             }
             PlayerCmd::Stop => {
@@ -998,11 +1361,11 @@ impl Worker {
                     self.stale_entries.insert(current);
                 }
                 self.current_pending_load = None;
-                self.play_clears_next = None;
-                self.play_pending = false;
+                self.play_pending = None;
+                self.start_hint = None;
                 self.retire_all_manifests();
                 if self.session.is_some() {
-                    self.send_lines(&[mpv::stop_line()]).await;
+                    let _ = self.send_lines(&[mpv::stop_line()]).await;
                 }
             }
             PlayerCmd::Shutdown => return false,
@@ -1011,25 +1374,45 @@ impl Worker {
     }
 
     /// Lanza mpv y conecta el pipe si no hay sesión; si falla devuelve el
-    /// mensaje para `Unavailable`.
+    /// mensaje para `Unavailable`. Los hijos que no se puedan confirmar
+    /// terminados se retienen para el apagado verificado.
     async fn ensure_session(&mut self) -> Result<(), String> {
         if self.session.is_some() {
             return Ok(());
         }
-        let mut session = launch_session(
+        #[cfg(test)]
+        {
+            self.launch_attempts += 1;
+        }
+        let mut session = match launch_session(
             &self.mpv_path,
             &self.pipe_name,
             self.connect_timeout,
-            &self.shutdown_requested,
+            &self.shutdown_control,
         )
-        .await?;
+        .await
+        {
+            Ok(session) => session,
+            Err(LaunchError::Message(message)) => return Err(message),
+            Err(LaunchError::ChildNotConnected { message, child }) => {
+                if let Err(confirm_error) = self.dispose_failed_child(*child).await {
+                    tracing::warn!(
+                        "no se pudo confirmar la salida de mpv tras fallo de conexión: {confirm_error}"
+                    );
+                }
+                return Err(message);
+            }
+        };
         if let Some(volume) = self.desired_volume {
             let line = mpv::set_volume_line(volume);
             if let Err(failure) =
-                write_all_lines(&mut session.writer, &[line], &self.shutdown_requested).await
+                write_all_lines(&mut session.writer, &[line], &self.shutdown_control).await
             {
-                let _ = session.child.start_kill();
-                let _ = session.child.wait().await;
+                if let Err(confirm_error) = self.dispose_failed_child(session.child).await {
+                    tracing::warn!(
+                        "no se pudo confirmar la salida de mpv tras fallo de volumen: {confirm_error}"
+                    );
+                }
                 return Err(match failure {
                     WriteFailure::Shutdown => {
                         "apagado solicitado mientras se iniciaba mpv".to_owned()
@@ -1039,14 +1422,31 @@ impl Worker {
             }
         }
         // Sesión nueva de mpv: sus playlist_entry_id arrancan de cero.
+        self.purge_lingering_entries();
+        self.retire_next_entry();
         self.current_entry = None;
         self.current_pending_load = None;
-        self.play_clears_next = None;
-        self.play_pending = false;
+        self.play_pending = None;
+        self.start_hint = None;
         self.stale_entries.clear();
-        self.next = None;
         self.session = Some(session);
         Ok(())
+    }
+
+    /// Termina y confirma un hijo que nunca llegó a ser sesión (fallo de
+    /// conexión o de volumen inicial). Si la salida no se confirma, retiene el
+    /// hijo y el error para que el apagado verificado lo reintente e informe.
+    async fn dispose_failed_child(&mut self, mut child: Child) -> Result<(), String> {
+        match self.terminate_child(&mut child).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                tracing::warn!("{err}");
+                let message = err.clone();
+                self.unconfirmed_children
+                    .push(UnconfirmedChild { child, error: err });
+                Err(message)
+            }
+        }
     }
 
     /// Resuelve la URI reproducible y, si es FLAC multiparte, registra un
@@ -1106,8 +1506,9 @@ impl Worker {
         }
     }
 
-    /// Retira la entrada siguiente encolada: recuerda su `playlist_entry_id`
-    /// como superado y da de baja sólo su registro de manifiesto.
+    /// Retira duro la entrada siguiente (mpv confirmó que la descartó, p. ej.
+    /// un `loadfile replace` aceptado, o se apaga/cierra la sesión): recuerda
+    /// su `playlist_entry_id` como superado y revoca/borra su registro.
     fn retire_next_entry(&mut self) {
         if let Some(next) = self.next.take() {
             if let Some(entry_id) = next.entry_id {
@@ -1119,34 +1520,98 @@ impl Worker {
         }
     }
 
+    /// Retira la siguiente del slot activo sin revocarla: su registro pasa a
+    /// `lingering` (la URL sigue servida) y su identidad se conserva para
+    /// promoverla si mpv la hizo actual. Si el reply de su `append` aún no
+    /// llegó, se recuerda el `request_id` para correlacionarlo.
+    fn linger_next_entry(&mut self) {
+        let Some(next) = self.next.take() else {
+            return;
+        };
+        let mut registration = None;
+        if let Some(reg) = next.manifest {
+            let lingered = self
+                .manifests
+                .as_ref()
+                .is_some_and(|manifests| manifests.linger(reg));
+            if lingered {
+                registration = Some(reg);
+            } else {
+                self.unregister_manifest(reg);
+            }
+        }
+        let request_id = next.entry_id.is_none().then_some(next.request_id);
+        if next.entry_id.is_some() || registration.is_some() || request_id.is_some() {
+            self.lingering_entries.push(LingeringEntry {
+                request_id,
+                entry_id: next.entry_id,
+                registration,
+            });
+            self.enforce_lingering_cap();
+        }
+    }
+
+    /// Tope de lingering: los más viejos se purgan de verdad (se revocan y
+    /// marcan como superados).
+    fn enforce_lingering_cap(&mut self) {
+        while self.lingering_entries.len() > MAX_LINGERING_ENTRIES {
+            let evicted = self.lingering_entries.remove(0);
+            if let Some(entry_id) = evicted.entry_id {
+                self.stale_entries.insert(entry_id);
+            }
+            if let Some(registration_id) = evicted.registration {
+                self.unregister_manifest(registration_id);
+            }
+        }
+    }
+
+    /// Purga dura todos los lingering (Stop, apagado, cierre de sesión o
+    /// reemplazo aceptado).
+    fn purge_lingering_entries(&mut self) {
+        for lingering in std::mem::take(&mut self.lingering_entries) {
+            if let Some(entry_id) = lingering.entry_id {
+                self.stale_entries.insert(entry_id);
+            }
+            if let Some(registration_id) = lingering.registration {
+                self.unregister_manifest(registration_id);
+            }
+        }
+    }
+
     fn retire_all_manifests(&mut self) {
         self.retire_current_manifest();
         self.retire_next_entry();
+        self.purge_lingering_entries();
     }
 
     /// Escribe líneas en el pipe con deadline y cancelación por apagado. Si la
     /// escritura vence o falla, cierra la sesión inesperadamente (mata mpv,
     /// retira manifiestos y emite `Error`); si se cancela por apagado, cierra
-    /// la sesión en silencio para que el `Shutdown` encolado pueda limpiar.
-    async fn send_lines(&mut self, lines: &[String]) -> bool {
+    /// la sesión en silencio y devuelve `SendOutcome::Cancelled` para que el
+    /// llamador no reintente.
+    async fn send_lines(&mut self, lines: &[String]) -> SendOutcome {
         if lines.is_empty() {
-            return self.session.is_some();
+            return if self.session.is_some() {
+                SendOutcome::Sent
+            } else {
+                SendOutcome::Failed
+            };
         }
         let Some(session) = self.session.as_mut() else {
-            return false;
+            return SendOutcome::Failed;
         };
-        let result = write_all_lines(&mut session.writer, lines, &self.shutdown_requested).await;
+        let result = write_all_lines(&mut session.writer, lines, &self.shutdown_control).await;
         match result {
-            Ok(()) => true,
+            Ok(()) => SendOutcome::Sent,
             Err(WriteFailure::Shutdown) => {
                 tracing::debug!("escritura al pipe de mpv cancelada por apagado");
                 self.abort_session_silently().await;
-                false
+                SendOutcome::Cancelled
             }
             Err(failure) => {
                 tracing::warn!("falló la escritura al pipe de mpv: {failure}");
                 self.close_unexpectedly().await;
-                false
+                SendOutcome::Failed
             }
         }
     }
@@ -1159,8 +1624,8 @@ impl Worker {
         self.current_live = false;
         self.current_entry = None;
         self.current_pending_load = None;
-        self.play_clears_next = None;
-        self.play_pending = false;
+        self.play_pending = None;
+        self.start_hint = None;
         self.retire_all_manifests();
     }
 
@@ -1192,8 +1657,8 @@ impl Worker {
     }
 
     /// Limpieza de apagado: reintenta confirmar hijos pendientes, mata/verifica
-    /// la sesión actual y borra los manifiestos (vivos y pendientes). El
-    /// resultado se publica en el ack de `shutdown_blocking`.
+    /// la sesión actual y borra los manifiestos (vivos, lingering y
+    /// pendientes). El resultado se publica en el ack de `shutdown_blocking`.
     async fn cleanup(&mut self) -> Result<(), String> {
         self.active = false;
         self.paused = false;
@@ -1201,9 +1666,10 @@ impl Worker {
         self.current_entry = None;
         self.current_manifest = None;
         self.current_pending_load = None;
-        self.play_clears_next = None;
-        self.play_pending = false;
+        self.play_pending = None;
+        self.start_hint = None;
         self.next = None;
+        self.lingering_entries.clear();
         let mut errors = Vec::new();
         for mut pending in std::mem::take(&mut self.unconfirmed_children) {
             tracing::debug!(
@@ -1421,6 +1887,84 @@ mod tests {
         assert!(shutdown_started.elapsed() < Duration::from_secs(3));
     }
 
+    #[tokio::test]
+    async fn plays_local_m3u_through_real_mpv_and_reports_started_then_ended() {
+        let mpv = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("vendor")
+            .join("mpv")
+            .join("mpv.exe");
+        if !mpv.is_file() {
+            eprintln!("omitiendo prueba con mpv real: no existe {}", mpv.display());
+            return;
+        }
+
+        let cache = tempfile::tempdir().unwrap();
+        let wav = cache.path().join("silencio.wav");
+        write_silent_wav(&wav, 0.3, 8_000);
+        let m3u = cache.path().join("lista.m3u");
+        std::fs::write(
+            &m3u,
+            format!("#EXTM3U\n#EXTINF:1,prueba\n{}\n", wav.display()),
+        )
+        .unwrap();
+        let (handle, mut events) = spawn_player_with_options(
+            mpv,
+            format!(
+                r"\\.\pipe\tidal-desktop-m3u-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ),
+            Duration::from_secs(8),
+            cache.path().to_path_buf(),
+            egui::Context::default(),
+        );
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 1,
+                source: PlaySource::Local(m3u),
+            })
+            .unwrap();
+
+        // mpv expande el .m3u con un `end-file` reason redirect: el worker debe
+        // seguir la identidad de la entrada reemplazada y aceptar su EOF.
+        let started = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(PlayerEvent::Started) => break,
+                    Some(PlayerEvent::Unavailable(msg)) | Some(PlayerEvent::Error(msg)) => {
+                        panic!("mpv falló antes de Started: {msg}")
+                    }
+                    Some(_) => continue,
+                    None => panic!("canal de eventos cerrado antes de Started"),
+                }
+            }
+        })
+        .await;
+        assert!(started.is_ok(), "no llegó Started en 10 s (m3u)");
+
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(PlayerEvent::TrackEnded) => break,
+                    Some(PlayerEvent::Unavailable(msg)) | Some(PlayerEvent::Error(msg)) => {
+                        panic!("mpv falló antes de TrackEnded: {msg}")
+                    }
+                    Some(_) => continue,
+                    None => panic!("canal de eventos cerrado antes de TrackEnded"),
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "no llegó TrackEnded en 10 s (m3u)");
+
+        let outcome = handle.shutdown_blocking(Duration::from_secs(3));
+        assert_eq!(outcome, Ok(()));
+    }
+
     #[cfg(windows)]
     mod fake_mpv {
         use super::*;
@@ -1571,7 +2115,29 @@ mod tests {
                 self.send(value).await;
             }
 
-            /// Respuesta exitosa a un `loadfile` (Play 8 o intento de SetNext),
+            /// `start-file` (forma real de mpv 0.41/0.42): identifica la entrada
+            /// que está por cargar; el siguiente `file-loaded` es suyo.
+            pub async fn send_start_file(&mut self, playlist_entry_id: u64) {
+                self.send(json!({
+                    "event": "start-file",
+                    "playlist_entry_id": playlist_entry_id,
+                }))
+                .await;
+            }
+
+            /// `end-file` con `reason: redirect` (mpv expandió una playlist).
+            pub async fn send_redirect(&mut self, original: u64, inserted: u64) {
+                self.send(json!({
+                    "event": "end-file",
+                    "reason": "redirect",
+                    "playlist_entry_id": original,
+                    "playlist_insert_id": inserted,
+                    "playlist_insert_num_entries": 1,
+                }))
+                .await;
+            }
+
+            /// Respuesta exitosa a un `loadfile` (intento de Play o de SetNext),
             /// con `data.playlist_entry_id` como la manda mpv 0.41/0.42.
             pub async fn send_load_accepted(
                 &mut self,
@@ -1625,16 +2191,23 @@ mod tests {
             batch
         }
 
-        /// Lee el par de `Play` (`loadfile replace` con request_id 8 +
-        /// `set_property pause false`) salteando polls y devuelve la URI.
-        pub async fn read_play_commands(conn: &mut FakeConn, timeout: Duration) -> String {
+        /// Lee el par de `Play` (`loadfile replace` con `request_id`
+        /// incremental >= 9 + `set_property pause false`) salteando polls y
+        /// devuelve `(request_id, uri)`.
+        pub async fn read_play_commands(conn: &mut FakeConn, timeout: Duration) -> (u64, String) {
             let loadfile = conn
                 .expect_command(timeout, |value| {
                     value["command"][0] == json!("loadfile")
                         && value["command"][2] == json!("replace")
                 })
                 .await;
-            assert_eq!(loadfile["request_id"], json!(8));
+            let request_id = loadfile["request_id"]
+                .as_u64()
+                .expect("request_id del loadfile replace");
+            assert!(
+                request_id >= 9,
+                "el request_id de Play debe ser incremental >= 9, llegó {request_id}"
+            );
             let uri = loadfile["command"][1]
                 .as_str()
                 .expect("uri de loadfile")
@@ -1643,7 +2216,7 @@ mod tests {
                 conn.read_cmd(timeout).await,
                 json!({"command": ["set_property", "pause", false]})
             );
-            uri
+            (request_id, uri)
         }
 
         /// Lee el par de `SetNext` (`playlist-clear` + `loadfile append` con
@@ -1808,7 +2381,7 @@ mod tests {
             conn.read_cmd(Duration::from_secs(2)).await,
             json!({
                 "command": ["loadfile", r"C:\music\a.wav", "replace"],
-                "request_id": 8
+                "request_id": 9
             })
         );
         assert_eq!(
@@ -1816,7 +2389,7 @@ mod tests {
             json!({"command": ["set_property", "pause", false]})
         );
         // La respuesta exitosa del loadfile no emite eventos.
-        conn.send_command_success(8).await;
+        conn.send_command_success(9).await;
 
         // Primer lote de polling: 6 consultas en orden.
         assert_eq!(
@@ -1940,10 +2513,10 @@ mod tests {
             conn.read_cmd(Duration::from_secs(2)).await,
             json!({
                 "command": ["loadfile", r"C:\music\b.wav", "append"],
-                "request_id": 9
+                "request_id": 10
             })
         );
-        conn.send_command_success(9).await;
+        conn.send_command_success(10).await;
         handle
             .cmds
             .send(PlayerCmd::SetNext {
@@ -1959,7 +2532,7 @@ mod tests {
             conn.read_cmd(Duration::from_secs(2)).await,
             json!({
                 "command": ["loadfile", r"C:\music\c.wav", "append"],
-                "request_id": 10
+                "request_id": 11
             })
         );
 
@@ -1994,7 +2567,6 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn worker_reports_eof_as_error_and_relaunches_on_next_play() {
-        use serde_json::json;
         use tokio::io::BufReader;
         use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -2017,17 +2589,8 @@ mod tests {
             })
             .unwrap();
         let mut conn = fake.accept().await;
-        assert_eq!(
-            conn.read_cmd(Duration::from_secs(2)).await,
-            json!({
-                "command": ["loadfile", r"C:\music\a.wav", "replace"],
-                "request_id": 8
-            })
-        );
-        assert_eq!(
-            conn.read_cmd(Duration::from_secs(2)).await,
-            json!({"command": ["set_property", "pause", false]})
-        );
+        let (_, uri) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(uri, r"C:\music\a.wav");
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Started)
@@ -2083,17 +2646,8 @@ mod tests {
             reader: BufReader::new(read_half),
             writer: write_half,
         };
-        assert_eq!(
-            conn2.read_cmd(Duration::from_secs(2)).await,
-            json!({
-                "command": ["loadfile", r"C:\music\c.wav", "replace"],
-                "request_id": 8
-            })
-        );
-        assert_eq!(
-            conn2.read_cmd(Duration::from_secs(2)).await,
-            json!({"command": ["set_property", "pause", false]})
-        );
+        let (_rid, uri) = read_play_commands(&mut conn2, Duration::from_secs(2)).await;
+        assert_eq!(uri, r"C:\music\c.wav");
         conn2.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Started)
@@ -2208,13 +2762,13 @@ mod tests {
         let handle = PlayerHandle {
             cmds: tx,
             shutdown: Arc::new(ShutdownAck::default()),
-            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            shutdown_control: Arc::new(ShutdownControl::default()),
         };
         let started = Instant::now();
         let result = handle.shutdown_blocking(Duration::from_millis(80));
         assert!(result.is_err(), "sin ack debe devolver Err: {result:?}");
         assert!(started.elapsed() >= Duration::from_millis(60));
-        assert!(handle.shutdown_requested.load(Ordering::Relaxed));
+        assert!(handle.shutdown_control.is_requested());
     }
 
     #[cfg(windows)]
@@ -2273,11 +2827,11 @@ mod tests {
             })
             .unwrap();
         let mut conn = fake.accept().await;
-        assert_eq!(
-            read_play_commands(&mut conn, Duration::from_secs(2)).await,
-            r"C:\music\a.wav"
-        );
-        conn.send_command_success(8).await;
+        let (first_request_id, uri) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(uri, r"C:\music\a.wav");
+        assert_eq!(first_request_id, 9);
+        conn.send_load_accepted(first_request_id, Some(1)).await;
+        conn.send_start_file(1).await;
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Started)
@@ -2285,12 +2839,12 @@ mod tests {
         .await;
         assert_eq!(got, PlayerEvent::Started);
 
-        // `redirect` (transición de playlist/HLS) se ignora y la pista sigue activa.
-        conn.send_end_file("redirect").await;
+        // Un redirect de una entrada ajena a la actual se ignora y la pista sigue activa.
+        conn.send_redirect(99, 100).await;
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(
             events.try_recv().is_err(),
-            "redirect no debe emitir eventos"
+            "redirect ajeno no debe emitir eventos"
         );
 
         // `end-file` con reason error → Error de reproducción, sin TrackEnded,
@@ -2326,11 +2880,10 @@ mod tests {
                 source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
             })
             .unwrap();
-        assert_eq!(
-            read_play_commands(&mut conn, Duration::from_secs(2)).await,
-            r"C:\music\b.wav"
-        );
-        conn.send_command_success(8).await;
+        let (second_request_id, uri) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(uri, r"C:\music\b.wav");
+        assert_eq!(second_request_id, 10);
+        conn.send_load_accepted(second_request_id, Some(2)).await;
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Started)
@@ -2368,7 +2921,7 @@ mod tests {
             .unwrap();
         let (next_request_id, next_uri) =
             read_set_next_commands(&mut conn, Duration::from_secs(2)).await;
-        assert_eq!(next_request_id, 9);
+        assert!(next_request_id > second_request_id);
         assert_eq!(next_uri, r"C:\music\c.wav");
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
@@ -2408,13 +2961,13 @@ mod tests {
             })
             .unwrap();
         let mut conn = fake.accept().await;
-        assert_eq!(
-            read_play_commands(&mut conn, Duration::from_secs(2)).await,
-            r"C:\music\a.wav"
-        );
+        let (first_play_id, uri) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(first_play_id, 9);
+        assert_eq!(uri, r"C:\music\a.wav");
 
-        // Falla el loadfile (request_id 8) → Error y deja de estar activo.
-        conn.send_command_error(8, "unrecognized file format").await;
+        // Falla el loadfile de este intento → Error y deja de estar activo.
+        conn.send_command_error(first_play_id, "unrecognized file format")
+            .await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Error(_) | PlayerEvent::Started)
         })
@@ -2429,7 +2982,7 @@ mod tests {
             "tras fallar la carga no debe haber polling"
         );
 
-        // Play exitoso: la respuesta success (request_id 8) no emite eventos.
+        // Play exitoso: la respuesta success de su request_id no emite eventos.
         handle
             .cmds
             .send(PlayerCmd::Play {
@@ -2437,18 +2990,17 @@ mod tests {
                 source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
             })
             .unwrap();
-        assert_eq!(
-            read_play_commands(&mut conn, Duration::from_secs(2)).await,
-            r"C:\music\b.wav"
-        );
-        conn.send_command_success(8).await;
+        let (second_play_id, uri) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(second_play_id, 10);
+        assert_eq!(uri, r"C:\music\b.wav");
+        conn.send_command_success(second_play_id).await;
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(
             events.try_recv().is_err(),
             "el éxito de Play no emite eventos"
         );
 
-        // SetNext que falla (request_id incremental 9) → NextFailed.
+        // SetNext que falla (request_id incremental propio) → NextFailed.
         handle
             .cmds
             .send(PlayerCmd::SetNext {
@@ -2457,7 +3009,7 @@ mod tests {
             })
             .unwrap();
         let (first_next_id, uri) = read_set_next_commands(&mut conn, Duration::from_secs(2)).await;
-        assert_eq!(first_next_id, 9);
+        assert_eq!(first_next_id, 11);
         assert_eq!(uri, r"C:\music\c.wav");
         conn.send_command_error(first_next_id, "loading failed")
             .await;
@@ -2472,7 +3024,7 @@ mod tests {
             )
         );
 
-        // SetNext exitoso (request_id incremental 10) no emite NextFailed ni otro evento.
+        // SetNext exitoso (request_id incremental siguiente) no emite NextFailed ni otro evento.
         handle
             .cmds
             .send(PlayerCmd::SetNext {
@@ -2481,7 +3033,7 @@ mod tests {
             })
             .unwrap();
         let (second_next_id, uri) = read_set_next_commands(&mut conn, Duration::from_secs(2)).await;
-        assert_eq!(second_next_id, 10);
+        assert_eq!(second_next_id, 12);
         assert_eq!(uri, r"C:\music\d.wav");
         conn.send_command_success(second_next_id).await;
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -2524,11 +3076,12 @@ mod tests {
             })
             .unwrap();
         let mut conn = fake.accept().await;
-        let uri10 = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        let (play10_id, uri10) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
         let file10 = expect_manifest_file(&cache_path, &uri10);
         assert!(file10.is_file());
         assert_eq!(manifest_status(&uri10).await, reqwest::StatusCode::OK);
-        conn.send_command_success(8).await;
+        conn.send_load_accepted(play10_id, Some(1)).await;
+        conn.send_start_file(1).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Started)
@@ -2558,29 +3111,23 @@ mod tests {
         let (_, uri12) = read_set_next_commands(&mut conn, Duration::from_secs(2)).await;
         let file12 = expect_manifest_file(&cache_path, &uri12);
         assert!(
-            !file11.exists(),
-            "SetNext reemplazado debe borrar el manifiesto anterior"
+            file11.is_file(),
+            "la siguiente reemplazada pasa a lingering: no se revoca de inmediato"
         );
-        assert_eq!(
-            manifest_status(&uri11).await,
-            reqwest::StatusCode::NOT_FOUND
-        );
+        assert_eq!(manifest_status(&uri11).await, reqwest::StatusCode::OK);
         assert_eq!(manifest_status(&uri12).await, reqwest::StatusCode::OK);
         assert!(file10.is_file(), "el manifiesto actual sigue servido");
 
-        // ClearNext retira el siguiente (12); el actual (10) sigue servido.
-        // La baja ocurre después de escribir `playlist-clear`, así que se espera.
+        // ClearNext retira el siguiente (12) del slot activo: pasa a lingering
+        // (mpv conserva la actual en playlist-clear), así que sigue servido.
         handle.cmds.send(PlayerCmd::ClearNext).unwrap();
         conn.expect_command(Duration::from_secs(2), |value| {
             value["command"] == json!(["playlist-clear"])
         })
         .await;
-        wait_manifest_gone(&cache_path, &uri12).await;
-        assert!(!file12.exists());
-        assert_eq!(
-            manifest_status(&uri12).await,
-            reqwest::StatusCode::NOT_FOUND
-        );
+        assert!(file12.is_file());
+        assert_eq!(manifest_status(&uri12).await, reqwest::StatusCode::OK);
+        assert_eq!(manifest_status(&uri11).await, reqwest::StatusCode::OK);
         assert_eq!(manifest_status(&uri10).await, reqwest::StatusCode::OK);
 
         // SetNext 13 + EOF de 10: se retira 10; el siguiente (13) queda servido
@@ -2613,13 +3160,20 @@ mod tests {
             reqwest::StatusCode::OK,
             "el siguiente encolado sigue servido para el avance sin cortes"
         );
+        assert_eq!(
+            manifest_status(&uri11).await,
+            reqwest::StatusCode::OK,
+            "11 sigue lingering mientras no se confirme que mpv la descartó"
+        );
+        assert!(file12.is_file(), "12 sigue lingering tras ClearNext");
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Started)
         })
         .await;
+        assert_eq!(manifest_status(&uri13).await, reqwest::StatusCode::OK);
 
-        // Stop retira el actual (13).
+        // Stop retira el actual (13) y purga los lingering (11 y 12).
         handle.cmds.send(PlayerCmd::Stop).unwrap();
         conn.expect_command(Duration::from_secs(2), |value| {
             value["command"] == json!(["stop"])
@@ -2628,6 +3182,16 @@ mod tests {
         assert!(!file13.exists());
         assert_eq!(
             manifest_status(&uri13).await,
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert!(!file11.exists());
+        assert_eq!(
+            manifest_status(&uri11).await,
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert!(!file12.exists());
+        assert_eq!(
+            manifest_status(&uri12).await,
             reqwest::StatusCode::NOT_FOUND
         );
 
@@ -2639,7 +3203,7 @@ mod tests {
                 source: multi("14"),
             })
             .unwrap();
-        let uri14 = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        let (_, uri14) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
         let file14 = expect_manifest_file(&cache_path, &uri14);
         assert_eq!(manifest_status(&uri14).await, reqwest::StatusCode::OK);
         handle
@@ -2649,7 +3213,7 @@ mod tests {
                 source: multi("15"),
             })
             .unwrap();
-        let uri15 = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        let (_, uri15) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
         let file15 = expect_manifest_file(&cache_path, &uri15);
         assert!(
             !file14.exists(),
@@ -2690,7 +3254,7 @@ mod tests {
                 source: multi("16"),
             })
             .unwrap();
-        let uri16 = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        let (_, uri16) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
         let file16 = expect_manifest_file(&cache_path, &uri16);
         assert_eq!(manifest_status(&uri16).await, reqwest::StatusCode::OK);
         drop(conn);
@@ -2742,7 +3306,7 @@ mod tests {
             })
             .unwrap();
         let mut conn = fake.accept().await;
-        let uri = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        let (_, uri) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
         let file = expect_manifest_file(cache.path(), &uri);
         let file_name = file.file_name().unwrap().to_string_lossy().into_owned();
         assert!(file.is_file());
@@ -2774,7 +3338,7 @@ mod tests {
             cache.path().to_path_buf(),
             event_tx,
             egui::Context::default(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(ShutdownControl::default()),
         );
 
         // Sesión obsoleta: el pipe fue desconectado del lado servidor, pero el
@@ -2819,10 +3383,8 @@ mod tests {
         // El reintento llegó al pipe nuevo con un único Play (no se bombea IPC
         // en este test unitario: `handle_cmd` se llama directo sobre el Worker).
         let mut conn = pipe.accept().await;
-        assert_eq!(
-            read_play_commands(&mut conn, Duration::from_secs(2)).await,
-            r"C:\music\a.wav"
-        );
+        let (_rid, uri) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(uri, r"C:\music\a.wav");
 
         // Un Play posterior sobre la sesión nueva escribe una sola vez, sin reintentos.
         let keep_going = worker
@@ -2832,10 +3394,8 @@ mod tests {
             })
             .await;
         assert!(keep_going);
-        assert_eq!(
-            read_play_commands(&mut conn, Duration::from_secs(2)).await,
-            r"C:\music\b.wav"
-        );
+        let (_rid2, uri2) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(uri2, r"C:\music\b.wav");
         assert!(
             events.try_recv().is_err(),
             "una escritura exitosa no emite Error ni reintenta"
@@ -2867,8 +3427,8 @@ mod tests {
             })
             .unwrap();
         let mut conn = fake.accept().await;
-        let uri_a = read_play_commands(&mut conn, Duration::from_secs(2)).await;
-        conn.send_load_accepted(8, Some(1)).await;
+        let (rid_a, uri_a) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_a, Some(1)).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Started)
@@ -2895,7 +3455,7 @@ mod tests {
                 source: multipart_source("c"),
             })
             .unwrap();
-        let uri_c = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        let (rid_c, uri_c) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
         assert_eq!(
             manifest_status(&uri_a).await,
             reqwest::StatusCode::NOT_FOUND
@@ -2919,7 +3479,7 @@ mod tests {
         assert_eq!(manifest_status(&uri_b).await, reqwest::StatusCode::OK);
 
         // mpv acepta el replace: C (entry 3) es la actual y se retira el next viejo (B).
-        conn.send_load_accepted(8, Some(3)).await;
+        conn.send_load_accepted(rid_c, Some(3)).await;
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Started)
@@ -2989,8 +3549,8 @@ mod tests {
             })
             .unwrap();
         let mut conn = fake.accept().await;
-        let uri_a = read_play_commands(&mut conn, Duration::from_secs(2)).await;
-        conn.send_load_accepted(8, Some(1)).await;
+        let (rid_a, uri_a) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_a, Some(1)).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Started)
@@ -3075,8 +3635,8 @@ mod tests {
             })
             .unwrap();
         let mut conn = fake.accept().await;
-        let _uri_a = read_play_commands(&mut conn, Duration::from_secs(2)).await;
-        conn.send_load_accepted(8, Some(1)).await;
+        let (rid_a, _uri_a) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_a, Some(1)).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Started)
@@ -3102,8 +3662,8 @@ mod tests {
                 source: multipart_source("c"),
             })
             .unwrap();
-        let uri_c = read_play_commands(&mut conn, Duration::from_secs(2)).await;
-        conn.send_command_error(8, "invalid parameter").await;
+        let (rid_c, uri_c) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_command_error(rid_c, "invalid parameter").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Error(_) | PlayerEvent::Started)
         })
@@ -3151,8 +3711,9 @@ mod tests {
             })
             .unwrap();
         let mut conn = fake.accept().await;
-        let uri_a = read_play_commands(&mut conn, Duration::from_secs(2)).await;
-        conn.send_load_accepted(8, Some(1)).await;
+        let (rid_a, uri_a) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_a, Some(1)).await;
+        conn.send_start_file(1).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Started)
@@ -3168,9 +3729,10 @@ mod tests {
             })
             .unwrap();
         let (rid_b, uri_b) = read_set_next_commands(&mut conn, Duration::from_secs(2)).await;
-        assert_eq!(rid_b, 9);
+        assert!(rid_b > rid_a);
 
-        // SetNext C reemplaza a B (request_id incremental distinto).
+        // SetNext C reemplaza a B (request_id incremental distinto); B pasa a
+        // lingering: sigue servida mientras mpv no confirme que la descartó.
         handle
             .cmds
             .send(PlayerCmd::SetNext {
@@ -3179,22 +3741,31 @@ mod tests {
             })
             .unwrap();
         let (rid_c, uri_c) = read_set_next_commands(&mut conn, Duration::from_secs(2)).await;
-        assert_eq!(rid_c, 10);
+        assert_eq!(rid_c, rid_b + 1);
         assert_ne!(uri_b, uri_c);
         assert_eq!(
             manifest_status(&uri_b).await,
-            reqwest::StatusCode::NOT_FOUND
+            reqwest::StatusCode::OK,
+            "B queda lingering tras ser reemplazada (sin 404 durante el handoff)"
         );
+        assert!(manifest_file_named(&cache_path, &uri_b).is_some());
         assert_eq!(manifest_status(&uri_c).await, reqwest::StatusCode::OK);
 
-        // Falla TARDÍA del intento B (request_id 9): se ignora por completo; no
-        // emite NextFailed ni retira el manifiesto de C.
+        // Falla TARDÍA del intento B (su request_id): se ignora para la UI y
+        // purga el lingering de B (mpv rechazó su append); no emite NextFailed
+        // ni retira el manifiesto de C.
         conn.send_command_error(rid_b, "loading failed").await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(
             events.try_recv().is_err(),
             "un fallo de un intento viejo no debe emitir NextFailed"
         );
+        assert_eq!(
+            manifest_status(&uri_b).await,
+            reqwest::StatusCode::NOT_FOUND,
+            "el rechazo tardío de B purga su lingering"
+        );
+        assert!(manifest_file_named(&cache_path, &uri_b).is_none());
         assert_eq!(
             manifest_status(&uri_c).await,
             reqwest::StatusCode::OK,
@@ -3265,8 +3836,8 @@ mod tests {
             })
             .unwrap();
         let mut conn = fake.accept().await;
-        let uri_first = read_play_commands(&mut conn, Duration::from_secs(2)).await;
-        conn.send_load_accepted(8, Some(1)).await;
+        let (rid_first, uri_first) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_first, Some(1)).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::Started)
@@ -3336,83 +3907,702 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn clear_next_sends_playlist_clear_before_unregistering_next_manifest() {
+    #[tokio::test]
+    async fn clear_next_lingers_next_manifest_when_mpv_already_advanced() {
+        use serde_json::json;
+
         let cache = tempfile::tempdir().unwrap();
         let cache_path = cache.path().to_path_buf();
-        let fake = FakePipe::new("clear-order");
+        let fake = FakePipe::new("clear-linger");
+        let (handle, mut events) = spawn_player_with_options(
+            fake_child_exe(),
+            fake.pipe.clone(),
+            Duration::from_secs(2),
+            cache_path.clone(),
+            egui::Context::default(),
+        );
+
+        // Play A multiparte (entry 1) y SetNext B multiparte (entry 2).
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 1,
+                source: multipart_source("a"),
+            })
+            .unwrap();
+        let mut conn = fake.accept().await;
+        let (rid_a, uri_a) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_a, Some(1)).await;
+        conn.send_start_file(1).await;
+        conn.send_event("file-loaded").await;
+        wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::Started)
+        })
+        .await;
+
+        handle
+            .cmds
+            .send(PlayerCmd::SetNext {
+                track_id: 2,
+                source: multipart_source("b"),
+            })
+            .unwrap();
+        let (rid_b, uri_b) = read_set_next_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_b, Some(2)).await;
+        assert_eq!(manifest_status(&uri_b).await, reqwest::StatusCode::OK);
+
+        // mpv ya avanzó A→B (sus eventos están encolados en el IPC), pero el
+        // worker procesa ClearNext primero: B pasa a lingering y NO se revoca.
+        handle.cmds.send(PlayerCmd::ClearNext).unwrap();
+        conn.expect_command(Duration::from_secs(2), |value| {
+            value["command"] == json!(["playlist-clear"])
+        })
+        .await;
+        assert!(manifest_file_named(&cache_path, &uri_b).is_some());
+        assert_eq!(
+            manifest_status(&uri_b).await,
+            reqwest::StatusCode::OK,
+            "B lingering sigue servida: mpv pudo haberla hecho actual"
+        );
+        assert_eq!(manifest_status(&uri_a).await, reqwest::StatusCode::OK);
+
+        // Llegan los eventos encolados: EOF de A (entry 1) → TrackEnded; se
+        // retira A pero B (lingering) sigue servida (sin 404 en el handoff).
+        conn.send_end_file_for("eof", Some(1), None).await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::TrackEnded | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::TrackEnded);
+        assert_eq!(
+            manifest_status(&uri_a).await,
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            manifest_status(&uri_b).await,
+            reqwest::StatusCode::OK,
+            "B no debe dar 404 durante el handoff"
+        );
+
+        // `start-file` de B (entry 2) la promueve de lingering a actual; su
+        // `file-loaded` emite Started.
+        conn.send_start_file(2).await;
+        conn.send_event("file-loaded").await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(
+                event,
+                PlayerEvent::Started | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
+            )
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(manifest_status(&uri_b).await, reqwest::StatusCode::OK);
+
+        // El EOF de B (entry 2) sí se acepta: TrackEnded y se retira su registro.
+        conn.send_end_file_for("eof", Some(2), None).await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::TrackEnded | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::TrackEnded);
+        assert_eq!(
+            manifest_status(&uri_b).await,
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert!(manifest_file_named(&cache_path, &uri_b).is_none());
+
+        // Segunda parte: un lingering que mpv descartó se purga en Stop.
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 3,
+                source: multipart_source("c"),
+            })
+            .unwrap();
+        let (rid_c, uri_c) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_c, Some(3)).await;
+        conn.send_start_file(3).await;
+        conn.send_event("file-loaded").await;
+        wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::Started)
+        })
+        .await;
+        handle
+            .cmds
+            .send(PlayerCmd::SetNext {
+                track_id: 4,
+                source: multipart_source("d"),
+            })
+            .unwrap();
+        let (rid_d, uri_d) = read_set_next_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_d, Some(4)).await;
+        handle.cmds.send(PlayerCmd::ClearNext).unwrap();
+        conn.expect_command(Duration::from_secs(2), |value| {
+            value["command"] == json!(["playlist-clear"])
+        })
+        .await;
+        assert_eq!(
+            manifest_status(&uri_d).await,
+            reqwest::StatusCode::OK,
+            "D queda lingering tras ClearNext"
+        );
+        assert_eq!(manifest_status(&uri_c).await, reqwest::StatusCode::OK);
+
+        handle.cmds.send(PlayerCmd::Stop).unwrap();
+        conn.expect_command(Duration::from_secs(2), |value| {
+            value["command"] == json!(["stop"])
+        })
+        .await;
+        wait_manifest_gone(&cache_path, &uri_d).await;
+        assert_eq!(
+            manifest_status(&uri_d).await,
+            reqwest::StatusCode::NOT_FOUND,
+            "Stop purga los lingering"
+        );
+        assert_eq!(
+            manifest_status(&uri_c).await,
+            reqwest::StatusCode::NOT_FOUND
+        );
+
+        let outcome = handle.shutdown_blocking(Duration::from_secs(3));
+        assert_eq!(outcome, Ok(()));
+        assert!(manifest_files_under(&cache_path).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn set_next_after_mpv_advanced_lingers_replaced_entry_and_promotes_it() {
+        let cache = tempfile::tempdir().unwrap();
+        let cache_path = cache.path().to_path_buf();
+        let fake = FakePipe::new("setnext-linger");
+        let (handle, mut events) = spawn_player_with_options(
+            fake_child_exe(),
+            fake.pipe.clone(),
+            Duration::from_secs(2),
+            cache_path.clone(),
+            egui::Context::default(),
+        );
+
+        // Play A multiparte (entry 1) y SetNext B multiparte (entry 2).
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 1,
+                source: multipart_source("a"),
+            })
+            .unwrap();
+        let mut conn = fake.accept().await;
+        let (rid_a, uri_a) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_a, Some(1)).await;
+        conn.send_start_file(1).await;
+        conn.send_event("file-loaded").await;
+        wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::Started)
+        })
+        .await;
+        handle
+            .cmds
+            .send(PlayerCmd::SetNext {
+                track_id: 2,
+                source: multipart_source("b"),
+            })
+            .unwrap();
+        let (rid_b, uri_b) = read_set_next_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_b, Some(2)).await;
+
+        // mpv ya avanzó a B, pero el worker procesa SetNext C antes que el EOF
+        // de A: B pasa a lingering (sigue servida) y C queda como siguiente.
+        handle
+            .cmds
+            .send(PlayerCmd::SetNext {
+                track_id: 3,
+                source: multipart_source("c"),
+            })
+            .unwrap();
+        let (rid_c, uri_c) = read_set_next_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_c, Some(4)).await;
+        assert!(manifest_file_named(&cache_path, &uri_b).is_some());
+        assert_eq!(
+            manifest_status(&uri_b).await,
+            reqwest::StatusCode::OK,
+            "B reemplazada queda lingering (mpv pudo haberla hecho actual)"
+        );
+        assert_eq!(manifest_status(&uri_c).await, reqwest::StatusCode::OK);
+        assert_eq!(manifest_status(&uri_a).await, reqwest::StatusCode::OK);
+
+        // Eventos encolados de mpv: EOF de A (entry 1) → TrackEnded; A se
+        // retira, B sigue servida y C sigue esperando en `next` (no se promueve
+        // a ciegas porque hay lingering).
+        conn.send_end_file_for("eof", Some(1), None).await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::TrackEnded | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::TrackEnded);
+        assert_eq!(
+            manifest_status(&uri_a).await,
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(manifest_status(&uri_b).await, reqwest::StatusCode::OK);
+        assert_eq!(manifest_status(&uri_c).await, reqwest::StatusCode::OK);
+
+        // `start-file` de B (entry 2) la promueve a actual; C queda como siguiente.
+        conn.send_start_file(2).await;
+        conn.send_event("file-loaded").await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(
+                event,
+                PlayerEvent::Started | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
+            )
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(manifest_status(&uri_b).await, reqwest::StatusCode::OK);
+
+        // EOF de B (entry 2) → TrackEnded; recién ahora se retira B y C pasa a
+        // ser la actual (sigue servida).
+        conn.send_end_file_for("eof", Some(2), None).await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::TrackEnded | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::TrackEnded);
+        assert_eq!(
+            manifest_status(&uri_b).await,
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert!(manifest_file_named(&cache_path, &uri_b).is_none());
+        assert_eq!(
+            manifest_status(&uri_c).await,
+            reqwest::StatusCode::OK,
+            "C queda como actual al terminar B"
+        );
+
+        // `start-file` de C (entry 4) + file-loaded → Started; su EOF la retira.
+        conn.send_start_file(4).await;
+        conn.send_event("file-loaded").await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(
+                event,
+                PlayerEvent::Started | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
+            )
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::Started);
+        conn.send_end_file_for("eof", Some(4), None).await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::TrackEnded | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::TrackEnded);
+        assert_eq!(
+            manifest_status(&uri_c).await,
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert!(manifest_files_under(&cache_path).is_empty());
+
+        let outcome = handle.shutdown_blocking(Duration::from_secs(3));
+        assert_eq!(outcome, Ok(()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn play_attempt_replies_are_matched_to_their_own_attempt() {
+        let cache = tempfile::tempdir().unwrap();
+        let cache_path = cache.path().to_path_buf();
+        let fake = FakePipe::new("play-attempts");
+        let (handle, mut events) = spawn_player_with_options(
+            fake_child_exe(),
+            fake.pipe.clone(),
+            Duration::from_secs(2),
+            cache_path.clone(),
+            egui::Context::default(),
+        );
+
+        // Play A (multiparte) sin reply todavía.
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 1,
+                source: multipart_source("a"),
+            })
+            .unwrap();
+        let mut conn = fake.accept().await;
+        let (rid_a, uri_a) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+
+        // Play B antes del reply de A: cada intento tiene su propio request_id.
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 2,
+                source: multipart_source("b"),
+            })
+            .unwrap();
+        let (rid_b, uri_b) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_ne!(rid_a, rid_b);
+        assert_eq!(
+            manifest_status(&uri_a).await,
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(manifest_status(&uri_b).await, reqwest::StatusCode::OK);
+
+        // Reply TARDÍO de A (aceptado con entry 1) y su EOF: no deben tocar a B.
+        conn.send_load_accepted(rid_a, Some(1)).await;
+        conn.send_end_file_for("eof", Some(1), None).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            events.try_recv().is_err(),
+            "el reply/EOF viejos de A no deben emitir eventos sobre B"
+        );
+        assert_eq!(
+            manifest_status(&uri_b).await,
+            reqwest::StatusCode::OK,
+            "el EOF viejo de A no debe retirar el manifiesto de B"
+        );
+
+        // Recién el reply de B (entry 2) acepta la carga actual.
+        conn.send_load_accepted(rid_b, Some(2)).await;
+        conn.send_start_file(2).await;
+        conn.send_event("file-loaded").await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(
+                event,
+                PlayerEvent::Started | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
+            )
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(manifest_status(&uri_b).await, reqwest::StatusCode::OK);
+
+        // Otro EOF tardío de A (entry 1) se ignora; el de B (entry 2) termina.
+        conn.send_end_file_for("eof", Some(1), None).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(events.try_recv().is_err());
+        assert_eq!(manifest_status(&uri_b).await, reqwest::StatusCode::OK);
+        conn.send_end_file_for("eof", Some(2), None).await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::TrackEnded | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::TrackEnded);
+        assert_eq!(
+            manifest_status(&uri_b).await,
+            reqwest::StatusCode::NOT_FOUND
+        );
+
+        // Segunda parte: un rechazo TARDÍO de C no debe afectar a D.
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 3,
+                source: multipart_source("c"),
+            })
+            .unwrap();
+        let (rid_c, _uri_c) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 4,
+                source: multipart_source("d"),
+            })
+            .unwrap();
+        let (rid_d, uri_d) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_command_error(rid_c, "stale rejection").await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            events.try_recv().is_err(),
+            "el rechazo tardío de C no debe emitir Error ni tocar D"
+        );
+        assert_eq!(manifest_status(&uri_d).await, reqwest::StatusCode::OK);
+
+        conn.send_load_accepted(rid_d, Some(5)).await;
+        conn.send_start_file(5).await;
+        conn.send_event("file-loaded").await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(
+                event,
+                PlayerEvent::Started | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
+            )
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::Started);
+        conn.send_end_file_for("eof", Some(5), None).await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::TrackEnded | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::TrackEnded);
+
+        let outcome = handle.shutdown_blocking(Duration::from_secs(3));
+        assert_eq!(outcome, Ok(()));
+        assert!(manifest_files_under(&cache_path).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn worker_ignores_delayed_file_loaded_of_superseded_entry() {
+        let cache = tempfile::tempdir().unwrap();
+        let fake = FakePipe::new("delayed-loaded");
+        let (handle, mut events) = spawn_player_with_options(
+            fake_child_exe(),
+            fake.pipe.clone(),
+            Duration::from_secs(2),
+            cache.path().to_path_buf(),
+            egui::Context::default(),
+        );
+
+        // Play A: su `start-file` (entry 1) llega, pero su `file-loaded` queda
+        // encolado/demorado.
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 1,
+                source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
+            })
+            .unwrap();
+        let mut conn = fake.accept().await;
+        let (rid_a, uri_a) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(uri_a, r"C:\music\a.wav");
+        conn.send_load_accepted(rid_a, Some(1)).await;
+        conn.send_start_file(1).await;
+
+        // Play B reemplaza a A antes de que llegue el `file-loaded` de A.
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 2,
+                source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
+            })
+            .unwrap();
+        let (rid_b, uri_b) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(uri_b, r"C:\music\b.wav");
+
+        // Llega el `file-loaded` viejo de A (sin id propio): el worker lo
+        // asocia al `start-file` de A (entry 1, superado) y NO emite Started.
+        conn.send_event("file-loaded").await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            events.try_recv().is_err(),
+            "el file-loaded demorado de A no debe emitirse como Started de B"
+        );
+
+        // Reply de B (entry 2) + su `start-file` + `file-loaded` → Started de B.
+        conn.send_load_accepted(rid_b, Some(2)).await;
+        conn.send_start_file(2).await;
+        conn.send_event("file-loaded").await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::Started | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::Started);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(events.try_recv().is_err(), "un solo Started para B");
+
+        // El EOF de B (entry 2) se acepta normalmente.
+        conn.send_end_file_for("eof", Some(2), None).await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::TrackEnded | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::TrackEnded);
+
+        let outcome = handle.shutdown_blocking(Duration::from_secs(3));
+        assert_eq!(outcome, Ok(()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn worker_follows_redirect_of_current_entry_and_ignores_stale_redirect() {
+        let cache = tempfile::tempdir().unwrap();
+        let fake = FakePipe::new("redirect");
+        let (handle, mut events) = spawn_player_with_options(
+            fake_child_exe(),
+            fake.pipe.clone(),
+            Duration::from_secs(2),
+            cache.path().to_path_buf(),
+            egui::Context::default(),
+        );
+
+        // Play de un .m3u local: entry 1; mpv la reemplaza por la entry 2.
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 1,
+                source: PlaySource::Local(PathBuf::from(r"C:\music\lista.m3u")),
+            })
+            .unwrap();
+        let mut conn = fake.accept().await;
+        let (rid_a, _uri_a) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_a, Some(1)).await;
+
+        // Redirect de una entrada ajena: se ignora.
+        conn.send_redirect(99, 100).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(events.try_recv().is_err());
+
+        // Redirect real de la entry 1 → entry 2: no emite TrackEnded ni Started,
+        // pero actualiza la identidad actual a la entry 2.
+        conn.send_redirect(1, 2).await;
+        conn.send_start_file(2).await;
+        conn.send_event("file-loaded").await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(
+                event,
+                PlayerEvent::Started | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
+            )
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::Started, "un redirect no emite TrackEnded");
+
+        // El EOF de la entry reemplazada (1) se ignora; el de la entry 2 cierra.
+        conn.send_end_file_for("eof", Some(1), None).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            events.try_recv().is_err(),
+            "el EOF de la entry original reemplazada por el redirect se ignora"
+        );
+        conn.send_end_file_for("eof", Some(2), None).await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::TrackEnded | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::TrackEnded);
+
+        let outcome = handle.shutdown_blocking(Duration::from_secs(3));
+        assert_eq!(outcome, Ok(()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn write_deadline_governs_success_and_expired_batch_never_succeeds() {
+        let fake = FakePipe::new("write-deadline");
+        let pipe = fake.pipe.clone();
+        let (client, _conn) = tokio::join!(
+            mpv::connect_pipe(&pipe, Duration::from_secs(1)),
+            fake.accept()
+        );
+        let client = client.expect("conectar pipe de prueba");
+        let (_read_half, mut writer) = tokio::io::split(client);
+        let control = ShutdownControl::default();
+        let line = "{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":1}\n".to_owned();
+
+        // Un lote con deadline ya vencido no puede devolver Ok aunque el pipe
+        // tenga espacio para escribir de inmediato.
+        let expired = tokio::time::Instant::now() - Duration::from_millis(1);
+        let result =
+            write_all_lines_until(&mut writer, std::slice::from_ref(&line), &control, expired)
+                .await;
+        assert!(
+            matches!(result, Err(WriteFailure::TimedOut)),
+            "un lote vencido debe devolver TimedOut, llegó {result:?}"
+        );
+
+        // Un lote que completa antes del deadline sí devuelve Ok.
+        let ok_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let result = write_all_lines_until(&mut writer, &[line], &control, ok_deadline).await;
+        assert!(
+            result.is_ok(),
+            "un lote dentro del deadline debe escribir: {result:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn play_canceled_by_shutdown_is_not_retried() {
+        let cache = tempfile::tempdir().unwrap();
+        let fake = FakePipe::new("cancel-play");
         let pipe_name = fake.pipe.clone();
-        let (event_tx, _events) = unbounded_channel();
+        let (event_tx, mut events) = unbounded_channel();
+        let control = Arc::new(ShutdownControl::default());
         let mut worker = Worker::new(
             fake_child_exe(),
             pipe_name,
-            Duration::from_secs(2),
-            cache_path.clone(),
+            Duration::from_millis(200),
+            cache.path().to_path_buf(),
             event_tx,
             egui::Context::default(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&control),
         );
 
+        // Apagado ya pedido: el Play lanza mpv, su escritura se cancela en el
+        // acto y el intento NO debe reintentarse con otro lanzamiento.
+        control.request();
         assert!(
             worker
                 .handle_cmd(PlayerCmd::Play {
                     track_id: 1,
-                    source: multipart_source("cur"),
+                    source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
                 })
                 .await
         );
-        let mut conn = fake.accept().await;
-        let uri_current = read_play_commands(&mut conn, Duration::from_secs(2)).await;
-        assert!(
-            worker
-                .handle_cmd(PlayerCmd::SetNext {
-                    track_id: 2,
-                    source: multipart_source("next"),
-                })
-                .await
-        );
-        let (_rid, uri_next) = read_set_next_commands(&mut conn, Duration::from_secs(2)).await;
-        assert_eq!(manifest_status(&uri_current).await, reqwest::StatusCode::OK);
-        assert_eq!(manifest_status(&uri_next).await, reqwest::StatusCode::OK);
-
-        // Retrasar 300 ms la baja del manifiesto: si `playlist-clear` se escribe
-        // ANTES de retirar el registro, el pipe lo recibe enseguida (< 150 ms).
-        worker
-            .manifests
-            .as_ref()
-            .unwrap()
-            .set_unregister_delay(Some(Duration::from_millis(300)));
-        let started = Instant::now();
-        // En otro hilo del runtime: el retraso simulado bloquea ese hilo, no al
-        // lector del pipe falso.
-        let clear_task = tokio::spawn(async move {
-            let keep_going = worker.handle_cmd(PlayerCmd::ClearNext).await;
-            (keep_going, worker)
-        });
-        conn.expect_command(Duration::from_secs(3), |value| {
-            value["command"] == serde_json::json!(["playlist-clear"])
-        })
-        .await;
-        let received_after = started.elapsed();
-        let (keep_going, mut worker) = clear_task.await.expect("tarea ClearNext");
-        assert!(keep_going);
-        assert!(
-            received_after < Duration::from_millis(150),
-            "playlist-clear debe escribirse antes de retirar el manifiesto (llegó a los {received_after:?})"
-        );
-        worker
-            .manifests
-            .as_ref()
-            .unwrap()
-            .set_unregister_delay(None);
-        assert!(manifest_file_named(&cache_path, &uri_next).is_none());
         assert_eq!(
-            manifest_status(&uri_next).await,
-            reqwest::StatusCode::NOT_FOUND
+            worker.launch_attempts, 1,
+            "un Play cancelado por apagado no debe relanzar mpv"
         );
-        assert_eq!(manifest_status(&uri_current).await, reqwest::StatusCode::OK);
+        assert!(worker.session.is_none());
+        assert!(
+            events.try_recv().is_err(),
+            "la cancelación por apagado no emite eventos"
+        );
         assert_eq!(worker.cleanup().await, Ok(()));
-        assert!(manifest_files_under(&cache_path).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failed_startup_child_exit_is_retained_until_confirmed() {
+        let cache = tempfile::tempdir().unwrap();
+        let fake = FakePipe::new("startup-child");
+        let pipe_name = fake.pipe.clone();
+        drop(fake); // sin servidor: `connect_pipe` agota el timeout de 150 ms
+        let (event_tx, _events) = unbounded_channel();
+        let mut worker = Worker::new(
+            fake_child_exe(),
+            pipe_name,
+            Duration::from_millis(150),
+            cache.path().to_path_buf(),
+            event_tx,
+            egui::Context::default(),
+            Arc::new(ShutdownControl::default()),
+        );
+
+        // 1) Fallo de conexión en `launch_session`: el hijo lanzado se termina
+        // con el helper acotado; si la confirmación falla, se retiene.
+        worker.fail_next_termination.store(true, Ordering::SeqCst);
+        let error = worker
+            .ensure_session()
+            .await
+            .expect_err("sin pipe el lanzamiento debe fallar");
+        assert!(
+            error.contains("no se pudo conectar"),
+            "mensaje inesperado: {error}"
+        );
+        assert_eq!(
+            worker.unconfirmed_children.len(),
+            1,
+            "el hijo del lanzamiento fallido debe retenerse"
+        );
+        assert!(
+            worker.unconfirmed_children[0]
+                .error
+                .contains("fallo simulado")
+        );
+        // El apagado verificado confirma la salida y limpia el error retenido.
+        assert_eq!(worker.cleanup().await, Ok(()));
+        assert!(worker.unconfirmed_children.is_empty());
+
+        // 2) `dispose_failed_child` (ruta de fallo de volumen inicial): retiene
+        // el hijo si no se confirma y lo confirma/limpia en el chequeo siguiente.
+        worker.fail_next_termination.store(true, Ordering::SeqCst);
+        let child = spawn_sleeper_child();
+        let first = worker.dispose_failed_child(child).await;
+        assert!(
+            first
+                .expect_err("debe informar el fallo")
+                .contains("fallo simulado")
+        );
+        assert_eq!(worker.unconfirmed_children.len(), 1);
+        assert_eq!(worker.cleanup().await, Ok(()));
+        assert!(worker.unconfirmed_children.is_empty());
     }
 
     #[cfg(windows)]
@@ -3437,10 +4627,19 @@ mod tests {
         // Se acepta la conexión pero no se lee nunca: el buffer del pipe se
         // llena y la escritura siguiente del worker queda bloqueada.
         let _conn = fake.accept().await;
-        for _ in 0..4000 {
-            let _ = handle.cmds.send(PlayerCmd::SetVolume(50));
+        // Sin leer el pipe, mandar tandas de comandos hasta que el hook de test
+        // confirme que una escritura quedó efectivamente pendiente (buffer lleno).
+        let fill_started = Instant::now();
+        while handle.shutdown_control.pending_writes() == 0 {
+            for _ in 0..64 {
+                let _ = handle.cmds.send(PlayerCmd::SetVolume(50));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(
+                fill_started.elapsed() < Duration::from_secs(3),
+                "ninguna escritura del worker quedó pendiente con el pipe sin leer"
+            );
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
 
         let started = Instant::now();
         let outcome = handle.shutdown_blocking(Duration::from_secs(2));
@@ -3480,8 +4679,17 @@ mod tests {
             })
             .unwrap();
         let _conn = fake.accept().await;
-        for _ in 0..4000 {
-            let _ = handle.cmds.send(PlayerCmd::SetVolume(50));
+        // Esperar (con hook) a que una escritura quede realmente pendiente.
+        let fill_started = Instant::now();
+        while handle.shutdown_control.pending_writes() == 0 {
+            for _ in 0..64 {
+                let _ = handle.cmds.send(PlayerCmd::SetVolume(50));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(
+                fill_started.elapsed() < Duration::from_secs(3),
+                "ninguna escritura del worker quedó pendiente con el pipe sin leer"
+            );
         }
 
         let started = Instant::now();
@@ -3518,7 +4726,7 @@ mod tests {
             cache.path().to_path_buf(),
             event_tx,
             egui::Context::default(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(ShutdownControl::default()),
         );
         let (_ipc_tx, ipc_rx) = unbounded_channel();
 
