@@ -6,6 +6,7 @@ mod app;
 mod auth;
 mod config;
 mod i18n;
+mod player;
 mod queue;
 mod ui;
 
