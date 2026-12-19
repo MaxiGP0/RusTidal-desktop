@@ -199,11 +199,22 @@ pub enum ApiEvent {
 
 #[derive(Clone, Debug)]
 pub enum WorkerCmd {
-    StartLogin { attempt_id: u64 },
-    CancelLogin { attempt_id: u64 },
+    StartLogin {
+        attempt_id: u64,
+    },
+    CancelLogin {
+        attempt_id: u64,
+    },
     SignOut,
-    Request { id: RequestId, req: ApiRequest },
-    Shutdown,
+    Request {
+        id: RequestId,
+        req: ApiRequest,
+    },
+    Shutdown {
+        /// Optional acknowledgement sent after the worker runtime has stopped
+        /// emitting events (tasks cancelled), used for graceful shutdown.
+        ack: Option<std::sync::mpsc::Sender<()>>,
+    },
 }
 
 #[derive(Clone)]
@@ -238,7 +249,23 @@ impl ApiHandle {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.cmds.send(WorkerCmd::Shutdown);
+        let _ = self.cmds.send(WorkerCmd::Shutdown { ack: None });
+    }
+
+    /// Graceful shutdown: asks the worker to stop, waits until its runtime has
+    /// shut down (no more events can be emitted), and returns whether the
+    /// acknowledgement arrived within `timeout`. Any events emitted before the
+    /// stop remain queued in the event receiver for the caller to drain.
+    pub fn shutdown_and_wait(&self, timeout: Duration) -> bool {
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        if self
+            .cmds
+            .send(WorkerCmd::Shutdown { ack: Some(ack_tx) })
+            .is_err()
+        {
+            return false;
+        }
+        matches!(ack_rx.recv_timeout(timeout), Ok(()))
     }
 }
 
@@ -287,12 +314,6 @@ pub const INVALID_DEVICE_LIFETIME_CODE: &str = "invalid_device_lifetime";
 const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const MIN_RETRY_BACKOFF: Duration = Duration::from_millis(1);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RetryKind {
-    TokenRefresh,
-    SessionLookup,
-}
 
 struct ClientSlot {
     client: Arc<ApiClient>,
@@ -426,7 +447,7 @@ fn worker_main(
             return;
         }
     };
-    runtime.block_on(worker_loop(
+    let shutdown_ack = runtime.block_on(worker_loop(
         cfg,
         endpoints,
         &mut cmd_rx,
@@ -434,7 +455,12 @@ fn worker_main(
         ctx,
         retry_initial_backoff,
     ));
+    // Cancel every spawned task first: after this returns no task can emit
+    // events, so an acknowledgement is a true "worker stopped" barrier.
     runtime.shutdown_timeout(Duration::from_secs(1));
+    if let Some(ack) = shutdown_ack {
+        let _ = ack.send(());
+    }
 }
 
 async fn worker_loop(
@@ -444,7 +470,7 @@ async fn worker_loop(
     event_tx: UnboundedSender<ApiEvent>,
     ctx: egui::Context,
     retry_initial_backoff: Duration,
-) {
+) -> Option<std::sync::mpsc::Sender<()>> {
     let state = Arc::new(Mutex::new(WorkerState {
         cfg: initial_cfg,
         client: None,
@@ -459,9 +485,9 @@ async fn worker_loop(
     let startup = {
         let guard = lock_state(&state);
         let stored = guard.cfg.refresh_token.is_some() || guard.cfg.access_token.is_some();
-        stored.then(|| (guard.cfg.clone(), guard.cfg.token_valid_at(Utc::now())))
+        stored.then(|| guard.cfg.clone())
     };
-    if let Some((cfg_snapshot, cached_valid)) = startup {
+    if let Some(cfg_snapshot) = startup {
         let (generation, client) = {
             let mut guard = lock_state(&state);
             install_client_locked(
@@ -477,12 +503,12 @@ async fn worker_loop(
             state.clone(),
             client,
             generation,
-            cached_valid,
             event_tx.clone(),
             ctx.clone(),
             retry_initial_backoff,
         ));
     }
+    let mut shutdown_ack: Option<std::sync::mpsc::Sender<()>> = None;
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -619,7 +645,7 @@ async fn worker_loop(
                     }
                 });
             }
-            WorkerCmd::Shutdown => {
+            WorkerCmd::Shutdown { ack } => {
                 let handle = {
                     let mut guard = lock_state(&state);
                     guard.session_generation = guard.session_generation.wrapping_add(1);
@@ -629,6 +655,7 @@ async fn worker_loop(
                 if let Some(handle) = handle {
                     handle.abort();
                 }
+                shutdown_ack = ack;
                 break;
             }
         }
@@ -640,6 +667,7 @@ async fn worker_loop(
     if let Some(handle) = handle {
         handle.abort();
     }
+    shutdown_ack
 }
 
 /// Forwards `TokenUpdate`s from one client generation; once the session
@@ -730,89 +758,90 @@ async fn run_startup_probe(
     state: Arc<Mutex<WorkerState>>,
     client: Arc<ApiClient>,
     generation: u64,
-    cached_valid: bool,
     event_tx: UnboundedSender<ApiEvent>,
     ctx: egui::Context,
     retry_initial_backoff: Duration,
 ) {
-    match client.access_token().await {
-        Ok(_) => {
-            // A refresh already fetched `/sessions` (best effort) and queued
-            // the updated metadata; only a cached token needs the lookup here.
-            if !cached_valid || !client_is_active(&state, &client, generation) {
-                return;
-            }
-            match client.refresh_session_best_effort().await {
-                Ok(()) => {}
-                Err(ApiError::Unauthorized(detail)) => {
-                    tracing::debug!(
-                        reason = %detail,
-                        "consulta de sesión rechazada al arrancar; se conserva la sesión"
-                    );
-                }
-                Err(_) => {
-                    let spawn_retry = {
-                        let guard = lock_state(&state);
-                        if slot_matches(&guard, &client, generation) {
-                            emit(
-                                &event_tx,
-                                &ctx,
-                                ApiEvent::Connectivity {
-                                    session_generation: generation,
-                                    offline: true,
-                                },
-                            );
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if spawn_retry {
-                        tokio::spawn(run_offline_retry(
-                            state,
-                            client,
-                            generation,
-                            event_tx,
-                            ctx,
-                            retry_initial_backoff,
-                            RetryKind::SessionLookup,
-                        ));
-                    }
-                }
-            }
-        }
-        Err(ApiError::Unauthorized(detail)) => {
+    match client.sync_session_startup().await {
+        Ok(()) => {}
+        Err(SessionSyncError::GrantRejected(err)) => {
+            let detail = match err {
+                ApiError::Unauthorized(detail) => detail,
+                other => other.to_string(),
+            };
             expire_session(&state, &client, generation, detail, &event_tx, &ctx);
         }
-        Err(_) => {
-            let spawn_retry = {
-                let guard = lock_state(&state);
-                if slot_matches(&guard, &client, generation) {
-                    emit(
-                        &event_tx,
-                        &ctx,
-                        ApiEvent::Connectivity {
-                            session_generation: generation,
-                            offline: true,
-                        },
-                    );
-                    true
-                } else {
-                    false
-                }
-            };
-            if spawn_retry {
-                tokio::spawn(run_offline_retry(
-                    state,
-                    client,
-                    generation,
-                    event_tx,
-                    ctx,
-                    retry_initial_backoff,
-                    RetryKind::TokenRefresh,
-                ));
-            }
+        Err(SessionSyncError::LookupFailed(ApiError::Unauthorized(detail))) => {
+            tracing::debug!(
+                reason = %detail,
+                "consulta de sesión rechazada al arrancar; se conserva la sesión"
+            );
         }
+        Err(SessionSyncError::GrantTransport(err)) => {
+            tracing::debug!(
+                reason = %err,
+                "grant de token no disponible al arrancar; se reintentará sin cerrar sesión"
+            );
+            schedule_offline_retry(
+                &state,
+                &client,
+                generation,
+                &event_tx,
+                &ctx,
+                retry_initial_backoff,
+            );
+        }
+        Err(SessionSyncError::LookupFailed(err)) => {
+            tracing::debug!(
+                reason = %err,
+                "consulta de sesión no disponible al arrancar; se reintentará"
+            );
+            schedule_offline_retry(
+                &state,
+                &client,
+                generation,
+                &event_tx,
+                &ctx,
+                retry_initial_backoff,
+            );
+        }
+    }
+}
+
+/// Marks the active session offline and spawns the background retry loop.
+fn schedule_offline_retry(
+    state: &Arc<Mutex<WorkerState>>,
+    client: &Arc<ApiClient>,
+    generation: u64,
+    event_tx: &UnboundedSender<ApiEvent>,
+    ctx: &egui::Context,
+    retry_initial_backoff: Duration,
+) {
+    let spawn_retry = {
+        let guard = lock_state(state);
+        if slot_matches(&guard, client, generation) {
+            emit(
+                event_tx,
+                ctx,
+                ApiEvent::Connectivity {
+                    session_generation: generation,
+                    offline: true,
+                },
+            );
+            true
+        } else {
+            false
+        }
+    };
+    if spawn_retry {
+        tokio::spawn(run_offline_retry(
+            state.clone(),
+            client.clone(),
+            generation,
+            event_tx.clone(),
+            ctx.clone(),
+            retry_initial_backoff,
+        ));
     }
 }
 
@@ -840,12 +869,18 @@ fn emit_online_if_active(
     true
 }
 
-/// Retries the failed startup step while offline with exponential backoff:
-/// - `TokenRefresh`: retries the token grant; success emits online, rejection
-///   expires the session atomically.
-/// - `SessionLookup`: retries `GET /sessions` (a cached access token alone is
-///   never treated as recovery); success/authorization rejection emits online
-///   and keeps the session (session-lookup rejection never signs out).
+/// Retries the failed startup synchronization with exponential backoff using
+/// `sync_session_startup`, which distinguishes every outcome:
+/// - refresh grant transport failure (`GrantTransport`) -> keep credentials,
+///   stay offline, backoff;
+/// - refresh grant rejected (`GrantRejected`, e.g. `invalid_grant`) -> expire
+///   the session atomically;
+/// - session lookup transport failure (`LookupFailed(Transport)`) -> keep
+///   credentials, stay offline, backoff (a freshly granted token is reused so
+///   the next attempt retries only the lookup);
+/// - session lookup rejection (`LookupFailed(Unauthorized)`) -> retain the
+///   session, report online and stop retrying;
+/// - success -> report online.
 async fn run_offline_retry(
     state: Arc<Mutex<WorkerState>>,
     client: Arc<ApiClient>,
@@ -853,7 +888,6 @@ async fn run_offline_retry(
     event_tx: UnboundedSender<ApiEvent>,
     ctx: egui::Context,
     initial_backoff: Duration,
-    kind: RetryKind,
 ) {
     let max_backoff = initial_backoff.max(MAX_RETRY_BACKOFF);
     let mut backoff = initial_backoff.max(MIN_RETRY_BACKOFF);
@@ -862,37 +896,35 @@ async fn run_offline_retry(
         if !client_is_active(&state, &client, generation) {
             return;
         }
-        match kind {
-            RetryKind::TokenRefresh => match client.access_token().await {
-                Ok(_) => {
-                    emit_online_if_active(&state, &client, generation, &event_tx, &ctx);
-                    return;
-                }
-                Err(ApiError::Unauthorized(detail)) => {
-                    expire_session(&state, &client, generation, detail, &event_tx, &ctx);
-                    return;
-                }
-                Err(_) => {
-                    backoff = backoff.saturating_mul(2).min(max_backoff);
-                }
-            },
-            RetryKind::SessionLookup => match client.refresh_session_best_effort().await {
-                Ok(()) => {
-                    emit_online_if_active(&state, &client, generation, &event_tx, &ctx);
-                    return;
-                }
-                Err(ApiError::Unauthorized(detail)) => {
-                    tracing::debug!(
-                        reason = %detail,
-                        "consulta de sesión rechazada tras reintento; se conserva la sesión"
-                    );
-                    emit_online_if_active(&state, &client, generation, &event_tx, &ctx);
-                    return;
-                }
-                Err(_) => {
-                    backoff = backoff.saturating_mul(2).min(max_backoff);
-                }
-            },
+        match client.sync_session_startup().await {
+            Ok(()) => {
+                emit_online_if_active(&state, &client, generation, &event_tx, &ctx);
+                return;
+            }
+            Err(SessionSyncError::GrantRejected(err)) => {
+                let detail = match err {
+                    ApiError::Unauthorized(detail) => detail,
+                    other => other.to_string(),
+                };
+                expire_session(&state, &client, generation, detail, &event_tx, &ctx);
+                return;
+            }
+            Err(SessionSyncError::LookupFailed(ApiError::Unauthorized(detail))) => {
+                tracing::debug!(
+                    reason = %detail,
+                    "consulta de sesión rechazada tras reintento; se conserva la sesión"
+                );
+                emit_online_if_active(&state, &client, generation, &event_tx, &ctx);
+                return;
+            }
+            Err(SessionSyncError::GrantTransport(err)) => {
+                tracing::debug!(reason = %err, "reintento de grant de token fallido");
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+            }
+            Err(SessionSyncError::LookupFailed(err)) => {
+                tracing::debug!(reason = %err, "reintento de consulta de sesión fallido");
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+            }
         }
     }
 }
@@ -1515,55 +1547,107 @@ mod tests {
 
     /// Minimal HTTP test server that spawns one thread per connection, so a
     /// responder can block on a [`Gate`] without starving other requests. Used
-    /// by the deterministic race tests.
+    /// by the deterministic race tests. Dropping the fixture signals the accept
+    /// loop to stop, releases every registered gate (so pending handlers cannot
+    /// hang), joins the accept loop and joins every connection thread.
     struct GatedServer {
         addr: std::net::SocketAddr,
-        _thread: std::thread::JoinHandle<()>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        gates: Vec<Gate>,
+        accept_thread: Option<std::thread::JoinHandle<()>>,
+        connection_threads: Arc<StdMutex<Vec<std::thread::JoinHandle<()>>>>,
     }
 
     impl GatedServer {
-        fn start<F>(handler: F) -> Self
+        fn start<F>(gates: Vec<Gate>, handler: F) -> Self
         where
             F: Fn(TestHttpRequest) -> (u16, String) + Send + Sync + 'static,
         {
+            use std::sync::atomic::{AtomicBool, Ordering};
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gated server");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking gated server");
             let addr = listener.local_addr().expect("gated server addr");
             let handler = Arc::new(handler);
-            let thread = std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else {
-                        break;
-                    };
-                    let handler = handler.clone();
-                    std::thread::spawn(move || {
-                        let Some(request) = read_test_http_request(&mut stream) else {
-                            return;
-                        };
-                        let (status, body) = handler(request);
-                        let reason = match status {
-                            200 => "OK",
-                            400 => "Bad Request",
-                            401 => "Unauthorized",
-                            503 => "Service Unavailable",
-                            _ => "Error",
-                        };
-                        let response = format!(
-                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(response.as_bytes());
-                        let _ = stream.flush();
-                    });
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let connection_threads =
+                Arc::new(StdMutex::new(Vec::<std::thread::JoinHandle<()>>::new()));
+            let accept_shutdown = shutdown.clone();
+            let accept_connections = connection_threads.clone();
+            let accept_thread = std::thread::spawn(move || {
+                while !accept_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let handler = handler.clone();
+                            let connection = std::thread::spawn(move || {
+                                let Some(request) = read_test_http_request(&mut stream) else {
+                                    return;
+                                };
+                                let (status, body) = handler(request);
+                                let reason = match status {
+                                    200 => "OK",
+                                    400 => "Bad Request",
+                                    401 => "Unauthorized",
+                                    503 => "Service Unavailable",
+                                    _ => "Error",
+                                };
+                                let response = format!(
+                                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(response.as_bytes());
+                                let _ = stream.flush();
+                            });
+                            accept_connections
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .push(connection);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
                 }
             });
             Self {
                 addr,
-                _thread: thread,
+                shutdown,
+                gates,
+                accept_thread: Some(accept_thread),
+                connection_threads,
             }
         }
 
         fn base(&self) -> String {
             format!("http://{}", self.addr)
+        }
+    }
+
+    impl Drop for GatedServer {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering;
+            self.shutdown.store(true, Ordering::SeqCst);
+            // Release handlers blocked on gates so their connection threads can
+            // finish and be joined.
+            for gate in &self.gates {
+                gate.release();
+            }
+            if let Some(thread) = self.accept_thread.take() {
+                let _ = thread.join();
+            }
+            let handles = {
+                let mut guard = self
+                    .connection_threads
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            for handle in handles {
+                let _ = handle.join();
+            }
         }
     }
 
@@ -2377,6 +2461,165 @@ mod tests {
         handle.shutdown();
     }
 
+    #[test]
+    fn shutdown_command_acknowledges_after_worker_stops() {
+        let ctx = egui::Context::default();
+        let (handle, _rx) = spawn_api_worker(Config::default(), ctx);
+        assert!(
+            handle.shutdown_and_wait(Duration::from_secs(3)),
+            "worker must acknowledge graceful shutdown once its runtime stops"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_grant_success_lookup_failure_retries_lookup_without_regrant() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(token_ok("fresh-access", "fresh-refresh"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(sequence(vec![
+                ResponseTemplate::new(503).set_body_string("lookup down"),
+                session_ok("sess-recovered", 4242, "AR"),
+            ]))
+            .mount(&server)
+            .await;
+
+        let cfg = Config {
+            access_token: Some("stale-access".to_owned()),
+            refresh_token: Some("stale-refresh".to_owned()),
+            expires_at: Some("2020-01-01T00:00:00Z".to_owned()),
+            session_id: Some("old-session".to_owned()),
+            user_id: Some(1),
+            country_code: "US".to_owned(),
+            ..Config::default()
+        };
+        let ctx = egui::Context::default();
+        let (handle, mut rx) = spawn_api_worker_with_options(
+            cfg,
+            mock_endpoints(&server),
+            ctx,
+            Duration::from_millis(25),
+        );
+
+        let mut offline_events = Vec::new();
+        let mut token_updates = Vec::new();
+        let mut saw_online = false;
+        let mut saw_recovered = false;
+        while !(saw_online && saw_recovered) {
+            match next_event(&mut rx).await {
+                ApiEvent::Connectivity {
+                    session_generation: 1,
+                    offline,
+                } => {
+                    offline_events.push(offline);
+                    if !offline {
+                        saw_online = true;
+                    }
+                }
+                ApiEvent::TokensUpdated {
+                    session_generation: 1,
+                    login_attempt: None,
+                    update,
+                } => {
+                    if update.access_token == "fresh-access"
+                        && update.session_id.as_deref() == Some("sess-recovered")
+                    {
+                        saw_recovered = true;
+                    }
+                    token_updates.push(update);
+                }
+                ApiEvent::SessionExpired { .. } => {
+                    panic!("lookup transport failure must not expire the session")
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(
+            offline_events,
+            vec![true, false],
+            "lookup failure keeps offline until the lookup recovers"
+        );
+        assert!(
+            saw_recovered,
+            "recovered session metadata must be published: {token_updates:?}"
+        );
+
+        let requests = recorded(&server).await;
+        assert_eq!(
+            request_paths(&requests, "/oauth2/token").len(),
+            1,
+            "the successful grant must not be repeated while retrying the lookup"
+        );
+        assert_eq!(request_paths(&requests, "/v1/sessions").len(), 2);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn startup_lookup_retry_grant_rejection_expires_session() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})),
+            )
+            .mount(&server)
+            .await;
+
+        let mut cfg = Config::default();
+        valid_cfg(&mut cfg);
+        // Cached token is valid now but enters the 60 s refresh margin during
+        // the offline lookup retry backoff.
+        cfg.expires_at = Some(
+            (Utc::now() + TimeDelta::seconds(60) + TimeDelta::milliseconds(1200)).to_rfc3339(),
+        );
+        let ctx = egui::Context::default();
+        let (handle, mut rx) = spawn_api_worker_with_options(
+            cfg,
+            mock_endpoints(&server),
+            ctx,
+            Duration::from_millis(1800),
+        );
+
+        wait_for(&mut rx, |event| {
+            matches!(
+                event,
+                ApiEvent::Connectivity {
+                    session_generation: 1,
+                    offline: true
+                }
+            )
+        })
+        .await;
+        let (event, skipped) = wait_for(&mut rx, |event| {
+            matches!(event, ApiEvent::SessionExpired { .. })
+        })
+        .await;
+        assert!(skipped.is_empty(), "unexpected events: {skipped:?}");
+        match event {
+            ApiEvent::SessionExpired {
+                session_generation,
+                detail,
+            } => {
+                assert_eq!(session_generation, 1);
+                assert!(detail.contains("invalid_grant"), "{detail}");
+            }
+            other => panic!("expected SessionExpired, got {other:?}"),
+        }
+        let requests = recorded(&server).await;
+        assert_eq!(request_paths(&requests, "/v1/sessions").len(), 1);
+        assert_eq!(request_paths(&requests, "/oauth2/token").len(), 1);
+        handle.shutdown();
+    }
+
     #[tokio::test]
     async fn startup_offline_emits_connectivity_and_retries_until_online() {
         let server = MockServer::start().await;
@@ -2540,22 +2783,25 @@ mod tests {
         let release_device_token = Gate::new();
         let refresh_gate = release_refresh.clone();
         let device_gate = release_device_token.clone();
-        let auth = GatedServer::start(move |request| {
-            if request.path.ends_with("/oauth2/device_authorization") {
-                return (200, device_auth_json(1, 300).to_string());
-            }
-            if request.path.ends_with("/oauth2/token") {
-                if request.body.contains("grant_type=refresh_token") {
-                    refresh_gate.wait();
-                    return (401, json!({"error": "invalid_grant"}).to_string());
+        let auth = GatedServer::start(
+            vec![release_refresh.clone(), release_device_token.clone()],
+            move |request| {
+                if request.path.ends_with("/oauth2/device_authorization") {
+                    return (200, device_auth_json(1, 300).to_string());
                 }
-                if request.body.contains("device_code=") {
-                    device_gate.wait();
-                    return (200, token_json("login-access", "login-refresh").to_string());
+                if request.path.ends_with("/oauth2/token") {
+                    if request.body.contains("grant_type=refresh_token") {
+                        refresh_gate.wait();
+                        return (401, json!({"error": "invalid_grant"}).to_string());
+                    }
+                    if request.body.contains("device_code=") {
+                        device_gate.wait();
+                        return (200, token_json("login-access", "login-refresh").to_string());
+                    }
                 }
-            }
-            (404, "{}".to_owned())
-        });
+                (404, "{}".to_owned())
+            },
+        );
         let endpoints = Endpoints {
             auth: format!("{}/oauth2", auth.base()),
             v1: format!("{}/v1", sessions.uri()),
@@ -2755,7 +3001,7 @@ mod tests {
         // Gate the old session's v2 401 until the new login has committed.
         let release_old_request = Gate::new();
         let old_request_gate = release_old_request.clone();
-        let v2 = GatedServer::start(move |request| {
+        let v2 = GatedServer::start(vec![old_request_gate.clone()], move |request| {
             if request.path.ends_with("/v2/userCollectionArtists/me") {
                 old_request_gate.wait();
                 return (
@@ -3328,32 +3574,35 @@ mod tests {
         let poll_gate = release_access_only_poll.clone();
         let device_polls = Arc::new(StdMutex::new(0_usize));
         let polls_handler = device_polls.clone();
-        let auth = GatedServer::start(move |request| {
-            if request.path.ends_with("/oauth2/device_authorization") {
-                return (200, device_auth_json(1, 300).to_string());
-            }
-            if request.path.ends_with("/oauth2/token") {
-                if request.body.contains("grant_type=refresh_token") {
-                    refresh_gate.wait();
-                    return (401, json!({"error": "invalid_grant"}).to_string());
+        let auth = GatedServer::start(
+            vec![release_refresh.clone(), release_access_only_poll.clone()],
+            move |request| {
+                if request.path.ends_with("/oauth2/device_authorization") {
+                    return (200, device_auth_json(1, 300).to_string());
                 }
-                if request.body.contains("device_code=") {
-                    let poll_number = {
-                        let mut count = polls_handler
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        *count += 1;
-                        *count
-                    };
-                    if poll_number == 1 {
-                        poll_gate.wait();
-                        return (200, token_json_without_refresh("access-only").to_string());
+                if request.path.ends_with("/oauth2/token") {
+                    if request.body.contains("grant_type=refresh_token") {
+                        refresh_gate.wait();
+                        return (401, json!({"error": "invalid_grant"}).to_string());
                     }
-                    return (200, token_json("new-access", "new-refresh").to_string());
+                    if request.body.contains("device_code=") {
+                        let poll_number = {
+                            let mut polls = polls_handler
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            *polls += 1;
+                            *polls
+                        };
+                        if poll_number == 1 {
+                            poll_gate.wait();
+                            return (200, token_json_without_refresh("access-only").to_string());
+                        }
+                        return (200, token_json("new-access", "new-refresh").to_string());
+                    }
                 }
-            }
-            (404, "{}".to_owned())
-        });
+                (404, "{}".to_owned())
+            },
+        );
         let endpoints = Endpoints {
             auth: format!("{}/oauth2", auth.base()),
             v1: format!("{}/v1", sessions.uri()),

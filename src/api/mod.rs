@@ -65,6 +65,19 @@ pub enum ApiError {
     Api { status: u16, message: String },
 }
 
+/// Detailed outcome of the startup/retry session synchronization, preserving
+/// which step failed: a rejected refresh grant expires the session, a lookup
+/// rejection retains it, and transport failures stay offline and retry.
+#[derive(Debug)]
+pub(crate) enum SessionSyncError {
+    /// The refresh-token grant was rejected (`invalid_grant` etc.).
+    GrantRejected(ApiError),
+    /// The refresh-token grant failed transiently (transport/timeout).
+    GrantTransport(ApiError),
+    /// `/sessions` failed after a usable access token was obtained.
+    LookupFailed(ApiError),
+}
+
 /// Transport failure of a checked request, split by whether the request may
 /// already have reached the server. Endpoints whose replay could duplicate a
 /// side effect (like creating a playlist) use this to tell a connect-phase
@@ -163,49 +176,69 @@ impl ApiClient {
         self.refresh_token(None).await
     }
 
+    /// Startup/retry synchronization: ensure a usable access token (cached or
+    /// via one refresh grant) and synchronize `GET {v1}/sessions` exactly once,
+    /// distinguishing grant failures from lookup failures.
+    ///
+    /// - Cached valid token: only the session lookup runs; a lookup failure is
+    ///   `LookupFailed` (session metadata preserved).
+    /// - Expired/missing token: the grant runs first. Grant rejection is
+    ///   `GrantRejected`, grant transport failure `GrantTransport`. If the
+    ///   grant succeeds but the lookup fails, the renewed credentials are
+    ///   published with the cached metadata (so the new refresh token can be
+    ///   persisted) and `LookupFailed` is returned; the next call with the
+    ///   fresh cached token retries only the lookup without repeating the grant.
+    pub(crate) async fn sync_session_startup(&self) -> Result<(), SessionSyncError> {
+        let cached = {
+            let tokens = self.tokens.read().await;
+            tokens.valid_access_token(Utc::now())
+        };
+        match cached {
+            Some(access_token) => match self.fetch_and_commit_session(&access_token, true).await {
+                Ok(()) => Ok(()),
+                Err(err) => Err(SessionSyncError::LookupFailed(err)),
+            },
+            None => self.grant_then_sync_lookup().await,
+        }
+    }
+
+    async fn grant_then_sync_lookup(&self) -> Result<(), SessionSyncError> {
+        let (access_token, refreshed) = match self.grant_access_token(None).await {
+            Ok(result) => result,
+            Err(ApiError::Unauthorized(detail)) => {
+                return Err(SessionSyncError::GrantRejected(ApiError::Unauthorized(
+                    detail,
+                )));
+            }
+            Err(err) => return Err(SessionSyncError::GrantTransport(err)),
+        };
+        match self.fetch_and_commit_session(&access_token, true).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if refreshed {
+                    // Publish the renewed credentials with cached metadata so the
+                    // new refresh token is persisted even though lookup failed.
+                    self.emit_token_update_if_current(&access_token).await;
+                }
+                Err(SessionSyncError::LookupFailed(err))
+            }
+        }
+    }
+
     /// Re-reads `GET {v1}/sessions` with the current access token and updates
     /// session id/user/country, emitting one [`TokenUpdate`].
     ///
-    /// The outcome is returned so callers (the startup probe) can distinguish
-    /// a transport failure (stay offline and retry the lookup later) from an
-    /// authorization rejection (kept session, logged without token values).
-    /// The previous session metadata is preserved on any error.
+    /// Returns the outcome (transport failure vs authorization rejection) while
+    /// preserving the previous session metadata on any error.
+    #[allow(dead_code)] // Kept as the simple public wrapper; the worker uses `sync_session_startup`.
     pub async fn refresh_session_best_effort(&self) -> Result<(), ApiError> {
-        let access_token = match self.access_token().await {
-            Ok(token) => token,
-            Err(err) => {
-                tracing::debug!(
-                    reason = %err,
-                    "no se pudo obtener un token para actualizar la sesión"
-                );
-                return Err(err);
-            }
-        };
-        match auth::fetch_session(&self.http, &self.endpoints.v1, &access_token).await {
-            Ok(session) => {
-                {
-                    let mut auth_state = self.auth_write();
-                    auth_state.session_id = Some(session.session_id);
-                    auth_state.user_id = Some(session.user_id);
-                    auth_state.country_code = session.country_code;
-                }
-                self.emit_token_update().await;
-                Ok(())
-            }
-            Err(auth::AuthError::Rejected(detail)) => {
-                tracing::debug!(
-                    reason = %detail,
-                    "sesión rechazada al actualizar; se conserva la anterior"
-                );
-                Err(ApiError::Unauthorized(detail))
-            }
-            Err(auth::AuthError::Transport(detail)) => {
-                tracing::debug!(
-                    reason = %detail,
-                    "no se pudo actualizar la sesión; se conserva la anterior"
-                );
-                Err(ApiError::Transport(detail))
-            }
+        match self.sync_session_startup().await {
+            Ok(()) => Ok(()),
+            Err(
+                SessionSyncError::GrantRejected(err)
+                | SessionSyncError::GrantTransport(err)
+                | SessionSyncError::LookupFailed(err),
+            ) => Err(err),
         }
     }
 
@@ -386,25 +419,27 @@ impl ApiClient {
         query
     }
 
-    /// Refreshes the access token under the tokens write lock.
+    /// Performs the refresh-token grant under the tokens write lock.
     ///
     /// `rejected` carries the token the server just answered 401 to: a forced
     /// refresh, unless another task already replaced it with a valid token.
     /// `None` is the proactive path, which re-checks freshness inside the lock
-    /// so concurrent callers only refresh once.
-    async fn refresh_token(&self, rejected: Option<&str>) -> Result<String, ApiError> {
+    /// so concurrent callers only refresh once. Returns `(access_token,
+    /// performed_grant)`; `performed_grant == false` means a concurrent caller
+    /// already installed a valid token.
+    async fn grant_access_token(&self, rejected: Option<&str>) -> Result<(String, bool), ApiError> {
         let mut tokens = self.tokens.write().await;
         let now = Utc::now();
         match rejected {
             None => {
                 if let Some(token) = tokens.valid_access_token(now) {
-                    return Ok(token);
+                    return Ok((token, false));
                 }
             }
             Some(stale) => {
                 if let Some(current) = tokens.access_token.as_deref() {
                     if current != stale && tokens.valid_access_token(now).is_some() {
-                        return Ok(current.to_owned());
+                        return Ok((current.to_owned(), false));
                     }
                 }
             }
@@ -452,31 +487,81 @@ impl ApiClient {
 
         tokens.access_token = Some(access_token.clone());
         tokens.expires_at = Some(expiry);
+        Ok((access_token, true))
+    }
 
-        // Best-effort session lookup: a hiccup keeps the previous session id
-        // and never fails the token refresh.
-        match auth::fetch_session(&self.http, &self.endpoints.v1, &access_token).await {
-            Ok(session) => {
-                let mut auth_state = self.auth_write();
-                auth_state.session_id = Some(session.session_id);
-                auth_state.user_id = Some(session.user_id);
-                auth_state.country_code = session.country_code;
-            }
-            Err(err) => {
-                tracing::debug!(
-                    reason = %err,
-                    "no se pudo actualizar la sesión tras renovar el token"
-                );
-            }
+    /// Refreshes the access token for a request (proactive or 401 retry).
+    /// The session lookup stays best effort on this path: a hiccup keeps the
+    /// previous session metadata and never fails the token refresh.
+    async fn refresh_token(&self, rejected: Option<&str>) -> Result<String, ApiError> {
+        let (access_token, refreshed) = self.grant_access_token(rejected).await?;
+        if !refreshed {
+            return Ok(access_token);
         }
-
-        drop(tokens);
-        self.emit_token_update().await;
+        if let Err(err) = self.fetch_and_commit_session(&access_token, false).await {
+            tracing::debug!(
+                reason = %err,
+                "no se pudo actualizar la sesión tras renovar el token; se conserva la anterior"
+            );
+        }
+        self.emit_token_update_if_current(&access_token).await;
         Ok(access_token)
     }
 
-    async fn emit_token_update(&self) {
-        let tokens = self.tokens.read().await;
+    /// Fetches `GET /sessions` for `access_token` and, when the token is still
+    /// current, commits the session metadata and optionally publishes one
+    /// [`TokenUpdate`].
+    ///
+    /// The tokens read guard is held from the staleness check through the
+    /// metadata commit and publish, so a lookup result for an already-replaced
+    /// token is discarded and can never be paired with a newer token.
+    async fn fetch_and_commit_session(
+        &self,
+        access_token: &str,
+        emit: bool,
+    ) -> Result<(), ApiError> {
+        match auth::fetch_session(&self.http, &self.endpoints.v1, access_token).await {
+            Ok(session) => {
+                let tokens = self.tokens.read().await;
+                if tokens.access_token.as_deref() != Some(access_token) {
+                    tracing::debug!(
+                        "consulta de sesión obsoleta tras renovar el token; se descarta"
+                    );
+                    return Ok(());
+                }
+                {
+                    let mut auth_state = self.auth_write();
+                    auth_state.session_id = Some(session.session_id);
+                    auth_state.user_id = Some(session.user_id);
+                    auth_state.country_code = session.country_code;
+                }
+                if emit {
+                    self.emit_token_update_locked(&tokens);
+                }
+                drop(tokens);
+                Ok(())
+            }
+            Err(auth::AuthError::Rejected(detail)) => {
+                tracing::debug!(
+                    reason = %detail,
+                    "sesión rechazada al actualizar; se conserva la anterior"
+                );
+                Err(ApiError::Unauthorized(detail))
+            }
+            Err(auth::AuthError::Transport(detail)) => {
+                tracing::debug!(
+                    reason = %detail,
+                    "no se pudo actualizar la sesión; se conserva la anterior"
+                );
+                Err(ApiError::Transport(detail))
+            }
+        }
+    }
+
+    /// Publishes one [`TokenUpdate`] using an already-held tokens read guard
+    /// (never re-acquires `tokens`, so it cannot deadlock with a waiting
+    /// refresh writer).
+    fn emit_token_update_locked(&self, tokens: &TokenState) {
         let auth_state = self.auth_read();
         let (Some(access_token), Some(expires_at)) =
             (tokens.access_token.clone(), tokens.expires_at)
@@ -494,6 +579,13 @@ impl ApiClient {
         };
         // No receiver means the app is shutting down or does not persist tokens.
         let _ = self.token_tx.send(update);
+    }
+
+    async fn emit_token_update_if_current(&self, access_token: &str) {
+        let tokens = self.tokens.read().await;
+        if tokens.access_token.as_deref() == Some(access_token) {
+            self.emit_token_update_locked(&tokens);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1619,6 +1711,334 @@ mod tests {
         let address = listener.local_addr().expect("local address");
         drop(listener);
         format!("http://{address}")
+    }
+
+    #[derive(Clone)]
+    struct TestGate {
+        inner: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl TestGate {
+        fn new() -> Self {
+            Self {
+                inner: std::sync::Arc::new((
+                    std::sync::Mutex::new(false),
+                    std::sync::Condvar::new(),
+                )),
+            }
+        }
+
+        fn wait(&self) {
+            let (lock, cv) = &*self.inner;
+            let mut open = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*open {
+                open = cv
+                    .wait(open)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        fn release(&self) {
+            let (lock, cv) = &*self.inner;
+            let mut open = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *open = true;
+            cv.notify_all();
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_session_startup_distinguishes_grant_and_lookup_outcomes() {
+        // Cached fresh token + lookup transport failure -> LookupFailed(Transport).
+        let lookup_down = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+            .mount(&lookup_down)
+            .await;
+        let cfg = fresh_config("fresh-token");
+        let (client, mut rx) = client_for(&cfg, &lookup_down);
+        let err = client.sync_session_startup().await.unwrap_err();
+        assert!(
+            matches!(err, SessionSyncError::LookupFailed(ApiError::Transport(_))),
+            "expected LookupFailed(Transport), got {err:?}"
+        );
+        assert_eq!(client.session_id().as_deref(), Some("sess-old"));
+        assert!(rx.try_recv().is_err());
+        assert!(
+            requests_to(&lookup_down, "/oauth2/token").await.is_empty(),
+            "cached token lookup must not trigger a grant"
+        );
+
+        // Cached fresh token + lookup 401 -> LookupFailed(Unauthorized), session kept.
+        let lookup_rejected = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_json(json!({"error": "invalid_token"})),
+            )
+            .mount(&lookup_rejected)
+            .await;
+        let (client, mut rx) = client_for(&cfg, &lookup_rejected);
+        let err = client.sync_session_startup().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SessionSyncError::LookupFailed(ApiError::Unauthorized(_))
+            ),
+            "expected LookupFailed(Unauthorized), got {err:?}"
+        );
+        assert_eq!(
+            client.session_id().as_deref(),
+            Some("sess-old"),
+            "rejection retains session"
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(
+            requests_to(&lookup_rejected, "/oauth2/token")
+                .await
+                .is_empty()
+        );
+
+        // Expired token + grant transport failure -> GrantTransport, no lookup.
+        let mut expired_cfg = fresh_config("old-access");
+        expired_cfg.expires_at = Some((Utc::now() - TimeDelta::seconds(5)).to_rfc3339());
+        let grant_down = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+            .mount(&grant_down)
+            .await;
+        let (client, _rx) = client_for(&expired_cfg, &grant_down);
+        let err = client.sync_session_startup().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SessionSyncError::GrantTransport(ApiError::Transport(_))
+            ),
+            "expected GrantTransport, got {err:?}"
+        );
+        assert!(requests_to(&grant_down, "/v1/sessions").await.is_empty());
+
+        // Expired token + rejected grant -> GrantRejected, no lookup.
+        let grant_rejected = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})),
+            )
+            .mount(&grant_rejected)
+            .await;
+        let (client, _rx) = client_for(&expired_cfg, &grant_rejected);
+        let err = client.sync_session_startup().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SessionSyncError::GrantRejected(ApiError::Unauthorized(_))
+            ),
+            "expected GrantRejected, got {err:?}"
+        );
+        assert!(
+            requests_to(&grant_rejected, "/v1/sessions")
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_session_startup_grant_success_lookup_failure_retries_without_regrant() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "fresh-access",
+                "refresh_token": "fresh-refresh",
+                "expires_in": 3600,
+                "user": {"userId": 99, "countryCode": "UY"}
+            })))
+            .mount(&server)
+            .await;
+        let lookup_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls = lookup_calls.clone();
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(move |_request: &wiremock::Request| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(503).set_body_string("lookup down")
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "sessionId": "sess-recovered",
+                        "userId": 4242,
+                        "countryCode": "AR"
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let mut cfg = fresh_config("old-access");
+        cfg.expires_at = Some((Utc::now() - TimeDelta::seconds(5)).to_rfc3339());
+        let (client, mut rx) = client_for(&cfg, &server);
+
+        // First sync: grant succeeds, lookup fails -> LookupFailed(Transport),
+        // renewed credentials published with cached metadata.
+        let err = client.sync_session_startup().await.unwrap_err();
+        assert!(
+            matches!(err, SessionSyncError::LookupFailed(ApiError::Transport(_))),
+            "expected LookupFailed(Transport), got {err:?}"
+        );
+        let first_update = rx
+            .try_recv()
+            .expect("granted credentials must be published");
+        assert_eq!(first_update.access_token, "fresh-access");
+        assert_eq!(first_update.refresh_token.as_deref(), Some("fresh-refresh"));
+        assert_eq!(first_update.session_id.as_deref(), Some("sess-old"));
+        assert_eq!(requests_to(&server, "/oauth2/token").await.len(), 1);
+
+        // Second sync: cached fresh token -> retries ONLY the lookup (no regrant).
+        assert!(client.sync_session_startup().await.is_ok());
+        assert_eq!(client.session_id().as_deref(), Some("sess-recovered"));
+        let second_update = rx.try_recv().expect("recovered session metadata published");
+        assert_eq!(second_update.access_token, "fresh-access");
+        assert_eq!(second_update.session_id.as_deref(), Some("sess-recovered"));
+        assert!(
+            rx.try_recv().is_err(),
+            "exactly one update per sync attempt"
+        );
+        assert_eq!(
+            requests_to(&server, "/oauth2/token").await.len(),
+            1,
+            "a successful grant must not be repeated to retry the lookup"
+        );
+        assert_eq!(requests_to(&server, "/v1/sessions").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sync_session_startup_in_margin_grant_rejection_is_not_a_lookup_rejection() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})),
+            )
+            .mount(&server)
+            .await;
+
+        let cfg = fresh_config("fresh-token");
+        let (client, _rx) = client_for(&cfg, &server);
+        // Lookup fails while token is still fresh.
+        assert!(matches!(
+            client.sync_session_startup().await.unwrap_err(),
+            SessionSyncError::LookupFailed(ApiError::Transport(_))
+        ));
+        // Token enters the refresh margin; the next lookup attempt triggers a
+        // token grant, whose rejection must be classified as GrantRejected.
+        {
+            let mut tokens = client.tokens.write().await;
+            tokens.expires_at = Some(Utc::now() - TimeDelta::seconds(5));
+        }
+        let err = client.sync_session_startup().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SessionSyncError::GrantRejected(ApiError::Unauthorized(_))
+            ),
+            "grant rejection must not be misclassified as lookup rejection, got {err:?}"
+        );
+        assert_eq!(requests_to(&server, "/oauth2/token").await.len(), 1);
+        assert_eq!(
+            requests_to(&server, "/v1/sessions").await.len(),
+            1,
+            "rejected grant must not issue another lookup"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_session_lookup_with_stale_token_is_discarded() {
+        use std::sync::Arc;
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let gate = TestGate::new();
+        let handler_gate = gate.clone();
+        let lookup_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(move |_request: &wiremock::Request| {
+                let _ = arrived_tx.send(());
+                handler_gate.wait();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "sessionId": "sess-stale-A",
+                    "userId": 1,
+                    "countryCode": "AR"
+                }))
+            })
+            .mount(&lookup_server)
+            .await;
+
+        let auth_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "token-b",
+                "refresh_token": "refresh-b",
+                "expires_in": 3600
+            })))
+            .mount(&auth_server)
+            .await;
+
+        let endpoints = Endpoints {
+            auth: format!("{}/oauth2", auth_server.uri()),
+            v1: format!("{}/v1", lookup_server.uri()),
+            v2: format!("{}/v2", lookup_server.uri()),
+        };
+        let cfg = fresh_config("token-a");
+        let (tx, mut rx) = unbounded_channel();
+        let client = Arc::new(ApiClient::new(&cfg, endpoints, tx));
+
+        let lookup_client = client.clone();
+        let lookup_task = tokio::spawn(async move { lookup_client.sync_session_startup().await });
+
+        // Wait until the lookup for token A is in flight.
+        tokio::task::spawn_blocking(move || {
+            arrived_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("lookup request arrived")
+        })
+        .await
+        .unwrap();
+
+        // A token refresh installs token B while A's lookup is still pending.
+        {
+            let mut tokens = client.tokens.write().await;
+            tokens.expires_at = Some(Utc::now() - TimeDelta::seconds(5));
+        }
+        let (token_b, refreshed) = client.grant_access_token(None).await.unwrap();
+        assert!(refreshed);
+        assert_eq!(token_b, "token-b");
+
+        gate.release();
+        assert!(
+            matches!(lookup_task.await.unwrap(), Ok(())),
+            "stale lookup is discarded without error"
+        );
+
+        // A's metadata must not be committed/published against token B.
+        assert_eq!(client.session_id().as_deref(), Some("sess-old"));
+        assert_eq!(client.country_code(), "AR");
+        assert!(
+            rx.try_recv().is_err(),
+            "stale lookup must not publish a token update"
+        );
+        assert_eq!(
+            client.tokens.read().await.access_token.as_deref(),
+            Some("token-b")
+        );
     }
 
     #[tokio::test]

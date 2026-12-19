@@ -217,6 +217,7 @@ impl Default for Config {
 impl Config {
     /// True when a non-empty access token exists and its RFC 3339 expiry lies
     /// more than 60 seconds in the future (proactive refresh margin).
+    #[allow(dead_code)] // Public startup helper; the worker now checks validity via ApiClient.
     pub fn token_valid_at(&self, now: DateTime<Utc>) -> bool {
         let Some(token) = self.access_token.as_deref() else {
             return false;
@@ -292,33 +293,58 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Loads `config.json`. A missing file yields defaults; an unreadable or
-/// invalid file is quarantined (best effort) as `config.json.corrupt` and
-/// defaults are returned so startup never fails.
-pub fn load_config(paths: &Paths) -> Config {
+/// Fallible, non-mutating read of `config.json`. `Ok(None)` means the file does
+/// not exist; read/parse errors are returned without quarantining and without
+/// falling back to defaults. Parse errors only expose the serde error class and
+/// position (never the offending value, which could contain auth tokens).
+fn read_config_file(paths: &Paths) -> Result<Option<Config>, String> {
     let path = paths.config_file();
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("no se pudo leer config.json: {err}")),
+    };
+    match serde_json::from_slice::<Config>(&bytes) {
+        Ok(cfg) => Ok(Some(cfg)),
+        Err(err) => Err(format!(
+            "config.json inválido (clase {:?}, línea {}, columna {})",
+            err.classify(),
+            err.line(),
+            err.column()
+        )),
+    }
+}
+
+/// Startup recovery loader: a missing file yields defaults; an unreadable or
+/// invalid file is quarantined (best effort) as `config.json.corrupt` and
+/// defaults are returned so startup never fails.
+///
+/// The per-profile lock is held across the read and the quarantine decision so
+/// a profile saved by another instance after our read can never be renamed by
+/// path. If the lock cannot be acquired (e.g. read-only directory) the file is
+/// read without mutating/quarantining it.
+pub fn load_config(paths: &Paths) -> Config {
+    let lock = match ProfileLock::acquire(paths) {
+        Ok(lock) => Some(lock),
         Err(err) => {
-            tracing::warn!("no se pudo leer config.json: {err}");
-            let _ = quarantine(&path);
-            return Config::default();
+            tracing::warn!(
+                reason = %err,
+                "no se pudo bloquear el perfil al leer config.json; lectura sin cuarentena"
+            );
+            None
         }
     };
-
-    match serde_json::from_slice::<Config>(&bytes) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            // Log only the error class and position: serde's message can quote
-            // the offending value, and config.json may hold auth tokens.
+    match read_config_file(paths) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => Config::default(),
+        Err(reason) => {
             tracing::warn!(
-                category = ?err.classify(),
-                line = err.line(),
-                column = err.column(),
-                "config.json inválido, se mueve a cuarentena"
+                reason = %reason,
+                "config.json ilegible o inválido, se mueve a cuarentena"
             );
-            let _ = quarantine(&path);
+            if lock.is_some() {
+                let _ = quarantine(&paths.config_file());
+            }
             Config::default()
         }
     }
@@ -394,25 +420,34 @@ impl Config {
     }
 }
 
+/// Outcome of a conditional save or clear command: whether it actually wrote
+/// `config.json` or skipped because the disk profile belonged to another/newer
+/// login (binding mismatch, nonfatal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Applied,
+    SkippedBindingMismatch,
+}
+
 enum ConfigWriteCmd {
     /// Fresh device-login commit: overwrite the profile unconditionally under
     /// the lock.
     SaveFresh {
         cfg: Config,
-        ack: std::sync::mpsc::Sender<Result<(), String>>,
+        ack: std::sync::mpsc::Sender<Result<WriteOutcome, String>>,
     },
     /// Session-owned write (token renewal, prefs of an existing session):
     /// compare-and-swap; skipped when the disk binding differs from `expected`.
     SaveConditional {
         cfg: Config,
         expected: CredentialBinding,
-        ack: std::sync::mpsc::Sender<Result<(), String>>,
+        ack: std::sync::mpsc::Sender<Result<WriteOutcome, String>>,
     },
     /// Expiry/sign-out clear: reload under the lock and clear credentials only
     /// when the disk binding still equals `expected`.
     ClearSessionIfMatches {
         expected: CredentialBinding,
-        ack: std::sync::mpsc::Sender<Result<(), String>>,
+        ack: std::sync::mpsc::Sender<Result<WriteOutcome, String>>,
     },
     Flush {
         ack: std::sync::mpsc::Sender<Result<(), String>>,
@@ -421,10 +456,14 @@ enum ConfigWriteCmd {
 
 /// Single background writer that serializes every configuration mutation so
 /// an older snapshot can never overwrite a later clear. Writes happen off the
-/// UI frame-drain path. Every command returns its actual write outcome through
-/// an ack channel, and [`ConfigWriter::flush`] is a real persistence barrier
-/// (returns the first write error accumulated since the previous flush, or
-/// `Ok(())` once everything queued before it reached disk).
+/// UI frame-drain path. Every command returns its actual outcome (`Applied` /
+/// `SkippedBindingMismatch`) or I/O/parse error through an ack channel.
+///
+/// [`ConfigWriter::flush`] is a barrier for **processing** queued commands and
+/// reporting I/O/parse errors (first error accumulated since the previous
+/// flush): `Ok(())` means no queued command failed with an I/O/parse error, not
+/// that every command wrote to disk — a conditional command skipped on binding
+/// mismatch is a nonfatal `Ok(SkippedBindingMismatch)`.
 pub struct ConfigWriter {
     tx: Option<std::sync::mpsc::Sender<ConfigWriteCmd>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -444,8 +483,11 @@ impl ConfigWriter {
     }
 
     /// Fresh device-login commit: overwrites auth unconditionally under the
-    /// profile lock.
-    pub fn save_fresh(&self, cfg: Config) -> std::sync::mpsc::Receiver<Result<(), String>> {
+    /// profile lock (always `Applied` on success).
+    pub fn save_fresh(
+        &self,
+        cfg: Config,
+    ) -> std::sync::mpsc::Receiver<Result<WriteOutcome, String>> {
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         if let Some(tx) = &self.tx {
             let _ = tx.send(ConfigWriteCmd::SaveFresh { cfg, ack: ack_tx });
@@ -455,12 +497,12 @@ impl ConfigWriter {
 
     /// Session-owned write: writes only when the on-disk credential binding
     /// still equals `expected`; otherwise leaves the newer disk profile alone
-    /// and reports `Ok(())` (skipped).
+    /// and reports `Ok(SkippedBindingMismatch)`.
     pub fn save_conditional(
         &self,
         cfg: Config,
         expected: CredentialBinding,
-    ) -> std::sync::mpsc::Receiver<Result<(), String>> {
+    ) -> std::sync::mpsc::Receiver<Result<WriteOutcome, String>> {
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         if let Some(tx) = &self.tx {
             let _ = tx.send(ConfigWriteCmd::SaveConditional {
@@ -474,11 +516,12 @@ impl ConfigWriter {
 
     /// Reloads the on-disk profile under the lock and clears its credentials
     /// only when it still matches `expected` (the rejected session). Returns
-    /// the actual write result (errors included).
+    /// `Applied` only when credentials were actually removed; a missing file or
+    /// a different binding reports `SkippedBindingMismatch`.
     pub fn clear_session_if_matches(
         &self,
         expected: CredentialBinding,
-    ) -> std::sync::mpsc::Receiver<Result<(), String>> {
+    ) -> std::sync::mpsc::Receiver<Result<WriteOutcome, String>> {
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         if let Some(tx) = &self.tx {
             let _ = tx.send(ConfigWriteCmd::ClearSessionIfMatches {
@@ -489,9 +532,10 @@ impl ConfigWriter {
         ack_rx
     }
 
-    /// Persistence barrier: waits until every command queued before this call
-    /// has been processed and returns the first actual write error accumulated
-    /// since the previous flush (or `Ok(())` when all writes succeeded).
+    /// Barrier for processing queued commands: waits until every command
+    /// queued before this call has been processed and returns the first actual
+    /// I/O/parse error accumulated since the previous flush. It does NOT prove
+    /// every command wrote to disk (binding-mismatch skips are nonfatal).
     pub fn flush(&self) -> Result<(), String> {
         let Some(tx) = &self.tx else {
             return Err("config writer unavailable".to_owned());
@@ -521,7 +565,7 @@ fn with_profile_lock<T>(paths: &Paths, f: impl FnOnce() -> Result<T, String>) ->
     f()
 }
 
-fn record_unflushed_error(accumulated: &mut Option<String>, result: &Result<(), String>) {
+fn record_unflushed_error(accumulated: &mut Option<String>, result: &Result<WriteOutcome, String>) {
     if let Err(err) = result
         && accumulated.is_none()
     {
@@ -535,29 +579,21 @@ fn run_config_writer(paths: Paths, rx: std::sync::mpsc::Receiver<ConfigWriteCmd>
         match cmd {
             ConfigWriteCmd::SaveFresh { cfg, ack } => {
                 let result = with_profile_lock(&paths, || {
-                    write_config_unlocked(&paths, &cfg).map_err(|err| err.to_string())
+                    write_config_unlocked(&paths, &cfg)
+                        .map(|()| WriteOutcome::Applied)
+                        .map_err(|err| err.to_string())
                 });
                 record_unflushed_error(&mut unflushed_error, &result);
                 let _ = ack.send(result);
             }
             ConfigWriteCmd::SaveConditional { cfg, expected, ack } => {
-                let result = with_profile_lock(&paths, || {
-                    let disk = load_config(&paths);
-                    if disk.credential_binding() != expected {
-                        tracing::info!(
-                            "config.json en disco pertenece a otra sesión; no se sobrescribe"
-                        );
-                        return Ok(());
-                    }
-                    write_config_unlocked(&paths, &cfg).map_err(|err| err.to_string())
-                });
+                let result =
+                    with_profile_lock(&paths, || conditional_save_locked(&paths, &cfg, &expected));
                 record_unflushed_error(&mut unflushed_error, &result);
                 let _ = ack.send(result);
             }
             ConfigWriteCmd::ClearSessionIfMatches { expected, ack } => {
-                let result = with_profile_lock(&paths, || {
-                    clear_session_on_disk_if_matches(&paths, &expected)
-                });
+                let result = with_profile_lock(&paths, || clear_session_locked(&paths, &expected));
                 record_unflushed_error(&mut unflushed_error, &result);
                 let _ = ack.send(result);
             }
@@ -568,20 +604,52 @@ fn run_config_writer(paths: Paths, rx: std::sync::mpsc::Receiver<ConfigWriteCmd>
     }
 }
 
+/// Compare-and-swap session save using a fallible non-mutating read. Must be
+/// called with the profile lock held. A missing file is the empty profile
+/// (binding all `None`); read/parse errors fail the command instead of
+/// falling back to defaults.
+fn conditional_save_locked(
+    paths: &Paths,
+    cfg: &Config,
+    expected: &CredentialBinding,
+) -> Result<WriteOutcome, String> {
+    match read_config_file(paths)? {
+        Some(disk) => {
+            if disk.credential_binding() != *expected {
+                tracing::info!("config.json en disco pertenece a otra sesión; no se sobrescribe");
+                return Ok(WriteOutcome::SkippedBindingMismatch);
+            }
+        }
+        None => {
+            if *expected != CredentialBinding::default() {
+                return Ok(WriteOutcome::SkippedBindingMismatch);
+            }
+        }
+    }
+    write_config_unlocked(paths, cfg)
+        .map(|()| WriteOutcome::Applied)
+        .map_err(|err| err.to_string())
+}
+
 /// Clears the on-disk session only when the disk profile still carries the
 /// exact rejected credential binding; another instance's newer login wins.
-/// Must be called with the profile lock held.
-fn clear_session_on_disk_if_matches(
+/// A missing profile reports `SkippedBindingMismatch` (nothing removed). Must
+/// be called with the profile lock held and uses a fallible non-mutating read.
+fn clear_session_locked(
     paths: &Paths,
     expected: &CredentialBinding,
-) -> Result<(), String> {
-    let mut disk = load_config(paths);
+) -> Result<WriteOutcome, String> {
+    let Some(mut disk) = read_config_file(paths)? else {
+        return Ok(WriteOutcome::SkippedBindingMismatch);
+    };
     if disk.credential_binding() != *expected {
         tracing::info!("config.json en disco pertenece a otra sesión; no se limpia");
-        return Ok(());
+        return Ok(WriteOutcome::SkippedBindingMismatch);
     }
     disk.clear_auth();
-    write_config_unlocked(paths, &disk).map_err(|err| err.to_string())
+    write_config_unlocked(paths, &disk)
+        .map(|()| WriteOutcome::Applied)
+        .map_err(|err| err.to_string())
 }
 
 /// Renames `path` to `<name>.corrupt`, replacing any previous quarantine file.
@@ -900,7 +968,9 @@ mod tests {
         assert!(!PathBuf::from(tmp).exists(), "no temp file must remain");
     }
 
-    fn wait_ack(rx: std::sync::mpsc::Receiver<Result<(), String>>) -> Result<(), String> {
+    fn wait_ack(
+        rx: std::sync::mpsc::Receiver<Result<WriteOutcome, String>>,
+    ) -> Result<WriteOutcome, String> {
         rx.recv_timeout(std::time::Duration::from_secs(5))
             .expect("writer must acknowledge the command")
     }
@@ -919,9 +989,15 @@ mod tests {
 
         let signed_in = sample_config();
         let binding = signed_in.credential_binding();
-        assert_eq!(wait_ack(writer.save_fresh(signed_in.clone())), Ok(()));
+        assert_eq!(
+            wait_ack(writer.save_fresh(signed_in.clone())),
+            Ok(WriteOutcome::Applied)
+        );
         // The later clear is queued after the token snapshot and must win.
-        assert_eq!(wait_ack(writer.clear_session_if_matches(binding)), Ok(()));
+        assert_eq!(
+            wait_ack(writer.clear_session_if_matches(binding)),
+            Ok(WriteOutcome::Applied)
+        );
         assert_eq!(writer.flush(), Ok(()));
         assert!(
             paths.config_lock_file().is_file(),
@@ -957,7 +1033,11 @@ mod tests {
         save_config(&paths, &session_b).unwrap();
 
         let writer = ConfigWriter::spawn(paths.clone());
-        assert_eq!(wait_ack(writer.clear_session_if_matches(binding_a)), Ok(()));
+        assert_eq!(
+            wait_ack(writer.clear_session_if_matches(binding_a)),
+            Ok(WriteOutcome::SkippedBindingMismatch),
+            "a skipped clear must be distinguishable from an applied clear"
+        );
         assert_eq!(writer.flush(), Ok(()));
 
         let disk = load_config(&paths);
@@ -970,7 +1050,7 @@ mod tests {
         save_config(&paths, &session_a).unwrap();
         assert_eq!(
             wait_ack(writer.clear_session_if_matches(session_a.credential_binding())),
-            Ok(())
+            Ok(WriteOutcome::Applied)
         );
         assert_eq!(writer.flush(), Ok(()));
         let disk = load_config(&paths);
@@ -999,7 +1079,7 @@ mod tests {
         let writer = ConfigWriter::spawn(paths.clone());
         assert_eq!(
             wait_ack(writer.save_conditional(renewed.clone(), binding_a.clone())),
-            Ok(())
+            Ok(WriteOutcome::Applied)
         );
         assert_eq!(writer.flush(), Ok(()));
         assert_eq!(load_config(&paths), renewed);
@@ -1011,7 +1091,10 @@ mod tests {
         session_b.session_id = Some("newer-session".into());
         session_b.prefs.volume = 33;
         let other_writer = ConfigWriter::spawn(paths.clone());
-        assert_eq!(wait_ack(other_writer.save_fresh(session_b.clone())), Ok(()));
+        assert_eq!(
+            wait_ack(other_writer.save_fresh(session_b.clone())),
+            Ok(WriteOutcome::Applied)
+        );
         assert_eq!(other_writer.flush(), Ok(()));
 
         // ...then this instance's successful refresh tries to save A's tokens
@@ -1020,7 +1103,7 @@ mod tests {
         stale_renewal.access_token = Some("stale-renewed-access".into());
         assert_eq!(
             wait_ack(writer.save_conditional(stale_renewal, binding_a)),
-            Ok(())
+            Ok(WriteOutcome::SkippedBindingMismatch)
         );
         assert_eq!(writer.flush(), Ok(()));
         assert_eq!(
@@ -1069,10 +1152,98 @@ mod tests {
         std::fs::remove_dir_all(tmp_dir_blocker(&paths2)).unwrap();
         assert_eq!(
             wait_ack(writer2.clear_session_if_matches(session.credential_binding())),
-            Ok(())
+            Ok(WriteOutcome::Applied)
         );
         assert_eq!(writer2.flush(), Ok(()));
         assert!(load_config(&paths2).access_token.is_none());
+    }
+
+    #[test]
+    fn config_writer_conditional_commands_fail_on_unreadable_profile_without_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let corrupt = b"{not json";
+        std::fs::write(paths.config_file(), corrupt).unwrap();
+
+        let writer = ConfigWriter::spawn(paths.clone());
+        let session = sample_config();
+        let save_result =
+            wait_ack(writer.save_conditional(session.clone(), CredentialBinding::default()));
+        assert!(
+            save_result.is_err(),
+            "CAS save must fail when the existing profile cannot be parsed, not branch on defaults"
+        );
+        assert!(writer.flush().is_err());
+        assert_eq!(
+            std::fs::read(paths.config_file()).unwrap(),
+            corrupt,
+            "CAS paths must not quarantine/mutate the unreadable profile"
+        );
+        assert!(!paths.config_file().with_extension("json.corrupt").exists());
+
+        let clear_result = wait_ack(writer.clear_session_if_matches(session.credential_binding()));
+        assert!(
+            clear_result.is_err(),
+            "CAS clear must fail when the profile cannot be read"
+        );
+        assert!(writer.flush().is_err());
+        assert_eq!(std::fs::read(paths.config_file()).unwrap(), corrupt);
+
+        // Missing file is the empty profile: an empty-binding conditional save
+        // applies, while clearing a nonempty binding is a nonfatal skip.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = temp_paths(&dir2);
+        let writer2 = ConfigWriter::spawn(paths2.clone());
+        let prefs_only = Config::default();
+        assert_eq!(
+            wait_ack(writer2.save_conditional(prefs_only.clone(), CredentialBinding::default())),
+            Ok(WriteOutcome::Applied)
+        );
+        assert_eq!(load_config(&paths2), prefs_only);
+        std::fs::remove_file(paths2.config_file()).unwrap();
+        assert_eq!(
+            wait_ack(writer2.clear_session_if_matches(session.credential_binding())),
+            Ok(WriteOutcome::SkippedBindingMismatch)
+        );
+        assert!(
+            !paths2.config_file().exists(),
+            "clearing a missing profile must not create one"
+        );
+    }
+
+    #[test]
+    fn startup_load_does_not_quarantine_a_newer_valid_login_saved_concurrently() {
+        for _ in 0..12 {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = temp_paths(&dir);
+            std::fs::create_dir_all(&paths.config_dir).unwrap();
+            std::fs::write(paths.config_file(), b"{corrupt").unwrap();
+            let valid = sample_config();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+            let load_barrier = barrier.clone();
+            let load_paths = paths.clone();
+            let loader = std::thread::spawn(move || {
+                load_barrier.wait();
+                let _ = load_config(&load_paths);
+            });
+            let save_barrier = barrier.clone();
+            let save_paths = paths.clone();
+            let saved = valid.clone();
+            let saver = std::thread::spawn(move || {
+                save_barrier.wait();
+                save_config(&save_paths, &saved).unwrap();
+            });
+            loader.join().unwrap();
+            saver.join().unwrap();
+
+            assert_eq!(
+                load_config(&paths),
+                valid,
+                "a valid login saved by another instance must remain at config.json"
+            );
+        }
     }
 
     #[test]

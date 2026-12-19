@@ -329,6 +329,10 @@ pub async fn fetch_session(
         return serde_json::from_str::<SessionInfo>(&body)
             .map_err(|err| AuthError::Transport(format!("invalid session response: {err}")));
     }
+    // 408 Request Timeout is transient, like 5xx/429: never a rejection.
+    if status == StatusCode::REQUEST_TIMEOUT {
+        return Err(AuthError::Transport(format!("request timeout {status}")));
+    }
     if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
         return Err(AuthError::Transport(format!("server error {status}")));
     }
@@ -954,6 +958,21 @@ mod tests {
         assert!(
             matches!(err, AuthError::Rejected(_)),
             "403 must be Rejected, got {err:?}"
+        );
+
+        // 408 Request Timeout -> Transport (transient; 401 stays Rejected).
+        let timed_out = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions"))
+            .respond_with(ResponseTemplate::new(408).set_body_string("request timeout"))
+            .mount(&timed_out)
+            .await;
+        let err = fetch_session(&http_client(), &timed_out.uri(), "token")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AuthError::Transport(_)),
+            "408 on /sessions must be Transport, got {err:?}"
         );
 
         // 503 -> Transport.

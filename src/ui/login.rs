@@ -2,7 +2,9 @@
 
 use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText, Vec2};
 
-use crate::api::{ACCESS_DENIED_CODE, EXPIRED_CODE, INCOMPLETE_SESSION_CODE};
+use crate::api::{
+    ACCESS_DENIED_CODE, EXPIRED_CODE, INCOMPLETE_SESSION_CODE, INVALID_DEVICE_LIFETIME_CODE,
+};
 use crate::app::{App, LoginUiState};
 use crate::i18n::{self, Strings};
 use crate::ui::theme;
@@ -37,6 +39,7 @@ pub(crate) fn status_message<'a>(state: &'a LoginUiState, s: &'a Strings) -> Opt
             "" | EXPIRED_CODE => s.login_expired,
             ACCESS_DENIED_CODE => s.login_denied,
             INCOMPLETE_SESSION_CODE => s.login_incomplete,
+            INVALID_DEVICE_LIFETIME_CODE => s.login_invalid_lifetime,
             other => other,
         }),
         LoginUiState::Failed(detail) => Some(if detail.is_empty() {
@@ -214,6 +217,15 @@ mod tests {
         assert_eq!(
             status_message(&LoginUiState::Expired("incomplete_session".into()), es),
             Some(es.login_incomplete)
+        );
+        assert_eq!(
+            status_message(&LoginUiState::Expired("invalid_device_lifetime".into()), en),
+            Some(en.login_invalid_lifetime)
+        );
+        assert_ne!(
+            en.login_invalid_lifetime,
+            strings(Language::En).login_expired,
+            "invalid-lifetime message must be distinct from expired-code copy"
         );
         assert_eq!(
             status_message(&LoginUiState::Expired("network error".into()), en),
