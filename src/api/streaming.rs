@@ -73,16 +73,16 @@ impl ApiClient {
             // Rebuilt on every attempt (including after a 401 refresh) so the
             // retry carries the refreshed session id and country code.
             let text = match self
-                .get_checked_rebuilding_query(&url, |client| {
+                .get_checked_rebuilding_query(&url, |auth| {
                     let mut params: Vec<(String, String)> = vec![
-                        ("countryCode".to_owned(), client.country_code()),
+                        ("countryCode".to_owned(), auth.country_code.clone()),
                         ("audioquality".to_owned(), tier.to_owned()),
                         ("playbackmode".to_owned(), "STREAM".to_owned()),
                         ("assetpresentation".to_owned(), "FULL".to_owned()),
                         ("immersiveaudio".to_owned(), "false".to_owned()),
                     ];
-                    if let Some(session_id) = client.session_id() {
-                        params.push(("sessionId".to_owned(), session_id));
+                    if let Some(session_id) = &auth.session_id {
+                        params.push(("sessionId".to_owned(), session_id.clone()));
                     }
                     params
                 })
