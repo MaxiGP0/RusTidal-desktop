@@ -1485,6 +1485,29 @@ impl App {
         }
     }
 
+    /// Settles in-flight work whose response was dropped by the session gate
+    /// (stale session generation, or an unresolved device-login form making
+    /// `signed_in()` false while a request is still in flight). Playback/radio
+    /// markers are released through [`App::abandon_playback_request`]; a
+    /// matching Home section clears its active request and stops loading,
+    /// keeping any cached data and recording no bogus error so `load_home`
+    /// and Retry can dispatch again once the session is usable.
+    fn abandon_dropped_response(&mut self, id: RequestId, kind: &Option<PendingKind>) {
+        self.abandon_playback_request(id);
+        let section = match kind {
+            Some(PendingKind::DailyMixes) => HomeSection::Daily,
+            Some(PendingKind::DiscoveryMixes) => HomeSection::Discovery,
+            Some(PendingKind::NewReleaseMixes) => HomeSection::NewReleases,
+            _ => return,
+        };
+        let index = section.index();
+        if self.home_active[index] != Some(id) {
+            return;
+        }
+        self.home_active[index] = None;
+        self.home_section_mut(section).loading = false;
+    }
+
     /// Resets Home mixes and pending entries (sign-out, session expiry, fresh
     /// login adoption, failed login).
     fn clear_home_state(&mut self) {
@@ -5083,8 +5106,9 @@ impl App {
                 let kind = self.pending.remove(&id);
                 // Ignore connectivity changes from a discarded session.
                 if self.session_generation != Some(session_generation) || !self.signed_in() {
-                    // Release matching playback markers so Loading cannot hang.
-                    self.abandon_playback_request(id);
+                    // Release matching playback markers and settle matching
+                    // Home sections so neither can spin forever after a drop.
+                    self.abandon_dropped_response(id, &kind);
                     return;
                 }
                 // A superseded/abandoned Search response is ignored entirely
@@ -16953,17 +16977,30 @@ mod tests {
         let discovery_req = req_id_for(&requests, |r| matches!(r, ApiRequest::DiscoveryMixes));
         let releases_req = req_id_for(&requests, |r| matches!(r, ApiRequest::NewReleaseMixes));
 
-        // Stale session generation: ignored entirely (no data, no error, still
-        // loading, connectivity untouched).
+        // Stale session generation: the payload is ignored (no data, no
+        // error, connectivity untouched) and the pending Home entry released
+        // by the gate settles its section instead of leaving it stuck loading.
         env.app.handle_api_event(ApiEvent::Response {
             id: daily_req,
             session_generation: 99,
             result: Ok(ApiPayload::Playlists(vec![mix_playlist("stale", "Stale")])),
         });
-        assert!(env.app.home.daily.loading);
+        assert!(!env.app.home.daily.loading);
+        assert_eq!(env.app.home_active[HomeSection::Daily.index()], None);
         assert!(env.app.home.daily.data.is_none());
         assert!(env.app.home.daily.error.is_none());
         assert!(!env.app.offline);
+        // Only the dropped section settles; other in-flight sections stay so.
+        assert!(env.app.home.discovery.loading);
+        assert_eq!(
+            env.app.home_active[HomeSection::Discovery.index()],
+            Some(discovery_req)
+        );
+        assert!(env.app.home.new_releases.loading);
+        assert_eq!(
+            env.app.home_active[HomeSection::NewReleases.index()],
+            Some(releases_req)
+        );
 
         // Fresh env: active request ids gate connectivity and state updates.
         let dir2 = tempfile::tempdir().unwrap();
@@ -17171,6 +17208,191 @@ mod tests {
         });
         assert_eq!(env3.app.home.daily.data.as_ref().unwrap()[0].uuid, "new-d");
         assert!(!env3.app.home.daily.loading);
+    }
+
+    #[test]
+    fn gate_dropped_home_responses_settle_loading_and_allow_redispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+
+        // Initial load: Daily gets cached data while Discovery and New
+        // Releases stay in flight.
+        env.app.open_view(View::Home);
+        let initial = requests_since(&mut env.api_cmds);
+        assert_eq!(initial.len(), 3);
+        let daily_initial = req_id_for(&initial, |r| matches!(r, ApiRequest::DailyMixes));
+        let discovery_initial = req_id_for(&initial, |r| matches!(r, ApiRequest::DiscoveryMixes));
+        let releases_initial = req_id_for(&initial, |r| matches!(r, ApiRequest::NewReleaseMixes));
+        respond_ok(
+            &mut env.app,
+            daily_initial,
+            ApiPayload::Playlists(vec![mix_playlist("cached", "Cached Daily")]),
+        );
+        assert!(env.app.home.daily.is_loaded());
+
+        // A forced Daily reload is in flight alongside the other two pending
+        // sections (cached data stays visible while reloading).
+        env.app.reload_home_section(HomeSection::Daily);
+        let reload = requests_since(&mut env.api_cmds);
+        assert_eq!(reload.len(), 1);
+        let daily_reload = reload[0].0;
+        assert!(matches!(reload[0].1, ApiRequest::DailyMixes));
+        assert!(env.app.home.daily.loading);
+        assert_eq!(env.app.home.daily.data.as_ref().unwrap()[0].uuid, "cached");
+        assert!(env.app.home.discovery.loading);
+        assert!(env.app.home.new_releases.loading);
+
+        // Starting a device login while the session still exists makes
+        // `signed_in()` false (unresolved login form) without changing the
+        // session generation: every Home response now hits the gate.
+        env.app.begin_login();
+        assert!(
+            !env.app.signed_in(),
+            "an unresolved device-login form gates signed-in content"
+        );
+        assert!(matches!(
+            env.api_cmds.try_recv(),
+            Ok(WorkerCmd::StartLogin { attempt_id: 1 })
+        ));
+        let active_before = env.app.home_active;
+        assert!(active_before.iter().all(Option::is_some));
+
+        // A dropped response with no released pending kind (unknown/stale id)
+        // must not touch the active Home slots.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: 98_765,
+            session_generation: 99,
+            result: Ok(ApiPayload::Playlists(vec![mix_playlist("ghost", "Ghost")])),
+        });
+        assert_eq!(
+            env.app.home_active, active_before,
+            "an unknown dropped response must not clear Home active ids"
+        );
+        assert!(env.app.home.daily.loading);
+        assert!(env.app.home.discovery.loading);
+        assert!(env.app.home.new_releases.loading);
+
+        // Daily reload dropped by the gate: pending released, active slot
+        // cleared, loading settled, cached data preserved, dropped payload not
+        // applied, no bogus error, no connectivity change.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: daily_reload,
+            session_generation: 1,
+            result: Ok(ApiPayload::Playlists(vec![mix_playlist(
+                "dropped",
+                "Dropped Daily",
+            )])),
+        });
+        assert!(!env.app.pending.contains_key(&daily_reload));
+        assert_eq!(env.app.home_active[HomeSection::Daily.index()], None);
+        assert!(!env.app.home.daily.loading);
+        assert!(env.app.home.daily.error.is_none());
+        assert_eq!(env.app.home.daily.data.as_ref().unwrap()[0].uuid, "cached");
+        assert!(env.app.home.daily.is_loaded());
+
+        // Discovery initial load dropped by the gate: no data, no error.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: discovery_initial,
+            session_generation: 1,
+            result: Ok(ApiPayload::Playlists(vec![mix_playlist(
+                "dropped-x",
+                "Dropped Discovery",
+            )])),
+        });
+        assert!(!env.app.pending.contains_key(&discovery_initial));
+        assert_eq!(env.app.home_active[HomeSection::Discovery.index()], None);
+        assert!(!env.app.home.discovery.loading);
+        assert!(env.app.home.discovery.error.is_none());
+        assert!(
+            env.app.home.discovery.data.is_none(),
+            "dropped payload is not applied"
+        );
+
+        // New Releases initial load dropped with a transport error: the gate
+        // drop is not a section failure and must not flip connectivity.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: releases_initial,
+            session_generation: 1,
+            result: Err(ApiError::Transport("dropped".into())),
+        });
+        assert!(!env.app.pending.contains_key(&releases_initial));
+        assert_eq!(env.app.home_active[HomeSection::NewReleases.index()], None);
+        assert!(!env.app.home.new_releases.loading);
+        assert!(
+            env.app.home.new_releases.error.is_none(),
+            "gate drop must not record a bogus section error"
+        );
+        assert!(env.app.home.new_releases.data.is_none());
+        assert!(
+            !env.app.offline,
+            "dropped response must not change connectivity"
+        );
+        assert!(env.app.home_active.iter().all(Option::is_none));
+
+        // Restoring a usable signed-in state (cancel the login form) lets the
+        // missing sections load again and the cached section be retried:
+        // nothing stays skipped as permanently loading.
+        env.app.cancel_login();
+        assert!(matches!(
+            env.api_cmds.try_recv(),
+            Ok(WorkerCmd::CancelLogin { attempt_id: 1 })
+        ));
+        let attempt = env.app.login_attempt.expect("login attempt");
+        env.app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: attempt,
+            result: Err(LOGIN_CANCELLED_CODE.to_owned()),
+        });
+        assert!(env.app.signed_in());
+        env.app.load_home();
+        let retry = requests_since(&mut env.api_cmds);
+        assert_eq!(retry.len(), 2, "missing sections re-dispatch: {retry:?}");
+        let discovery_retry = req_id_for(&retry, |r| matches!(r, ApiRequest::DiscoveryMixes));
+        let releases_retry = req_id_for(&retry, |r| matches!(r, ApiRequest::NewReleaseMixes));
+        assert!(env.app.home.discovery.loading);
+        assert!(env.app.home.new_releases.loading);
+        assert!(
+            !env.app.home.daily.loading,
+            "cached section stays settled until explicitly retried"
+        );
+        assert!(env.app.home.discovery.error.is_none());
+        assert!(env.app.home.new_releases.error.is_none());
+
+        // Forced Retry on the cached section works again too (the gate drop
+        // did not leave it stuck loading).
+        env.app.reload_home_section(HomeSection::Daily);
+        let daily_retry = requests_since(&mut env.api_cmds);
+        assert_eq!(daily_retry.len(), 1);
+        assert!(matches!(daily_retry[0].1, ApiRequest::DailyMixes));
+        assert!(env.app.home.daily.loading);
+        assert_eq!(env.app.home.daily.data.as_ref().unwrap()[0].uuid, "cached");
+
+        respond_ok(
+            &mut env.app,
+            discovery_retry,
+            ApiPayload::Playlists(vec![mix_playlist("x2", "Discovery Fresh")]),
+        );
+        respond_ok(
+            &mut env.app,
+            releases_retry,
+            ApiPayload::Playlists(vec![mix_playlist("n2", "Releases Fresh")]),
+        );
+        respond_ok(
+            &mut env.app,
+            daily_retry[0].0,
+            ApiPayload::Playlists(vec![mix_playlist("d2", "Daily Fresh")]),
+        );
+        assert!(env.app.home.daily.is_loaded() && !env.app.home.daily.loading);
+        assert_eq!(env.app.home.daily.data.as_ref().unwrap()[0].uuid, "d2");
+        assert_eq!(env.app.home.discovery.data.as_ref().unwrap()[0].uuid, "x2");
+        assert_eq!(
+            env.app.home.new_releases.data.as_ref().unwrap()[0].uuid,
+            "n2"
+        );
+        assert!(env.app.home.daily.error.is_none());
+        assert!(env.app.home.discovery.error.is_none());
+        assert!(env.app.home.new_releases.error.is_none());
+        assert!(env.app.home_active.iter().all(Option::is_none));
+        assert!(env.app.pending.is_empty());
     }
 
     #[test]

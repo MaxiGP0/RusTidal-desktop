@@ -240,6 +240,12 @@ fn mix_card(
             .selectable(false),
         );
     }
+    // Keyboard focus (Tab traversal) can land on cards clipped outside the
+    // horizontal carousel viewport; egui ScrollAreas do not scroll to focused
+    // widgets on their own, so reveal the newly focused card.
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     response
 }
 
@@ -691,6 +697,79 @@ mod tests {
                 title: "Daily Mix 1".to_owned(),
             },
             "Enter on the focused card must activate it"
+        );
+    }
+
+    #[test]
+    fn home_focused_clipped_card_scrolls_into_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_app(&dir);
+        let cards: Vec<Playlist> = (0..12)
+            .map(|i| mix(&format!("mix-{i}"), &format!("Mix {i}")))
+            .collect();
+        env.app.home = HomeState {
+            daily: loaded(cards),
+            discovery: loaded(vec![]),
+            new_releases: loaded(vec![]),
+        };
+
+        let ctx = egui::Context::default();
+        // Initial frame registers all twelve cards; the last one sits beyond
+        // the 1280 px viewport (clipped/not painted).
+        let output = run_frame(&ctx, &mut env.app, screen_input());
+        assert!(
+            text_center(&output, "Mix 11").is_none(),
+            "last card must start clipped outside the visible viewport"
+        );
+        output.drop_without_applying_deltas();
+
+        // Tab traversal reaches the clipped last card: each press moves focus
+        // to the next card. Once the last card gains focus its carousel must
+        // scroll so the focused card is visible.
+        let last_id = mix_card_id(HomeSection::Daily, "mix-11");
+        let mut reached_last = false;
+        for _ in 0..24 {
+            let mut tab = screen_input();
+            tab.events.push(egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            });
+            let output = run_frame(&ctx, &mut env.app, tab);
+            output.drop_without_applying_deltas();
+            if ctx.memory(|memory| memory.has_focus(last_id)) {
+                reached_last = true;
+                break;
+            }
+        }
+        assert!(
+            reached_last,
+            "Tab traversal should reach the clipped last card"
+        );
+
+        // Let the scroll animation settle (default egui animation is up to
+        // 0.3 s at ~60 fps), then the focused last card must be painted inside
+        // the viewport (not culled offscreen at ~2080 px).
+        let mut settled_pos = None;
+        let mut last_seen = None;
+        for _ in 0..90 {
+            let output = run_frame(&ctx, &mut env.app, screen_input());
+            if let Some(pos) = text_center(&output, "Mix 11") {
+                last_seen = Some(pos);
+                if pos.x > 8.0 && pos.x < 1272.0 && pos.y > 0.0 && pos.y < 800.0 {
+                    settled_pos = Some(pos);
+                    output.drop_without_applying_deltas();
+                    break;
+                }
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(ctx.memory(|memory| memory.has_focus(last_id)));
+        assert!(
+            settled_pos.is_some(),
+            "focused clipped card must scroll inside the viewport; last seen at {last_seen:?}"
         );
     }
 
