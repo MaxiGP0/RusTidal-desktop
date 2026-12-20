@@ -137,6 +137,12 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     });
     ui.add_space(14.0);
 
+    // Membership failures for the active tab's hearts stay visible (and
+    // retryable) even when search results themselves loaded or are absent.
+    if let Some(tab) = membership_tab(app.search.tab) {
+        membership_error(ui, app, tab, s);
+    }
+
     if app.search.last_searched.is_none() {
         centered_message(ui, s.search_hint, theme::TEXT_SECONDARY);
         return;
@@ -162,6 +168,55 @@ fn ensure_membership(app: &mut App, tab: LibraryTab) {
     {
         app.load_library_tab(tab);
     }
+}
+
+/// Library membership tab backing the row toggles of a results tab.
+fn membership_tab(kind: SearchKind) -> Option<LibraryTab> {
+    match kind {
+        SearchKind::Tracks => Some(LibraryTab::Tracks),
+        SearchKind::Albums => Some(LibraryTab::Albums),
+        SearchKind::Artists => Some(LibraryTab::Artists),
+        SearchKind::Playlists => None,
+    }
+}
+
+/// Inline banner shown when the active results tab's favorite/follow
+/// membership lookup failed: hearts stay disabled until Retry (or a Library
+/// reload) succeeds, so toggles never mutate from an unknown baseline.
+fn membership_error(ui: &mut egui::Ui, app: &mut App, tab: LibraryTab, s: &'static Strings) {
+    let index = tab.index();
+    if app.library.loaded[index] || app.library.loading[index] {
+        return;
+    }
+    let Some(message) = app.library.errors[index].clone() else {
+        return;
+    };
+    egui::Frame::new()
+        .fill(theme::SURFACE_ELEVATED)
+        .stroke(Stroke::new(1.0, theme::ERROR))
+        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&message)
+                        .font(theme::regular(13.0))
+                        .color(theme::ERROR),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let button = egui::Button::new(
+                        RichText::new(s.common_retry)
+                            .font(theme::regular(13.0))
+                            .color(theme::TEXT),
+                    )
+                    .fill(theme::SURFACE);
+                    if ui.add(button).clicked() {
+                        app.retry_library_tab(tab);
+                    }
+                });
+            });
+        });
+    ui.add_space(10.0);
 }
 
 fn tab_base_label(kind: SearchKind, s: &'static Strings) -> &'static str {
@@ -1215,5 +1270,266 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(app.view, View::Search);
+    }
+
+    // ---------------------------------------------------------------------
+    // CodeRabbit PR #10 fix round 2 (bounded final)
+    // ---------------------------------------------------------------------
+
+    fn text_center(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+        fn walk(shape: &Shape, needle: &str, found: &mut Option<Pos2>) {
+            match shape {
+                Shape::Text(text) if text.galley.text() == needle => {
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    *found = Some(rect.center());
+                }
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn respond_err(app: &mut App, id: u64, error: crate::api::ApiError) {
+        app.handle_api_event(crate::api::ApiEvent::Response {
+            id,
+            session_generation: 1,
+            result: Err(error),
+        });
+    }
+
+    #[test]
+    fn search_membership_failure_shows_retry_and_restores_heart() {
+        use crate::api::{ApiError, ApiPayload, FavoriteTracks};
+        use std::collections::HashSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        app.open_view(View::Search);
+        let preloads = drain_requests(&mut cmd_rx);
+        let fav_tracks = preloads
+            .iter()
+            .find(|(_, req)| matches!(req, crate::api::ApiRequest::FavoriteTracks))
+            .map(|(id, _)| *id)
+            .expect("FavoriteTracks preload request");
+
+        app.search.query = "daft".to_owned();
+        app.search.last_searched = Some("daft".to_owned());
+        app.search.tab = SearchKind::Tracks;
+        app.search.tracks = TabState {
+            items: vec![track(1, "One More Time")],
+            next: None,
+            total: Some(1),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        respond_err(
+            &mut app,
+            fav_tracks,
+            ApiError::Api {
+                status: 500,
+                message: "boom".to_owned(),
+            },
+        );
+        assert!(!app.library.loaded[0]);
+        assert!(app.library.errors[0].is_some());
+
+        // Membership failure is visible in Search with a Retry action while
+        // the search results remain rendered and the heart stays disabled.
+        let ctx = egui::Context::default();
+        let output = render_with(&ctx, &mut app);
+        let texts = rendered_texts(&output);
+        let retry_pos = text_center(&output, "Retry");
+        output.drop_without_applying_deltas();
+        let retry_pos = retry_pos.expect("membership Retry button");
+        assert!(has(&texts, "Could not load your library."), "{texts:?}");
+        assert!(has(&texts, "One More Time"), "{texts:?}");
+        assert!(
+            drain_requests(&mut cmd_rx).is_empty(),
+            "membership failure must not auto-retry every frame"
+        );
+        let output = render_with(&ctx, &mut app);
+        let heart_pos = heart_center(&output);
+        output.drop_without_applying_deltas();
+        click_at(&ctx, &mut app, heart_pos);
+        assert!(
+            drain_requests(&mut cmd_rx).is_empty(),
+            "heart must stay disabled until membership is known"
+        );
+
+        // Clicking Retry requests the matching FavoriteTracks load again.
+        click_at(&ctx, &mut app, retry_pos);
+        let retried = drain_requests(&mut cmd_rx);
+        let retry_id = retried
+            .iter()
+            .find(|(_, req)| matches!(req, crate::api::ApiRequest::FavoriteTracks))
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("Retry must reissue FavoriteTracks: {retried:?}"));
+
+        // Successful retry hides the error, reflects the existing favorite and
+        // re-enables the heart so the first click removes it.
+        respond(
+            &mut app,
+            retry_id,
+            ApiPayload::FavoriteTracks(FavoriteTracks {
+                tracks: vec![],
+                member_ids: HashSet::from([1]),
+            }),
+        );
+        assert!(app.library.loaded[0] && app.is_track_favorite(1));
+        assert_eq!(app.library.errors[0], None);
+        let output = render_with(&ctx, &mut app);
+        let texts = rendered_texts(&output);
+        let heart_pos = heart_center(&output);
+        output.drop_without_applying_deltas();
+        assert!(
+            !has(&texts, "Could not load your library."),
+            "recovered membership must hide the error: {texts:?}"
+        );
+        click_at(&ctx, &mut app, heart_pos);
+        let requests = drain_requests(&mut cmd_rx);
+        assert!(
+            requests.iter().any(|(_, req)| matches!(
+                req,
+                crate::api::ApiRequest::SetFavoriteTrack {
+                    track_id: 1,
+                    favorite: false
+                }
+            )),
+            "heart must be re-enabled after membership recovery: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn search_album_and_artist_membership_failures_retry_own_tab() {
+        use crate::api::{Album, ApiError, ApiPayload, Artist, FavoriteAlbums, FavoriteArtists};
+        use std::collections::HashSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        app.open_view(View::Search);
+        let preloads = drain_requests(&mut cmd_rx);
+        let fav_albums = preloads
+            .iter()
+            .find(|(_, req)| matches!(req, crate::api::ApiRequest::FavoriteAlbums))
+            .map(|(id, _)| *id)
+            .expect("FavoriteAlbums preload request");
+        let fav_artists = preloads
+            .iter()
+            .find(|(_, req)| matches!(req, crate::api::ApiRequest::FavoriteArtists))
+            .map(|(id, _)| *id)
+            .expect("FavoriteArtists preload request");
+
+        app.search.query = "daft".to_owned();
+        app.search.last_searched = Some("daft".to_owned());
+        app.search.albums = TabState {
+            items: vec![Album {
+                id: 5,
+                title: "Discovery".to_owned(),
+                ..Default::default()
+            }],
+            next: None,
+            total: Some(1),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        app.select_search_tab(SearchKind::Albums);
+        respond_err(
+            &mut app,
+            fav_albums,
+            ApiError::Api {
+                status: 500,
+                message: "boom".to_owned(),
+            },
+        );
+
+        let ctx = egui::Context::default();
+        let output = render_with(&ctx, &mut app);
+        let texts = rendered_texts(&output);
+        let retry_pos = text_center(&output, "Retry");
+        output.drop_without_applying_deltas();
+        let retry_pos = retry_pos.expect("albums Retry button");
+        assert!(has(&texts, "Discovery"), "{texts:?}");
+        assert!(has(&texts, "Could not load your library."), "{texts:?}");
+        click_at(&ctx, &mut app, retry_pos);
+        let retried = drain_requests(&mut cmd_rx);
+        let retry_id = retried
+            .iter()
+            .find(|(_, req)| matches!(req, crate::api::ApiRequest::FavoriteAlbums))
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("Albums Retry must reissue FavoriteAlbums: {retried:?}"));
+        respond(
+            &mut app,
+            retry_id,
+            ApiPayload::FavoriteAlbums(FavoriteAlbums {
+                albums: vec![],
+                member_ids: HashSet::from([5]),
+            }),
+        );
+        assert!(app.library.loaded[1] && app.is_album_favorite(5));
+        let output = render_with(&ctx, &mut app);
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(!has(&texts, "Could not load your library."), "{texts:?}");
+
+        // Artists tab has its own membership error and retry.
+        app.search.artists = TabState {
+            items: vec![Artist {
+                id: 9,
+                name: "Justice".to_owned(),
+                ..Default::default()
+            }],
+            next: None,
+            total: Some(1),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        app.select_search_tab(SearchKind::Artists);
+        respond_err(
+            &mut app,
+            fav_artists,
+            ApiError::Api {
+                status: 500,
+                message: "boom".to_owned(),
+            },
+        );
+        let output = render_with(&ctx, &mut app);
+        let texts = rendered_texts(&output);
+        let retry_pos = text_center(&output, "Retry");
+        output.drop_without_applying_deltas();
+        let retry_pos = retry_pos.expect("artists Retry button");
+        assert!(has(&texts, "Justice"), "{texts:?}");
+        assert!(has(&texts, "Could not load your library."), "{texts:?}");
+        click_at(&ctx, &mut app, retry_pos);
+        let retried = drain_requests(&mut cmd_rx);
+        let retry_id = retried
+            .iter()
+            .find(|(_, req)| matches!(req, crate::api::ApiRequest::FavoriteArtists))
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("Artists Retry must reissue FavoriteArtists: {retried:?}"));
+        respond(
+            &mut app,
+            retry_id,
+            ApiPayload::FavoriteArtists(FavoriteArtists {
+                artists: vec![],
+                member_ids: HashSet::from([9]),
+            }),
+        );
+        assert!(app.library.loaded[2] && app.is_artist_followed(9));
+        let output = render_with(&ctx, &mut app);
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(!has(&texts, "Could not load your library."), "{texts:?}");
     }
 }

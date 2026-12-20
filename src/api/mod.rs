@@ -3780,12 +3780,15 @@ mod tests {
             "malformed continuation must be a page-level 4xx: {err:?}"
         );
 
-        // Embedded credentials on the configured origin are refused too and
-        // the secret must never leak into the sanitized message.
-        let port = server.uri().rsplit(':').next().expect("port").to_owned();
-        let credentialed = format!(
-            "https://user:topsecret@127.0.0.1:{port}/v2/searchResults/abc/relationships/albums"
-        );
+        // Embedded credentials on the configured origin (same scheme, host and
+        // port as the mock server) are refused by the credential checks, not by
+        // a scheme mismatch; the secret must never leak into the message.
+        let base = server.uri();
+        let authority = base
+            .strip_prefix("http://")
+            .expect("mock server base must be http");
+        let credentialed =
+            format!("http://user:topsecret@{authority}/v2/searchResults/abc/relationships/albums");
         let err = client
             .search_albums("q", Some(&credentialed))
             .await
@@ -3806,6 +3809,35 @@ mod tests {
         assert!(
             recorded(&server).await.is_empty(),
             "refused continuations must not send requests or refresh credentials"
+        );
+
+        // Control: the same URL without embedded credentials is followed as a
+        // normal same-origin continuation (proves the rejection above came from
+        // the credential checks rather than a scheme/host/port mismatch).
+        Mock::given(method("GET"))
+            .and(path("/v2/searchResults/abc/relationships/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {"id": "20115556", "type": "albums"}
+                ],
+                "included": [
+                    {"id": "20115556", "type": "albums", "attributes": {"title": "Discovery"}}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let control = format!("{base}/v2/searchResults/abc/relationships/albums");
+        let page = client
+            .search_albums("q", Some(&control))
+            .await
+            .expect("credential-free same-origin continuation must be followed");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].title, "Discovery");
+        assert_eq!(
+            recorded(&server).await.len(),
+            1,
+            "only the credential-free control link may reach the API"
         );
 
         // A misconfigured API base URL is an environment error and stays
