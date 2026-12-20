@@ -8,6 +8,7 @@ mod config;
 mod i18n;
 mod player;
 mod queue;
+mod session;
 mod ui;
 
 use std::path::Path;

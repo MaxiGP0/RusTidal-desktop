@@ -333,6 +333,13 @@ fn read_config_file(paths: &Paths) -> Result<Option<Config>, String> {
     }
 }
 
+/// Best-effort read of `config.json` for cross-instance ownership fences
+/// (`session.json` saves). Never mutates or quarantines the profile; returns
+/// `None` when the file is missing, unreadable or invalid.
+pub(crate) fn read_disk_config(paths: &Paths) -> Option<Config> {
+    read_config_file(paths).ok().flatten()
+}
+
 /// Startup recovery loader: a missing file yields defaults; an unreadable or
 /// invalid file is quarantined (best effort) as `config.json.corrupt` and
 /// defaults are returned so startup never fails.
@@ -390,8 +397,26 @@ fn write_config_unlocked(paths: &Paths, cfg: &Config) -> anyhow::Result<()> {
 /// Exclusive OS lock (`config.lock` next to `config.json`) held for the whole
 /// read-check-write of every configuration mutation. std file locks are
 /// released when the file handle closes; `unlock` is called explicitly too.
-struct ProfileLock {
+pub(crate) struct ProfileLock {
     file: std::fs::File,
+}
+
+/// Blocking acquisition of the profile lock (`config.lock`) used by session
+/// saves to keep the owner check + session commit atomic against ConfigWriter.
+pub(crate) fn lock_profile(paths: &Paths) -> Result<ProfileLock, String> {
+    ProfileLock::acquire(paths)
+}
+
+/// Nonblocking acquisition attempt; `Ok(None)` means another writer holds it.
+pub(crate) fn try_lock_profile(paths: &Paths) -> Result<Option<ProfileLock>, String> {
+    ProfileLock::try_acquire(paths)
+}
+
+/// Bounded acquisition honoring a shutdown deadline (exit session save).
+pub(crate) fn lock_profile_until(paths: &Paths, deadline: Instant) -> Result<ProfileLock, String> {
+    let writer_deadline = WriterDeadline::default();
+    writer_deadline.set(deadline);
+    ProfileLock::acquire_until(paths, &writer_deadline)
 }
 
 /// Shared shutdown deadline observed by the writer thread's lock wait and by
