@@ -1351,7 +1351,27 @@ impl ApiClient {
         include_hint: Option<&str>,
         parse: impl Fn(&Value) -> (Vec<T>, Option<NextPage>),
     ) -> Result<Vec<T>, ApiError> {
-        let mut items = Vec::new();
+        let items = self
+            .fetch_openapi_pages(path, params, include_hint, Vec::new(), |resp, items| {
+                let (mut page, next) = parse(resp);
+                items.append(&mut page);
+                next
+            })
+            .await?;
+        Ok(items)
+    }
+
+    /// Paginates an OpenAPI relationship/collection endpoint while folding
+    /// every page into `state` via `parse`. Used by favorites/follows to
+    /// accumulate authoritative membership ids and renderable rows together.
+    pub(crate) async fn fetch_openapi_pages<A>(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+        include_hint: Option<&str>,
+        mut state: A,
+        mut parse: impl FnMut(&Value, &mut A) -> Option<NextPage>,
+    ) -> Result<A, ApiError> {
         let mut seen = HashSet::new();
         let mut source = PageSource::Initial;
         loop {
@@ -1397,8 +1417,7 @@ impl ApiClient {
                 }
             };
             let resp: Value = parse_json(&text)?;
-            let (page_items, next) = parse(&resp);
-            items.extend(page_items);
+            let next = parse(&resp, &mut state);
             let Some(next) = next.filter(|next| !next.is_empty()) else {
                 break;
             };
@@ -1407,7 +1426,7 @@ impl ApiClient {
                 NextPage::Cursor(cursor) => PageSource::Cursor(cursor),
             };
         }
-        Ok(items)
+        Ok(state)
     }
 }
 

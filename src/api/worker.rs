@@ -141,6 +141,9 @@ pub enum ApiPayload {
     Tracks(Vec<Track>),
     Albums(Vec<Album>),
     Artists(Vec<Artist>),
+    FavoriteTracks(FavoriteTracks),
+    FavoriteAlbums(FavoriteAlbums),
+    FavoriteArtists(FavoriteArtists),
     SearchTracks(SearchPage<Track>),
     SearchAlbums(SearchPage<Album>),
     SearchArtists(SearchPage<Artist>),
@@ -226,8 +229,11 @@ pub struct ApiHandle {
 pub const WORKER_UNAVAILABLE: &str = "API worker unavailable";
 
 impl ApiHandle {
-    pub fn request(&self, id: RequestId, req: ApiRequest) {
-        let _ = self.cmds.send(WorkerCmd::Request { id, req });
+    /// Sends a request to the worker command loop. Returns false when the
+    /// worker channel is gone so callers can settle instead of waiting for a
+    /// response that can never arrive.
+    pub fn request(&self, id: RequestId, req: ApiRequest) -> bool {
+        self.cmds.send(WorkerCmd::Request { id, req }).is_ok()
     }
 
     pub fn start_login(&self, attempt_id: u64) -> Result<(), String> {
@@ -1444,9 +1450,18 @@ async fn execute_request(client: &ApiClient, request: ApiRequest) -> Result<ApiP
                 .await
                 .map(ApiPayload::SearchPlaylists),
         },
-        ApiRequest::FavoriteTracks => client.get_favorite_tracks().await.map(ApiPayload::Tracks),
-        ApiRequest::FavoriteAlbums => client.get_favorite_albums().await.map(ApiPayload::Albums),
-        ApiRequest::FavoriteArtists => client.get_favorite_artists().await.map(ApiPayload::Artists),
+        ApiRequest::FavoriteTracks => client
+            .get_favorite_tracks_collection()
+            .await
+            .map(ApiPayload::FavoriteTracks),
+        ApiRequest::FavoriteAlbums => client
+            .get_favorite_albums_collection()
+            .await
+            .map(ApiPayload::FavoriteAlbums),
+        ApiRequest::FavoriteArtists => client
+            .get_favorite_artists_collection()
+            .await
+            .map(ApiPayload::FavoriteArtists),
         ApiRequest::UserPlaylists => client.get_user_playlists().await.map(ApiPayload::Playlists),
         ApiRequest::OwnedPlaylistIds => client
             .get_owned_playlist_ids()
@@ -2071,7 +2086,7 @@ mod tests {
             update.expires_at
         );
 
-        // FavoriteArtists -> ApiPayload::Artists
+        // FavoriteArtists -> ApiPayload::FavoriteArtists
         handle.request(1, ApiRequest::FavoriteArtists);
         let (event, skipped) = wait_for(&mut rx, |event| {
             matches!(event, ApiEvent::Response { id: 1, .. })
@@ -2086,12 +2101,13 @@ mod tests {
             } => {
                 assert_eq!(session_generation, 1);
                 match result {
-                    Ok(ApiPayload::Artists(artists)) => {
-                        assert_eq!(artists.len(), 1);
-                        assert_eq!(artists[0].id, 8847);
-                        assert_eq!(artists[0].name, "Daft Punk");
+                    Ok(ApiPayload::FavoriteArtists(favorites)) => {
+                        assert_eq!(favorites.artists.len(), 1);
+                        assert_eq!(favorites.artists[0].id, 8847);
+                        assert_eq!(favorites.artists[0].name, "Daft Punk");
+                        assert!(favorites.member_ids.contains(&8847));
                     }
-                    other => panic!("expected Artists payload, got {other:?}"),
+                    other => panic!("expected FavoriteArtists payload, got {other:?}"),
                 }
             }
             other => panic!("expected Response, got {other:?}"),
@@ -2243,7 +2259,10 @@ mod tests {
         .await;
         match event {
             ApiEvent::Response { result, .. } => {
-                assert!(matches!(result, Ok(ApiPayload::Artists(_))), "{result:?}");
+                assert!(
+                    matches!(result, Ok(ApiPayload::FavoriteArtists(_))),
+                    "{result:?}"
+                );
             }
             other => panic!("expected Response, got {other:?}"),
         }
@@ -2467,8 +2486,11 @@ mod tests {
             } => {
                 assert_eq!(session_generation, 1);
                 match result {
-                    Ok(ApiPayload::Artists(artists)) => assert_eq!(artists.len(), 1),
-                    other => panic!("expected Artists payload, got {other:?}"),
+                    Ok(ApiPayload::FavoriteArtists(favorites)) => {
+                        assert_eq!(favorites.artists.len(), 1);
+                        assert!(favorites.member_ids.contains(&favorites.artists[0].id));
+                    }
+                    other => panic!("expected FavoriteArtists payload, got {other:?}"),
                 }
             }
             other => panic!("expected Response, got {other:?}"),
@@ -3790,7 +3812,10 @@ mod tests {
         );
         match event {
             ApiEvent::Response { result, .. } => {
-                assert!(matches!(result, Ok(ApiPayload::Artists(_))), "{result:?}");
+                assert!(
+                    matches!(result, Ok(ApiPayload::FavoriteArtists(_))),
+                    "{result:?}"
+                );
             }
             other => panic!("expected Response, got {other:?}"),
         }
@@ -4103,7 +4128,10 @@ mod tests {
         assert!(skipped.is_empty(), "unexpected events: {skipped:?}");
         match event {
             ApiEvent::Response { result, .. } => {
-                assert!(matches!(result, Ok(ApiPayload::Artists(_))), "{result:?}");
+                assert!(
+                    matches!(result, Ok(ApiPayload::FavoriteArtists(_))),
+                    "{result:?}"
+                );
             }
             other => panic!("expected Response, got {other:?}"),
         }

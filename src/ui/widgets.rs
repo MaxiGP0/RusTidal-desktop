@@ -1,12 +1,402 @@
-//! Shared UI widgets reused across views (cover art, placeholders).
+//! Shared UI widgets reused across views (cover art, rows, badges, buttons).
 
-use eframe::egui::{self, Align2, CornerRadius, Sense, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+};
 
+use crate::api::{Album, Artist, Playlist, Track};
 use crate::app::App;
 use crate::covers::{
     CoverSize, cache_file_name, cover_bytes_uri_for_name, cover_header_valid, read_cached_cover,
 };
+use crate::i18n::{self, Language};
 use crate::ui::theme;
+
+/// egui temp-data key holding the active [`Language`] for widgets that do not
+/// receive `&App` (e.g. [`quality_badge`] tooltips). Published by the shell
+/// each frame; widgets fall back to English when absent.
+pub(crate) const LANGUAGE_TEMP_KEY: &str = "tidal_desktop_ui_language";
+
+fn current_language(ui: &egui::Ui) -> Language {
+    ui.ctx().data(|data| {
+        data.get_temp::<Language>(egui::Id::unique(LANGUAGE_TEMP_KEY))
+            .unwrap_or(Language::En)
+    })
+}
+
+/// Row height and cover thumb size for track rows.
+const TRACK_ROW_HEIGHT: f32 = 56.0;
+const TRACK_COVER_PX: f32 = 40.0;
+/// Row height and cover size for album/artist/playlist rows.
+const MEDIA_ROW_HEIGHT: f32 = 64.0;
+const MEDIA_COVER_PX: f32 = 48.0;
+
+/// Localized `"MAX"` / `"HI-FI"` pill with a quality tooltip. `None` or blank
+/// badges render nothing.
+pub fn quality_badge(ui: &mut egui::Ui, badge: Option<&str>) {
+    let Some(badge) = badge.map(str::trim).filter(|badge| !badge.is_empty()) else {
+        return;
+    };
+    let strings = i18n::strings(current_language(ui));
+    let (fill, fg, tooltip) = if badge.eq_ignore_ascii_case("MAX") {
+        (theme::ACCENT, theme::BG, strings.quality_max_tooltip)
+    } else {
+        (
+            theme::SURFACE_ELEVATED,
+            theme::ACCENT,
+            strings.quality_hifi_tooltip,
+        )
+    };
+    let response = egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(badge).font(theme::semibold(10.0)).color(fg));
+        })
+        .response;
+    response.on_hover_text(tooltip);
+}
+
+/// Paints a heart toggle button (`active` = filled accent heart). `on_click`
+/// runs once per click; the returned response carries the click state,
+/// pointing-hand cursor and localized tooltip.
+pub fn heart_button(ui: &mut egui::Ui, active: bool, on_click: impl FnOnce()) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), theme::SURFACE);
+    }
+    let color = if active {
+        theme::ACCENT
+    } else if hovered {
+        theme::TEXT
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    paint_heart(ui.painter(), rect.center(), 17.0, color, active);
+    let strings = i18n::strings(current_language(ui));
+    let tooltip = if active {
+        strings.favorite_remove
+    } else {
+        strings.favorite_add
+    };
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    if response.clicked() {
+        on_click();
+    }
+    response
+}
+
+fn paint_heart(painter: &egui::Painter, center: Pos2, size: f32, color: Color32, filled: bool) {
+    if filled {
+        let lobe = size * 0.27;
+        painter.circle_filled(center + Vec2::new(-size * 0.22, -size * 0.13), lobe, color);
+        painter.circle_filled(center + Vec2::new(size * 0.22, -size * 0.13), lobe, color);
+        let points = vec![
+            center + Vec2::new(0.0, -size * 0.24),
+            center + Vec2::new(size * 0.475, size * 0.03),
+            center + Vec2::new(0.0, size * 0.48),
+            center + Vec2::new(-size * 0.475, size * 0.03),
+        ];
+        painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    } else {
+        let steps = 32;
+        let points = (0..steps)
+            .map(|step| {
+                let t = step as f32 / steps as f32 * std::f32::consts::TAU;
+                let x = 16.0 * t.sin().powi(3);
+                let y_up = 13.0 * t.cos()
+                    - 5.0 * (2.0 * t).cos()
+                    - 2.0 * (3.0 * t).cos()
+                    - (4.0 * t).cos();
+                center + Vec2::new(x * size * 0.03, -(y_up + 2.75) * size * 0.033)
+            })
+            .collect();
+        painter.add(egui::Shape::Path(egui::epaint::PathShape::closed_line(
+            points,
+            Stroke::new(1.5, color),
+        )));
+    }
+}
+
+/// Section heading used by grouped lists (Playlists, detail views).
+pub fn section_header(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .font(theme::semibold(15.0))
+            .color(theme::TEXT),
+    );
+}
+
+/// Options for [`show_track_row`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrackRowActions {
+    /// When true the row itself starts single-track playback on double-click
+    /// or Enter. When false the returned bool reports the activation so the
+    /// caller can call `play_now` with its own ordering (Library tab).
+    pub play_on_double_click: bool,
+}
+
+fn allocate_row(ui: &mut egui::Ui, height: f32) -> (Rect, egui::Response) {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(theme::RADIUS_SM),
+            theme::SURFACE_ELEVATED,
+        );
+    }
+    (rect, response)
+}
+
+fn row_contents(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+) -> egui::Ui {
+    let content_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 10.0, rect.top() + 4.0),
+        Pos2::new(rect.right() - 10.0, rect.bottom() - 4.0),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(content_rect)
+            .layout(Layout::left_to_right(egui::Align::Center))
+            .id_salt(("row_contents", salt)),
+    );
+    child.spacing_mut().item_spacing.x = 10.0;
+    child
+}
+
+fn row_activated(ui: &egui::Ui, response: &egui::Response) -> bool {
+    response.double_clicked()
+        || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+}
+
+fn two_line_text(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+    subtitle: &str,
+    title_size: f32,
+    subtitle_size: f32,
+) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 42.0),
+        Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .font(theme::semibold(title_size))
+                        .color(theme::TEXT),
+                )
+                .truncate(),
+            );
+            if !subtitle.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(subtitle)
+                            .font(theme::regular(subtitle_size))
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .truncate(),
+                );
+            }
+        },
+    );
+}
+
+fn track_subtitle(track: &Track) -> String {
+    let artist = track.artist_names();
+    let album = track.album_title();
+    match (artist.is_empty(), album.is_empty()) {
+        (false, false) => format!("{artist} · {album}"),
+        (false, true) => artist,
+        (true, false) => album.to_owned(),
+        (true, true) => String::new(),
+    }
+}
+
+/// Track row: optional index, cover thumb, title, artist · album, duration,
+/// quality badge, inline heart toggle and the `⋯` trigger/right-click hook
+/// (wired to the shared context menu in Task 14). Returns true when the row
+/// was double-clicked or Enter was pressed while focused.
+pub fn show_track_row(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    track: &Track,
+    index: Option<u32>,
+    actions: TrackRowActions,
+) -> bool {
+    let strings = i18n::strings(app.lang);
+    let (rect, row) = allocate_row(ui, TRACK_ROW_HEIGHT);
+    let mut child = row_contents(ui, rect, ("track", track.id, index));
+    let total = child.available_width();
+    let index_w = if index.is_some() { 26.0 } else { 0.0 };
+    // index + cover + duration + badge + heart + ⋯ + gaps.
+    let fixed = index_w + TRACK_COVER_PX + 44.0 + 50.0 + 28.0 + 28.0 + 6.0 * 10.0;
+    let text_w = (total - fixed).max(80.0);
+    if let Some(number) = index {
+        child.allocate_ui_with_layout(
+            Vec2::new(26.0, 20.0),
+            Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(number.to_string())
+                        .font(theme::regular(12.5))
+                        .color(theme::TEXT_SECONDARY),
+                );
+            },
+        );
+    }
+    show_cover(
+        &mut child,
+        app,
+        track.cover(),
+        CoverSize::Thumb,
+        TRACK_COVER_PX,
+        f32::from(theme::RADIUS_SM),
+    );
+    let subtitle = track_subtitle(track);
+    two_line_text(&mut child, text_w, &track.title, &subtitle, 13.5, 12.0);
+    child.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let more = ui
+            .add(
+                egui::Button::new(
+                    RichText::new("⋯")
+                        .font(theme::regular(16.0))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .frame(false)
+                .min_size(Vec2::splat(28.0)),
+            )
+            .on_hover_text(strings.more_actions);
+        let _more_clicked = more.clicked(); // Task 14 opens the shared menu here.
+        let active = app.is_track_favorite(track.id);
+        let toggled = std::cell::Cell::new(false);
+        let _ = heart_button(ui, active, || toggled.set(true));
+        if toggled.get() {
+            app.set_track_favorite(track.id, !active);
+        }
+        quality_badge(ui, track.quality_badge());
+        ui.label(
+            RichText::new(track.duration_display())
+                .font(theme::regular(12.5))
+                .color(theme::TEXT_SECONDARY),
+        );
+    });
+    // Task 14 hooks the right-click context menu onto `row`.
+    let requested = row_activated(ui, &row);
+    if requested && actions.play_on_double_click {
+        app.play_now(std::slice::from_ref(track), 0, false);
+    }
+    requested
+}
+
+/// Album row: 48 px cover, title, artist, quality badge and inline heart
+/// (`set_album_favorite`). Returns true when double-clicked or activated with
+/// Enter.
+pub fn show_album_row(ui: &mut egui::Ui, app: &mut App, album: &Album) -> bool {
+    let (rect, row) = allocate_row(ui, MEDIA_ROW_HEIGHT);
+    let mut child = row_contents(ui, rect, ("album", album.id));
+    let total = child.available_width();
+    let fixed = MEDIA_COVER_PX + 50.0 + 28.0 + 3.0 * 10.0;
+    let text_w = (total - fixed).max(80.0);
+    show_cover(
+        &mut child,
+        app,
+        album.cover.as_deref(),
+        CoverSize::Thumb,
+        MEDIA_COVER_PX,
+        f32::from(theme::RADIUS_SM),
+    );
+    two_line_text(
+        &mut child,
+        text_w,
+        &album.title,
+        album.artist_name(),
+        14.0,
+        12.5,
+    );
+    child.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let active = app.is_album_favorite(album.id);
+        let toggled = std::cell::Cell::new(false);
+        let _ = heart_button(ui, active, || toggled.set(true));
+        if toggled.get() {
+            app.set_album_favorite(album.id, !active);
+        }
+        quality_badge(ui, album.quality_badge());
+    });
+    row_activated(ui, &row)
+}
+
+/// Artist row: circular picture (when present), name and inline follow heart
+/// (`set_artist_follow`). Returns true when double-clicked or activated with
+/// Enter.
+pub fn show_artist_row(ui: &mut egui::Ui, app: &mut App, artist: &Artist) -> bool {
+    let (rect, row) = allocate_row(ui, MEDIA_ROW_HEIGHT);
+    let mut child = row_contents(ui, rect, ("artist", artist.id));
+    let total = child.available_width();
+    let fixed = MEDIA_COVER_PX + 28.0 + 3.0 * 10.0;
+    let text_w = (total - fixed).max(80.0);
+    show_cover(
+        &mut child,
+        app,
+        artist.picture.as_deref(),
+        CoverSize::Thumb,
+        MEDIA_COVER_PX,
+        MEDIA_COVER_PX / 2.0,
+    );
+    two_line_text(&mut child, text_w, &artist.name, "", 14.0, 12.5);
+    child.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let active = app.is_artist_followed(artist.id);
+        let toggled = std::cell::Cell::new(false);
+        let _ = heart_button(ui, active, || toggled.set(true));
+        if toggled.get() {
+            app.set_artist_follow(artist.id, !active);
+        }
+    });
+    row_activated(ui, &row)
+}
+
+/// Playlist row: 48 px cover, title, optional track count. Returns true when
+/// double-clicked or activated with Enter.
+pub fn show_playlist_row(ui: &mut egui::Ui, app: &mut App, playlist: &Playlist) -> bool {
+    let strings = i18n::strings(app.lang);
+    let (rect, row) = allocate_row(ui, MEDIA_ROW_HEIGHT);
+    let mut child = row_contents(ui, rect, ("playlist", playlist.uuid.as_str()));
+    let total = child.available_width();
+    let text_w = (total - MEDIA_COVER_PX - 10.0).max(80.0);
+    show_cover(
+        &mut child,
+        app,
+        playlist.cover.as_deref(),
+        CoverSize::Thumb,
+        MEDIA_COVER_PX,
+        f32::from(theme::RADIUS_SM),
+    );
+    let subtitle = playlist
+        .number_of_tracks
+        .map(|count| {
+            strings
+                .library_track_count
+                .replace("{count}", &count.to_string())
+        })
+        .unwrap_or_default();
+    two_line_text(&mut child, text_w, &playlist.title, &subtitle, 14.0, 12.5);
+    row_activated(ui, &row)
+}
 
 /// `bytes://` URI under which a cached cover is registered with egui, so
 /// different covers and sizes never share an entry in the texture cache.
@@ -562,5 +952,219 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn rendered_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &Shape, out: &mut Vec<String>) {
+            match shape {
+                Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn wide_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 400.0))),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quality_badge_renders_max_and_hifi_pills_and_skips_missing() {
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(raw_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    quality_badge(ui, Some("MAX"));
+                    quality_badge(ui, Some("HI-FI"));
+                    quality_badge(ui, None);
+                    quality_badge(ui, Some("   "));
+                });
+            });
+        });
+        let texts = rendered_texts(&output);
+        assert_eq!(
+            texts.iter().filter(|text| text.as_str() == "MAX").count(),
+            1,
+            "{texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|text| text.as_str() == "HI-FI").count(),
+            1,
+            "{texts:?}"
+        );
+        assert_eq!(texts.len(), 2, "blank/None badges must render nothing");
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn heart_button_click_invokes_callback_once() {
+        let ctx = egui::Context::default();
+        let mut rect = Rect::NOTHING;
+        let output = ctx.run_ui(raw_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                rect = heart_button(ui, false, || {}).rect;
+            });
+        });
+        output.drop_without_applying_deltas();
+        assert!(rect.is_positive());
+
+        // Frame 2: press on the heart. Frame 3: release -> click callback.
+        let pos = rect.center();
+        let press = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 240.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(press, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                heart_button(ui, false, || {});
+            });
+        });
+        output.drop_without_applying_deltas();
+
+        let mut calls = 0;
+        let mut clicked = false;
+        let release = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 240.0))),
+            events: vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(release, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                clicked = heart_button(ui, false, || calls += 1).clicked();
+            });
+        });
+        output.drop_without_applying_deltas();
+        assert!(clicked, "releasing over the heart must report a click");
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn show_track_row_renders_metadata_badge_and_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.library.favorite_track_ids.insert(7);
+        let track = crate::api::Track {
+            id: 7,
+            title: "Lanterns".to_owned(),
+            duration: 238,
+            artists: vec![crate::api::ArtistRef {
+                name: "Band".to_owned(),
+            }],
+            album: Some(crate::api::Album {
+                id: 9,
+                title: "Record".to_owned(),
+                ..Default::default()
+            }),
+            media_metadata: Some(crate::api::MediaMetadata {
+                tags: vec!["HIRES_LOSSLESS".to_owned()],
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut play_requested = true;
+        let output = ctx.run_ui(wide_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                play_requested = show_track_row(
+                    ui,
+                    &mut app,
+                    &track,
+                    Some(3),
+                    TrackRowActions {
+                        play_on_double_click: false,
+                    },
+                );
+            });
+        });
+        let texts = rendered_texts(&output);
+        for expected in ["3", "Lanterns", "Band · Record", "3:58", "MAX", "⋯"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        assert!(
+            !play_requested,
+            "a static frame must not report play activation"
+        );
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn media_rows_render_album_artist_and_playlist_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let album = crate::api::Album {
+            id: 1,
+            title: "Discovery".to_owned(),
+            artist: Some(crate::api::ArtistRef {
+                name: "Daft Punk".to_owned(),
+            }),
+            media_metadata: Some(crate::api::MediaMetadata {
+                tags: vec!["LOSSLESS".to_owned()],
+            }),
+            ..Default::default()
+        };
+        let artist = crate::api::Artist {
+            id: 2,
+            name: "Justice".to_owned(),
+            ..Default::default()
+        };
+        let playlist = crate::api::Playlist {
+            uuid: "p-1".to_owned(),
+            title: "Roadtrip".to_owned(),
+            number_of_tracks: Some(12),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut activations = (true, true, true);
+        let output = ctx.run_ui(wide_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                activations.0 = show_album_row(ui, &mut app, &album);
+                activations.1 = show_artist_row(ui, &mut app, &artist);
+                activations.2 = show_playlist_row(ui, &mut app, &playlist);
+            });
+        });
+        let texts = rendered_texts(&output);
+        for expected in [
+            "Discovery",
+            "Daft Punk",
+            "HI-FI",
+            "Justice",
+            "Roadtrip",
+            "12 tracks",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        assert_eq!(activations, (false, false, false));
+        output.drop_without_applying_deltas();
     }
 }
