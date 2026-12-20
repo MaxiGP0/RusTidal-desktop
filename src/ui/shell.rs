@@ -478,6 +478,10 @@ fn content(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         app.show_login(ui);
         return;
     }
+    if matches!(app.view, View::Home) {
+        crate::ui::home::show(ui, app);
+        return;
+    }
     if matches!(app.view, View::Library(_)) {
         crate::ui::library::show(ui, app);
         return;
@@ -976,6 +980,59 @@ mod tests {
         assert!(
             !app.search.focused,
             "the Search view consumes the focus request"
+        );
+    }
+
+    #[test]
+    fn signed_in_home_view_routes_to_home_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app(&dir, LoginUiState::Idle);
+        app.config.access_token = Some("access".into());
+        app.config.refresh_token = Some("refresh".into());
+        app.config.expires_at = Some("2030-01-01T00:00:00Z".into());
+        app.session_generation = Some(1);
+        app.session_active = true;
+        let loaded = || crate::app::LoadState {
+            data: Some(vec![crate::api::Playlist {
+                uuid: "mix-1".into(),
+                title: "Daily Mix 1".into(),
+                ..Default::default()
+            }]),
+            loading: false,
+            error: None,
+        };
+        app.home = crate::app::HomeState {
+            daily: loaded(),
+            discovery: loaded(),
+            new_releases: loaded(),
+        };
+        app.view = View::Home;
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 1200.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| show(ui, &mut app));
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        for expected in [
+            "Welcome back",
+            "Daily Mixes",
+            "Discovery Mixes",
+            "New Releases",
+            "Daily Mix 1",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "shell must render the Home view content ({expected:?}): {texts:?}"
+            );
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Sign in with your Tidal account"),
+            "signed-in Home must not show the login title"
         );
     }
 

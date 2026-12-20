@@ -63,6 +63,55 @@ impl LibraryTab {
     }
 }
 
+/// Per-section load bookkeeping for views whose sections load independently
+/// (e.g. the three Home mix carousels).
+#[derive(Clone, Debug, Default)]
+pub struct LoadState<T> {
+    pub data: Option<T>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl<T> LoadState<T> {
+    /// True only once data arrived (`Some`), even when that data is an empty
+    /// list. A pending load or an error without data is not loaded.
+    pub fn is_loaded(&self) -> bool {
+        self.data.is_some()
+    }
+}
+
+/// Sections of the Home view, in display order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeSection {
+    Daily,
+    Discovery,
+    NewReleases,
+}
+
+impl HomeSection {
+    pub const ALL: [HomeSection; 3] = [
+        HomeSection::Daily,
+        HomeSection::Discovery,
+        HomeSection::NewReleases,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            HomeSection::Daily => 0,
+            HomeSection::Discovery => 1,
+            HomeSection::NewReleases => 2,
+        }
+    }
+}
+
+/// Daily, discovery and new-release mixes shown on the Home view.
+#[derive(Default)]
+pub struct HomeState {
+    pub daily: LoadState<Vec<Playlist>>,
+    pub discovery: LoadState<Vec<Playlist>>,
+    pub new_releases: LoadState<Vec<Playlist>>,
+}
+
 /// Loaded favorites/follows and per-tab load bookkeeping for the Library view.
 #[derive(Default)]
 pub struct LibraryState {
@@ -231,6 +280,12 @@ pub enum LoginUiState {
 /// Maps an in-flight request id to the view that issued it. Later tasks add
 /// one variant per pending load/mutation.
 pub enum PendingKind {
+    /// `DailyMixes` for the Home Daily Mixes carousel.
+    DailyMixes,
+    /// `DiscoveryMixes` for the Home Discovery Mixes carousel.
+    DiscoveryMixes,
+    /// `NewReleaseMixes` for the Home New Releases carousel.
+    NewReleaseMixes,
     /// `ResolveStream` for the track becoming current (`start_track`).
     PlayNow {
         track_id: u64,
@@ -630,6 +685,11 @@ pub struct App {
     volume_before_mute: u8,
     /// Transient toast notifications (bottom-left overlay).
     pub toasts: ToastState,
+    /// Home view mixes (daily, discovery, new releases).
+    pub home: HomeState,
+    /// Active in-flight request id per [`HomeSection`], in [`HomeSection::ALL`]
+    /// order. Responses for any other id are ignored as stale.
+    home_active: [Option<RequestId>; 3],
     /// Library (favorites/follows) state.
     pub library: LibraryState,
     /// Album detail view state (`View::Album`).
@@ -891,6 +951,8 @@ impl App {
             last_session_save: Instant::now(),
             volume_before_mute,
             toasts: ToastState::default(),
+            home: HomeState::default(),
+            home_active: [None; 3],
             library: LibraryState::default(),
             album_detail: AlbumDetailState::default(),
             artist_detail: ArtistDetailState::default(),
@@ -980,6 +1042,8 @@ impl App {
             last_session_save: Instant::now(),
             volume_before_mute,
             toasts: ToastState::default(),
+            home: HomeState::default(),
+            home_active: [None; 3],
             library: LibraryState::default(),
             album_detail: AlbumDetailState::default(),
             artist_detail: ArtistDetailState::default(),
@@ -1074,6 +1138,7 @@ impl App {
         self.settle_library_on_worker_disconnect();
         self.settle_search_on_worker_disconnect();
         self.settle_detail_on_worker_disconnect();
+        self.settle_home_on_worker_disconnect();
         if !self.session_reconnecting {
             return;
         }
@@ -1268,6 +1333,7 @@ impl App {
     /// Hook where view-specific loads and focus flags are updated on entry.
     fn on_view_entered(&mut self) {
         match self.view.clone() {
+            View::Home => self.load_home(),
             View::Library(tab) => {
                 self.library.tab = tab;
                 self.load_library_tab(tab);
@@ -1299,6 +1365,165 @@ impl App {
         if !matches!(self.view, View::Search) {
             self.search.focused = false;
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Home (daily, discovery and new-release mixes)
+    // -----------------------------------------------------------------
+
+    /// Borrows the load state of one Home section.
+    pub fn home_section(&self, section: HomeSection) -> &LoadState<Vec<Playlist>> {
+        match section {
+            HomeSection::Daily => &self.home.daily,
+            HomeSection::Discovery => &self.home.discovery,
+            HomeSection::NewReleases => &self.home.new_releases,
+        }
+    }
+
+    fn home_section_mut(&mut self, section: HomeSection) -> &mut LoadState<Vec<Playlist>> {
+        match section {
+            HomeSection::Daily => &mut self.home.daily,
+            HomeSection::Discovery => &mut self.home.discovery,
+            HomeSection::NewReleases => &mut self.home.new_releases,
+        }
+    }
+
+    /// Loads every Home section that has neither data nor an in-flight
+    /// request. Already loaded sections are skipped; sections that failed
+    /// earlier are retried on Home entry/login. Never duplicates requests.
+    pub fn load_home(&mut self) {
+        if !self.session_usable() {
+            return;
+        }
+        for section in HomeSection::ALL {
+            let state = self.home_section(section);
+            if state.loading || state.is_loaded() {
+                continue;
+            }
+            self.dispatch_home_section(section);
+        }
+    }
+
+    /// Render-time guard: starts loads for sections never requested yet
+    /// (startup with a stored session, recovery from reconnect). Failed
+    /// sections wait for an explicit Retry or a new Home entry so rendering
+    /// never re-requests every frame.
+    pub(crate) fn ensure_home_loaded(&mut self) {
+        if !self.session_usable() {
+            return;
+        }
+        for section in HomeSection::ALL {
+            let state = self.home_section(section);
+            if state.loading || state.is_loaded() || state.error.is_some() {
+                continue;
+            }
+            self.dispatch_home_section(section);
+        }
+    }
+
+    /// Forces a fresh request for one Home section (Retry), preserving any
+    /// cached data while the reload is in flight. No-op while that section is
+    /// already loading or the session is not usable.
+    pub fn reload_home_section(&mut self, section: HomeSection) {
+        if !self.session_usable() || self.home_section(section).loading {
+            return;
+        }
+        self.dispatch_home_section(section);
+    }
+
+    fn dispatch_home_section(&mut self, section: HomeSection) {
+        let (req, kind) = match section {
+            HomeSection::Daily => (ApiRequest::DailyMixes, PendingKind::DailyMixes),
+            HomeSection::Discovery => (ApiRequest::DiscoveryMixes, PendingKind::DiscoveryMixes),
+            HomeSection::NewReleases => (ApiRequest::NewReleaseMixes, PendingKind::NewReleaseMixes),
+        };
+        {
+            let state = self.home_section_mut(section);
+            state.loading = true;
+            state.error = None;
+        }
+        let index = section.index();
+        match self.try_send(req, kind) {
+            Some(request_id) => self.home_active[index] = Some(request_id),
+            None => {
+                // Closed worker channel: settle instead of spinning forever,
+                // preserving any cached data for the inline error/Retry.
+                self.home_active[index] = None;
+                let message = i18n::strings(self.lang).home_load_failed.to_owned();
+                let state = self.home_section_mut(section);
+                state.loading = false;
+                state.error = Some(message);
+            }
+        }
+    }
+
+    fn handle_home_response(
+        &mut self,
+        section: HomeSection,
+        request_id: RequestId,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        let index = section.index();
+        if self.home_active[index] != Some(request_id) {
+            // Superseded/abandoned response: never touch state or connectivity.
+            return;
+        }
+        self.home_active[index] = None;
+        let message = i18n::strings(self.lang).home_load_failed.to_owned();
+        let state = self.home_section_mut(section);
+        state.loading = false;
+        match result {
+            Ok(ApiPayload::Playlists(playlists)) => {
+                state.data = Some(playlists);
+                state.error = None;
+            }
+            Ok(_) | Err(_) => {
+                // Errors (and an unexpected payload shape) keep any previously
+                // cached list and attach a retryable error for the section.
+                state.error = Some(message);
+            }
+        }
+    }
+
+    /// Resets Home mixes and pending entries (sign-out, session expiry, fresh
+    /// login adoption, failed login).
+    fn clear_home_state(&mut self) {
+        self.home = HomeState::default();
+        self.home_active = [None; 3];
+        self.pending.retain(|_, kind| {
+            !matches!(
+                kind,
+                PendingKind::DailyMixes
+                    | PendingKind::DiscoveryMixes
+                    | PendingKind::NewReleaseMixes
+            )
+        });
+    }
+
+    /// Settles in-flight Home section loads when the API worker disappears:
+    /// loading sections surface a retryable error (preserving cached data)
+    /// and pending home entries are released.
+    fn settle_home_on_worker_disconnect(&mut self) {
+        let message = i18n::strings(self.lang).home_load_failed.to_owned();
+        for section in HomeSection::ALL {
+            let index = section.index();
+            let state = self.home_section_mut(section);
+            if state.loading {
+                state.loading = false;
+                if state.error.is_none() {
+                    state.error = Some(message.clone());
+                }
+            }
+            self.home_active[index] = None;
+        }
+        self.pending.retain(|_, kind| {
+            !matches!(
+                kind,
+                PendingKind::DailyMixes
+                    | PendingKind::DiscoveryMixes
+                    | PendingKind::NewReleaseMixes
+            )
+        });
     }
 
     // -----------------------------------------------------------------
@@ -3143,6 +3368,17 @@ impl App {
     /// an abandoned success must not clear a genuine offline state.
     fn response_updates_connectivity(&self, id: RequestId, kind: &Option<PendingKind>) -> bool {
         match kind {
+            // Home responses only reflect connectivity while they are the
+            // active request for their section (never a superseded id).
+            Some(PendingKind::DailyMixes) => {
+                self.home_active[HomeSection::Daily.index()] == Some(id)
+            }
+            Some(PendingKind::DiscoveryMixes) => {
+                self.home_active[HomeSection::Discovery.index()] == Some(id)
+            }
+            Some(PendingKind::NewReleaseMixes) => {
+                self.home_active[HomeSection::NewReleases.index()] == Some(id)
+            }
             Some(PendingKind::Search {
                 kind,
                 query,
@@ -3414,6 +3650,7 @@ impl App {
         self.login_attempt = None;
         self.pending_login_save = None;
         self.pending.clear();
+        self.clear_home_state();
         self.clear_library_state();
         self.clear_search_state();
         self.clear_detail_state();
@@ -4815,6 +5052,7 @@ impl App {
                     self.session_active = false;
                     self.session_reconnecting = false;
                     self.pending.clear();
+                    self.clear_home_state();
                     self.clear_library_state();
                     self.clear_search_state();
                     self.clear_detail_state();
@@ -4869,6 +5107,15 @@ impl App {
                     }
                 }
                 match kind {
+                    Some(PendingKind::DailyMixes) => {
+                        self.handle_home_response(HomeSection::Daily, id, result);
+                    }
+                    Some(PendingKind::DiscoveryMixes) => {
+                        self.handle_home_response(HomeSection::Discovery, id, result);
+                    }
+                    Some(PendingKind::NewReleaseMixes) => {
+                        self.handle_home_response(HomeSection::NewReleases, id, result);
+                    }
                     Some(PendingKind::PlayNow { track_id }) => {
                         self.handle_play_now_response(id, track_id, result);
                     }
@@ -5268,6 +5515,7 @@ impl App {
         self.session_write_dirty = false;
         self.login = LoginUiState::Idle;
         self.login_attempt = None;
+        self.clear_home_state();
         self.clear_library_state();
         self.clear_search_state();
         self.clear_detail_state();
@@ -5306,6 +5554,7 @@ impl App {
         self.session_active = false;
         self.session_reconnecting = false;
         self.pending.clear();
+        self.clear_home_state();
         self.clear_library_state();
         self.clear_search_state();
         self.clear_detail_state();
@@ -5336,6 +5585,7 @@ impl App {
         self.session_active = false;
         self.session_reconnecting = false;
         self.pending.clear();
+        self.clear_home_state();
         self.clear_library_state();
         self.clear_search_state();
         self.clear_detail_state();
@@ -5590,6 +5840,8 @@ mod tests {
             last_session_save: Instant::now(),
             volume_before_mute,
             toasts: ToastState::default(),
+            home: HomeState::default(),
+            home_active: [None; 3],
             library: LibraryState::default(),
             album_detail: AlbumDetailState::default(),
             artist_detail: ArtistDetailState::default(),
@@ -7336,10 +7588,9 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         assert_eq!(app.login, LoginUiState::Idle);
-        assert!(
-            cmd_rx.try_recv().is_err(),
-            "no device flow may start after background renewal"
-        );
+        // Rendering the recovered signed-in Home loads its mixes; no device
+        // login command may be sent.
+        assert_no_login_or_signout_cmd(&mut cmd_rx);
         assert!(!crate::ui::shell::shows_login(
             &app.view,
             app.session_usable()
@@ -7688,10 +7939,9 @@ mod tests {
         assert_eq!(app.view, View::Home);
         assert_eq!(app.login, LoginUiState::Idle);
         assert!(app.pending_login_save.is_none());
-        assert!(
-            cmd_rx.try_recv().is_err(),
-            "follow-up save failure must not sign out the worker"
-        );
+        // Adopting the login loads Home's mixes; the failure must never send
+        // a worker SignOut (or any non-Home-load command).
+        assert_no_login_or_signout_cmd(&mut cmd_rx);
         let disk = config::load_config(&app.paths);
         assert_eq!(
             disk.access_token.as_deref(),
@@ -7864,7 +8114,7 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         assert_eq!(app.login, LoginUiState::Idle);
-        assert!(cmd_rx.try_recv().is_err());
+        assert_no_login_or_signout_cmd(&mut cmd_rx);
         assert!(!crate::ui::shell::shows_login(
             &app.view,
             app.session_usable()
@@ -14018,6 +14268,46 @@ mod tests {
     // Task 14: album/artist detail views, radio and toasts
     // ---------------------------------------------------------------------
 
+    /// Marks all Home sections loaded (empty) so navigating Home in tests
+    /// focused on other views never queues mix requests.
+    fn mark_home_loaded(app: &mut App) {
+        app.home = HomeState {
+            daily: LoadState {
+                data: Some(Vec::new()),
+                loading: false,
+                error: None,
+            },
+            discovery: LoadState {
+                data: Some(Vec::new()),
+                loading: false,
+                error: None,
+            },
+            new_releases: LoadState {
+                data: Some(Vec::new()),
+                loading: false,
+                error: None,
+            },
+        };
+    }
+
+    /// Asserts the worker channel carries no login/sign-out control command;
+    /// Home mix requests triggered by entering the signed-in Home view are the
+    /// only commands these tests tolerate.
+    fn assert_no_login_or_signout_cmd(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>) {
+        while let Ok(cmd) = rx.try_recv() {
+            match &cmd {
+                WorkerCmd::Request { req, .. }
+                    if matches!(
+                        req,
+                        ApiRequest::DailyMixes
+                            | ApiRequest::DiscoveryMixes
+                            | ApiRequest::NewReleaseMixes
+                    ) => {}
+                other => panic!("unexpected worker command: {other:?}"),
+            }
+        }
+    }
+
     fn requests_since(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
     ) -> Vec<(RequestId, ApiRequest)> {
@@ -15173,6 +15463,7 @@ mod tests {
     fn album_responses_while_away_apply_to_retained_detail_and_settle() {
         let dir = tempfile::tempdir().unwrap();
         let mut env = test_playback_env(&dir, signed_in_config());
+        mark_home_loaded(&mut env.app);
         let strings = i18n::strings(env.app.lang);
 
         // A: both responses land while on Home; Back shows loaded data with
@@ -15382,6 +15673,7 @@ mod tests {
     fn artist_responses_while_away_apply_to_retained_detail_and_settle() {
         let dir = tempfile::tempdir().unwrap();
         let mut env = test_playback_env(&dir, signed_in_config());
+        mark_home_loaded(&mut env.app);
         let strings = i18n::strings(env.app.lang);
 
         // A: all six responses land while on Home; Back shows data with no reload.
@@ -16339,6 +16631,660 @@ mod tests {
                 .map(|t| (t.level, t.text.as_str())),
             Some((crate::ui::toast::ToastLevel::Success, strings.radio_started)),
             "Started with token B confirms the radio attempt"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 15: Home view (daily, discovery and new-release mixes)
+    // ---------------------------------------------------------------------
+
+    fn mix_playlist(uuid: &str, title: &str) -> Playlist {
+        Playlist {
+            uuid: uuid.to_owned(),
+            title: title.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn assert_home_cleared(app: &App) {
+        for section in HomeSection::ALL {
+            let state = app.home_section(section);
+            assert!(state.data.is_none(), "{section:?} data must be cleared");
+            assert!(!state.loading, "{section:?} must not stay loading");
+            assert!(state.error.is_none(), "{section:?} error must be cleared");
+            assert!(!state.is_loaded(), "{section:?} must not read as loaded");
+        }
+        assert!(app.home_active.iter().all(Option::is_none));
+        assert!(app.pending.values().all(|kind| !matches!(
+            kind,
+            PendingKind::DailyMixes | PendingKind::DiscoveryMixes | PendingKind::NewReleaseMixes
+        )));
+    }
+
+    #[test]
+    fn load_state_is_loaded_only_with_data() {
+        let mut state: LoadState<Vec<Playlist>> = LoadState::default();
+        assert!(!state.is_loaded(), "default state has no data");
+        state.loading = true;
+        assert!(!state.is_loaded(), "loading alone is not loaded");
+        state.loading = false;
+        state.error = Some("failed".to_owned());
+        assert!(!state.is_loaded(), "an error without data is not loaded");
+        state.data = Some(Vec::new());
+        assert!(
+            state.is_loaded(),
+            "empty Some(Vec) counts as loaded data; only data presence matters"
+        );
+        state.loading = true;
+        state.error = Some("stale".to_owned());
+        assert!(
+            state.is_loaded(),
+            "is_loaded depends only on data being Some"
+        );
+        let home = HomeState::default();
+        assert!(!home.daily.is_loaded());
+        assert!(!home.discovery.is_loaded());
+        assert!(!home.new_releases.is_loaded());
+    }
+
+    #[test]
+    fn open_home_view_loads_missing_mix_sections_once_and_handles_responses() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+
+        env.app.open_view(View::Home);
+        let requests = requests_since(&mut env.api_cmds);
+        assert_eq!(requests.len(), 3, "unexpected requests: {requests:?}");
+        let daily_req = req_id_for(&requests, |r| matches!(r, ApiRequest::DailyMixes));
+        let discovery_req = req_id_for(&requests, |r| matches!(r, ApiRequest::DiscoveryMixes));
+        let releases_req = req_id_for(&requests, |r| matches!(r, ApiRequest::NewReleaseMixes));
+        assert!(matches!(
+            env.app.pending.get(&daily_req),
+            Some(PendingKind::DailyMixes)
+        ));
+        assert!(matches!(
+            env.app.pending.get(&discovery_req),
+            Some(PendingKind::DiscoveryMixes)
+        ));
+        assert!(matches!(
+            env.app.pending.get(&releases_req),
+            Some(PendingKind::NewReleaseMixes)
+        ));
+        assert!(env.app.home.daily.loading);
+        assert!(env.app.home.discovery.loading);
+        assert!(env.app.home.new_releases.loading);
+        assert!(!env.app.home.daily.is_loaded());
+
+        // Re-entering/loading while in flight never duplicates requests.
+        env.app.open_view(View::Home);
+        env.app.load_home();
+        assert!(requests_since(&mut env.api_cmds).is_empty());
+
+        // Daily loads with data; Discovery loads an empty list (still loaded).
+        respond_ok(
+            &mut env.app,
+            daily_req,
+            ApiPayload::Playlists(vec![mix_playlist("d1", "Daily Mix 1")]),
+        );
+        let daily = &env.app.home.daily;
+        assert!(!daily.loading);
+        assert!(daily.is_loaded());
+        assert!(daily.error.is_none());
+        assert_eq!(daily.data.as_ref().unwrap()[0].title, "Daily Mix 1");
+        assert!(
+            env.app.home.discovery.loading,
+            "other sections stay pending"
+        );
+        respond_ok(&mut env.app, discovery_req, ApiPayload::Playlists(vec![]));
+        assert!(
+            env.app.home.discovery.is_loaded(),
+            "empty list counts as loaded"
+        );
+        assert!(env.app.home.discovery.data.as_ref().unwrap().is_empty());
+        assert!(!env.app.home.discovery.loading);
+
+        // New releases fails: localized error, loading settles, no data.
+        respond_err(
+            &mut env.app,
+            releases_req,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        let releases = &env.app.home.new_releases;
+        assert!(!releases.loading);
+        assert!(releases.data.is_none());
+        assert!(!releases.is_loaded());
+        assert_eq!(releases.error.as_deref(), Some(strings.home_load_failed));
+        assert!(env.app.pending.is_empty(), "every pending entry settles");
+
+        // Re-entering Home retries only the failed section.
+        env.app.open_view(View::Home);
+        let retry = requests_since(&mut env.api_cmds);
+        assert_eq!(
+            retry.len(),
+            1,
+            "only the missing section reloads: {retry:?}"
+        );
+        assert!(matches!(retry[0].1, ApiRequest::NewReleaseMixes));
+        assert_eq!(
+            env.app.home.new_releases.error, None,
+            "retry clears previous error"
+        );
+        assert!(env.app.home.new_releases.loading);
+        respond_ok(
+            &mut env.app,
+            retry[0].0,
+            ApiPayload::Playlists(vec![mix_playlist("n1", "New Arrivals")]),
+        );
+        assert_eq!(
+            env.app.home.new_releases.data.as_ref().unwrap()[0].title,
+            "New Arrivals"
+        );
+        assert!(env.app.home.new_releases.error.is_none());
+        assert!(!env.app.home.new_releases.loading);
+
+        // All sections loaded: entering Home again sends nothing.
+        env.app.open_view(View::Home);
+        assert!(requests_since(&mut env.api_cmds).is_empty());
+        assert!(env.app.pending.is_empty());
+    }
+
+    #[test]
+    fn reload_home_section_forces_only_that_section_and_preserves_cached_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+
+        env.app.load_home();
+        let initial = requests_since(&mut env.api_cmds);
+        let daily_req = req_id_for(&initial, |r| matches!(r, ApiRequest::DailyMixes));
+        let discovery_req = req_id_for(&initial, |r| matches!(r, ApiRequest::DiscoveryMixes));
+        let releases_req = req_id_for(&initial, |r| matches!(r, ApiRequest::NewReleaseMixes));
+
+        // Retry while already loading is a no-op.
+        env.app.reload_home_section(HomeSection::Daily);
+        assert!(requests_since(&mut env.api_cmds).is_empty());
+
+        respond_ok(
+            &mut env.app,
+            daily_req,
+            ApiPayload::Playlists(vec![mix_playlist("d1", "Daily Mix 1")]),
+        );
+        respond_ok(
+            &mut env.app,
+            discovery_req,
+            ApiPayload::Playlists(vec![mix_playlist("x1", "Discovery 1")]),
+        );
+        respond_ok(
+            &mut env.app,
+            releases_req,
+            ApiPayload::Playlists(vec![mix_playlist("n1", "New 1")]),
+        );
+
+        // Forced retry of Daily: only Daily is dispatched and cached data
+        // stays visible while loading.
+        env.app.reload_home_section(HomeSection::Daily);
+        let retry = requests_since(&mut env.api_cmds);
+        assert_eq!(retry.len(), 1, "only Daily reloads: {retry:?}");
+        assert!(matches!(retry[0].1, ApiRequest::DailyMixes));
+        assert!(env.app.home.daily.loading);
+        assert!(env.app.home.daily.error.is_none());
+        assert_eq!(env.app.home.daily.data.as_ref().unwrap()[0].uuid, "d1");
+        assert!(!env.app.home.discovery.loading);
+        assert!(!env.app.home.new_releases.loading);
+
+        // A failed retry keeps the cached data and records the error.
+        respond_err(
+            &mut env.app,
+            retry[0].0,
+            ApiError::Transport("offline".into()),
+        );
+        assert!(!env.app.home.daily.loading);
+        assert_eq!(env.app.home.daily.data.as_ref().unwrap()[0].uuid, "d1");
+        assert_eq!(
+            env.app.home.daily.error.as_deref(),
+            Some(strings.home_load_failed)
+        );
+        assert!(env.app.home.discovery.error.is_none());
+        assert!(env.app.home.new_releases.error.is_none());
+
+        // Retry again succeeds and replaces the cached data.
+        env.app.reload_home_section(HomeSection::Daily);
+        let retry2 = requests_since(&mut env.api_cmds);
+        assert_eq!(retry2.len(), 1);
+        assert_eq!(
+            env.app.home.daily.error, None,
+            "retry clears the previous error as it starts"
+        );
+        respond_ok(
+            &mut env.app,
+            retry2[0].0,
+            ApiPayload::Playlists(vec![mix_playlist("d2", "Daily Mix 2")]),
+        );
+        assert_eq!(env.app.home.daily.data.as_ref().unwrap()[0].uuid, "d2");
+        assert!(env.app.home.daily.error.is_none());
+        assert!(!env.app.home.daily.loading);
+        assert!(env.app.home.daily.is_loaded());
+    }
+
+    #[test]
+    fn home_response_errors_and_unexpected_payloads_are_localized_and_keep_connectivity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+
+        env.app.load_home();
+        let requests = requests_since(&mut env.api_cmds);
+        let daily_req = req_id_for(&requests, |r| matches!(r, ApiRequest::DailyMixes));
+        let discovery_req = req_id_for(&requests, |r| matches!(r, ApiRequest::DiscoveryMixes));
+        let releases_req = req_id_for(&requests, |r| matches!(r, ApiRequest::NewReleaseMixes));
+
+        // Unexpected payload: localized error, loading settles, not offline.
+        respond_ok(&mut env.app, daily_req, ApiPayload::Unit);
+        assert!(!env.app.home.daily.loading);
+        assert!(env.app.home.daily.data.is_none());
+        assert_eq!(
+            env.app.home.daily.error.as_deref(),
+            Some(strings.home_load_failed)
+        );
+        assert!(
+            !env.app.offline,
+            "a successful HTTP response with a bad payload shape is not a transport failure"
+        );
+
+        // Transport failure marks offline and surfaces the error; no data.
+        respond_err(
+            &mut env.app,
+            discovery_req,
+            ApiError::Transport("offline".into()),
+        );
+        assert_eq!(
+            env.app.home.discovery.error.as_deref(),
+            Some(strings.home_load_failed)
+        );
+        assert!(!env.app.home.discovery.loading);
+        assert!(env.app.home.discovery.data.is_none());
+        assert!(env.app.offline, "transport errors update connectivity");
+
+        // A non-transport API error leaves connectivity unchanged (still offline).
+        respond_err(
+            &mut env.app,
+            releases_req,
+            ApiError::Api {
+                status: 401,
+                message: "nope".into(),
+            },
+        );
+        assert_eq!(
+            env.app.home.new_releases.error.as_deref(),
+            Some(strings.home_load_failed)
+        );
+        assert!(
+            env.app.offline,
+            "non-transport errors leave connectivity unchanged"
+        );
+
+        // A successful Home response clears offline again: Home requests
+        // participate in connectivity like any other view.
+        env.app.reload_home_section(HomeSection::Daily);
+        let retry = requests_since(&mut env.api_cmds);
+        assert_eq!(retry.len(), 1);
+        respond_ok(
+            &mut env.app,
+            retry[0].0,
+            ApiPayload::Playlists(vec![mix_playlist("d1", "Daily Mix 1")]),
+        );
+        assert!(!env.app.offline);
+        assert_eq!(env.app.home.daily.error, None);
+        assert!(env.app.home.daily.is_loaded());
+    }
+
+    #[test]
+    fn home_ignores_stale_generation_and_superseded_responses() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+
+        env.app.load_home();
+        let requests = requests_since(&mut env.api_cmds);
+        let daily_req = req_id_for(&requests, |r| matches!(r, ApiRequest::DailyMixes));
+        let discovery_req = req_id_for(&requests, |r| matches!(r, ApiRequest::DiscoveryMixes));
+        let releases_req = req_id_for(&requests, |r| matches!(r, ApiRequest::NewReleaseMixes));
+
+        // Stale session generation: ignored entirely (no data, no error, still
+        // loading, connectivity untouched).
+        env.app.handle_api_event(ApiEvent::Response {
+            id: daily_req,
+            session_generation: 99,
+            result: Ok(ApiPayload::Playlists(vec![mix_playlist("stale", "Stale")])),
+        });
+        assert!(env.app.home.daily.loading);
+        assert!(env.app.home.daily.data.is_none());
+        assert!(env.app.home.daily.error.is_none());
+        assert!(!env.app.offline);
+
+        // Fresh env: active request ids gate connectivity and state updates.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.load_home();
+        let active = requests_since(&mut env2.api_cmds);
+        let daily2 = req_id_for(&active, |r| matches!(r, ApiRequest::DailyMixes));
+        let discovery2 = req_id_for(&active, |r| matches!(r, ApiRequest::DiscoveryMixes));
+        let releases2 = req_id_for(&active, |r| matches!(r, ApiRequest::NewReleaseMixes));
+
+        assert!(
+            env2.app
+                .response_updates_connectivity(daily2, &Some(PendingKind::DailyMixes))
+        );
+        assert!(
+            !env2
+                .app
+                .response_updates_connectivity(999, &Some(PendingKind::DailyMixes))
+        );
+        assert!(
+            env2.app
+                .response_updates_connectivity(discovery2, &Some(PendingKind::DiscoveryMixes))
+        );
+        assert!(
+            !env2
+                .app
+                .response_updates_connectivity(999, &Some(PendingKind::DiscoveryMixes))
+        );
+        assert!(
+            env2.app
+                .response_updates_connectivity(releases2, &Some(PendingKind::NewReleaseMixes))
+        );
+        assert!(
+            !env2
+                .app
+                .response_updates_connectivity(999, &Some(PendingKind::NewReleaseMixes))
+        );
+
+        // Generation-1 replies populate the sections.
+        respond_ok(
+            &mut env2.app,
+            daily2,
+            ApiPayload::Playlists(vec![mix_playlist("d1", "Daily One")]),
+        );
+        respond_ok(
+            &mut env2.app,
+            discovery2,
+            ApiPayload::Playlists(vec![mix_playlist("x1", "Discovery One")]),
+        );
+        // A late duplicate for an already-settled section is not dispatched
+        // again: original data stays and no error is raised.
+        env2.app.handle_api_event(ApiEvent::Response {
+            id: daily2,
+            session_generation: 1,
+            result: Ok(ApiPayload::Playlists(vec![mix_playlist("late", "Late")])),
+        });
+        env2.app.handle_api_event(ApiEvent::Response {
+            id: discovery2,
+            session_generation: 1,
+            result: Err(ApiError::Api {
+                status: 500,
+                message: "late".into(),
+            }),
+        });
+        assert_eq!(env2.app.home.daily.data.as_ref().unwrap()[0].uuid, "d1");
+        assert!(env2.app.home.daily.error.is_none());
+        assert_eq!(env2.app.home.discovery.data.as_ref().unwrap()[0].uuid, "x1");
+        assert!(env2.app.home.discovery.error.is_none());
+        assert!(env2.app.home.new_releases.loading);
+        assert!(!env2.app.offline);
+        let _ = (daily_req, discovery_req, releases_req);
+    }
+
+    #[test]
+    fn sign_out_expiry_and_fresh_login_reset_home_and_login_reloads_it() {
+        // Sign-out clears cached mixes and cannot trigger a load signed out.
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.load_home();
+        let requests = requests_since(&mut env.api_cmds);
+        for (id, _) in &requests {
+            let payload = match env.app.pending.get(id) {
+                Some(PendingKind::DailyMixes) => {
+                    ApiPayload::Playlists(vec![mix_playlist("d1", "Daily Mix 1")])
+                }
+                Some(PendingKind::DiscoveryMixes) => {
+                    ApiPayload::Playlists(vec![mix_playlist("x1", "Discovery 1")])
+                }
+                _ => ApiPayload::Playlists(vec![mix_playlist("n1", "New 1")]),
+            };
+            respond_ok(&mut env.app, *id, payload);
+        }
+        assert!(env.app.home.daily.is_loaded());
+        env.app.sign_out();
+        assert_home_cleared(&env.app);
+        assert_eq!(env.app.view, View::Home);
+        while let Ok(WorkerCmd::SignOut) = env.api_cmds.try_recv() {}
+        assert!(
+            requests_since(&mut env.api_cmds).is_empty(),
+            "replace_view(Home) on sign-out must not load mixes"
+        );
+        env.app.open_view(View::Home);
+        assert!(requests_since(&mut env.api_cmds).is_empty());
+
+        // Session expiry clears home and ignores in-flight mix responses.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.load_home();
+        let reqs2 = requests_since(&mut env2.api_cmds);
+        let daily2 = req_id_for(&reqs2, |r| matches!(r, ApiRequest::DailyMixes));
+        let discovery2 = req_id_for(&reqs2, |r| matches!(r, ApiRequest::DiscoveryMixes));
+        respond_ok(
+            &mut env2.app,
+            discovery2,
+            ApiPayload::Playlists(vec![mix_playlist("x1", "Discovery 1")]),
+        );
+        env2.app.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 1,
+            detail: "invalid_grant".to_owned(),
+        });
+        assert_home_cleared(&env2.app);
+        env2.app.handle_api_event(ApiEvent::Response {
+            id: daily2,
+            session_generation: 1,
+            result: Ok(ApiPayload::Playlists(vec![mix_playlist("late", "Late")])),
+        });
+        assert_home_cleared(&env2.app);
+        env2.app.open_view(View::Home);
+        assert!(requests_since(&mut env2.api_cmds).is_empty());
+
+        // Fresh login clears the previous account's mixes, then loads Home for
+        // the new session exactly once.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut env3 = test_playback_env(&dir3, signed_in_config());
+        env3.app.load_home();
+        let old = requests_since(&mut env3.api_cmds);
+        for (id, _) in &old {
+            let payload = match env3.app.pending.get(id) {
+                Some(PendingKind::DailyMixes) => {
+                    ApiPayload::Playlists(vec![mix_playlist("old-d", "Old Daily")])
+                }
+                Some(PendingKind::DiscoveryMixes) => {
+                    ApiPayload::Playlists(vec![mix_playlist("old-x", "Old Discovery")])
+                }
+                _ => ApiPayload::Playlists(vec![mix_playlist("old-n", "Old New")]),
+            };
+            respond_ok(&mut env3.app, *id, payload);
+        }
+        assert!(env3.app.home.daily.is_loaded());
+        env3.app.view = View::Album(5);
+        env3.app.login = LoginUiState::Requesting;
+        env3.app.login_attempt = Some(1);
+        env3.app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 2,
+            login_attempt: Some(1),
+            update: login_token_update("new-access", "new-refresh"),
+        });
+        env3.app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: 1,
+            result: Ok(()),
+        });
+        wait_for_login_result(&mut env3.app);
+        assert_eq!(env3.app.view, View::Home);
+        assert!(env3.app.nav_stack.is_empty());
+        assert!(env3.app.signed_in());
+        assert_eq!(env3.app.session_generation, Some(2));
+        let fresh = requests_since(&mut env3.api_cmds);
+        assert_eq!(
+            fresh.len(),
+            3,
+            "fresh login loads all three Home sections once: {fresh:?}"
+        );
+        assert!(
+            fresh
+                .iter()
+                .any(|(_, r)| matches!(r, ApiRequest::DailyMixes))
+        );
+        assert!(
+            fresh
+                .iter()
+                .any(|(_, r)| matches!(r, ApiRequest::DiscoveryMixes))
+        );
+        assert!(
+            fresh
+                .iter()
+                .any(|(_, r)| matches!(r, ApiRequest::NewReleaseMixes))
+        );
+        for section in HomeSection::ALL {
+            let state = env3.app.home_section(section);
+            assert!(state.loading, "{section:?} loads for the new session");
+            assert!(
+                state.data.is_none(),
+                "previous account's {section:?} data is gone"
+            );
+            assert!(state.error.is_none());
+        }
+        let fresh_daily = req_id_for(&fresh, |r| matches!(r, ApiRequest::DailyMixes));
+        env3.app.handle_api_event(ApiEvent::Response {
+            id: fresh_daily,
+            session_generation: 2,
+            result: Ok(ApiPayload::Playlists(vec![mix_playlist(
+                "new-d",
+                "New Daily",
+            )])),
+        });
+        assert_eq!(env3.app.home.daily.data.as_ref().unwrap()[0].uuid, "new-d");
+        assert!(!env3.app.home.daily.loading);
+    }
+
+    #[test]
+    fn home_dispatch_failure_and_worker_disconnect_settle_without_stuck_spinners() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+
+        // Closed worker at entry: every section settles with the localized
+        // error, no pending entries and no spinner.
+        drop(env.api_cmds);
+        env.app.open_view(View::Home);
+        for section in HomeSection::ALL {
+            let state = env.app.home_section(section);
+            assert!(
+                !state.loading,
+                "{section:?} must not spin after dispatch failure"
+            );
+            assert!(state.data.is_none());
+            assert_eq!(
+                state.error.as_deref(),
+                Some(strings.home_load_failed),
+                "{section:?}"
+            );
+            assert!(!state.is_loaded());
+        }
+        assert!(env.app.pending.is_empty());
+        assert!(env.app.home_active.iter().all(Option::is_none));
+        // Retrying on the dead channel stays settled and surfaces the error.
+        env.app.reload_home_section(HomeSection::Daily);
+        assert!(!env.app.home.daily.loading);
+        assert_eq!(
+            env.app.home.daily.error.as_deref(),
+            Some(strings.home_load_failed)
+        );
+        assert!(env.app.pending.is_empty());
+
+        // Worker disconnect mid-flight settles loading sections with errors,
+        // keeps cached data and releases pending home entries.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.load_home();
+        let requests = requests_since(&mut env2.api_cmds);
+        let daily_req = req_id_for(&requests, |r| matches!(r, ApiRequest::DailyMixes));
+        let discovery_req = req_id_for(&requests, |r| matches!(r, ApiRequest::DiscoveryMixes));
+        respond_ok(
+            &mut env2.app,
+            daily_req,
+            ApiPayload::Playlists(vec![mix_playlist("d1", "Daily Mix 1")]),
+        );
+        drop(env2.api_tx);
+        env2.app.drain_api_events();
+        assert!(
+            env2.app.home.daily.is_loaded(),
+            "cached section survives disconnect"
+        );
+        assert!(env2.app.home.daily.error.is_none());
+        assert!(!env2.app.home.discovery.loading);
+        assert_eq!(
+            env2.app.home.discovery.error.as_deref(),
+            Some(strings.home_load_failed)
+        );
+        assert!(env2.app.home.discovery.data.is_none());
+        assert!(!env2.app.home.new_releases.loading);
+        assert_eq!(
+            env2.app.home.new_releases.error.as_deref(),
+            Some(strings.home_load_failed)
+        );
+        assert!(env2.app.pending.is_empty());
+        assert!(env2.app.home_active.iter().all(Option::is_none));
+        // A late response for a released section cannot resurrect it.
+        env2.app.handle_api_event(ApiEvent::Response {
+            id: discovery_req,
+            session_generation: 1,
+            result: Ok(ApiPayload::Playlists(vec![mix_playlist("late", "Late")])),
+        });
+        assert!(env2.app.home.discovery.data.is_none());
+        assert!(!env2.app.home.discovery.loading);
+        assert_eq!(
+            env2.app.home.discovery.error.as_deref(),
+            Some(strings.home_load_failed)
+        );
+
+        // Forced reload dispatch failure keeps cached data and surfaces a
+        // retryable error.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut env3 = test_playback_env(&dir3, signed_in_config());
+        env3.app.load_home();
+        let reqs3 = requests_since(&mut env3.api_cmds);
+        let daily3 = req_id_for(&reqs3, |r| matches!(r, ApiRequest::DailyMixes));
+        respond_ok(
+            &mut env3.app,
+            daily3,
+            ApiPayload::Playlists(vec![mix_playlist("d1", "Daily Mix 1")]),
+        );
+        drop(env3.api_cmds);
+        env3.app.reload_home_section(HomeSection::Daily);
+        assert!(!env3.app.home.daily.loading);
+        assert_eq!(
+            env3.app.home.daily.error.as_deref(),
+            Some(strings.home_load_failed)
+        );
+        assert_eq!(env3.app.home.daily.data.as_ref().unwrap()[0].uuid, "d1");
+        assert!(
+            env3.app.home_active[HomeSection::Daily.index()].is_none(),
+            "failed Daily dispatch releases its active request slot"
+        );
+        assert!(
+            !env3
+                .app
+                .pending
+                .values()
+                .any(|kind| matches!(kind, PendingKind::DailyMixes)),
+            "failed reload registers no pending Daily entry"
         );
     }
 }

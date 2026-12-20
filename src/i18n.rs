@@ -49,6 +49,12 @@ pub struct Strings {
     pub storage_clear_failed: &'static str,
     pub back: &'static str,
     pub view_album: &'static str,
+    pub home_greeting: &'static str,
+    pub home_daily_mixes: &'static str,
+    pub home_discovery_mixes: &'static str,
+    pub home_new_releases: &'static str,
+    pub home_section_empty: &'static str,
+    pub home_load_failed: &'static str,
     pub settings_title: &'static str,
     pub settings_language: &'static str,
     pub language_system: &'static str,
@@ -193,6 +199,12 @@ pub static STRINGS_ES: Strings = Strings {
     storage_clear_failed: "No se pudo limpiar la sesión en disco. Reintentar.",
     back: "Volver",
     view_album: "Álbum",
+    home_greeting: "Hola de nuevo",
+    home_daily_mixes: "Mixes diarios",
+    home_discovery_mixes: "Mixes de descubrimiento",
+    home_new_releases: "Novedades",
+    home_section_empty: "No hay mixes disponibles.",
+    home_load_failed: "No se pudieron cargar los mixes.",
     settings_title: "Ajustes",
     settings_language: "Idioma",
     language_system: "Sistema",
@@ -315,6 +327,12 @@ pub static STRINGS_EN: Strings = Strings {
     storage_clear_failed: "Could not clear the session on disk. Retry.",
     back: "Back",
     view_album: "Album",
+    home_greeting: "Welcome back",
+    home_daily_mixes: "Daily Mixes",
+    home_discovery_mixes: "Discovery Mixes",
+    home_new_releases: "New Releases",
+    home_section_empty: "No mixes available.",
+    home_load_failed: "Could not load the mixes.",
     settings_title: "Settings",
     settings_language: "Language",
     language_system: "System",
@@ -470,6 +488,12 @@ mod tests {
             storage_clear_failed,
             back,
             view_album,
+            home_greeting,
+            home_daily_mixes,
+            home_discovery_mixes,
+            home_new_releases,
+            home_section_empty,
+            home_load_failed,
             settings_title,
             settings_language,
             language_system,
@@ -591,6 +615,12 @@ mod tests {
             ("storage_clear_failed", storage_clear_failed),
             ("back", back),
             ("view_album", view_album),
+            ("home_greeting", home_greeting),
+            ("home_daily_mixes", home_daily_mixes),
+            ("home_discovery_mixes", home_discovery_mixes),
+            ("home_new_releases", home_new_releases),
+            ("home_section_empty", home_section_empty),
+            ("home_load_failed", home_load_failed),
             ("settings_title", settings_title),
             ("settings_language", settings_language),
             ("language_system", language_system),
@@ -694,7 +724,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 119, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 125, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
