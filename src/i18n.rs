@@ -109,6 +109,7 @@ pub struct Strings {
     pub load_more: &'static str,
     pub search_clear: &'static str,
     pub search_load_failed: &'static str,
+    pub search_playlist_ownership_failed: &'static str,
 }
 
 /// Resolves the UI language: an explicit preference always wins; `System`
@@ -220,6 +221,7 @@ pub static STRINGS_ES: Strings = Strings {
     load_more: "Cargar más",
     search_clear: "Limpiar búsqueda",
     search_load_failed: "No se pudieron cargar los resultados de búsqueda.",
+    search_playlist_ownership_failed: "No se pudo verificar la propiedad de las playlists.",
 };
 
 pub static STRINGS_EN: Strings = Strings {
@@ -309,6 +311,7 @@ pub static STRINGS_EN: Strings = Strings {
     load_more: "Load more",
     search_clear: "Clear search",
     search_load_failed: "Could not load search results.",
+    search_playlist_ownership_failed: "Could not verify playlist ownership.",
 };
 
 #[cfg(test)]
@@ -431,6 +434,7 @@ mod tests {
             load_more,
             search_clear,
             search_load_failed,
+            search_playlist_ownership_failed,
         } = *s;
         BTreeMap::from([
             ("app_name", app_name),
@@ -519,6 +523,10 @@ mod tests {
             ("load_more", load_more),
             ("search_clear", search_clear),
             ("search_load_failed", search_load_failed),
+            (
+                "search_playlist_ownership_failed",
+                search_playlist_ownership_failed,
+            ),
         ])
     }
 
@@ -526,7 +534,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 86, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 87, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

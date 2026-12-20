@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke};
 
 use crate::api::SearchKind;
-use crate::app::{App, View};
+use crate::app::{App, LibraryTab, View};
 use crate::i18n::{self, Strings};
 use crate::search::{SEARCH_MIN_CHARS, SEARCH_TABS, TabState};
 use crate::ui::theme;
@@ -24,6 +24,16 @@ pub(crate) fn search_input_id() -> egui::Id {
 /// focus consumption for the current frame.
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let s = i18n::strings(app.lang);
+    // Membership sets (favorite/follow) and playlist ownership are required
+    // for accurate toggles and playlist classification even when Library was
+    // never opened. Guards prevent duplicate requests and failure loops.
+    match app.search.tab {
+        SearchKind::Tracks => ensure_membership(app, LibraryTab::Tracks),
+        SearchKind::Albums => ensure_membership(app, LibraryTab::Albums),
+        SearchKind::Artists => ensure_membership(app, LibraryTab::Artists),
+        SearchKind::Playlists => {}
+    }
+    app.ensure_search_ownership();
     let now = Instant::now();
     if let Some(query) = app.search.pending_debounce(now) {
         app.start_search(query);
@@ -138,6 +148,19 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         SearchKind::Albums => albums_tab(ui, app, s),
         SearchKind::Artists => artists_tab(ui, app, s),
         SearchKind::Playlists => playlists_tab(ui, app, s),
+    }
+}
+
+/// Loads the membership set backing the active results tab when it is neither
+/// loaded, in flight, nor failed (failures wait for an explicit library retry,
+/// so rendering never re-requests every frame).
+fn ensure_membership(app: &mut App, tab: LibraryTab) {
+    let index = tab.index();
+    if !app.library.loaded[index]
+        && !app.library.loading[index]
+        && app.library.errors[index].is_none()
+    {
+        app.load_library_tab(tab);
     }
 }
 
@@ -477,6 +500,21 @@ fn playlists_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     if let Some(message) = error.as_deref() {
         inline_error(ui, app, message, SearchKind::Playlists, s);
     }
+    if !app.library.owned_ids_loaded {
+        if app.search_ownership_failed() {
+            ownership_error(ui, app, s);
+        } else if app.search_ownership_loading() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(s.common_loading)
+                        .font(theme::regular(12.5))
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+            ui.add_space(8.0);
+        }
+    }
     let next_ref = next.as_deref();
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -485,16 +523,46 @@ fn playlists_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                 centered_message(ui, s.search_no_results, theme::TEXT_SECONDARY);
             } else {
                 for playlist in &items {
+                    // `open_search_playlist` refuses to navigate until playlist
+                    // ownership is known, so a wrong kind can never be stored.
                     if widgets::show_playlist_row(ui, app, playlist) {
-                        let kind = playlist.kind(&app.library.owned_ids);
-                        let uuid = playlist.uuid.clone();
-                        let title = playlist.title.clone();
-                        app.open_view(View::Playlist { uuid, kind, title });
+                        let _ = app.open_search_playlist(playlist);
                     }
                 }
             }
             load_more_footer(ui, app, SearchKind::Playlists, next_ref, loading, s);
         });
+}
+
+/// Inline Retry banner shown when Search's playlist ownership lookup failed;
+/// until it succeeds playlist rows cannot be opened (no wrong `kind`).
+fn ownership_error(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    egui::Frame::new()
+        .fill(theme::SURFACE_ELEVATED)
+        .stroke(Stroke::new(1.0, theme::ERROR))
+        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(s.search_playlist_ownership_failed)
+                        .font(theme::regular(13.0))
+                        .color(theme::ERROR),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let button = egui::Button::new(
+                        RichText::new(s.common_retry)
+                            .font(theme::regular(13.0))
+                            .color(theme::TEXT),
+                    )
+                    .fill(theme::SURFACE);
+                    if ui.add(button).clicked() {
+                        app.retry_search_ownership();
+                    }
+                });
+            });
+        });
+    ui.add_space(10.0);
 }
 
 #[cfg(test)]
@@ -786,16 +854,366 @@ mod tests {
         let (_texts, _ctx) = run_frame(&mut app);
         assert_eq!(app.search.last_searched.as_deref(), Some("daft punk"));
         assert!(app.search.tracks.loading);
-        assert!(matches!(
-            cmd_rx.try_recv(),
-            Ok(crate::api::worker::WorkerCmd::Request {
-                req: crate::api::ApiRequest::Search {
+        let mut requests = Vec::new();
+        while let Ok(crate::api::worker::WorkerCmd::Request { req, .. }) = cmd_rx.try_recv() {
+            requests.push(req);
+        }
+        assert!(
+            requests.iter().any(|req| matches!(
+                req,
+                crate::api::ApiRequest::Search {
                     kind: SearchKind::Tracks,
                     query,
                     next: None,
+                } if query == "daft punk"
+            )),
+            "the debounced search must be dispatched: {requests:?}"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // CodeRabbit PR #10 fix round 1 tests
+    // ---------------------------------------------------------------------
+
+    fn drain_requests(
+        cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::api::worker::WorkerCmd>,
+    ) -> Vec<(u64, crate::api::ApiRequest)> {
+        let mut out = Vec::new();
+        while let Ok(crate::api::worker::WorkerCmd::Request { id, req }) = cmd_rx.try_recv() {
+            out.push((id, req));
+        }
+        out
+    }
+
+    fn render_with(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 800.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| show(ui, app));
+        })
+    }
+
+    /// Locates the heart glyph painted in a Search frame (the only closed
+    /// path shape in these rows) and returns its clickable center.
+    fn heart_center(output: &egui::FullOutput) -> Pos2 {
+        fn walk(shape: &Shape, found: &mut Option<Rect>) {
+            match shape {
+                Shape::Path(path) if path.points.len() >= 4 => {
+                    let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                    );
+                    for point in &path.points {
+                        min_x = min_x.min(point.x);
+                        max_x = max_x.max(point.x);
+                        min_y = min_y.min(point.y);
+                        max_y = max_y.max(point.y);
+                    }
+                    let rect = Rect::from_min_max(Pos2::new(min_x, min_y), Pos2::new(max_x, max_y));
+                    if rect.width() <= 30.0 && rect.height() <= 30.0 {
+                        *found = Some(match *found {
+                            Some(existing) => existing.union(rect),
+                            None => rect,
+                        });
+                    }
+                }
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut found);
+        }
+        found.expect("heart glyph must be painted").center()
+    }
+
+    fn click_at(ctx: &egui::Context, app: &mut App, pos: Pos2) {
+        let press = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 800.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
                 },
-                ..
-            }) if query == "daft punk"
-        ));
+            ],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(press, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| show(ui, app));
+        });
+        output.drop_without_applying_deltas();
+        let release = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 800.0))),
+            events: vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(release, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| show(ui, app));
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    fn respond(app: &mut App, id: u64, payload: crate::api::ApiPayload) {
+        app.handle_api_event(crate::api::ApiEvent::Response {
+            id,
+            session_generation: 1,
+            result: Ok(payload),
+        });
+    }
+
+    #[test]
+    fn search_hearts_wait_for_membership_then_remove_existing_favorites() {
+        use crate::api::{
+            Album, ApiPayload, Artist, FavoriteAlbums, FavoriteArtists, FavoriteTracks,
+        };
+        use std::collections::HashSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        app.open_view(View::Search);
+        let preloads = drain_requests(&mut cmd_rx);
+        let find = |pred: &dyn Fn(&crate::api::ApiRequest) -> bool| {
+            preloads
+                .iter()
+                .find(|(_, req)| pred(req))
+                .map(|(id, _)| *id)
+                .expect("expected membership preload request")
+        };
+        let fav_tracks = find(&|req| matches!(req, crate::api::ApiRequest::FavoriteTracks));
+        let fav_albums = find(&|req| matches!(req, crate::api::ApiRequest::FavoriteAlbums));
+        let fav_artists = find(&|req| matches!(req, crate::api::ApiRequest::FavoriteArtists));
+
+        // Tracks tab: row visible but membership unknown -> heart disabled.
+        app.search.query = "daft".to_owned();
+        app.search.last_searched = Some("daft".to_owned());
+        app.search.tab = SearchKind::Tracks;
+        app.search.tracks = TabState {
+            items: vec![track(1, "One More Time")],
+            next: None,
+            total: Some(1),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        let ctx = egui::Context::default();
+        let output = render_with(&ctx, &mut app);
+        let pos = heart_center(&output);
+        output.drop_without_applying_deltas();
+        click_at(&ctx, &mut app, pos);
+        assert!(
+            drain_requests(&mut cmd_rx).is_empty(),
+            "unknown track membership must keep the heart disabled (no mutation)"
+        );
+        assert!(app.library.favorite_track_ids.is_empty());
+
+        // Membership arrives: heart reflects the existing favorite and the
+        // first click removes it (favorite: false).
+        respond(
+            &mut app,
+            fav_tracks,
+            ApiPayload::FavoriteTracks(FavoriteTracks {
+                tracks: vec![],
+                member_ids: HashSet::from([1]),
+            }),
+        );
+        assert!(app.library.loaded[0] && app.is_track_favorite(1));
+        let output = render_with(&ctx, &mut app);
+        let pos = heart_center(&output);
+        output.drop_without_applying_deltas();
+        click_at(&ctx, &mut app, pos);
+        let requests = drain_requests(&mut cmd_rx);
+        assert!(
+            requests.iter().any(|(_, req)| matches!(
+                req,
+                crate::api::ApiRequest::SetFavoriteTrack {
+                    track_id: 1,
+                    favorite: false
+                }
+            )),
+            "first heart click must remove the existing favorite: {requests:?}"
+        );
+        assert!(!app.is_track_favorite(1));
+
+        // Albums tab: same gating, then remove existing favorite.
+        app.search.albums = TabState {
+            items: vec![Album {
+                id: 5,
+                title: "Discovery".to_owned(),
+                ..Default::default()
+            }],
+            next: None,
+            total: Some(1),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        app.select_search_tab(SearchKind::Albums);
+        let output = render_with(&ctx, &mut app);
+        let pos = heart_center(&output);
+        output.drop_without_applying_deltas();
+        click_at(&ctx, &mut app, pos);
+        assert!(
+            drain_requests(&mut cmd_rx).is_empty(),
+            "unknown album membership must keep the heart disabled"
+        );
+        respond(
+            &mut app,
+            fav_albums,
+            ApiPayload::FavoriteAlbums(FavoriteAlbums {
+                albums: vec![],
+                member_ids: HashSet::from([5]),
+            }),
+        );
+        assert!(app.library.loaded[1] && app.is_album_favorite(5));
+        let output = render_with(&ctx, &mut app);
+        let pos = heart_center(&output);
+        output.drop_without_applying_deltas();
+        click_at(&ctx, &mut app, pos);
+        let requests = drain_requests(&mut cmd_rx);
+        assert!(
+            requests.iter().any(|(_, req)| matches!(
+                req,
+                crate::api::ApiRequest::SetFavoriteAlbum {
+                    album_id: 5,
+                    favorite: false
+                }
+            )),
+            "first album heart click must remove the existing favorite: {requests:?}"
+        );
+
+        // Artists tab: follow toggle waits for membership, then unfollows.
+        app.search.artists = TabState {
+            items: vec![Artist {
+                id: 9,
+                name: "Justice".to_owned(),
+                ..Default::default()
+            }],
+            next: None,
+            total: Some(1),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        app.select_search_tab(SearchKind::Artists);
+        let output = render_with(&ctx, &mut app);
+        let pos = heart_center(&output);
+        output.drop_without_applying_deltas();
+        click_at(&ctx, &mut app, pos);
+        assert!(
+            drain_requests(&mut cmd_rx).is_empty(),
+            "unknown artist membership must keep the follow toggle disabled"
+        );
+        respond(
+            &mut app,
+            fav_artists,
+            ApiPayload::FavoriteArtists(FavoriteArtists {
+                artists: vec![],
+                member_ids: HashSet::from([9]),
+            }),
+        );
+        assert!(app.library.loaded[2] && app.is_artist_followed(9));
+        let output = render_with(&ctx, &mut app);
+        let pos = heart_center(&output);
+        output.drop_without_applying_deltas();
+        click_at(&ctx, &mut app, pos);
+        let requests = drain_requests(&mut cmd_rx);
+        assert!(
+            requests.iter().any(|(_, req)| matches!(
+                req,
+                crate::api::ApiRequest::SetFollowArtist {
+                    artist_id: 9,
+                    follow: false
+                }
+            )),
+            "first artist heart click must unfollow the existing follow: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn search_playlists_show_ownership_loading_then_retryable_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        app.open_view(View::Search);
+        let preloads = drain_requests(&mut cmd_rx);
+        let ownership = preloads
+            .iter()
+            .find(|(_, req)| matches!(req, crate::api::ApiRequest::OwnedPlaylistIds))
+            .map(|(id, _)| *id)
+            .expect("ownership request dispatched on Search entry");
+
+        app.search.query = "mix".to_owned();
+        app.search.last_searched = Some("mix".to_owned());
+        app.search.tab = SearchKind::Playlists;
+        app.search.playlists = TabState {
+            items: vec![Playlist {
+                uuid: "owned-pl".to_owned(),
+                title: "My Mix".to_owned(),
+                playlist_type: Some("USER".to_owned()),
+                ..Default::default()
+            }],
+            next: None,
+            total: Some(1),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+
+        // While ownership is unknown the rows render with a loading notice and
+        // no further requests are issued.
+        let ctx = egui::Context::default();
+        let output = render_with(&ctx, &mut app);
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(has(&texts, "My Mix"), "{texts:?}");
+        assert!(has(&texts, "Loading…"), "{texts:?}");
+        assert!(drain_requests(&mut cmd_rx).is_empty());
+        assert!(!app.library.owned_ids_loaded);
+
+        // Failure surfaces a localized banner with Retry and does not loop
+        // requests on subsequent frames.
+        app.handle_api_event(crate::api::ApiEvent::Response {
+            id: ownership,
+            session_generation: 1,
+            result: Err(crate::api::ApiError::Api {
+                status: 500,
+                message: "boom".to_owned(),
+            }),
+        });
+        let output = render_with(&ctx, &mut app);
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(
+            has(&texts, "Could not verify playlist ownership."),
+            "{texts:?}"
+        );
+        assert!(has(&texts, "Retry"), "{texts:?}");
+        assert!(
+            drain_requests(&mut cmd_rx).is_empty(),
+            "failed ownership lookup must wait for explicit Retry"
+        );
+        assert!(!app.open_search_playlist(&Playlist {
+            uuid: "owned-pl".to_owned(),
+            title: "My Mix".to_owned(),
+            playlist_type: Some("USER".to_owned()),
+            ..Default::default()
+        }));
+        assert_eq!(app.view, View::Search);
     }
 }

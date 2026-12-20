@@ -1395,7 +1395,7 @@ mod tests {
             .await
             .expect_err("foreign-origin next link must be rejected");
         assert!(
-            matches!(&err, ApiError::Transport(message) if message.contains("origin")),
+            matches!(&err, ApiError::Api { status: 400, message } if message.contains("origin")),
             "unexpected error: {err:?}"
         );
         assert!(
@@ -1410,6 +1410,22 @@ mod tests {
             recorded(&server).await.is_empty(),
             "rejected next link must not trigger auth or API requests"
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_continuation_link_is_api_400_while_invalid_base_stays_transport() {
+        let server = MockServer::start().await;
+        let (client, _rx) = test_client(&server);
+
+        let err = client
+            .get_playlist_tracks("uuid-3", Some("https://[::1"))
+            .await
+            .expect_err("malformed continuation URL must be rejected");
+        assert!(
+            matches!(&err, ApiError::Api { status: 400, .. }),
+            "malformed continuation must be a page-level 4xx, not Transport: {err:?}"
+        );
+        assert!(recorded(&server).await.is_empty());
     }
 
     #[tokio::test]
