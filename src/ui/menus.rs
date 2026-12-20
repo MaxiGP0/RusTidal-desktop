@@ -1,0 +1,895 @@
+//! Shared context menus for tracks, albums and playlists.
+//!
+//! Each `*_context_menu` function renders menu items into a caller-owned
+//! popup (`Response::context_menu` / `Popup::menu`), closes it after an action
+//! and reuses the Task 12 favorite/follow coordinator for heart toggles.
+//! Every visible label comes from [`crate::i18n::strings`].
+
+use eframe::egui::{self, RichText};
+
+use crate::api::{Album, Playlist, PlaylistKind, Track};
+use crate::app::{App, LibraryTab, View};
+use crate::i18n;
+use crate::ui::theme;
+use crate::ui::toast::ToastLevel;
+
+fn menu_item(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+}
+
+/// Credited artist identity for "Go to artist": only a real numeric id parsed
+/// from `ArtistRef` counts. Display-name matches are never used because two
+/// different artists can share a name and the opened profile is actionable
+/// (Follow/Unfollow mutates that id).
+fn track_artist_target(track: &Track) -> Option<(u64, String)> {
+    track
+        .artists
+        .iter()
+        .chain(track.artist.iter())
+        .find_map(|artist| artist.artist_id().map(|id| (id, artist.name.clone())))
+}
+
+fn album_artist_target(album: &Album) -> Option<(u64, String)> {
+    album
+        .artist
+        .as_ref()
+        .and_then(|artist| artist.artist_id().map(|id| (id, artist.name.clone())))
+}
+
+/// Where the tracks of `album_id` currently stand for Play / Add to queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlbumTracksAccess {
+    /// Tracks are loaded in `app.album_detail` and can be played/enqueued.
+    Ready,
+    /// The album is the current detail view and its requests are in flight.
+    Loading,
+    /// Tracks are not loaded for this album (another album or none is open).
+    NotLoaded,
+}
+
+fn album_tracks_access(app: &App, album_id: u64) -> AlbumTracksAccess {
+    let is_current = app.album_detail_matches(album_id) || app.view == View::Album(album_id);
+    if !is_current {
+        return AlbumTracksAccess::NotLoaded;
+    }
+    if !app.album_detail.tracks.is_empty() {
+        AlbumTracksAccess::Ready
+    } else if app.album_detail.loading {
+        AlbumTracksAccess::Loading
+    } else {
+        AlbumTracksAccess::NotLoaded
+    }
+}
+
+/// Track context menu: play, play next, enqueue, add to playlist, favorite
+/// toggle, artist/album navigation, radio and copy link.
+pub fn track_context_menu(ui: &mut egui::Ui, app: &mut App, track: &Track) {
+    let s = i18n::strings(app.lang);
+    let album_id = track.album_id().filter(|id| *id != 0);
+    let artist_target = track_artist_target(track);
+    let favorite_known = app.library.loaded[LibraryTab::Tracks.index()];
+    let is_favorite = app.is_track_favorite(track.id);
+    let share_url = track.share_url();
+
+    if menu_item(ui, s.play, true) {
+        app.play_now(std::slice::from_ref(track), 0, false);
+        ui.close();
+    }
+    if menu_item(ui, s.play_next, true) {
+        app.play_next_track(track);
+        ui.close();
+    }
+    if menu_item(ui, s.add_to_queue, true) {
+        app.enqueue_tracks(std::slice::from_ref(track));
+        app.toast(ToastLevel::Success, s.toast_added_to_queue);
+        ui.close();
+    }
+    if menu_item(ui, s.add_to_playlist, true) {
+        // Consumed by the playlist picker landing in Task 16.
+        app.pending_add_to_playlist = Some(track.id);
+        ui.close();
+    }
+    ui.separator();
+    if menu_item(
+        ui,
+        if is_favorite { s.unlike } else { s.like },
+        favorite_known,
+    ) {
+        app.set_track_favorite(track.id, !is_favorite);
+        ui.close();
+    }
+    if menu_item(ui, s.go_to_artist, artist_target.is_some()) {
+        if let Some((id, name)) = artist_target {
+            app.open_artist(id, name);
+        }
+        ui.close();
+    }
+    if menu_item(ui, s.go_to_album, album_id.is_some()) {
+        if let Some(id) = album_id {
+            app.open_album(id);
+        }
+        ui.close();
+    }
+    if menu_item(ui, s.start_radio, true) {
+        app.start_radio_track(track.id);
+        ui.close();
+    }
+    if menu_item(ui, s.copy_link, true) {
+        ui.ctx().copy_text(share_url);
+        app.toast(ToastLevel::Info, s.link_copied);
+        ui.close();
+    }
+}
+
+/// Album context menu: play/enqueue its tracks, favorite toggle, optional
+/// artist navigation and copy link. Play/Add to queue use the loaded detail
+/// tracks when this album is open; otherwise they open the album so its
+/// tracks load (the item is disabled while that load is in flight).
+pub fn album_context_menu(ui: &mut egui::Ui, app: &mut App, album: &Album) {
+    let s = i18n::strings(app.lang);
+    let access = album_tracks_access(app, album.id);
+    let tracks_action_enabled = access != AlbumTracksAccess::Loading;
+    let artist_target = album_artist_target(album);
+    let favorite_known = app.library.loaded[LibraryTab::Albums.index()];
+    let is_favorite = app.is_album_favorite(album.id);
+    let share_url = album.share_url();
+
+    if menu_item(ui, s.play, tracks_action_enabled) {
+        match access {
+            AlbumTracksAccess::Ready => {
+                let tracks = app.album_detail.tracks.clone();
+                app.play_now(&tracks, 0, false);
+            }
+            AlbumTracksAccess::NotLoaded => {
+                // Loads the album detail; Play is one click away there.
+                app.open_album(album.id);
+            }
+            AlbumTracksAccess::Loading => {}
+        }
+        ui.close();
+    }
+    if menu_item(ui, s.add_to_queue, tracks_action_enabled) {
+        match access {
+            AlbumTracksAccess::Ready => {
+                let tracks = app.album_detail.tracks.clone();
+                app.enqueue_tracks(&tracks);
+                app.toast(ToastLevel::Success, s.toast_added_to_queue);
+            }
+            AlbumTracksAccess::NotLoaded => {
+                app.open_album(album.id);
+            }
+            AlbumTracksAccess::Loading => {}
+        }
+        ui.close();
+    }
+    ui.separator();
+    if menu_item(
+        ui,
+        if is_favorite { s.unlike } else { s.like },
+        favorite_known,
+    ) {
+        app.set_album_favorite(album.id, !is_favorite);
+        ui.close();
+    }
+    if menu_item(ui, s.go_to_artist, artist_target.is_some()) {
+        if let Some((id, name)) = artist_target {
+            app.open_artist(id, name);
+        }
+        ui.close();
+    }
+    if menu_item(ui, s.copy_link, true) {
+        ui.ctx().copy_text(share_url);
+        app.toast(ToastLevel::Info, s.link_copied);
+        ui.close();
+    }
+}
+
+/// Playlist context menu: opening works today. Playback, save/remove and the
+/// owned-playlist Rename/Delete actions are disabled placeholders wired by the
+/// playlist editor in Task 16 (`PlaylistTracks`, `SetPlaylistSaved`,
+/// `RenamePlaylist`, `DeletePlaylist`).
+pub fn playlist_context_menu(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    playlist: &Playlist,
+    kind: PlaylistKind,
+) {
+    let s = i18n::strings(app.lang);
+    // Search refuses to classify playlists before ownership is known (Task 13);
+    // keep the menu's Open action consistent with that gate.
+    let can_open = !(matches!(app.view, View::Search) && !app.library.owned_ids_loaded);
+    if menu_item(ui, s.open, can_open) {
+        if can_open {
+            app.open_view(View::Playlist {
+                uuid: playlist.uuid.clone(),
+                kind,
+                title: playlist.title.clone(),
+            });
+        }
+        ui.close();
+    }
+    // Task 16 hooks: loading `PlaylistTracks` and starting playback belongs to
+    // the playlist view/editor so the queue receives the complete track list.
+    let _ = menu_item(ui, s.play, false);
+    let _ = menu_item(ui, s.shuffle, false);
+    if kind != PlaylistKind::Yours {
+        // Task 16 hook: `SetPlaylistSaved` needs the playlist-saved membership
+        // that the playlist view/editor owns.
+        let toggle_label = if kind == PlaylistKind::User {
+            s.unlike
+        } else {
+            s.save
+        };
+        let _ = menu_item(ui, toggle_label, false);
+    } else {
+        ui.separator();
+        // Task 16 hooks: owned-playlist editing (`RenamePlaylist` /
+        // `DeletePlaylist` with confirmation) lands with the playlist editor.
+        let _ = menu_item(ui, s.playlist_rename, false);
+        let _ = menu_item(ui, s.playlist_delete, false);
+    }
+}
+
+/// `⋯` overflow button that opens [`album_context_menu`] in a popup (used by
+/// the album detail header). Clicking the button or pressing Escape closes it.
+pub fn album_overflow_button(ui: &mut egui::Ui, app: &mut App, album: &Album) {
+    let s = i18n::strings(app.lang);
+    let response = ui
+        .add(
+            egui::Button::new(
+                RichText::new("⋯")
+                    .font(theme::regular(16.0))
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .frame(false)
+            .min_size(egui::Vec2::splat(32.0)),
+        )
+        .on_hover_text(s.more_actions);
+    egui::Popup::menu(&response).show(|ui| album_context_menu(ui, app, album));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Shape};
+
+    use crate::api::worker::WorkerCmd;
+    use crate::api::{ApiEvent, ApiPayload, ApiRequest, ArtistRef, Playlist, Track};
+    use crate::app::LoginUiState;
+    use crate::config::{APP_DIR, Config, ConfigWriter, Paths};
+    use crate::i18n::Language;
+
+    fn signed_in_config() -> Config {
+        Config {
+            access_token: Some("access".to_owned()),
+            refresh_token: Some("refresh".to_owned()),
+            expires_at: Some("2030-01-01T00:00:00Z".to_owned()),
+            user_id: Some(1),
+            ..Config::default()
+        }
+    }
+
+    fn test_app(
+        dir: &tempfile::TempDir,
+    ) -> (
+        App,
+        tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
+        tokio::sync::mpsc::UnboundedSender<ApiEvent>,
+    ) {
+        let paths = Paths::at(
+            dir.path().join("roaming").join(APP_DIR),
+            dir.path().join("local").join(APP_DIR),
+        );
+        let (cmds, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = ConfigWriter::spawn(paths.clone());
+        let app = App::new_for_tests(
+            paths,
+            signed_in_config(),
+            Language::En,
+            crate::api::ApiHandle { cmds },
+            api_rx,
+            writer,
+            LoginUiState::Idle,
+        );
+        (app, cmd_rx, event_tx)
+    }
+
+    fn screen_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(700.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn text_center(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+        fn walk(shape: &Shape, needle: &str, out: &mut Option<Pos2>) {
+            match shape {
+                Shape::Text(text) => {
+                    if out.is_none() && text.galley.text() == needle {
+                        *out = Some(text.pos + text.galley.size() / 2.0);
+                    }
+                }
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn rendered_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &Shape, out: &mut Vec<String>) {
+            match shape {
+                Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn run_menu_frame(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        app: &mut App,
+        draw: impl Fn(&mut egui::Ui, &mut App),
+    ) -> egui::FullOutput {
+        ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw(ui, app);
+            });
+        })
+    }
+
+    /// Renders `draw`, locates `label` and performs a press + release click on
+    /// it. Returns the release frame output so clipboard commands can be
+    /// inspected.
+    fn click_label(
+        ctx: &egui::Context,
+        app: &mut App,
+        label: &str,
+        draw: impl Fn(&mut egui::Ui, &mut App),
+    ) -> egui::FullOutput {
+        let output = run_menu_frame(ctx, screen_input(), app, &draw);
+        let pos = text_center(&output, label)
+            .unwrap_or_else(|| panic!("menu label {label:?} not rendered"));
+        output.drop_without_applying_deltas();
+
+        let press = egui::RawInput {
+            events: vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::default(),
+                },
+            ],
+            ..screen_input()
+        };
+        let output = run_menu_frame(ctx, press, app, &draw);
+        output.drop_without_applying_deltas();
+
+        let release = egui::RawInput {
+            events: vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::default(),
+            }],
+            ..screen_input()
+        };
+        run_menu_frame(ctx, release, app, &draw)
+    }
+
+    fn sample_track(id: u64) -> Track {
+        Track {
+            id,
+            title: "Lanterns".to_owned(),
+            duration: 200,
+            artists: vec![ArtistRef {
+                id: Some(77),
+                name: "Band".to_owned(),
+            }],
+            album: Some(Album {
+                id: 9,
+                title: "Record".to_owned(),
+                ..Album::default()
+            }),
+            ..Track::default()
+        }
+    }
+
+    fn next_request(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>) -> (u64, ApiRequest) {
+        match rx.try_recv() {
+            Ok(WorkerCmd::Request { id, req }) => (id, req),
+            other => panic!("expected worker request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn track_menu_exposes_actions_and_wires_playlist_like_copy_and_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx, _tx) = test_app(&dir);
+        app.library.loaded[0] = true;
+        app.library.artists.push(crate::api::Artist {
+            id: 77,
+            name: "Band".to_owned(),
+            ..Default::default()
+        });
+        let track = sample_track(5);
+        let ctx = egui::Context::default();
+
+        let output = run_menu_frame(&ctx, screen_input(), &mut app, |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        let texts = rendered_texts(&output);
+        for expected in [
+            "Play",
+            "Play next",
+            "Add to queue",
+            "Add to playlist…",
+            "Like",
+            "Go to artist",
+            "Go to album",
+            "Start radio",
+            "Copy Tidal link",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing menu item {expected:?} in {texts:?}"
+            );
+        }
+        output.drop_without_applying_deltas();
+
+        // Add to playlist sets the pending track consumed by Task 16.
+        let output = click_label(&ctx, &mut app, "Add to playlist…", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.pending_add_to_playlist, Some(5));
+
+        // Like toggles through the favorite coordinator and queues the request.
+        let output = click_label(&ctx, &mut app, "Like", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        output.drop_without_applying_deltas();
+        assert!(app.is_track_favorite(5));
+        let (_id, req) = next_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 5,
+                favorite: true
+            }
+        ));
+        // The dynamic label now offers Remove.
+        let output = run_menu_frame(&ctx, screen_input(), &mut app, |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        assert!(rendered_texts(&output).iter().any(|text| text == "Remove"));
+        output.drop_without_applying_deltas();
+
+        // Copy link copies the Tidal URL and shows the localized info toast.
+        let output = click_label(&ctx, &mut app, "Copy Tidal link", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        assert!(output.platform_output.commands.iter().any(|cmd| matches!(
+            cmd,
+            egui::OutputCommand::CopyText(url) if url == "https://tidal.com/browse/track/5"
+        )));
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Info, "Link copied"))
+        );
+
+        // Play next inserts into the queue; Add to queue appends and toasts.
+        let output = click_label(&ctx, &mut app, "Play next", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.queue
+                .playback_order()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![5]
+        );
+        let output = click_label(&ctx, &mut app, "Add to queue", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.queue.len(), 2);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some("Added to queue")
+        );
+
+        // Start radio dispatches RadioTrack.
+        let output = click_label(&ctx, &mut app, "Start radio", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        output.drop_without_applying_deltas();
+        let (_id, req) = next_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::RadioTrack { track_id: 5 }));
+
+        // Go to artist resolves the name from followed artists and opens it.
+        let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.view,
+            View::Artist {
+                id: 77,
+                name: "Band".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn track_menu_artist_and_like_items_disable_without_known_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx, _tx) = test_app(&dir);
+        let mut track = sample_track(6);
+        track.artists[0].id = None;
+        let ctx = egui::Context::default();
+
+        // Membership unknown: Like is disabled and never mutates.
+        let output = click_label(&ctx, &mut app, "Like", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        output.drop_without_applying_deltas();
+        assert!(!app.is_track_favorite(6));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // The credited artist has no id: Go to artist is disabled and never
+        // resolves by display name.
+        let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.view, View::Home);
+    }
+
+    #[test]
+    fn go_to_artist_uses_real_artist_id_and_never_display_name_ambiguity() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx, _tx) = test_app(&dir);
+        app.library.artists.push(crate::api::Artist {
+            id: 77,
+            name: "Band".to_owned(),
+            ..Default::default()
+        });
+        app.library.loaded[2] = true;
+        let ctx = egui::Context::default();
+
+        // 1. A same-name followed artist must not capture a track whose
+        //    credited ArtistRef has no id.
+        let mut anonymous_track = sample_track(30);
+        anonymous_track.artists[0].id = None;
+        let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
+            track_context_menu(ui, app, &anonymous_track);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.view,
+            View::Home,
+            "Go to artist must stay disabled without a real artist id, even with a same-name followed artist"
+        );
+
+        // 2. Same for album credits: a display-name match is never enough.
+        let anonymous_album = Album {
+            id: 9,
+            title: "Record".to_owned(),
+            artist: Some(ArtistRef {
+                id: None,
+                name: "Band".to_owned(),
+            }),
+            ..Album::default()
+        };
+        let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
+            album_context_menu(ui, app, &anonymous_album);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.view,
+            View::Home,
+            "album Go to artist must stay disabled when the album artist has no id"
+        );
+
+        // 3. A track with a real artist id opens exactly that id, even though
+        //    followed artist 77 shares the same display name "Band".
+        let mut identified_track = sample_track(31);
+        identified_track.artists[0].id = Some(88);
+        let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
+            track_context_menu(ui, app, &identified_track);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.view,
+            View::Artist {
+                id: 88,
+                name: "Band".to_owned()
+            },
+            "Go to artist must open the credited artist id, not the same-name followed artist"
+        );
+
+        // 4. While viewing an artist named "Band", an album credited to id 89
+        //    opens 89 (not the currently open 88). The anonymous track stays
+        //    disabled and does not reload the open artist either.
+        let _ = requests_since(&mut cmd_rx);
+        let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
+            track_context_menu(ui, app, &anonymous_track);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.view,
+            View::Artist {
+                id: 88,
+                name: "Band".to_owned()
+            }
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "anonymous track menu must not reload the open same-name artist"
+        );
+
+        let identified_album = Album {
+            id: 10,
+            title: "Other Record".to_owned(),
+            artist: Some(ArtistRef {
+                id: Some(89),
+                name: "Band".to_owned(),
+            }),
+            ..Album::default()
+        };
+        let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
+            album_context_menu(ui, app, &identified_album);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.view,
+            View::Artist {
+                id: 89,
+                name: "Band".to_owned()
+            },
+            "album Go to artist must open the album artist id, not the same-name open artist"
+        );
+    }
+
+    fn requests_since(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
+    ) -> Vec<(u64, ApiRequest)> {
+        let mut out = Vec::new();
+        while let Ok(WorkerCmd::Request { id, req }) = rx.try_recv() {
+            out.push((id, req));
+        }
+        out
+    }
+
+    #[test]
+    fn album_menu_plays_loaded_tracks_or_opens_album_and_copies_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx, _tx) = test_app(&dir);
+        app.library.loaded[1] = true;
+        let album = Album {
+            id: 9,
+            title: "Record".to_owned(),
+            artist: Some(ArtistRef {
+                id: None,
+                name: "Band".to_owned(),
+            }),
+            ..Album::default()
+        };
+        let ctx = egui::Context::default();
+
+        // Without loaded tracks, Play opens the album so its tracks load.
+        let output = click_label(&ctx, &mut app, "Play", |ui, app| {
+            album_context_menu(ui, app, &album);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.view, View::Album(9));
+        assert!(app.album_detail.loading);
+        let mut ids = Vec::new();
+        let mut album_req = None;
+        let mut tracks_req = None;
+        while let Ok(WorkerCmd::Request { id, req }) = cmd_rx.try_recv() {
+            match req {
+                ApiRequest::Album { id: 9 } => album_req = Some(id),
+                ApiRequest::AlbumTracks { id: 9 } => tracks_req = Some(id),
+                ApiRequest::FavoriteAlbums | ApiRequest::FavoriteTracks => {}
+                other => panic!("unexpected request while opening album: {other:?}"),
+            }
+            ids.push(id);
+        }
+        assert!(album_req.is_some() && tracks_req.is_some());
+        let track = Track {
+            id: 31,
+            title: "One".to_owned(),
+            duration: 100,
+            ..Track::default()
+        };
+        app.handle_api_event(ApiEvent::Response {
+            id: album_req.unwrap(),
+            session_generation: 1,
+            result: Ok(ApiPayload::AlbumDetail {
+                album: album.clone(),
+                cover: None,
+            }),
+        });
+        app.handle_api_event(ApiEvent::Response {
+            id: tracks_req.unwrap(),
+            session_generation: 1,
+            result: Ok(ApiPayload::Tracks(vec![track.clone()])),
+        });
+        assert!(!app.album_detail.loading);
+
+        // With loaded detail tracks, Play starts them directly.
+        let output = click_label(&ctx, &mut app, "Play", |ui, app| {
+            album_context_menu(ui, app, &album);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.queue.current().map(|t| t.id), Some(31));
+        let (resolve_id, req) = next_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::ResolveStream { track_id: 31, .. }
+        ));
+        app.pending.remove(&resolve_id);
+
+        // Add to queue appends the loaded tracks and toasts.
+        let output = click_label(&ctx, &mut app, "Add to queue", |ui, app| {
+            album_context_menu(ui, app, &album);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.queue.len(), 2);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some("Added to queue")
+        );
+
+        // Like goes through the album favorite coordinator.
+        let output = click_label(&ctx, &mut app, "Like", |ui, app| {
+            album_context_menu(ui, app, &album);
+        });
+        output.drop_without_applying_deltas();
+        assert!(app.is_album_favorite(9));
+        let mut queued = Vec::new();
+        while let Ok(WorkerCmd::Request { req, .. }) = cmd_rx.try_recv() {
+            queued.push(req);
+        }
+        assert!(
+            queued.iter().any(|req| matches!(
+                req,
+                ApiRequest::SetFavoriteAlbum {
+                    album_id: 9,
+                    favorite: true
+                }
+            )),
+            "expected album favorite request, got {queued:?}"
+        );
+
+        // Copy link copies the Tidal album URL and toasts.
+        let output = click_label(&ctx, &mut app, "Copy Tidal link", |ui, app| {
+            album_context_menu(ui, app, &album);
+        });
+        assert!(output.platform_output.commands.iter().any(|cmd| matches!(
+            cmd,
+            egui::OutputCommand::CopyText(url) if url == "https://tidal.com/browse/album/9"
+        )));
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some("Link copied")
+        );
+    }
+
+    #[test]
+    fn playlist_menu_opens_and_keeps_task_16_editor_hooks_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx, _tx) = test_app(&dir);
+        let ctx = egui::Context::default();
+        let tidal = Playlist {
+            uuid: "tidal-list".to_owned(),
+            title: "Tidal List".to_owned(),
+            playlist_type: Some("TIDAL".to_owned()),
+            ..Playlist::default()
+        };
+
+        let output = run_menu_frame(&ctx, screen_input(), &mut app, |ui, app| {
+            playlist_context_menu(ui, app, &tidal, PlaylistKind::Tidal);
+        });
+        let texts = rendered_texts(&output);
+        for expected in ["Open", "Play", "Shuffle", "Save"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing playlist item {expected:?} in {texts:?}"
+            );
+        }
+        assert!(!texts.iter().any(|text| text == "Rename"));
+        assert!(!texts.iter().any(|text| text == "Delete"));
+        output.drop_without_applying_deltas();
+
+        // Disabled Task 16 hooks (Play / Shuffle / Save) are inert.
+        for label in ["Play", "Shuffle", "Save"] {
+            let output = click_label(&ctx, &mut app, label, |ui, app| {
+                playlist_context_menu(ui, app, &tidal, PlaylistKind::Tidal);
+            });
+            output.drop_without_applying_deltas();
+            assert_eq!(app.view, View::Home, "{label} must not navigate");
+            assert!(cmd_rx.try_recv().is_err(), "{label} must not send requests");
+        }
+
+        // Open navigates to the playlist view with the supplied kind.
+        let output = click_label(&ctx, &mut app, "Open", |ui, app| {
+            playlist_context_menu(ui, app, &tidal, PlaylistKind::Tidal);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.view,
+            View::Playlist {
+                uuid: "tidal-list".to_owned(),
+                kind: PlaylistKind::Tidal,
+                title: "Tidal List".to_owned()
+            }
+        );
+
+        // Owned playlists expose disabled Rename/Delete and no Save/Remove.
+        app.view = View::Home;
+        let owned = Playlist {
+            uuid: "owned".to_owned(),
+            title: "Mine".to_owned(),
+            playlist_type: Some("USER".to_owned()),
+            ..Playlist::default()
+        };
+        let output = run_menu_frame(&ctx, screen_input(), &mut app, |ui, app| {
+            playlist_context_menu(ui, app, &owned, PlaylistKind::Yours);
+        });
+        let texts = rendered_texts(&output);
+        for expected in ["Open", "Play", "Shuffle", "Rename", "Delete"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing owned playlist item {expected:?} in {texts:?}"
+            );
+        }
+        assert!(!texts.iter().any(|text| text == "Save"));
+        output.drop_without_applying_deltas();
+        let output = click_label(&ctx, &mut app, "Delete", |ui, app| {
+            playlist_context_menu(ui, app, &owned, PlaylistKind::Yours);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.view, View::Home);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // In Search, Open stays disabled until playlist ownership is known.
+        app.view = View::Search;
+        app.library.owned_ids_loaded = false;
+        let output = click_label(&ctx, &mut app, "Open", |ui, app| {
+            playlist_context_menu(ui, app, &tidal, PlaylistKind::Tidal);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.view, View::Search);
+    }
+}

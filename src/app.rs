@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::api::{
-    Album, ApiError, ApiEvent, ApiHandle, ApiPayload, ApiRequest, Artist, ClockFn, FavoriteAlbums,
-    FavoriteArtists, FavoriteTracks, INITIAL_SESSION_GENERATION, LOGIN_CANCELLED_CODE, Playlist,
-    PlaylistKind, RequestId, SearchKind, StreamInfo, TokenUpdate, Track, spawn_api_worker,
-    system_clock,
+    Album, AlbumKind, ApiError, ApiEvent, ApiHandle, ApiPayload, ApiRequest, Artist, ArtistProfile,
+    ClockFn, FavoriteAlbums, FavoriteArtists, FavoriteTracks, INITIAL_SESSION_GENERATION,
+    LOGIN_CANCELLED_CODE, Playlist, PlaylistKind, RequestId, SearchKind, StreamInfo, TokenUpdate,
+    Track, spawn_api_worker, system_clock,
 };
 use crate::config::{
     self, Config, ConfigWriter, CredentialBinding, Paths, RepeatMode, RightPanelTab, SortKey,
@@ -23,6 +23,7 @@ use crate::queue::{NextAction, PeekNext, Queue, QueueTrack};
 use crate::search::{SEARCH_MIN_CHARS, SearchState, TabState};
 use crate::session::{self, SessionFile};
 use crate::ui;
+use crate::ui::toast::{ToastLevel, ToastState};
 
 /// Maximum consecutive automatic follow-up writes dispatched from snapshot
 /// reconciliation for one favorite/follow entity after uncertain outcomes.
@@ -78,6 +79,114 @@ pub struct LibraryState {
     pub favorite_track_ids: HashSet<u64>,
     pub favorite_album_ids: HashSet<u64>,
     pub followed_artist_ids: HashSet<u64>,
+}
+
+/// Tabs of the artist detail view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ArtistTab {
+    #[default]
+    Popular,
+    Albums,
+    Eps,
+    Singles,
+}
+
+impl ArtistTab {
+    pub const ALL: [ArtistTab; 4] = [
+        ArtistTab::Popular,
+        ArtistTab::Albums,
+        ArtistTab::Eps,
+        ArtistTab::Singles,
+    ];
+}
+
+/// Loaded state of the album detail view (`View::Album`).
+#[derive(Clone, Debug, Default)]
+pub struct AlbumDetailState {
+    pub album: Option<Album>,
+    pub cover: Option<String>,
+    pub tracks: Vec<Track>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub tracks_error: Option<String>,
+}
+
+/// Loaded state of the artist detail view (`View::Artist`).
+#[derive(Clone, Debug, Default)]
+pub struct ArtistDetailState {
+    pub id: u64,
+    pub name: String,
+    pub picture: Option<String>,
+    pub bio: Option<String>,
+    pub tab: ArtistTab,
+    pub top_tracks: Vec<Track>,
+    pub albums: Vec<Album>,
+    pub eps: Vec<Album>,
+    pub singles: Vec<Album>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub following: bool,
+}
+
+impl ArtistDetailState {
+    /// Replaces only the bucket addressed by `kind`, leaving the other two
+    /// sections untouched so late per-kind responses assemble independently.
+    pub fn set_albums_for_kind(&mut self, kind: AlbumKind, albums: Vec<Album>) {
+        match kind {
+            AlbumKind::Albums => self.albums = albums,
+            AlbumKind::Eps => self.eps = albums,
+            AlbumKind::Singles => self.singles = albums,
+        }
+    }
+
+    pub fn albums_for_kind(&self, kind: AlbumKind) -> &[Album] {
+        match kind {
+            AlbumKind::Albums => &self.albums,
+            AlbumKind::Eps => &self.eps,
+            AlbumKind::Singles => &self.singles,
+        }
+    }
+}
+
+/// Active in-flight album detail request ids for the current detail state.
+#[derive(Clone, Copy, Debug)]
+struct AlbumRequests {
+    album_id: u64,
+    album: Option<RequestId>,
+    tracks: Option<RequestId>,
+}
+
+impl AlbumRequests {
+    fn is_done(self) -> bool {
+        self.album.is_none() && self.tracks.is_none()
+    }
+}
+
+/// Active in-flight artist detail request ids for the current detail state.
+#[derive(Clone, Copy, Debug)]
+struct ArtistRequests {
+    artist_id: u64,
+    profile: Option<RequestId>,
+    top_tracks: Option<RequestId>,
+    albums: [Option<RequestId>; 3],
+    bio: Option<RequestId>,
+}
+
+impl ArtistRequests {
+    fn is_done(self) -> bool {
+        self.profile.is_none()
+            && self.top_tracks.is_none()
+            && self.albums.iter().all(Option::is_none)
+            && self.bio.is_none()
+    }
+}
+
+fn album_kind_index(kind: AlbumKind) -> usize {
+    match kind {
+        AlbumKind::Albums => 0,
+        AlbumKind::Eps => 1,
+        AlbumKind::Singles => 2,
+    }
 }
 
 /// Routable views of the shell.
@@ -157,6 +266,16 @@ pub enum PendingKind {
     /// `OwnedPlaylistIds` issued by Search so playlist ownership is classified
     /// without depending on the Library Playlists tab being opened.
     SearchOwnedPlaylistIds,
+    AlbumDetail(u64),
+    AlbumTracks(u64),
+    ArtistProfile(u64),
+    ArtistTopTracks(u64),
+    ArtistAlbums {
+        artist_id: u64,
+        kind: AlbumKind,
+    },
+    ArtistBio(u64),
+    RadioTracks,
 }
 
 /// Entity addressed by a favorite/follow mutation coordinator entry.
@@ -359,13 +478,6 @@ impl Default for PlaybackUi {
     }
 }
 
-/// Transient localized message shown over the shell.
-#[derive(Clone, Debug)]
-pub struct Toast {
-    pub message: String,
-    pub expires_at: Instant,
-}
-
 /// Advances past a failed stream resolution. Counts consecutive failures; at
 /// [`MAX_STREAM_FAILURES`] gives up (`NextAction::Stop`) so a broken queue can
 /// never loop forever. The caller resets the counter after stopping.
@@ -516,10 +628,28 @@ pub struct App {
     session_dirty: bool,
     last_session_save: Instant,
     volume_before_mute: u8,
-    /// Active transient message (playback/stream errors).
-    pub toast: Option<Toast>,
+    /// Transient toast notifications (bottom-left overlay).
+    pub toasts: ToastState,
     /// Library (favorites/follows) state.
     pub library: LibraryState,
+    /// Album detail view state (`View::Album`).
+    pub album_detail: AlbumDetailState,
+    /// Artist detail view state (`View::Artist`).
+    pub artist_detail: ArtistDetailState,
+    /// Track waiting for the Task 16 "add to playlist" picker.
+    pub pending_add_to_playlist: Option<u64>,
+    /// Newest radio request id whose response may still replace the queue.
+    /// Cleared when a newer radio starts or the user selects other playback.
+    radio_intent: Option<RequestId>,
+    /// Playback attempt waiting for mpv's `Started` to confirm a radio start;
+    /// only that confirmation shows the `radio_started` success toast.
+    radio_confirm_attempt: Option<u64>,
+    /// Album id whose detail/tracks are currently loaded in `album_detail`.
+    album_detail_id: u64,
+    /// Active album detail requests (used to reject stale responses).
+    album_requests: Option<AlbumRequests>,
+    /// Active artist detail requests (used to reject stale responses).
+    artist_requests: Option<ArtistRequests>,
     /// Search view state: query text, active tab and per-tab paginated results.
     pub search: SearchState,
     /// Current active request id per search tab, in [`SEARCH_TABS`] order
@@ -558,7 +688,6 @@ const DEFAULT_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(test)]
 const TEST_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 const SESSION_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(10);
-const TOAST_DURATION: Duration = Duration::from_secs(5);
 /// Watchdog timeout for a pending `Started` confirmation (gapless adoption or
 /// dispatched Play). After this long without confirmation, one explicit
 /// `start_track` retry is issued for the current track.
@@ -761,8 +890,16 @@ impl App {
             session_dirty: false,
             last_session_save: Instant::now(),
             volume_before_mute,
-            toast: None,
+            toasts: ToastState::default(),
             library: LibraryState::default(),
+            album_detail: AlbumDetailState::default(),
+            artist_detail: ArtistDetailState::default(),
+            pending_add_to_playlist: None,
+            album_detail_id: 0,
+            album_requests: None,
+            artist_requests: None,
+            radio_intent: None,
+            radio_confirm_attempt: None,
             search: SearchState::default(),
             search_active: [None; 4],
             search_owned_ids_loading: false,
@@ -842,8 +979,16 @@ impl App {
             session_dirty: false,
             last_session_save: Instant::now(),
             volume_before_mute,
-            toast: None,
+            toasts: ToastState::default(),
             library: LibraryState::default(),
+            album_detail: AlbumDetailState::default(),
+            artist_detail: ArtistDetailState::default(),
+            pending_add_to_playlist: None,
+            album_detail_id: 0,
+            album_requests: None,
+            artist_requests: None,
+            radio_intent: None,
+            radio_confirm_attempt: None,
             search: SearchState::default(),
             search_active: [None; 4],
             search_owned_ids_loading: false,
@@ -928,6 +1073,7 @@ impl App {
         // when no login reconnect is pending: settle spinners and mutations.
         self.settle_library_on_worker_disconnect();
         self.settle_search_on_worker_disconnect();
+        self.settle_detail_on_worker_disconnect();
         if !self.session_reconnecting {
             return;
         }
@@ -1121,7 +1267,7 @@ impl App {
 
     /// Hook where view-specific loads and focus flags are updated on entry.
     fn on_view_entered(&mut self) {
-        match self.view {
+        match self.view.clone() {
             View::Library(tab) => {
                 self.library.tab = tab;
                 self.load_library_tab(tab);
@@ -1136,11 +1282,714 @@ impl App {
                 self.load_search_memberships();
                 self.retry_search_ownership();
             }
+            View::Album(id) => {
+                // Detail state belongs to a single album: returning via Back
+                // to an album that was replaced by another one reloads it.
+                if self.album_detail_id != id {
+                    self.load_album(id);
+                }
+            }
+            View::Artist { id, name } => {
+                if self.artist_detail.id != id {
+                    self.load_artist(id, name);
+                }
+            }
             _ => {}
         }
         if !matches!(self.view, View::Search) {
             self.search.focused = false;
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Detail views (album / artist) and radio
+    // -----------------------------------------------------------------
+
+    /// Loads a membership tab only when it is neither loaded, loading, nor
+    /// failed: failures wait for an explicit Retry (Library/Search/detail
+    /// banners) so rendering never re-requests every frame.
+    pub fn ensure_membership_loaded(&mut self, tab: LibraryTab) {
+        let index = tab.index();
+        if !self.library.loaded[index]
+            && !self.library.loading[index]
+            && self.library.errors[index].is_none()
+        {
+            self.load_library_tab(tab);
+        }
+    }
+
+    /// True when `album_detail` holds the state loaded for `id`.
+    pub fn album_detail_matches(&self, id: u64) -> bool {
+        self.album_detail_id == id
+    }
+
+    /// True when `artist_detail` holds the state loaded for `id`.
+    pub fn artist_detail_matches(&self, id: u64) -> bool {
+        self.artist_detail.id == id
+    }
+
+    /// Opens `View::Album(id)` and dispatches the album header + tracks
+    /// requests, resetting the detail state. Opening the album already shown
+    /// reloads it.
+    pub fn open_album(&mut self, id: u64) {
+        if self.view == View::Album(id) {
+            self.load_album(id);
+        } else {
+            self.open_view(View::Album(id));
+        }
+    }
+
+    /// Reloads only the tracks of the currently open album after a
+    /// `tracks_error` (header/error state is left untouched).
+    pub fn retry_album_tracks(&mut self, album_id: u64) {
+        if self.view != View::Album(album_id) || self.album_detail_id != album_id {
+            return;
+        }
+        let strings = i18n::strings(self.lang);
+        self.album_detail.tracks_error = None;
+        match self.try_send(
+            ApiRequest::AlbumTracks { id: album_id },
+            PendingKind::AlbumTracks(album_id),
+        ) {
+            Some(request_id) => {
+                let reqs = self.album_requests.get_or_insert(AlbumRequests {
+                    album_id,
+                    album: None,
+                    tracks: None,
+                });
+                if reqs.album_id != album_id {
+                    *reqs = AlbumRequests {
+                        album_id,
+                        album: None,
+                        tracks: None,
+                    };
+                }
+                reqs.tracks = Some(request_id);
+                self.album_detail.loading = true;
+            }
+            None => {
+                self.album_detail.tracks_error = Some(strings.album_tracks_load_failed.to_owned());
+                self.refresh_album_loading(album_id);
+            }
+        }
+    }
+
+    fn load_album(&mut self, id: u64) {
+        // Memberships back the header heart and the track-row hearts; guarded
+        // so a failed membership lookup is not retried on every open.
+        self.ensure_membership_loaded(LibraryTab::Albums);
+        self.ensure_membership_loaded(LibraryTab::Tracks);
+        let strings = i18n::strings(self.lang);
+        self.album_detail = AlbumDetailState {
+            loading: true,
+            ..AlbumDetailState::default()
+        };
+        self.album_detail_id = id;
+        let mut reqs = AlbumRequests {
+            album_id: id,
+            album: None,
+            tracks: None,
+        };
+        match self.try_send(ApiRequest::Album { id }, PendingKind::AlbumDetail(id)) {
+            Some(request_id) => reqs.album = Some(request_id),
+            None => self.album_detail.error = Some(strings.album_load_failed.to_owned()),
+        }
+        match self.try_send(ApiRequest::AlbumTracks { id }, PendingKind::AlbumTracks(id)) {
+            Some(request_id) => reqs.tracks = Some(request_id),
+            None => {
+                self.album_detail.tracks_error = Some(strings.album_tracks_load_failed.to_owned());
+            }
+        }
+        if reqs.is_done() {
+            self.album_detail.loading = false;
+            self.album_requests = None;
+        } else {
+            self.album_detail.loading = true;
+            self.album_requests = Some(reqs);
+        }
+    }
+
+    fn refresh_album_loading(&mut self, album_id: u64) {
+        let pending = self
+            .album_requests
+            .is_some_and(|reqs| reqs.album_id == album_id && !reqs.is_done());
+        if self.album_detail_id == album_id {
+            self.album_detail.loading = pending;
+        }
+    }
+
+    fn finish_album_request(&mut self, album_id: u64) {
+        let done = self
+            .album_requests
+            .is_some_and(|reqs| reqs.album_id == album_id && reqs.is_done());
+        if done {
+            self.album_requests = None;
+        }
+        let pending = self
+            .album_requests
+            .is_some_and(|reqs| reqs.album_id == album_id && !reqs.is_done());
+        if self.album_detail_id == album_id {
+            self.album_detail.loading = pending;
+        }
+    }
+
+    fn handle_album_detail_response(
+        &mut self,
+        request_id: RequestId,
+        album_id: u64,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        let Some(reqs) = (|| {
+            let reqs = self.album_requests.as_mut()?;
+            if reqs.album_id != album_id || reqs.album != Some(request_id) {
+                return None;
+            }
+            reqs.album = None;
+            Some(*reqs)
+        })() else {
+            return;
+        };
+        // The request table matched, so this response belongs to the retained
+        // detail target. Apply it even while another view is on screen (e.g.
+        // the user navigated away while requests were in flight) so returning
+        // via Back or re-opening the album shows the settled data/error; only
+        // connectivity (see `response_updates_connectivity`) is view-gated.
+        if self.album_detail_id != album_id {
+            if reqs.is_done()
+                && self
+                    .album_requests
+                    .is_some_and(|active| active.album_id == album_id)
+            {
+                self.album_requests = None;
+            }
+            return;
+        }
+        let failed = i18n::strings(self.lang).album_load_failed.to_owned();
+        match result {
+            Ok(ApiPayload::AlbumDetail { album, cover }) => {
+                self.album_detail.cover = cover.or_else(|| album.cover.clone());
+                self.album_detail.album = Some(album);
+                self.album_detail.error = None;
+            }
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al cargar el detalle del álbum");
+                self.album_detail.error = Some(failed);
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "no se pudo cargar el detalle del álbum");
+                self.album_detail.error = Some(failed);
+            }
+        }
+        self.finish_album_request(album_id);
+    }
+
+    fn handle_album_tracks_response(
+        &mut self,
+        request_id: RequestId,
+        album_id: u64,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        let Some(reqs) = (|| {
+            let reqs = self.album_requests.as_mut()?;
+            if reqs.album_id != album_id || reqs.tracks != Some(request_id) {
+                return None;
+            }
+            reqs.tracks = None;
+            Some(*reqs)
+        })() else {
+            return;
+        };
+        // See `handle_album_detail_response`: retained-target responses settle
+        // the detail state even when the album view is not currently shown.
+        if self.album_detail_id != album_id {
+            if reqs.is_done()
+                && self
+                    .album_requests
+                    .is_some_and(|active| active.album_id == album_id)
+            {
+                self.album_requests = None;
+            }
+            return;
+        }
+        let failed = i18n::strings(self.lang).album_tracks_load_failed.to_owned();
+        match result {
+            Ok(ApiPayload::Tracks(tracks)) => {
+                self.album_detail.tracks = tracks;
+                self.album_detail.tracks_error = None;
+            }
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al cargar las pistas del álbum");
+                self.album_detail.tracks_error = Some(failed);
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "no se pudieron cargar las pistas del álbum");
+                self.album_detail.tracks_error = Some(failed);
+            }
+        }
+        self.finish_album_request(album_id);
+    }
+
+    /// Opens `View::Artist { id, name }` and dispatches profile, top tracks,
+    /// all three album buckets and the biography, resetting detail state.
+    /// Opening the artist already shown reloads it.
+    pub fn open_artist(&mut self, id: u64, name: String) {
+        if matches!(&self.view, View::Artist { id: current, .. } if *current == id) {
+            self.load_artist(id, name);
+        } else {
+            self.open_view(View::Artist { id, name });
+        }
+    }
+
+    /// Retries the whole artist detail fetch for the artist currently shown.
+    pub fn retry_artist(&mut self) {
+        let id = self.artist_detail.id;
+        if id == 0 {
+            return;
+        }
+        let name = self.artist_detail.name.clone();
+        self.open_artist(id, name);
+    }
+
+    fn load_artist(&mut self, id: u64, name: String) {
+        self.ensure_membership_loaded(LibraryTab::Artists);
+        self.ensure_membership_loaded(LibraryTab::Tracks);
+        let strings = i18n::strings(self.lang);
+        let following = self.is_artist_followed(id);
+        self.artist_detail = ArtistDetailState {
+            id,
+            name: name.clone(),
+            loading: true,
+            following,
+            ..ArtistDetailState::default()
+        };
+        if matches!(&self.view, View::Artist { id: current, .. } if *current == id) {
+            // Keep the view title in sync with the canonical artist name.
+            self.view = View::Artist { id, name };
+        }
+        let mut reqs = ArtistRequests {
+            artist_id: id,
+            profile: None,
+            top_tracks: None,
+            albums: [None; 3],
+            bio: None,
+        };
+        let mut dispatch_failed = false;
+        let mut send = |slot: &mut Option<RequestId>, req: ApiRequest, kind: PendingKind| {
+            let request_id = self.try_send(req, kind);
+            if request_id.is_none() {
+                dispatch_failed = true;
+            }
+            *slot = request_id;
+        };
+        send(
+            &mut reqs.profile,
+            ApiRequest::Artist { id },
+            PendingKind::ArtistProfile(id),
+        );
+        send(
+            &mut reqs.top_tracks,
+            ApiRequest::ArtistTopTracks { id },
+            PendingKind::ArtistTopTracks(id),
+        );
+        for (index, kind) in [AlbumKind::Albums, AlbumKind::Eps, AlbumKind::Singles]
+            .into_iter()
+            .enumerate()
+        {
+            send(
+                &mut reqs.albums[index],
+                ApiRequest::ArtistAlbums { id, kind },
+                PendingKind::ArtistAlbums {
+                    artist_id: id,
+                    kind,
+                },
+            );
+        }
+        send(
+            &mut reqs.bio,
+            ApiRequest::ArtistBio { id },
+            PendingKind::ArtistBio(id),
+        );
+        // Mirror `load_album`: any sub-request that could not be dispatched is
+        // surfaced through the page-level error so its section never silently
+        // stays empty. The dispatch `send` closure ends here so `self` is free.
+        if dispatch_failed {
+            self.artist_detail.error = Some(strings.artist_load_failed.to_owned());
+        }
+        if reqs.is_done() {
+            self.artist_detail.loading = false;
+            self.artist_requests = None;
+        } else {
+            self.artist_detail.loading = true;
+            self.artist_requests = Some(reqs);
+        }
+    }
+
+    fn artist_detail_current(&self, artist_id: u64) -> bool {
+        matches!(&self.view, View::Artist { id, .. } if *id == artist_id)
+            && self.artist_detail.id == artist_id
+    }
+
+    fn match_artist_request(
+        &mut self,
+        artist_id: u64,
+        request_id: RequestId,
+        select: impl FnOnce(&mut ArtistRequests) -> &mut Option<RequestId>,
+    ) -> Option<ArtistRequests> {
+        let reqs = self.artist_requests.as_mut()?;
+        if reqs.artist_id != artist_id {
+            return None;
+        }
+        let slot = select(reqs);
+        if *slot != Some(request_id) {
+            return None;
+        }
+        *slot = None;
+        Some(*reqs)
+    }
+
+    fn finish_artist_request(&mut self, artist_id: u64, reqs: ArtistRequests) {
+        if reqs.is_done() {
+            if self
+                .artist_requests
+                .is_some_and(|active| active.artist_id == artist_id)
+            {
+                self.artist_requests = None;
+            }
+            if self.artist_detail.id == artist_id {
+                self.artist_detail.loading = false;
+            }
+        }
+    }
+
+    fn set_artist_error(&mut self, artist_id: u64) {
+        if self.artist_detail.id == artist_id && self.artist_detail.error.is_none() {
+            self.artist_detail.error = Some(i18n::strings(self.lang).artist_load_failed.to_owned());
+        }
+    }
+
+    /// Drops bookkeeping for a matched request whose retained artist detail
+    /// state no longer belongs to `artist_id` (defensive mismatch). Returns
+    /// true when the response must not be applied. Note the current *view* is
+    /// deliberately not checked: responses for the retained detail target are
+    /// applied even while another view is on screen so returning via Back or
+    /// re-opening the artist shows settled data/errors instead of a spinner.
+    fn drop_mismatched_artist_request(&mut self, artist_id: u64, reqs: ArtistRequests) -> bool {
+        if self.artist_detail.id != artist_id {
+            if reqs.is_done()
+                && self
+                    .artist_requests
+                    .is_some_and(|active| active.artist_id == artist_id)
+            {
+                self.artist_requests = None;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn handle_artist_profile_response(
+        &mut self,
+        request_id: RequestId,
+        artist_id: u64,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        let Some(reqs) = self.match_artist_request(artist_id, request_id, |r| &mut r.profile)
+        else {
+            return;
+        };
+        if self.drop_mismatched_artist_request(artist_id, reqs) {
+            return;
+        }
+        match result {
+            Ok(ApiPayload::ArtistProfile(ArtistProfile { name, picture, .. })) => {
+                if !name.trim().is_empty() {
+                    self.artist_detail.name = name.clone();
+                    if let View::Artist {
+                        id,
+                        name: view_name,
+                    } = &mut self.view
+                        && *id == artist_id
+                    {
+                        *view_name = name;
+                    }
+                }
+                if picture.is_some() {
+                    self.artist_detail.picture = picture;
+                }
+            }
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al cargar el perfil del artista");
+                self.set_artist_error(artist_id);
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "no se pudo cargar el perfil del artista");
+                self.set_artist_error(artist_id);
+            }
+        }
+        self.finish_artist_request(artist_id, reqs);
+    }
+
+    fn handle_artist_top_tracks_response(
+        &mut self,
+        request_id: RequestId,
+        artist_id: u64,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        let Some(reqs) = self.match_artist_request(artist_id, request_id, |r| &mut r.top_tracks)
+        else {
+            return;
+        };
+        if self.drop_mismatched_artist_request(artist_id, reqs) {
+            return;
+        }
+        match result {
+            Ok(ApiPayload::Tracks(tracks)) => self.artist_detail.top_tracks = tracks,
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al cargar las pistas del artista");
+                self.set_artist_error(artist_id);
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "no se pudieron cargar las pistas del artista");
+                self.set_artist_error(artist_id);
+            }
+        }
+        self.finish_artist_request(artist_id, reqs);
+    }
+
+    fn handle_artist_albums_response(
+        &mut self,
+        request_id: RequestId,
+        artist_id: u64,
+        kind: AlbumKind,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        let index = album_kind_index(kind);
+        let Some(reqs) = self.match_artist_request(artist_id, request_id, |r| &mut r.albums[index])
+        else {
+            return;
+        };
+        if self.drop_mismatched_artist_request(artist_id, reqs) {
+            return;
+        }
+        match result {
+            Ok(ApiPayload::Albums(albums)) => {
+                self.artist_detail.set_albums_for_kind(kind, albums);
+            }
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al cargar los álbumes del artista");
+                self.set_artist_error(artist_id);
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "no se pudieron cargar los álbumes del artista");
+                self.set_artist_error(artist_id);
+            }
+        }
+        self.finish_artist_request(artist_id, reqs);
+    }
+
+    fn handle_artist_bio_response(
+        &mut self,
+        request_id: RequestId,
+        artist_id: u64,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        let Some(reqs) = self.match_artist_request(artist_id, request_id, |r| &mut r.bio) else {
+            return;
+        };
+        if self.drop_mismatched_artist_request(artist_id, reqs) {
+            return;
+        }
+        // The biography is optional decoration: a failure never blocks the
+        // artist page with the page-level error banner.
+        match result {
+            Ok(ApiPayload::Bio(text)) => {
+                self.artist_detail.bio = (!text.trim().is_empty()).then_some(text);
+            }
+            Ok(_) => tracing::warn!("respuesta inesperada al cargar la biografía del artista"),
+            Err(err) => {
+                tracing::debug!(reason = %err, "no se pudo cargar la biografía del artista");
+            }
+        }
+        self.finish_artist_request(artist_id, reqs);
+    }
+
+    /// Starts a track radio station (`RadioTrack` -> `PendingKind::RadioTracks`).
+    /// A newer radio request supersedes any earlier pending one.
+    pub fn start_radio_track(&mut self, track_id: u64) {
+        self.radio_intent = None;
+        // A new radio request supersedes the previous station's pending
+        // confirmation (existing playback keeps going; only the stale success
+        // notification is cancelled).
+        self.radio_confirm_attempt = None;
+        match self.try_send(
+            ApiRequest::RadioTrack { track_id },
+            PendingKind::RadioTracks,
+        ) {
+            Some(request_id) => self.radio_intent = Some(request_id),
+            None => self.radio_dispatch_failed(),
+        }
+    }
+
+    /// Starts an artist radio station (`RadioArtist` -> `PendingKind::RadioTracks`).
+    /// A newer radio request supersedes any earlier pending one.
+    pub fn start_radio_artist(&mut self, artist_id: u64) {
+        self.radio_intent = None;
+        // See `start_radio_track`: cancel any obsolete pending confirmation.
+        self.radio_confirm_attempt = None;
+        match self.try_send(
+            ApiRequest::RadioArtist { artist_id },
+            PendingKind::RadioTracks,
+        ) {
+            Some(request_id) => self.radio_intent = Some(request_id),
+            None => self.radio_dispatch_failed(),
+        }
+    }
+
+    fn radio_dispatch_failed(&mut self) {
+        tracing::warn!("no se pudo enviar la solicitud de radio: worker no disponible");
+        let message = i18n::strings(self.lang).radio_error.to_owned();
+        self.toast(ToastLevel::Error, message);
+    }
+
+    fn handle_radio_tracks_response(
+        &mut self,
+        request_id: RequestId,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        // Only the newest radio intent may commit. A delayed response for an
+        // earlier radio request (or one superseded by user playback/queue
+        // changes) is ignored entirely: no queue change, no shuffle persist,
+        // no toast.
+        if self.radio_intent != Some(request_id) {
+            return;
+        }
+        self.radio_intent = None;
+        let strings = i18n::strings(self.lang);
+        match result {
+            Ok(ApiPayload::Tracks(tracks)) if !tracks.is_empty() => {
+                // `play_now` clears any previous radio confirmation and starts
+                // a fresh playback attempt; the success toast is deferred until
+                // mpv confirms that attempt with `Started`.
+                self.play_now(&tracks, 0, false);
+                if self.queue.current().is_some() {
+                    self.radio_confirm_attempt = Some(self.playback.attempt);
+                }
+            }
+            Ok(ApiPayload::Tracks(_)) => {
+                self.toast(ToastLevel::Error, strings.radio_empty);
+            }
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al iniciar la radio");
+                self.toast(ToastLevel::Error, strings.radio_error);
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "no se pudo iniciar la radio");
+                self.toast(ToastLevel::Error, strings.radio_error);
+            }
+        }
+    }
+
+    /// Keeps `artist_detail.following` coherent with the optimistic followed
+    /// set maintained by the Task 12 favorite/follow coordinator.
+    fn sync_artist_detail_following(&mut self) {
+        if self.artist_detail.id != 0 {
+            self.artist_detail.following = self
+                .library
+                .followed_artist_ids
+                .contains(&self.artist_detail.id);
+        }
+    }
+
+    /// Resets album/artist detail state, the pending add-to-playlist track and
+    /// toasts (sign-out, session expiry, fresh login adoption, failed login).
+    fn clear_detail_state(&mut self) {
+        self.radio_intent = None;
+        self.radio_confirm_attempt = None;
+        self.album_detail = AlbumDetailState::default();
+        self.artist_detail = ArtistDetailState::default();
+        self.pending_add_to_playlist = None;
+        self.album_detail_id = 0;
+        self.album_requests = None;
+        self.artist_requests = None;
+        self.toasts.clear();
+        self.pending.retain(|_, kind| {
+            !matches!(
+                kind,
+                PendingKind::AlbumDetail(_)
+                    | PendingKind::AlbumTracks(_)
+                    | PendingKind::ArtistProfile(_)
+                    | PendingKind::ArtistTopTracks(_)
+                    | PendingKind::ArtistAlbums { .. }
+                    | PendingKind::ArtistBio(_)
+                    | PendingKind::RadioTracks
+            )
+        });
+    }
+
+    /// Settles in-flight detail requests when the API worker disappears:
+    /// loading details surface a retryable error and pending entries release.
+    fn settle_detail_on_worker_disconnect(&mut self) {
+        let strings = i18n::strings(self.lang);
+        // A radio request still pending when the worker dies can never answer.
+        self.radio_intent = None;
+        if let Some(reqs) = self.album_requests.take() {
+            if self.album_detail_id == reqs.album_id {
+                if reqs.album.is_some() && self.album_detail.error.is_none() {
+                    self.album_detail.error = Some(strings.album_load_failed.to_owned());
+                }
+                if reqs.tracks.is_some() && self.album_detail.tracks_error.is_none() {
+                    self.album_detail.tracks_error =
+                        Some(strings.album_tracks_load_failed.to_owned());
+                }
+            }
+        }
+        if self.album_detail.loading {
+            self.album_detail.loading = false;
+            if self.album_detail.error.is_none() && self.album_detail.tracks_error.is_none() {
+                self.album_detail.error = Some(strings.album_load_failed.to_owned());
+            }
+        }
+        // Artist detail: the biography is optional decoration. If every
+        // required section (profile, top tracks, album buckets) already settled
+        // and only the bio request was still pending, settle `loading` without
+        // raising the page-level error (matching the bio response handler).
+        let artist_requests = self.artist_requests.take();
+        let required_pending = match artist_requests {
+            Some(reqs) if self.artist_detail.id == reqs.artist_id => {
+                reqs.profile.is_some()
+                    || reqs.top_tracks.is_some()
+                    || reqs.albums.iter().any(Option::is_some)
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if required_pending {
+            if self.artist_detail.id != 0 && self.artist_detail.error.is_none() {
+                self.artist_detail.error = Some(strings.artist_load_failed.to_owned());
+            }
+        } else if artist_requests.is_none()
+            && self.artist_detail.loading
+            && self.artist_detail.error.is_none()
+        {
+            // Defensive: loading without tracked requests is inconsistent;
+            // leave a retryable error instead of an endless spinner.
+            self.artist_detail.error = Some(strings.artist_load_failed.to_owned());
+        }
+        if self.artist_detail.loading {
+            self.artist_detail.loading = false;
+        }
+        self.pending.retain(|_, kind| {
+            !matches!(
+                kind,
+                PendingKind::AlbumDetail(_)
+                    | PendingKind::AlbumTracks(_)
+                    | PendingKind::ArtistProfile(_)
+                    | PendingKind::ArtistTopTracks(_)
+                    | PendingKind::ArtistAlbums { .. }
+                    | PendingKind::ArtistBio(_)
+                    | PendingKind::RadioTracks
+            )
+        });
     }
 
     // -----------------------------------------------------------------
@@ -1232,6 +2081,7 @@ impl App {
     fn set_favorite_intent(&mut self, entity: FavoriteEntity, desired: bool) {
         let previous = entity.is_favorite(&self.library);
         entity.set_favorite(&mut self.library, desired);
+        self.sync_artist_detail_following();
         if let Some(state) = self.favorite_mutations.get(&entity).copied() {
             if state.in_flight.is_some() || state.awaiting_reconcile {
                 if let Some(mutation) = self.favorite_mutations.get_mut(&entity) {
@@ -1294,6 +2144,7 @@ impl App {
         } else {
             self.favorite_mutations.remove(&entity);
             entity.set_favorite(&mut self.library, confirmed);
+            self.sync_artist_detail_following();
             self.bump_library_mutation_rev(tab);
             self.push_favorite_failure_toast(entity);
             self.reconcile_settled_entity_rows(entity);
@@ -1306,7 +2157,7 @@ impl App {
             FavoriteEntity::Artist(_) => strings.toast_follow_failed,
             FavoriteEntity::Track(_) | FavoriteEntity::Album(_) => strings.toast_favorite_failed,
         };
-        self.push_toast(message.to_owned());
+        self.toast(ToastLevel::Error, message.to_owned());
     }
 
     fn library_row_exists(&self, entity: FavoriteEntity) -> bool {
@@ -1520,11 +2371,14 @@ impl App {
         match tab {
             LibraryTab::Tracks => self.library.favorite_track_ids = optimistic,
             LibraryTab::Albums => self.library.favorite_album_ids = optimistic,
-            LibraryTab::Artists => self.library.followed_artist_ids = optimistic,
+            LibraryTab::Artists => {
+                self.library.followed_artist_ids = optimistic;
+                self.sync_artist_detail_following();
+            }
             LibraryTab::Playlists => {}
         }
         if let Some(message) = terminal.clone() {
-            self.push_toast(message);
+            self.toast(ToastLevel::Error, message);
         }
         for (entity, desired, confirmed, attempts) in follow_ups {
             self.dispatch_favorite_mutation_with_attempts(entity, desired, confirmed, attempts);
@@ -1800,6 +2654,7 @@ impl App {
                 entity.set_favorite(&mut self.library, confirmed);
             }
         }
+        self.sync_artist_detail_following();
         self.reconcile_settled_entity_rows(entity);
         self.maybe_start_deferred_reload(tab);
     }
@@ -1829,6 +2684,7 @@ impl App {
                 self.push_favorite_failure_toast(entity);
             }
         }
+        self.sync_artist_detail_following();
         self.reconcile_settled_entity_rows(entity);
         self.maybe_start_deferred_reload(tab);
     }
@@ -1854,6 +2710,7 @@ impl App {
             },
         );
         entity.set_favorite(&mut self.library, latest);
+        self.sync_artist_detail_following();
         self.bump_library_mutation_rev(tab);
         self.library_reload_after[tab.index()] = true;
         self.maybe_start_deferred_reload(tab);
@@ -2313,6 +3170,50 @@ impl App {
             Some(PendingKind::OwnedPlaylistIds) | Some(PendingKind::SearchOwnedPlaylistIds) => {
                 self.owned_ids_request == Some(id)
             }
+            // Detail responses only reflect connectivity while they are the
+            // active request for the detail view still on screen; abandoned
+            // album/artist/generation responses must not flip `offline`.
+            Some(PendingKind::AlbumDetail(album_id)) => {
+                self.view == View::Album(*album_id)
+                    && self
+                        .album_requests
+                        .is_some_and(|reqs| reqs.album_id == *album_id && reqs.album == Some(id))
+            }
+            Some(PendingKind::AlbumTracks(album_id)) => {
+                self.view == View::Album(*album_id)
+                    && self
+                        .album_requests
+                        .is_some_and(|reqs| reqs.album_id == *album_id && reqs.tracks == Some(id))
+            }
+            Some(PendingKind::ArtistProfile(artist_id)) => {
+                self.artist_detail_current(*artist_id)
+                    && self.artist_requests.is_some_and(|reqs| {
+                        reqs.artist_id == *artist_id && reqs.profile == Some(id)
+                    })
+            }
+            Some(PendingKind::ArtistTopTracks(artist_id)) => {
+                self.artist_detail_current(*artist_id)
+                    && self.artist_requests.is_some_and(|reqs| {
+                        reqs.artist_id == *artist_id && reqs.top_tracks == Some(id)
+                    })
+            }
+            Some(PendingKind::ArtistAlbums { artist_id, kind }) => {
+                let index = album_kind_index(*kind);
+                self.artist_detail_current(*artist_id)
+                    && self.artist_requests.is_some_and(|reqs| {
+                        reqs.artist_id == *artist_id && reqs.albums[index] == Some(id)
+                    })
+            }
+            Some(PendingKind::ArtistBio(artist_id)) => {
+                self.artist_detail_current(*artist_id)
+                    && self
+                        .artist_requests
+                        .is_some_and(|reqs| reqs.artist_id == *artist_id && reqs.bio == Some(id))
+            }
+            // Radio connectivity only reflects the newest radio request still
+            // allowed to commit; superseded radio failures/successes must not
+            // flip or clear the app's offline state.
+            Some(PendingKind::RadioTracks) => self.radio_intent == Some(id),
             _ => true,
         }
     }
@@ -2515,6 +3416,7 @@ impl App {
         self.pending.clear();
         self.clear_library_state();
         self.clear_search_state();
+        self.clear_detail_state();
         self.withdraw_playback_for_session_end();
         self.offline = false;
         self.sign_out_result = None;
@@ -2567,7 +3469,14 @@ impl App {
     /// player channel accepted the command. On a closed channel the failure is
     /// surfaced as a localized `Error` + toast instead of leaving `Loading`.
     fn dispatch_play(&mut self, track_id: u64, source: PlaySource) -> bool {
-        if self.send_player(PlayerCmd::Play { track_id, source }) {
+        // The playback attempt is the token echoed back on `Started`; a stale
+        // acknowledgment from an older attempt carries a different token.
+        let token = self.playback.attempt;
+        if self.send_player(PlayerCmd::Play {
+            track_id,
+            source,
+            token,
+        }) {
             self.mark_awaiting_start(false);
             true
         } else {
@@ -2577,6 +3486,7 @@ impl App {
     }
 
     fn fail_player_dispatch(&mut self) {
+        self.radio_confirm_attempt = None;
         self.clear_awaiting_start();
         self.playback.play_request = None;
         self.playback.quality = None;
@@ -2584,7 +3494,7 @@ impl App {
         self.playback.position_at = None;
         self.clear_prefetch();
         let message = i18n::strings(self.lang).playback_error.to_owned();
-        self.push_toast(message.clone());
+        self.toast(ToastLevel::Error, message.clone());
         self.playback.status = PlaybackStatus::Error(message);
         self.mark_session_dirty();
     }
@@ -2620,6 +3530,8 @@ impl App {
     /// sources so nothing can be replayed. The old owner's `session.json` is
     /// left untouched (signed out again).
     fn withdraw_playback_for_session_end(&mut self) {
+        self.radio_intent = None;
+        self.radio_confirm_attempt = None;
         self.covers.cancel_pending();
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
@@ -2702,23 +3614,9 @@ impl App {
         }
     }
 
-    /// Shows a transient localized message over the shell.
-    pub fn push_toast(&mut self, message: String) {
-        self.toast = Some(Toast {
-            message,
-            expires_at: Instant::now() + TOAST_DURATION,
-        });
-    }
-
-    /// Clears the toast once its display window elapsed.
-    pub fn expire_toast(&mut self) {
-        if self
-            .toast
-            .as_ref()
-            .is_some_and(|toast| Instant::now() >= toast.expires_at)
-        {
-            self.toast = None;
-        }
+    /// Queues a transient localized toast for the bottom-left overlay.
+    pub fn toast(&mut self, level: ToastLevel, text: impl Into<String>) {
+        self.toasts.push(level, text);
     }
 
     /// Current playback position in seconds: `position_base` plus elapsed time
@@ -2750,6 +3648,8 @@ impl App {
     }
 
     fn begin_track(&mut self, track: QueueTrack, retire_current: bool) {
+        // A new attempt always invalidates any pending radio confirmation.
+        self.radio_confirm_attempt = None;
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
         self.clear_awaiting_start();
         if retire_current {
@@ -2792,6 +3692,11 @@ impl App {
     /// `shuffle` is applied before `play_now` so `start` stays first.
     #[allow(dead_code)] // Wired by the view tasks (albums, playlists, search).
     pub fn play_now(&mut self, tracks: &[Track], start: usize, shuffle: bool) {
+        // An explicit playback selection supersedes any pending radio intent
+        // and cancels an unconfirmed radio start. (The radio response handler
+        // re-arms `radio_confirm_attempt` for its own fresh attempt.)
+        self.radio_intent = None;
+        self.radio_confirm_attempt = None;
         let queue_tracks: Vec<QueueTrack> = tracks.iter().map(QueueTrack::from).collect();
         if shuffle != self.queue.shuffle_enabled() {
             self.queue.toggle_shuffle();
@@ -2808,6 +3713,9 @@ impl App {
     /// Appends tracks to the queue and refreshes the prefetched next entry.
     #[allow(dead_code)] // Wired by the view tasks (add to queue).
     pub fn enqueue_tracks(&mut self, tracks: &[Track]) {
+        // The user changed the queue: a pending radio response must no longer
+        // replace it.
+        self.radio_intent = None;
         let queue_tracks: Vec<QueueTrack> = tracks.iter().map(QueueTrack::from).collect();
         self.queue.enqueue(&queue_tracks);
         self.mark_session_dirty();
@@ -2817,6 +3725,8 @@ impl App {
     /// Inserts `track` right after the current entry and refreshes the prefetch.
     #[allow(dead_code)] // Wired by the view tasks ("play next").
     pub fn play_next_track(&mut self, track: &Track) {
+        // Inserting a track changes the queue: supersede pending radio intent.
+        self.radio_intent = None;
         self.queue.play_next(QueueTrack::from(track));
         self.mark_session_dirty();
         self.update_prefetch();
@@ -2831,6 +3741,8 @@ impl App {
                 if self.playback.current_source.is_some() {
                     self.send_player(PlayerCmd::TogglePause);
                 } else if let Some(track) = self.queue.current().cloned() {
+                    self.radio_intent = None;
+                    self.radio_confirm_attempt = None;
                     let resume = self.playback.resume_at;
                     self.start_track(track);
                     self.playback.resume_at = resume;
@@ -2839,6 +3751,8 @@ impl App {
             PlaybackStatus::Loading => {}
             PlaybackStatus::Stopped | PlaybackStatus::Error(_) => {
                 if let Some(track) = self.queue.current().cloned() {
+                    self.radio_intent = None;
+                    self.radio_confirm_attempt = None;
                     let resume = self.playback.resume_at;
                     self.start_track(track);
                     self.playback.resume_at = resume;
@@ -2851,6 +3765,8 @@ impl App {
     /// either retires the current lifecycle and starts the next entry, or stops
     /// at the end of the queue.
     pub fn next_manual(&mut self) {
+        self.radio_intent = None;
+        self.radio_confirm_attempt = None;
         match self.queue.advance(false) {
             NextAction::Play(track) => self.start_track(track),
             NextAction::ReplayCurrent => self.replay_current_inner(true),
@@ -2861,6 +3777,8 @@ impl App {
     /// Previous button: restarts the current track after 3 s (or at the start
     /// of the order), otherwise moves back one entry.
     pub fn previous_manual(&mut self) {
+        self.radio_intent = None;
+        self.radio_confirm_attempt = None;
         let position = self.current_position();
         match self.queue.previous(position) {
             NextAction::Play(track) => self.start_track(track),
@@ -3208,6 +4126,7 @@ impl App {
     /// for that retry.
     fn fail_awaiting_start_watchdog(&mut self) {
         tracing::warn!("watchdog de Started agotado; se requiere reintento manual");
+        self.radio_confirm_attempt = None;
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
@@ -3222,7 +4141,7 @@ impl App {
         self.playback.position_at = None;
         self.playback.resume_at = resume;
         let message = i18n::strings(self.lang).playback_error.to_owned();
-        self.push_toast(message.clone());
+        self.toast(ToastLevel::Error, message.clone());
         self.playback.status = PlaybackStatus::Error(message);
         self.mark_session_dirty();
     }
@@ -3274,7 +4193,7 @@ impl App {
     /// Central handler for player-worker events (`mpv` lifecycle + state).
     pub fn handle_player_event(&mut self, ev: PlayerEvent) {
         match ev {
-            PlayerEvent::Started => self.handle_player_started(),
+            PlayerEvent::Started { token } => self.handle_player_started(token),
             PlayerEvent::TrackEnded => self.handle_track_ended(),
             PlayerEvent::Paused(paused) => {
                 // Ignore stale pause replies while Loading/awaiting start or
@@ -3341,12 +4260,13 @@ impl App {
                     return;
                 }
                 tracing::warn!("mpv informó un error de reproducción");
+                self.radio_confirm_attempt = None;
                 let current = self.current_position();
                 self.playback.position_base = current;
                 self.playback.position_at = None;
                 self.playback.status = PlaybackStatus::Error(msg);
                 let message = i18n::strings(self.lang).playback_error.to_owned();
-                self.push_toast(message);
+                self.toast(ToastLevel::Error, message);
                 self.mark_session_dirty();
             }
             PlayerEvent::Unavailable(msg) => {
@@ -3354,12 +4274,16 @@ impl App {
                     return;
                 }
                 tracing::warn!("mpv no está disponible");
+                self.radio_confirm_attempt = None;
                 let current = self.current_position();
                 self.playback.position_base = current;
                 self.playback.position_at = None;
                 self.playback.status = PlaybackStatus::Error(msg);
                 let s = i18n::strings(self.lang);
-                self.push_toast(format!("{}: {}", s.mpv_missing_title, s.mpv_missing_body));
+                self.toast(
+                    ToastLevel::Error,
+                    format!("{}: {}", s.mpv_missing_title, s.mpv_missing_body),
+                );
                 self.mark_session_dirty();
             }
             PlayerEvent::NextFailed(reason) => {
@@ -3386,14 +4310,20 @@ impl App {
         }
     }
 
-    fn handle_player_started(&mut self) {
+    fn handle_player_started(&mut self, token: u64) {
         if self.playback.status == PlaybackStatus::Stopped {
             // Late `file-loaded` from a stopped/superseded lifecycle: ignore.
             return;
         }
         if self.playback.awaiting_start {
             // Confirmation of the current attempt (Play dispatched, gapless
-            // prefetch adopted, or a retried Play after a worker error).
+            // prefetch adopted, or a retried Play after a worker error). An
+            // acknowledgment carrying another attempt's token (e.g. queued
+            // before the worker processed the new Stop/Play) is stale and must
+            // neither confirm this attempt nor announce radio playback.
+            if token != self.playback.attempt {
+                return;
+            }
             self.clear_awaiting_start();
             self.playback.status = PlaybackStatus::Playing;
             self.playback.position_at = Some(Instant::now());
@@ -3403,6 +4333,13 @@ impl App {
                 self.playback.position_base = pos;
                 self.send_player(PlayerCmd::Seek(pos));
             }
+            // Radio success is only announced once mpv confirms the exact
+            // playback attempt that the radio response started.
+            if self.radio_confirm_attempt == Some(self.playback.attempt) {
+                self.radio_confirm_attempt = None;
+                let message = i18n::strings(self.lang).radio_started.to_owned();
+                self.toast(ToastLevel::Success, message);
+            }
             // Task 17 hooks the lyrics request for the now-playing track here.
             self.update_prefetch();
             return;
@@ -3410,8 +4347,10 @@ impl App {
         // No start pending: only a media-error recovery where mpv auto-advanced
         // to the queued prefetch entry is meaningful. Any other Started belongs
         // to a superseded/duplicate attempt and is ignored. That Started is
-        // also B's confirmation, so adopt B already confirmed.
+        // also B's confirmation, so adopt B already confirmed; it must carry
+        // the token assigned to the prefetched entry (attempt + 1).
         if matches!(self.playback.status, PlaybackStatus::Error(_))
+            && token == self.playback.attempt.wrapping_add(1)
             && self.playback.prefetched_attempt == self.playback.attempt
             && let PeekNext::Track(track) = self.queue.peek_next(true)
             && let Some((id, stream)) = self.playback.prefetched.clone()
@@ -3469,6 +4408,7 @@ impl App {
     /// immediately. EOF adoption passes `false`: B waits for its `Started`
     /// (or NextFailed/watchdog recovery).
     fn adopt_prefetched_track(&mut self, track: QueueTrack, stream: StreamInfo, confirmed: bool) {
+        self.radio_confirm_attempt = None;
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
         self.playback.watchdog_retried = false;
         self.playback.track = Some(track.clone());
@@ -3551,9 +4491,14 @@ impl App {
                         PlaybackStatus::Playing | PlaybackStatus::Paused
                     );
                 if still_next && mpv_ready {
+                    // Gapless adoption (or media-error auto-advance) bumps the
+                    // attempt by exactly one; the prefetched entry carries that
+                    // future token so its Started matches the adopted attempt.
+                    let token = self.playback.attempt.wrapping_add(1);
                     self.send_player(PlayerCmd::SetNext {
                         track_id,
                         source: PlaySource::Stream(stream.clone()),
+                        token,
                     });
                     self.playback.prefetched = Some((track_id, stream));
                     self.playback.prefetched_attempt = self.playback.attempt;
@@ -3571,8 +4516,11 @@ impl App {
     /// Current-track stream resolution failed: surface a toast and apply the
     /// failure policy (skip ahead, stopping after [`MAX_STREAM_FAILURES`]).
     fn handle_current_stream_failure(&mut self) {
+        // A failed stream can never confirm the pending radio start, even if
+        // fallback tracks from the radio queue later begin playing.
+        self.radio_confirm_attempt = None;
         let message = i18n::strings(self.lang).stream_error.to_owned();
-        self.push_toast(message);
+        self.toast(ToastLevel::Error, message);
         self.playback.play_request = None;
         self.clear_prefetch();
         self.playback.quality = None;
@@ -3600,6 +4548,7 @@ impl App {
     }
 
     fn stop_at_failure_cap(&mut self) {
+        self.radio_confirm_attempt = None;
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
@@ -3617,6 +4566,9 @@ impl App {
     /// Releases in-flight playback request markers for responses ignored by the
     /// session/generation gate so `Loading` can never hang forever.
     fn abandon_playback_request(&mut self, id: RequestId) {
+        if self.radio_intent == Some(id) {
+            self.radio_intent = None;
+        }
         if self.playback.play_request.is_some_and(|(req, _)| req == id) {
             self.playback.play_request = None;
             self.clear_awaiting_start();
@@ -3640,6 +4592,7 @@ impl App {
     /// true for manual restarts (Stop + ClearNext first) and false after a
     /// natural EOF where mpv already ended the entry.
     fn replay_current_inner(&mut self, retire_current: bool) {
+        self.radio_confirm_attempt = None;
         let Some(track) = self
             .queue
             .current()
@@ -3674,6 +4627,7 @@ impl App {
     /// queued next entry is cleared and the bar returns to its empty state when
     /// the queue has no current entry.
     fn stop_playback_internal(&mut self) {
+        self.radio_confirm_attempt = None;
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
@@ -3863,6 +4817,7 @@ impl App {
                     self.pending.clear();
                     self.clear_library_state();
                     self.clear_search_state();
+                    self.clear_detail_state();
                     self.withdraw_playback_for_session_end();
                     self.offline = false;
                     self.renewal_desired = false;
@@ -3968,6 +4923,27 @@ impl App {
                     }
                     Some(PendingKind::SearchOwnedPlaylistIds) => {
                         self.handle_search_owned_playlist_ids_response(id, result);
+                    }
+                    Some(PendingKind::AlbumDetail(album_id)) => {
+                        self.handle_album_detail_response(id, album_id, result);
+                    }
+                    Some(PendingKind::AlbumTracks(album_id)) => {
+                        self.handle_album_tracks_response(id, album_id, result);
+                    }
+                    Some(PendingKind::ArtistProfile(artist_id)) => {
+                        self.handle_artist_profile_response(id, artist_id, result);
+                    }
+                    Some(PendingKind::ArtistTopTracks(artist_id)) => {
+                        self.handle_artist_top_tracks_response(id, artist_id, result);
+                    }
+                    Some(PendingKind::ArtistAlbums { artist_id, kind }) => {
+                        self.handle_artist_albums_response(id, artist_id, kind, result);
+                    }
+                    Some(PendingKind::ArtistBio(artist_id)) => {
+                        self.handle_artist_bio_response(id, artist_id, result);
+                    }
+                    Some(PendingKind::RadioTracks) => {
+                        self.handle_radio_tracks_response(id, result);
                     }
                     None => self.abandon_playback_request(id),
                 }
@@ -4294,6 +5270,7 @@ impl App {
         self.login_attempt = None;
         self.clear_library_state();
         self.clear_search_state();
+        self.clear_detail_state();
         self.replace_view(View::Home);
         self.rescope_session_after_login();
         if follow_up_needed {
@@ -4331,6 +5308,7 @@ impl App {
         self.pending.clear();
         self.clear_library_state();
         self.clear_search_state();
+        self.clear_detail_state();
         self.withdraw_playback_for_session_end();
         self.offline = false;
         self.renewal_desired = false;
@@ -4360,6 +5338,7 @@ impl App {
         self.pending.clear();
         self.clear_library_state();
         self.clear_search_state();
+        self.clear_detail_state();
         self.withdraw_playback_for_session_end();
         self.renewal_desired = false;
         if let Err(signout_err) = self.api.sign_out() {
@@ -4610,8 +5589,16 @@ mod tests {
             session_dirty: false,
             last_session_save: Instant::now(),
             volume_before_mute,
-            toast: None,
+            toasts: ToastState::default(),
             library: LibraryState::default(),
+            album_detail: AlbumDetailState::default(),
+            artist_detail: ArtistDetailState::default(),
+            pending_add_to_playlist: None,
+            album_detail_id: 0,
+            album_requests: None,
+            artist_requests: None,
+            radio_intent: None,
+            radio_confirm_attempt: None,
             search: SearchState::default(),
             search_active: [None; 4],
             search_owned_ids_loading: false,
@@ -7007,6 +7994,7 @@ mod tests {
                 ..Album::default()
             }),
             artists: vec![ArtistRef {
+                id: None,
                 name: "Band".to_owned(),
             }],
             ..Track::default()
@@ -7117,13 +8105,15 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [PlayerCmd::Play { track_id: 2, source: PlaySource::Stream(s) }] if *s == flac
+                [PlayerCmd::Play { track_id: 2, source: PlaySource::Stream(s), .. }] if *s == flac
             ),
             "{cmds:?}"
         );
 
         // Started -> Playing and prefetch next (track 3): ClearNext + resolve.
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert!(env.app.playback.position_at.is_some());
         let (prefetch_req, request) = expect_api_request(&mut env.api_cmds);
@@ -7146,7 +8136,7 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [PlayerCmd::SetNext { track_id: 3, source: PlaySource::Stream(s) }] if *s == next_stream
+                [PlayerCmd::SetNext { track_id: 3, source: PlaySource::Stream(s), .. }] if *s == next_stream
             ),
             "{cmds:?}"
         );
@@ -7244,7 +8234,9 @@ mod tests {
             "{cmds:?}"
         );
 
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(env.app.playback.resume_at, None);
         assert_eq!(env.app.playback.position_base, 42.0);
@@ -7293,7 +8285,7 @@ mod tests {
             assert_eq!(env.app.queue.current().map(|t| t.id), Some(expected_track));
             assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
             assert_eq!(
-                env.app.toast.as_ref().map(|t| t.message.as_str()),
+                env.app.toasts.items.last().map(|toast| toast.text.as_str()),
                 Some(s.stream_error)
             );
             req = next_req;
@@ -7328,7 +8320,9 @@ mod tests {
         let (req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         let (prefetch_req, request) = expect_api_request(&mut env.api_cmds);
         assert!(matches!(
             request,
@@ -7353,7 +8347,9 @@ mod tests {
         assert_eq!(env.app.playback.play_request, Some((req2, 2)));
         respond_stream(&mut env, req2, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         let _ = drain_player_cmds(&mut env.player_cmds);
         assert!(env.api_cmds.try_recv().is_err(), "no next after last track");
 
@@ -7382,7 +8378,9 @@ mod tests {
         let stream = sample_stream(StreamCodec::Flac);
         respond_stream(&mut env, req, stream.clone());
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert!(
             env.api_cmds.try_recv().is_err(),
             "repeat-track does not prefetch"
@@ -7404,11 +8402,13 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [PlayerCmd::Play { track_id: 1, source: PlaySource::Stream(s) }] if *s == stream
+                [PlayerCmd::Play { track_id: 1, source: PlaySource::Stream(s), .. }] if *s == stream
             ),
             "{cmds:?}"
         );
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
     }
 
@@ -7425,7 +8425,9 @@ mod tests {
         let (req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         let _ = drain_player_cmds(&mut env.player_cmds); // ClearNext
         let (prefetch_req, request) = expect_api_request(&mut env.api_cmds);
         assert!(matches!(
@@ -7484,7 +8486,9 @@ mod tests {
         let (req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         let _ = drain_player_cmds(&mut env.player_cmds);
 
         // Pause toggle -> worker command; Paused events drive the status.
@@ -7650,7 +8654,9 @@ mod tests {
         let (req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         let (prefetch_req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, prefetch_req, sample_stream(StreamCodec::Aac));
         let _ = drain_player_cmds(&mut env.player_cmds);
@@ -7670,7 +8676,7 @@ mod tests {
             PlaybackStatus::Error("decode failed".to_owned())
         );
         assert_eq!(
-            env.app.toast.as_ref().map(|t| t.message.as_str()),
+            env.app.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(s.playback_error)
         );
 
@@ -7681,7 +8687,7 @@ mod tests {
             env.app.playback.status,
             PlaybackStatus::Error("mpv missing".to_owned())
         );
-        let toast = &env.app.toast.as_ref().unwrap().message;
+        let toast = &env.app.toasts.items.last().unwrap().text;
         assert!(
             toast.contains(s.mpv_missing_title) && toast.contains(s.mpv_missing_body),
             "{toast}"
@@ -7697,7 +8703,9 @@ mod tests {
         let (req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         env.app.handle_player_event(PlayerEvent::Position(12.0));
         assert!(env.app.session_dirty);
         config::save_config(&env.app.paths, &env.app.config).unwrap();
@@ -7736,7 +8744,9 @@ mod tests {
             matches!(cmds.as_slice(), [PlayerCmd::Play { track_id, .. }] if *track_id == tracks[start].id),
             "{cmds:?}"
         );
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         stream
     }
 
@@ -7778,7 +8788,9 @@ mod tests {
         // Stale lifecycle events from A arrive while B is still resolving:
         // none may skip, stop or corrupt B.
         env.app.handle_player_event(PlayerEvent::TrackEnded);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         env.app.handle_player_event(PlayerEvent::Position(170.0));
         env.app.handle_player_event(PlayerEvent::Duration(999.0));
         env.app.handle_player_event(PlayerEvent::Paused(true));
@@ -7801,11 +8813,13 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [PlayerCmd::Play { track_id: 2, source: PlaySource::Stream(s) }] if *s == stream_b
+                [PlayerCmd::Play { track_id: 2, source: PlaySource::Stream(s), .. }] if *s == stream_b
             ),
             "{cmds:?}"
         );
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
         assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
@@ -7842,7 +8856,9 @@ mod tests {
 
         // The worker relaunches mpv and retries the same Play successfully.
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(
             env.app.playback.status,
             PlaybackStatus::Playing,
@@ -7961,11 +8977,13 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [PlayerCmd::Play { track_id: 2, source: PlaySource::Stream(s) }] if *s == stream_b
+                [PlayerCmd::Play { track_id: 2, source: PlaySource::Stream(s), .. }] if *s == stream_b
             ),
             "{cmds:?}"
         );
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
     }
@@ -8263,7 +9281,9 @@ mod tests {
         assert!(env.app.playback.awaiting_start);
         assert!(!env.app.playback.awaiting_gapless);
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert!(!env.app.playback.awaiting_start);
         assert!(!env.app.playback.awaiting_gapless);
         assert_eq!(env.app.playback.attempt, attempt_a);
@@ -8286,7 +9306,9 @@ mod tests {
         assert_eq!(env.app.playback.prefetched_attempt, 0);
         let _ = drain_player_cmds(&mut env.player_cmds);
         let _ = expect_api_request(&mut env.api_cmds); // prefetch C started at adoption
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert!(!env.app.playback.awaiting_start);
         assert!(!env.app.playback.awaiting_gapless);
         assert_eq!(env.app.playback.attempt, attempt_b);
@@ -8321,7 +9343,11 @@ mod tests {
         assert!(matches!(env.app.playback.status, PlaybackStatus::Error(_)));
         assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
 
-        env.app.handle_player_event(PlayerEvent::Started);
+        // B was queued via SetNext with the token of the attempt it becomes
+        // (current attempt + 1).
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt.wrapping_add(1),
+        });
         assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
@@ -8397,7 +9423,7 @@ mod tests {
         assert!(app.playback.quality.is_none());
         assert!(app.playback.current_source.is_none());
         assert_eq!(
-            app.toast.as_ref().map(|t| t.message.as_str()),
+            app.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(s.playback_error)
         );
 
@@ -8414,7 +9440,7 @@ mod tests {
             player_tx: _player_tx2,
         } = env2;
         drop(player_cmds2);
-        app2.toast = None;
+        app2.toasts.items.clear();
         app2.previous_manual(); // at order[0] with position 0 -> cached ReplayCurrent
         assert!(
             matches!(app2.playback.status, PlaybackStatus::Error(_)),
@@ -8423,7 +9449,7 @@ mod tests {
         );
         assert!(!app2.playback.awaiting_start);
         assert_eq!(
-            app2.toast.as_ref().map(|t| t.message.as_str()),
+            app2.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(s.playback_error)
         );
     }
@@ -8459,7 +9485,9 @@ mod tests {
         // After Started clears resume_at, normal live position is saved.
         respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.resume_at, None);
         assert_eq!(env.app.playback.position_base, 42.0);
         env.app.handle_player_event(PlayerEvent::Position(50.0));
@@ -8771,7 +9799,9 @@ mod tests {
         assert!(env.api_cmds.try_recv().is_err());
 
         // Confirmation clears awaiting/watchdog state and EOF works again.
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert!(!env.app.playback.awaiting_start);
         assert!(!env.app.playback.watchdog_retried);
@@ -8899,7 +9929,7 @@ mod tests {
         assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
         assert_eq!(
-            env.app.toast.as_ref().map(|t| t.message.as_str()),
+            env.app.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(s.playback_error)
         );
         let cmds = drain_player_cmds(&mut env.player_cmds);
@@ -8932,7 +9962,9 @@ mod tests {
         ));
         respond_stream(&mut env, req_retry, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
     }
@@ -8984,7 +10016,9 @@ mod tests {
         // Confirmation seeks to the preserved resume point.
         respond_stream(&mut env, req2, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(env.app.playback.resume_at, None);
         assert_eq!(env.app.playback.position_base, 42.0);
@@ -9444,7 +10478,7 @@ mod tests {
             "a definite 4xx rejection must revert the optimistic removal"
         );
         assert_eq!(
-            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            app.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(strings.toast_favorite_failed)
         );
         assert!(
@@ -9472,7 +10506,7 @@ mod tests {
             "Unauthorized is a definite rejection and must revert"
         );
         assert_eq!(
-            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            app.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(strings.toast_favorite_failed)
         );
 
@@ -9496,7 +10530,7 @@ mod tests {
         );
         assert!(!app.is_artist_followed(4));
         assert_eq!(
-            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            app.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(strings.toast_follow_failed)
         );
     }
@@ -9527,7 +10561,7 @@ mod tests {
         assert!(app.library.loaded[0], "existing rows stay visible");
         assert!(app.library.loading[0]);
         assert!(
-            app.toast.is_none(),
+            app.toasts.items.is_empty(),
             "reconcile instead of reporting failure"
         );
         let (reload_id, req) = expect_api_request(&mut cmd_rx);
@@ -9834,7 +10868,7 @@ mod tests {
         assert!(app.is_track_favorite(7));
         assert!(app.favorite_mutations.is_empty());
         assert_eq!(
-            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            app.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(strings.toast_favorite_failed)
         );
 
@@ -9842,7 +10876,7 @@ mod tests {
         assert!(!app.is_album_favorite(9));
         assert!(app.favorite_mutations.is_empty());
         assert_eq!(
-            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            app.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(strings.toast_favorite_failed)
         );
 
@@ -9850,7 +10884,7 @@ mod tests {
         assert!(!app.is_artist_followed(4));
         assert!(app.favorite_mutations.is_empty());
         assert_eq!(
-            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            app.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(strings.toast_follow_failed)
         );
     }
@@ -9889,7 +10923,7 @@ mod tests {
             env.app.is_track_favorite(1),
             "latest queued intent stays optimistic on outcome-unknown disconnect"
         );
-        assert!(env.app.toast.is_none(), "no definite failure toast");
+        assert!(env.app.toasts.items.is_empty(), "no definite failure toast");
         match env.app.favorite_mutations.get(&FavoriteEntity::Track(1)) {
             Some(state) => {
                 assert!(state.awaiting_reconcile);
@@ -9943,7 +10977,7 @@ mod tests {
         drop(env2.api_tx);
         env2.app.drain_api_events();
         assert!(!env2.app.is_track_favorite(1));
-        assert!(env2.app.toast.is_none());
+        assert!(env2.app.toasts.items.is_empty());
         assert_eq!(
             env2.app.library.errors[0].as_deref(),
             Some(strings.library_state_unconfirmed)
@@ -9981,7 +11015,7 @@ mod tests {
             Some(strings.library_state_unconfirmed)
         );
         assert!(!env3.app.is_track_favorite(1), "intent stays optimistic");
-        assert!(env3.app.toast.is_none());
+        assert!(env3.app.toasts.items.is_empty());
         assert!(
             env3.app
                 .favorite_mutations
@@ -10030,7 +11064,10 @@ mod tests {
             app.is_track_favorite(7),
             "queued true equals confirmed baseline true: stays favorite"
         );
-        assert!(app.toast.is_none(), "net-zero toggle needs no error toast");
+        assert!(
+            app.toasts.items.is_empty(),
+            "net-zero toggle needs no error toast"
+        );
         assert!(
             cmd_rx.try_recv().is_err(),
             "queued == confirmed needs no second request"
@@ -10055,7 +11092,7 @@ mod tests {
             },
         );
         assert!(!app2.is_track_favorite(7));
-        assert!(app2.toast.is_none());
+        assert!(app2.toasts.items.is_empty());
         let (follow_id, req) = expect_api_request(&mut cmd_rx2);
         assert!(matches!(
             req,
@@ -10077,7 +11114,7 @@ mod tests {
             "final rejection reverts to confirmed baseline true, not !desired"
         );
         assert_eq!(
-            app2.toast.as_ref().map(|toast| toast.message.as_str()),
+            app2.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(strings.toast_favorite_failed)
         );
 
@@ -10105,7 +11142,7 @@ mod tests {
         ));
         respond_ok(&mut app3, follow_id, ApiPayload::Unit);
         assert!(!app3.is_track_favorite(7));
-        assert!(app3.toast.is_none());
+        assert!(app3.toasts.items.is_empty());
         assert!(cmd_rx3.try_recv().is_err());
     }
 
@@ -10421,7 +11458,7 @@ mod tests {
             "definite rejection reverts to the snapshot-confirmed baseline true"
         );
         assert_eq!(
-            app2.toast.as_ref().map(|toast| toast.message.as_str()),
+            app2.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(i18n::strings(app2.lang).toast_follow_failed)
         );
     }
@@ -10475,7 +11512,7 @@ mod tests {
             },
         );
         assert!(!app.is_artist_followed(6));
-        assert!(app.toast.is_none());
+        assert!(app.toasts.items.is_empty());
         assert!(
             cmd_rx.try_recv().is_err(),
             "queued false == confirmed false: no follow-up request"
@@ -10505,7 +11542,7 @@ mod tests {
         ));
         respond_ok(&mut app, b_id, ApiPayload::Unit);
         assert!(app.is_artist_followed(6));
-        assert!(app.toast.is_none());
+        assert!(app.toasts.items.is_empty());
 
         // In-flight mutation at sign-out is discarded and cannot touch state.
         app.library.loaded[0] = true;
@@ -10990,7 +12027,7 @@ mod tests {
         assert!(app.library.tracks.iter().any(|track| track.id == 1));
         assert!(app.favorite_mutations.is_empty());
         assert_eq!(
-            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            app.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(i18n::strings(app.lang).toast_favorite_failed)
         );
         assert!(cmd_rx.try_recv().is_err());
@@ -11172,7 +12209,7 @@ mod tests {
         assert!(app2.library.artists.iter().any(|entry| entry.id == 5));
         assert!(app2.favorite_mutations.is_empty());
         assert_eq!(
-            app2.toast.as_ref().map(|toast| toast.message.as_str()),
+            app2.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(i18n::strings(app2.lang).toast_follow_failed)
         );
         assert!(cmd_rx2.try_recv().is_err());
@@ -11282,7 +12319,7 @@ mod tests {
             "rejected add prunes the phantom row"
         );
         assert_eq!(
-            app4.toast.as_ref().map(|toast| toast.message.as_str()),
+            app4.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(i18n::strings(app4.lang).toast_favorite_failed)
         );
         assert!(cmd_rx4.try_recv().is_err());
@@ -11516,7 +12553,7 @@ mod tests {
         );
         assert!(app.is_track_favorite(1));
         assert!(app.library.errors[0].is_none());
-        assert!(app.toast.is_none());
+        assert!(app.toasts.items.is_empty());
         let (m1, req) = expect_api_request(&mut cmd_rx);
         assert!(matches!(
             req,
@@ -11568,7 +12605,7 @@ mod tests {
         assert!(app.favorite_mutations.is_empty());
         assert_eq!(app.library.errors[0].as_deref(), Some(terminal));
         assert_eq!(
-            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            app.toasts.items.last().map(|toast| toast.text.as_str()),
             Some(terminal)
         );
         assert!(app.library.loaded[0] && !app.library.loading[0]);
@@ -12975,5 +14012,2333 @@ mod tests {
         assert!(app4.library.owned_ids_loaded && app4.library.owned_ids.contains("recovered"));
         respond_ok(&mut app4, user4, ApiPayload::Playlists(vec![]));
         assert!(!app4.library.loading[3]);
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 14: album/artist detail views, radio and toasts
+    // ---------------------------------------------------------------------
+
+    fn requests_since(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
+    ) -> Vec<(RequestId, ApiRequest)> {
+        let mut out = Vec::new();
+        while let Ok(WorkerCmd::Request { id, req }) = rx.try_recv() {
+            out.push((id, req));
+        }
+        out
+    }
+
+    fn req_id_for(
+        requests: &[(RequestId, ApiRequest)],
+        pred: impl Fn(&ApiRequest) -> bool,
+    ) -> RequestId {
+        requests
+            .iter()
+            .find(|(_, req)| pred(req))
+            .map(|(id, _)| *id)
+            .expect("expected worker request was not dispatched")
+    }
+
+    fn assert_detail_state_cleared(app: &App) {
+        assert!(app.album_detail.album.is_none());
+        assert!(app.album_detail.cover.is_none());
+        assert!(app.album_detail.tracks.is_empty());
+        assert!(!app.album_detail.loading);
+        assert!(app.album_detail.error.is_none());
+        assert!(app.album_detail.tracks_error.is_none());
+        assert_eq!(app.artist_detail.id, 0);
+        assert!(app.artist_detail.name.is_empty());
+        assert!(app.artist_detail.picture.is_none());
+        assert!(app.artist_detail.bio.is_none());
+        assert_eq!(app.artist_detail.tab, ArtistTab::Popular);
+        assert!(app.artist_detail.top_tracks.is_empty());
+        assert!(app.artist_detail.albums.is_empty());
+        assert!(app.artist_detail.eps.is_empty());
+        assert!(app.artist_detail.singles.is_empty());
+        assert!(!app.artist_detail.loading);
+        assert!(app.artist_detail.error.is_none());
+        assert!(!app.artist_detail.following);
+        assert!(app.pending_add_to_playlist.is_none());
+        assert!(app.toasts.items.is_empty());
+        assert!(!app.album_detail_matches(42));
+        assert!(!app.artist_detail_matches(77));
+        assert!(app.album_requests.is_none());
+        assert!(app.artist_requests.is_none());
+        assert!(app.radio_intent.is_none());
+        assert!(app.radio_confirm_attempt.is_none());
+    }
+
+    #[test]
+    fn artist_album_buckets_split_by_kind() {
+        let mut state = ArtistDetailState::default();
+        state.set_albums_for_kind(
+            AlbumKind::Albums,
+            vec![sample_album(1, "Album A"), sample_album(2, "Album B")],
+        );
+        state.set_albums_for_kind(AlbumKind::Eps, vec![sample_album(3, "EP One")]);
+        state.set_albums_for_kind(AlbumKind::Singles, vec![sample_album(4, "Single One")]);
+
+        let ids = |albums: &[Album]| albums.iter().map(|album| album.id).collect::<Vec<_>>();
+        assert_eq!(ids(state.albums_for_kind(AlbumKind::Albums)), vec![1, 2]);
+        assert_eq!(ids(state.albums_for_kind(AlbumKind::Eps)), vec![3]);
+        assert_eq!(ids(state.albums_for_kind(AlbumKind::Singles)), vec![4]);
+        assert_eq!(ids(&state.albums), vec![1, 2]);
+        assert_eq!(ids(&state.eps), vec![3]);
+        assert_eq!(ids(&state.singles), vec![4]);
+
+        // Replacing one bucket never disturbs the other two.
+        state.set_albums_for_kind(AlbumKind::Eps, vec![sample_album(5, "EP Two")]);
+        assert_eq!(ids(&state.albums), vec![1, 2]);
+        assert_eq!(ids(&state.eps), vec![5]);
+        assert_eq!(ids(&state.singles), vec![4]);
+    }
+
+    #[test]
+    fn open_album_dispatches_detail_tracks_and_membership_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.open_album(42);
+        assert_eq!(env.app.view, View::Album(42));
+        assert_eq!(env.app.nav_stack, vec![View::Home]);
+        assert!(env.app.album_detail_matches(42));
+        assert!(env.app.album_detail.loading);
+        assert!(env.app.album_detail.album.is_none());
+
+        let requests = requests_since(&mut env.api_cmds);
+        let album_req = req_id_for(&requests, |req| matches!(req, ApiRequest::Album { id: 42 }));
+        let tracks_req = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::AlbumTracks { id: 42 })
+        });
+        let albums_membership =
+            req_id_for(&requests, |req| matches!(req, ApiRequest::FavoriteAlbums));
+        let tracks_membership =
+            req_id_for(&requests, |req| matches!(req, ApiRequest::FavoriteTracks));
+        assert_eq!(requests.len(), 4, "unexpected requests: {requests:?}");
+        assert!(matches!(
+            env.app.pending.get(&album_req),
+            Some(PendingKind::AlbumDetail(42))
+        ));
+        assert!(matches!(
+            env.app.pending.get(&tracks_req),
+            Some(PendingKind::AlbumTracks(42))
+        ));
+
+        // Header arrives first: tracks spinner remains, loading stays true.
+        respond_ok(
+            &mut env.app,
+            album_req,
+            ApiPayload::AlbumDetail {
+                album: Album {
+                    id: 42,
+                    title: "Discovery".to_owned(),
+                    ..Album::default()
+                },
+                cover: Some("cover-42".to_owned()),
+            },
+        );
+        assert_eq!(
+            env.app
+                .album_detail
+                .album
+                .as_ref()
+                .map(|a| a.title.as_str()),
+            Some("Discovery")
+        );
+        assert_eq!(env.app.album_detail.cover.as_deref(), Some("cover-42"));
+        assert!(env.app.album_detail.loading, "tracks still pending");
+        assert!(env.app.album_detail.error.is_none());
+
+        let tracks = vec![sample_track(1, 180), sample_track(2, 200)];
+        respond_ok(&mut env.app, tracks_req, ApiPayload::Tracks(tracks.clone()));
+        assert_eq!(
+            env.app
+                .album_detail
+                .tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(!env.app.album_detail.loading);
+        assert!(env.app.album_detail.tracks_error.is_none());
+
+        // Membership responses populate the favorites tabs backing the hearts.
+        respond_ok(
+            &mut env.app,
+            albums_membership,
+            ApiPayload::FavoriteAlbums(FavoriteAlbums::default()),
+        );
+        respond_ok(
+            &mut env.app,
+            tracks_membership,
+            ApiPayload::FavoriteTracks(FavoriteTracks::default()),
+        );
+        assert!(env.app.library.loaded[LibraryTab::Albums.index()]);
+        assert!(env.app.library.loaded[LibraryTab::Tracks.index()]);
+    }
+
+    #[test]
+    fn album_detail_responses_ignore_wrong_view_stale_ids_and_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.open_album(42);
+        let first = requests_since(&mut env.api_cmds);
+        let old_album = req_id_for(&first, |req| matches!(req, ApiRequest::Album { id: 42 }));
+        let old_tracks = req_id_for(&first, |req| {
+            matches!(req, ApiRequest::AlbumTracks { id: 42 })
+        });
+
+        // Opening another album replaces the state and records new request ids.
+        env.app.open_album(43);
+        assert_eq!(env.app.view, View::Album(43));
+        assert_eq!(env.app.nav_stack, vec![View::Home, View::Album(42)]);
+        assert!(env.app.album_detail.album.is_none());
+        assert!(env.app.album_detail_matches(43));
+        let second = requests_since(&mut env.api_cmds);
+        let new_album = req_id_for(&second, |req| matches!(req, ApiRequest::Album { id: 43 }));
+        let _new_tracks = req_id_for(&second, |req| {
+            matches!(req, ApiRequest::AlbumTracks { id: 43 })
+        });
+
+        // Late responses for the old album id are ignored entirely.
+        respond_ok(
+            &mut env.app,
+            old_album,
+            ApiPayload::AlbumDetail {
+                album: sample_album(42, "Old Album"),
+                cover: None,
+            },
+        );
+        respond_ok(&mut env.app, old_tracks, ApiPayload::Tracks(vec![]));
+        assert!(env.app.album_detail.album.is_none());
+        assert!(env.app.album_detail.tracks.is_empty());
+        assert!(env.app.album_detail.loading);
+        assert!(env.app.album_detail.tracks_error.is_none());
+
+        // A response carrying a discarded session generation is ignored (the
+        // pending id is still released).
+        env.app.handle_api_event(ApiEvent::Response {
+            id: new_album,
+            session_generation: 99,
+            result: Ok(ApiPayload::AlbumDetail {
+                album: sample_album(43, "Stale Generation"),
+                cover: None,
+            }),
+        });
+        assert!(env.app.album_detail.album.is_none());
+        assert!(env.app.album_detail.loading);
+        assert!(!env.app.pending.contains_key(&new_album));
+
+        // A fresh album reload gets fresh request ids and applies normally.
+        env.app.open_album(45);
+        let fresh = requests_since(&mut env.api_cmds);
+        let album_45 = req_id_for(&fresh, |req| matches!(req, ApiRequest::Album { id: 45 }));
+        let tracks_45 = req_id_for(&fresh, |req| {
+            matches!(req, ApiRequest::AlbumTracks { id: 45 })
+        });
+        respond_ok(
+            &mut env.app,
+            album_45,
+            ApiPayload::AlbumDetail {
+                album: sample_album(45, "Current Album"),
+                cover: None,
+            },
+        );
+        respond_ok(
+            &mut env.app,
+            tracks_45,
+            ApiPayload::Tracks(vec![sample_track(9, 100)]),
+        );
+        assert_eq!(
+            env.app
+                .album_detail
+                .album
+                .as_ref()
+                .map(|a| a.title.as_str()),
+            Some("Current Album")
+        );
+        assert_eq!(env.app.album_detail.tracks.len(), 1);
+        assert!(!env.app.album_detail.loading);
+
+        // Opening a different album before the old responses arrive discards
+        // them without touching the newly retained target's state.
+        env.app.open_album(44);
+        let third = requests_since(&mut env.api_cmds);
+        let album_44 = req_id_for(&third, |req| matches!(req, ApiRequest::Album { id: 44 }));
+        let tracks_44 = req_id_for(&third, |req| {
+            matches!(req, ApiRequest::AlbumTracks { id: 44 })
+        });
+        env.app.open_album(46);
+        let fourth = requests_since(&mut env.api_cmds);
+        let album_46 = req_id_for(&fourth, |req| matches!(req, ApiRequest::Album { id: 46 }));
+        let _tracks_46 = req_id_for(&fourth, |req| {
+            matches!(req, ApiRequest::AlbumTracks { id: 46 })
+        });
+        respond_ok(
+            &mut env.app,
+            album_44,
+            ApiPayload::AlbumDetail {
+                album: sample_album(44, "Stale Album"),
+                cover: None,
+            },
+        );
+        respond_ok(
+            &mut env.app,
+            tracks_44,
+            ApiPayload::Tracks(vec![sample_track(10, 90)]),
+        );
+        assert!(env.app.album_detail.album.is_none());
+        assert!(env.app.album_detail.tracks.is_empty());
+        assert!(env.app.album_detail.loading, "album 46 is still pending");
+        assert!(env.app.album_detail_matches(46));
+        respond_ok(
+            &mut env.app,
+            album_46,
+            ApiPayload::AlbumDetail {
+                album: sample_album(46, "Current 46"),
+                cover: None,
+            },
+        );
+        assert_eq!(
+            env.app
+                .album_detail
+                .album
+                .as_ref()
+                .map(|a| a.title.as_str()),
+            Some("Current 46")
+        );
+    }
+
+    #[test]
+    fn album_errors_are_independent_and_retry_tracks_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.open_album(50);
+        let requests = requests_since(&mut env.api_cmds);
+        let album_req = req_id_for(&requests, |req| matches!(req, ApiRequest::Album { id: 50 }));
+        let tracks_req = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::AlbumTracks { id: 50 })
+        });
+        let strings = i18n::strings(env.app.lang);
+
+        respond_err(
+            &mut env.app,
+            tracks_req,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert_eq!(
+            env.app.album_detail.tracks_error.as_deref(),
+            Some(strings.album_tracks_load_failed)
+        );
+        assert!(env.app.album_detail.error.is_none());
+        assert!(
+            env.app.album_detail.loading,
+            "album header is still in flight"
+        );
+
+        respond_ok(
+            &mut env.app,
+            album_req,
+            ApiPayload::AlbumDetail {
+                album: sample_album(50, "Partial"),
+                cover: None,
+            },
+        );
+        assert!(!env.app.album_detail.loading);
+        assert_eq!(
+            env.app
+                .album_detail
+                .album
+                .as_ref()
+                .map(|a| a.title.as_str()),
+            Some("Partial")
+        );
+        assert_eq!(
+            env.app.album_detail.tracks_error.as_deref(),
+            Some(strings.album_tracks_load_failed),
+            "tracks error survives the album header response"
+        );
+
+        // Retry tracks only: exactly one AlbumTracks request, no Album request.
+        env.app.retry_album_tracks(50);
+        assert!(env.app.album_detail.loading);
+        assert!(env.app.album_detail.tracks_error.is_none());
+        let retry = requests_since(&mut env.api_cmds);
+        assert_eq!(retry.len(), 1, "unexpected retry requests: {retry:?}");
+        assert!(matches!(retry[0].1, ApiRequest::AlbumTracks { id: 50 }));
+        respond_ok(
+            &mut env.app,
+            retry[0].0,
+            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+        );
+        assert_eq!(env.app.album_detail.tracks.len(), 1);
+        assert!(!env.app.album_detail.loading);
+        assert!(env.app.album_detail.tracks_error.is_none());
+
+        // A failed header keeps the tracks error independent and full Retry
+        // reloads both pieces via open_album.
+        env.app.open_album(51);
+        let requests = requests_since(&mut env.api_cmds);
+        let album_req = req_id_for(&requests, |req| matches!(req, ApiRequest::Album { id: 51 }));
+        let tracks_req = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::AlbumTracks { id: 51 })
+        });
+        respond_err(
+            &mut env.app,
+            album_req,
+            ApiError::Api {
+                status: 404,
+                message: "missing".into(),
+            },
+        );
+        assert_eq!(
+            env.app.album_detail.error.as_deref(),
+            Some(strings.album_load_failed)
+        );
+        respond_ok(
+            &mut env.app,
+            tracks_req,
+            ApiPayload::Tracks(vec![sample_track(2, 120)]),
+        );
+        assert!(!env.app.album_detail.loading);
+        assert_eq!(
+            env.app.album_detail.error.as_deref(),
+            Some(strings.album_load_failed)
+        );
+        assert_eq!(env.app.album_detail.tracks.len(), 1);
+    }
+
+    #[test]
+    fn open_artist_dispatches_all_sections_and_assembles_responses() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.open_artist(77, "Daft Punk".to_owned());
+        assert_eq!(
+            env.app.view,
+            View::Artist {
+                id: 77,
+                name: "Daft Punk".to_owned()
+            }
+        );
+        assert_eq!(env.app.nav_stack, vec![View::Home]);
+        assert!(env.app.artist_detail_matches(77));
+        assert!(env.app.artist_detail.loading);
+        assert_eq!(env.app.artist_detail.tab, ArtistTab::Popular);
+        assert!(!env.app.artist_detail.following);
+
+        let requests = requests_since(&mut env.api_cmds);
+        assert_eq!(requests.len(), 8, "unexpected requests: {requests:?}");
+        let profile_req = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::Artist { id: 77 })
+        });
+        let top_req = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ArtistTopTracks { id: 77 })
+        });
+        let albums_req = req_id_for(&requests, |req| {
+            matches!(
+                req,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Albums
+                }
+            )
+        });
+        let eps_req = req_id_for(&requests, |req| {
+            matches!(
+                req,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Eps
+                }
+            )
+        });
+        let singles_req = req_id_for(&requests, |req| {
+            matches!(
+                req,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Singles
+                }
+            )
+        });
+        let bio_req = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ArtistBio { id: 77 })
+        });
+        let fav_artists_req =
+            req_id_for(&requests, |req| matches!(req, ApiRequest::FavoriteArtists));
+        let fav_tracks_req = req_id_for(&requests, |req| matches!(req, ApiRequest::FavoriteTracks));
+
+        assert!(matches!(
+            env.app.pending.get(&profile_req),
+            Some(PendingKind::ArtistProfile(77))
+        ));
+        assert!(matches!(
+            env.app.pending.get(&top_req),
+            Some(PendingKind::ArtistTopTracks(77))
+        ));
+        assert!(matches!(
+            env.app.pending.get(&albums_req),
+            Some(PendingKind::ArtistAlbums {
+                artist_id: 77,
+                kind: AlbumKind::Albums
+            })
+        ));
+        assert!(matches!(
+            env.app.pending.get(&eps_req),
+            Some(PendingKind::ArtistAlbums {
+                artist_id: 77,
+                kind: AlbumKind::Eps
+            })
+        ));
+        assert!(matches!(
+            env.app.pending.get(&singles_req),
+            Some(PendingKind::ArtistAlbums {
+                artist_id: 77,
+                kind: AlbumKind::Singles
+            })
+        ));
+        assert!(matches!(
+            env.app.pending.get(&bio_req),
+            Some(PendingKind::ArtistBio(77))
+        ));
+
+        // The optional biography failing never sets the page-level error.
+        respond_err(
+            &mut env.app,
+            bio_req,
+            ApiError::Api {
+                status: 404,
+                message: "no bio".into(),
+            },
+        );
+        assert!(env.app.artist_detail.bio.is_none());
+        assert!(env.app.artist_detail.error.is_none());
+        assert!(env.app.artist_detail.loading);
+
+        respond_ok(
+            &mut env.app,
+            profile_req,
+            ApiPayload::ArtistProfile(ArtistProfile {
+                id: 77,
+                name: "Daft Punk (Canonical)".to_owned(),
+                picture: Some("artist-pic".to_owned()),
+            }),
+        );
+        assert_eq!(env.app.artist_detail.name, "Daft Punk (Canonical)");
+        assert_eq!(env.app.artist_detail.picture.as_deref(), Some("artist-pic"));
+        assert_eq!(
+            env.app.view,
+            View::Artist {
+                id: 77,
+                name: "Daft Punk (Canonical)".to_owned()
+            },
+            "the view title follows the canonical profile name"
+        );
+        assert!(env.app.artist_detail.loading);
+
+        respond_ok(
+            &mut env.app,
+            top_req,
+            ApiPayload::Tracks(vec![sample_track(1, 200)]),
+        );
+        assert_eq!(env.app.artist_detail.top_tracks.len(), 1);
+        assert!(env.app.artist_detail.loading);
+
+        respond_ok(
+            &mut env.app,
+            albums_req,
+            ApiPayload::Albums(vec![sample_album(10, "Discovery")]),
+        );
+        respond_ok(
+            &mut env.app,
+            eps_req,
+            ApiPayload::Albums(vec![sample_album(11, "EP One")]),
+        );
+        // Still loading until the singles request settles.
+        assert!(env.app.artist_detail.loading);
+        assert_eq!(env.app.artist_detail.albums.len(), 1);
+        assert_eq!(env.app.artist_detail.eps.len(), 1);
+        assert!(env.app.artist_detail.singles.is_empty());
+
+        respond_ok(
+            &mut env.app,
+            singles_req,
+            ApiPayload::Albums(vec![sample_album(12, "Single One")]),
+        );
+        assert!(!env.app.artist_detail.loading);
+        assert!(env.app.artist_detail.error.is_none());
+        assert_eq!(env.app.artist_detail.singles.len(), 1);
+
+        // Membership snapshots do not disturb the detail state.
+        respond_ok(
+            &mut env.app,
+            fav_artists_req,
+            ApiPayload::FavoriteArtists(FavoriteArtists::default()),
+        );
+        respond_ok(
+            &mut env.app,
+            fav_tracks_req,
+            ApiPayload::FavoriteTracks(FavoriteTracks::default()),
+        );
+        assert!(env.app.library.loaded[LibraryTab::Artists.index()]);
+        assert!(env.app.library.loaded[LibraryTab::Tracks.index()]);
+        assert!(!env.app.artist_detail.following);
+    }
+
+    #[test]
+    fn artist_detail_responses_ignore_stale_requests_and_wrong_artist() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.open_artist(7, "Artist A".to_owned());
+        let first = requests_since(&mut env.api_cmds);
+        let old_profile = req_id_for(&first, |req| matches!(req, ApiRequest::Artist { id: 7 }));
+        let old_top = req_id_for(&first, |req| {
+            matches!(req, ApiRequest::ArtistTopTracks { id: 7 })
+        });
+
+        // Re-opening the same artist replaces the active request ids without
+        // growing navigation history.
+        env.app.open_artist(7, "Artist A".to_owned());
+        assert_eq!(env.app.nav_stack, vec![View::Home]);
+        let second = requests_since(&mut env.api_cmds);
+        let new_profile = req_id_for(&second, |req| matches!(req, ApiRequest::Artist { id: 7 }));
+        let new_bio = req_id_for(&second, |req| {
+            matches!(req, ApiRequest::ArtistBio { id: 7 })
+        });
+        assert_ne!(old_profile, new_profile);
+
+        // Responses for the superseded requests are ignored.
+        respond_ok(
+            &mut env.app,
+            old_profile,
+            ApiPayload::ArtistProfile(ArtistProfile {
+                id: 7,
+                name: "Stale Name".to_owned(),
+                picture: Some("stale-pic".to_owned()),
+            }),
+        );
+        respond_ok(
+            &mut env.app,
+            old_top,
+            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+        );
+        assert_eq!(env.app.artist_detail.name, "Artist A");
+        assert!(env.app.artist_detail.picture.is_none());
+        assert!(env.app.artist_detail.top_tracks.is_empty());
+        assert!(env.app.artist_detail.loading);
+
+        // The fresh profile applies; the bio request stays in flight.
+        respond_ok(
+            &mut env.app,
+            new_profile,
+            ApiPayload::ArtistProfile(ArtistProfile {
+                id: 7,
+                name: "Real Name".to_owned(),
+                picture: Some("good-pic".to_owned()),
+            }),
+        );
+        assert_eq!(env.app.artist_detail.name, "Real Name");
+        assert_eq!(env.app.artist_detail.picture.as_deref(), Some("good-pic"));
+        assert!(env.app.artist_detail.loading);
+
+        // Switching artists replaces the request ids: a late artist-7 bio is
+        // ignored by the active artist-8 request table.
+        env.app.open_artist(8, "Artist B".to_owned());
+        let third = requests_since(&mut env.api_cmds);
+        let profile_b = req_id_for(&third, |req| matches!(req, ApiRequest::Artist { id: 8 }));
+        let bio_b = req_id_for(&third, |req| matches!(req, ApiRequest::ArtistBio { id: 8 }));
+        respond_ok(
+            &mut env.app,
+            new_bio,
+            ApiPayload::Bio("late bio 7".to_owned()),
+        );
+        assert!(env.app.artist_detail.bio.is_none());
+        assert_eq!(env.app.artist_detail.name, "Artist B");
+        assert!(env.app.artist_detail.loading);
+
+        // A response carrying a discarded session generation is ignored.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: profile_b,
+            session_generation: 99,
+            result: Ok(ApiPayload::ArtistProfile(ArtistProfile {
+                id: 8,
+                name: "Wrong Generation".to_owned(),
+                picture: Some("bad-pic".to_owned()),
+            })),
+        });
+        assert_eq!(env.app.artist_detail.name, "Artist B");
+        assert!(env.app.artist_detail.picture.is_none());
+        assert!(env.app.artist_detail.loading);
+        assert!(!env.app.pending.contains_key(&profile_b));
+
+        // The genuine bio for artist 8 applies (optional section).
+        respond_ok(&mut env.app, bio_b, ApiPayload::Bio("bio 8".to_owned()));
+        assert_eq!(env.app.artist_detail.bio.as_deref(), Some("bio 8"));
+        assert!(env.app.artist_detail.loading);
+
+        // Opening a third artist discards artist 8's still in-flight requests.
+        let old_top_8 = req_id_for(&third, |req| {
+            matches!(req, ApiRequest::ArtistTopTracks { id: 8 })
+        });
+        env.app.open_artist(9, "Artist C".to_owned());
+        let _ = requests_since(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            old_top_8,
+            ApiPayload::Tracks(vec![sample_track(3, 100)]),
+        );
+        assert!(env.app.artist_detail.top_tracks.is_empty());
+        assert_eq!(env.app.artist_detail.id, 9);
+        assert_eq!(env.app.artist_detail.name, "Artist C");
+    }
+
+    #[test]
+    fn artist_follow_toggle_reuses_coordinator_and_syncs_detail_following() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.library.loaded[LibraryTab::Artists.index()] = true;
+        env.app.open_artist(77, "Daft Punk".to_owned());
+        let _ = requests_since(&mut env.api_cmds);
+        let strings = i18n::strings(env.app.lang);
+        assert!(!env.app.artist_detail.following);
+
+        // Definite rejection: optimistic follow reverts and an error toast shows.
+        env.app.set_artist_follow(77, true);
+        assert!(env.app.is_artist_followed(77));
+        assert!(env.app.artist_detail.following);
+        let queued = requests_since(&mut env.api_cmds);
+        let follow_req = req_id_for(&queued, |req| {
+            matches!(
+                req,
+                ApiRequest::SetFollowArtist {
+                    artist_id: 77,
+                    follow: true
+                }
+            )
+        });
+        respond_err(
+            &mut env.app,
+            follow_req,
+            ApiError::Api {
+                status: 400,
+                message: "rejected".into(),
+            },
+        );
+        assert!(!env.app.is_artist_followed(77));
+        assert!(!env.app.artist_detail.following);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((
+                crate::ui::toast::ToastLevel::Error,
+                strings.toast_follow_failed
+            ))
+        );
+
+        // Unknown outcome (transport): keeps the optimistic follow, schedules
+        // an authoritative reload and settles once the snapshot confirms it.
+        env.app.set_artist_follow(77, true);
+        assert!(env.app.is_artist_followed(77));
+        assert!(env.app.artist_detail.following);
+        let queued = requests_since(&mut env.api_cmds);
+        let follow_req = req_id_for(&queued, |req| {
+            matches!(
+                req,
+                ApiRequest::SetFollowArtist {
+                    artist_id: 77,
+                    follow: true
+                }
+            )
+        });
+        respond_err(
+            &mut env.app,
+            follow_req,
+            ApiError::Transport("timeout".into()),
+        );
+        assert!(
+            env.app.is_artist_followed(77),
+            "unknown outcome must not roll back optimistically"
+        );
+        assert!(env.app.artist_detail.following);
+        let reload = requests_since(&mut env.api_cmds);
+        let reload_req = req_id_for(&reload, |req| matches!(req, ApiRequest::FavoriteArtists));
+        respond_ok(
+            &mut env.app,
+            reload_req,
+            ApiPayload::FavoriteArtists(FavoriteArtists {
+                artists: vec![sample_artist(77, "Daft Punk")],
+                member_ids: HashSet::from([77]),
+            }),
+        );
+        assert!(env.app.is_artist_followed(77));
+        assert!(env.app.artist_detail.following);
+        assert_eq!(
+            env.app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.toast_follow_failed),
+            "the synthetic transport failure must not add a second error toast"
+        );
+    }
+
+    #[test]
+    fn radio_track_and_artist_play_queue_or_toast_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+
+        // Track radio success: plays the returned tracks from index 0 and toasts.
+        env.app.start_radio_track(5);
+        let requests = requests_since(&mut env.api_cmds);
+        assert_eq!(requests.len(), 1);
+        assert!(matches!(
+            requests[0].1,
+            ApiRequest::RadioTrack { track_id: 5 }
+        ));
+        assert!(matches!(
+            env.app.pending.get(&requests[0].0),
+            Some(PendingKind::RadioTracks)
+        ));
+        let radio_tracks = vec![sample_track(11, 100), sample_track(12, 120)];
+        respond_ok(
+            &mut env.app,
+            requests[0].0,
+            ApiPayload::Tracks(radio_tracks.clone()),
+        );
+        assert_eq!(
+            env.app
+                .queue
+                .playback_order()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![11, 12]
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(11));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(11));
+        assert!(
+            !env.app
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.text == strings.radio_started),
+            "queue acceptance is not playback confirmation: no success toast before Started"
+        );
+        let (resolve_id, resolve_req) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            resolve_req,
+            ApiRequest::ResolveStream { track_id: 11, .. }
+        ));
+        respond_stream(&mut env, resolve_id, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            !env.app
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.text == strings.radio_started),
+            "Play dispatch is still unconfirmed until mpv reports Started"
+        );
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Success, strings.radio_started)),
+            "radio_started success toast fires when Started confirms the radio attempt"
+        );
+        // Discard any prefetch request issued for the next radio entry.
+        let prefetch = requests_since(&mut env.api_cmds);
+        for (id, _) in prefetch {
+            env.app.pending.remove(&id);
+        }
+
+        // Empty radio result: error toast and the current queue is untouched.
+        env.app.start_radio_artist(9);
+        let requests = requests_since(&mut env.api_cmds);
+        assert_eq!(requests.len(), 1);
+        assert!(matches!(
+            requests[0].1,
+            ApiRequest::RadioArtist { artist_id: 9 }
+        ));
+        respond_ok(&mut env.app, requests[0].0, ApiPayload::Tracks(vec![]));
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(11));
+        assert_eq!(env.app.queue.len(), 2);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Error, strings.radio_empty))
+        );
+
+        // Request error: localized error toast, queue untouched.
+        env.app.start_radio_track(6);
+        let requests = requests_since(&mut env.api_cmds);
+        respond_err(
+            &mut env.app,
+            requests[0].0,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(11));
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Error, strings.radio_error))
+        );
+
+        // Unexpected payload maps to the localized error toast too.
+        env.app.start_radio_track(7);
+        let requests = requests_since(&mut env.api_cmds);
+        respond_ok(&mut env.app, requests[0].0, ApiPayload::Unit);
+        assert_eq!(
+            env.app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.radio_error)
+        );
+
+        // Stale generation radio response is ignored (no playback, no toast).
+        let toast_count = env.app.toasts.items.len();
+        env.app.start_radio_track(8);
+        let requests = requests_since(&mut env.api_cmds);
+        env.app.handle_api_event(ApiEvent::Response {
+            id: requests[0].0,
+            session_generation: 99,
+            result: Ok(ApiPayload::Tracks(vec![sample_track(99, 100)])),
+        });
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(11));
+        assert_eq!(env.app.toasts.items.len(), toast_count);
+
+        // Closed worker channel: dispatch failure surfaces the error toast.
+        drop(env.api_cmds);
+        env.app.start_radio_artist(10);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Error, strings.radio_error))
+        );
+    }
+
+    #[test]
+    fn detail_opens_do_not_retry_failed_membership_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.open_album(1);
+        let first = requests_since(&mut env.api_cmds);
+        let fav_albums = req_id_for(&first, |req| matches!(req, ApiRequest::FavoriteAlbums));
+        let fav_tracks = req_id_for(&first, |req| matches!(req, ApiRequest::FavoriteTracks));
+        respond_err(
+            &mut env.app,
+            fav_albums,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        respond_err(
+            &mut env.app,
+            fav_tracks,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert!(env.app.library.errors[LibraryTab::Albums.index()].is_some());
+        assert!(env.app.library.errors[LibraryTab::Tracks.index()].is_some());
+
+        // Opening another album only sends the album detail requests.
+        env.app.open_album(2);
+        let second = requests_since(&mut env.api_cmds);
+        assert!(
+            second.iter().all(|(_, req)| !matches!(
+                req,
+                ApiRequest::FavoriteAlbums | ApiRequest::FavoriteTracks
+            )),
+            "failed membership lookups must wait for an explicit Retry: {second:?}"
+        );
+        assert!(
+            second
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::Album { id: 2 }))
+                && second
+                    .iter()
+                    .any(|(_, req)| matches!(req, ApiRequest::AlbumTracks { id: 2 }))
+        );
+
+        // Artist detail fetches its own Artists membership once (the failed
+        // Tracks lookup above is not retried) plus the six artist requests.
+        env.app.open_artist(5, "Artist".to_owned());
+        let third = requests_since(&mut env.api_cmds);
+        assert!(
+            third
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::FavoriteArtists)),
+            "the Artists membership tab loads for the first time: {third:?}"
+        );
+        assert!(
+            third.iter().all(|(_, req)| !matches!(
+                req,
+                ApiRequest::FavoriteAlbums | ApiRequest::FavoriteTracks
+            )),
+            "failed membership lookups must not be retried: {third:?}"
+        );
+        assert_eq!(third.len(), 7, "artist detail requests: {third:?}");
+    }
+
+    #[test]
+    fn worker_disconnect_settles_detail_loading_and_releases_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        env.app.open_album(42);
+        drop(env.api_tx);
+        env.app.drain_api_events();
+        assert!(!env.app.album_detail.loading);
+        assert_eq!(
+            env.app.album_detail.error.as_deref(),
+            Some(strings.album_load_failed)
+        );
+        assert_eq!(
+            env.app.album_detail.tracks_error.as_deref(),
+            Some(strings.album_tracks_load_failed)
+        );
+        assert!(env.app.album_requests.is_none());
+        assert!(env.app.pending.is_empty());
+
+        // Partial load (header applied, tracks still pending): only the
+        // tracks error is surfaced and the loaded header is preserved.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.open_album(43);
+        let requests = requests_since(&mut env2.api_cmds);
+        let album_req = req_id_for(&requests, |req| matches!(req, ApiRequest::Album { id: 43 }));
+        respond_ok(
+            &mut env2.app,
+            album_req,
+            ApiPayload::AlbumDetail {
+                album: sample_album(43, "Kept Header"),
+                cover: None,
+            },
+        );
+        drop(env2.api_tx);
+        env2.app.drain_api_events();
+        assert_eq!(
+            env2.app
+                .album_detail
+                .album
+                .as_ref()
+                .map(|a| a.title.as_str()),
+            Some("Kept Header")
+        );
+        assert!(!env2.app.album_detail.loading);
+        assert!(env2.app.album_detail.error.is_none());
+        assert_eq!(
+            env2.app.album_detail.tracks_error.as_deref(),
+            Some(strings.album_tracks_load_failed)
+        );
+        assert!(env2.app.pending.is_empty());
+
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut env3 = test_playback_env(&dir3, signed_in_config());
+        env3.app.open_artist(7, "Artist".to_owned());
+        drop(env3.api_tx);
+        env3.app.drain_api_events();
+        assert!(!env3.app.artist_detail.loading);
+        assert_eq!(
+            env3.app.artist_detail.error.as_deref(),
+            Some(strings.artist_load_failed)
+        );
+        assert!(env3.app.artist_requests.is_none());
+        assert!(env3.app.pending.is_empty());
+    }
+
+    #[test]
+    fn session_end_clears_detail_state_pending_playlist_and_toasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut rx) = test_app_with_config(&dir, signed_in_config());
+        app.open_album(42);
+        let _ = requests_since(&mut rx);
+        app.pending_add_to_playlist = Some(5);
+        app.toast(crate::ui::toast::ToastLevel::Info, "visible toast");
+        app.radio_intent = Some(900);
+        app.radio_confirm_attempt = Some(901);
+        app.artist_detail.id = 77;
+        app.artist_detail.loading = true;
+        app.sign_out();
+        assert_detail_state_cleared(&app);
+        assert_eq!(app.view, View::Home);
+        assert!(app.nav_stack.is_empty());
+        assert!(
+            app.pending.values().all(|kind| !matches!(
+                kind,
+                PendingKind::AlbumDetail(_)
+                    | PendingKind::AlbumTracks(_)
+                    | PendingKind::ArtistProfile(_)
+                    | PendingKind::ArtistTopTracks(_)
+                    | PendingKind::ArtistAlbums { .. }
+                    | PendingKind::ArtistBio(_)
+                    | PendingKind::RadioTracks
+            )),
+            "detail/radio pending entries must be cleared"
+        );
+
+        // Session expiry clears the same state (no cross-account detail leak).
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut rx2) = test_app_with_config(&dir2, signed_in_config());
+        app2.open_artist(77, "Daft Punk".to_owned());
+        let _ = requests_since(&mut rx2);
+        app2.open_album(42);
+        let _ = requests_since(&mut rx2);
+        app2.pending_add_to_playlist = Some(9);
+        app2.radio_intent = Some(902);
+        app2.radio_confirm_attempt = Some(903);
+        app2.toast(crate::ui::toast::ToastLevel::Success, "radio started");
+        app2.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 1,
+            detail: "invalid_grant".into(),
+        });
+        assert_detail_state_cleared(&app2);
+        assert!(app2.pending.is_empty());
+    }
+
+    #[test]
+    fn stale_detail_responses_do_not_update_connectivity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.open_album(42);
+        let first = requests_since(&mut env.api_cmds);
+        let old_album = req_id_for(&first, |req| matches!(req, ApiRequest::Album { id: 42 }));
+        env.app.open_album(43);
+        let second = requests_since(&mut env.api_cmds);
+        let current_album = req_id_for(&second, |req| matches!(req, ApiRequest::Album { id: 43 }));
+
+        // A transport failure from the abandoned album must not mark offline.
+        respond_err(
+            &mut env.app,
+            old_album,
+            ApiError::Transport("timeout".into()),
+        );
+        assert!(
+            !env.app.offline,
+            "stale album failure must not update connectivity"
+        );
+
+        // The active album's transport failure does mark offline.
+        respond_err(
+            &mut env.app,
+            current_album,
+            ApiError::Transport("offline".into()),
+        );
+        assert!(env.app.offline);
+
+        // Stale artist responses are gated the same way.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.open_artist(7, "A".to_owned());
+        let first = requests_since(&mut env2.api_cmds);
+        let old_profile = req_id_for(&first, |req| matches!(req, ApiRequest::Artist { id: 7 }));
+        env2.app.open_artist(8, "B".to_owned());
+        let _ = requests_since(&mut env2.api_cmds);
+        respond_err(
+            &mut env2.app,
+            old_profile,
+            ApiError::Transport("timeout".into()),
+        );
+        assert!(
+            !env2.app.offline,
+            "stale artist failure must not update connectivity"
+        );
+    }
+
+    #[test]
+    fn album_responses_while_away_apply_to_retained_detail_and_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+
+        // A: both responses land while on Home; Back shows loaded data with
+        // no reload request and no spinner.
+        env.app.open_album(42);
+        let requests = requests_since(&mut env.api_cmds);
+        let album_req = req_id_for(&requests, |r| matches!(r, ApiRequest::Album { id: 42 }));
+        let tracks_req = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::AlbumTracks { id: 42 })
+        });
+        env.app.open_view(View::Home);
+        assert_eq!(env.app.view, View::Home);
+        respond_ok(
+            &mut env.app,
+            album_req,
+            ApiPayload::AlbumDetail {
+                album: sample_album(42, "Discovery"),
+                cover: Some("cover-42".into()),
+            },
+        );
+        assert_eq!(
+            env.app
+                .album_detail
+                .album
+                .as_ref()
+                .map(|a| a.title.as_str()),
+            Some("Discovery")
+        );
+        assert!(
+            env.app.album_detail.loading,
+            "tracks are still pending while away"
+        );
+        respond_ok(
+            &mut env.app,
+            tracks_req,
+            ApiPayload::Tracks(vec![sample_track(1, 180), sample_track(2, 200)]),
+        );
+        assert_eq!(
+            env.app.view,
+            View::Home,
+            "applying a retained response must not navigate"
+        );
+        assert_eq!(env.app.album_detail.tracks.len(), 2);
+        assert!(!env.app.album_detail.loading);
+        assert!(env.app.album_detail.error.is_none());
+        assert!(env.app.album_detail.tracks_error.is_none());
+        assert!(env.app.album_requests.is_none());
+        env.app.back();
+        assert_eq!(env.app.view, View::Album(42));
+        assert!(env.app.album_detail_matches(42));
+        assert_eq!(env.app.album_detail.tracks.len(), 2);
+        assert!(!env.app.album_detail.loading);
+        assert!(
+            requests_since(&mut env.api_cmds).is_empty(),
+            "Back to a settled retained album must not reload"
+        );
+
+        // Re-opening the same album from Home also keeps the settled data.
+        env.app.open_view(View::Home);
+        env.app.open_album(42);
+        assert_eq!(env.app.view, View::Album(42));
+        assert_eq!(env.app.album_detail.tracks.len(), 2);
+        assert!(!env.app.album_detail.loading);
+        assert!(
+            requests_since(&mut env.api_cmds).is_empty(),
+            "re-opening the same retained album must not reload"
+        );
+
+        // B: header arrives before leaving, tracks arrive after leaving.
+        env.app.open_album(43);
+        let requests = requests_since(&mut env.api_cmds);
+        let album_req = req_id_for(&requests, |r| matches!(r, ApiRequest::Album { id: 43 }));
+        let tracks_req = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::AlbumTracks { id: 43 })
+        });
+        env.app.open_view(View::Home);
+        respond_ok(
+            &mut env.app,
+            album_req,
+            ApiPayload::AlbumDetail {
+                album: sample_album(43, "Header First"),
+                cover: None,
+            },
+        );
+        assert_eq!(
+            env.app
+                .album_detail
+                .album
+                .as_ref()
+                .map(|a| a.title.as_str()),
+            Some("Header First")
+        );
+        assert!(
+            env.app.album_detail.loading,
+            "tracks are still pending after the header lands"
+        );
+        respond_ok(
+            &mut env.app,
+            tracks_req,
+            ApiPayload::Tracks(vec![sample_track(3, 90)]),
+        );
+        assert!(!env.app.album_detail.loading);
+        assert_eq!(env.app.album_detail.tracks.len(), 1);
+        env.app.back();
+        assert_eq!(env.app.view, View::Album(43));
+        assert_eq!(env.app.album_detail.tracks.len(), 1);
+        assert!(requests_since(&mut env.api_cmds).is_empty());
+
+        // C: tracks fail while away -> retryable tracks_error, loading false,
+        // and tracks-only Retry works after returning.
+        env.app.open_album(44);
+        let requests = requests_since(&mut env.api_cmds);
+        let album_req = req_id_for(&requests, |r| matches!(r, ApiRequest::Album { id: 44 }));
+        let tracks_req = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::AlbumTracks { id: 44 })
+        });
+        env.app.open_view(View::Home);
+        respond_ok(
+            &mut env.app,
+            album_req,
+            ApiPayload::AlbumDetail {
+                album: sample_album(44, "Tracks Failed"),
+                cover: None,
+            },
+        );
+        respond_err(
+            &mut env.app,
+            tracks_req,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert_eq!(
+            env.app
+                .album_detail
+                .album
+                .as_ref()
+                .map(|a| a.title.as_str()),
+            Some("Tracks Failed")
+        );
+        assert_eq!(
+            env.app.album_detail.tracks_error.as_deref(),
+            Some(strings.album_tracks_load_failed)
+        );
+        assert!(env.app.album_detail.error.is_none());
+        assert!(!env.app.album_detail.loading);
+        assert!(env.app.album_requests.is_none());
+        env.app.back();
+        assert_eq!(env.app.view, View::Album(44));
+        env.app.retry_album_tracks(44);
+        let retry = requests_since(&mut env.api_cmds);
+        assert_eq!(retry.len(), 1);
+        assert!(matches!(retry[0].1, ApiRequest::AlbumTracks { id: 44 }));
+        respond_ok(
+            &mut env.app,
+            retry[0].0,
+            ApiPayload::Tracks(vec![sample_track(4, 80)]),
+        );
+        assert_eq!(env.app.album_detail.tracks.len(), 1);
+        assert!(!env.app.album_detail.loading);
+        assert!(env.app.album_detail.tracks_error.is_none());
+
+        // D: all requests fail while away -> errors settle retryably (loading false).
+        env.app.open_album(45);
+        let requests = requests_since(&mut env.api_cmds);
+        let album_req = req_id_for(&requests, |r| matches!(r, ApiRequest::Album { id: 45 }));
+        let tracks_req = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::AlbumTracks { id: 45 })
+        });
+        env.app.open_view(View::Home);
+        respond_err(
+            &mut env.app,
+            album_req,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert_eq!(
+            env.app.album_detail.error.as_deref(),
+            Some(strings.album_load_failed)
+        );
+        assert!(
+            env.app.album_detail.loading,
+            "tracks are still pending after the header fails"
+        );
+        respond_err(
+            &mut env.app,
+            tracks_req,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert_eq!(
+            env.app.album_detail.tracks_error.as_deref(),
+            Some(strings.album_tracks_load_failed)
+        );
+        assert!(!env.app.album_detail.loading);
+        assert!(env.app.album_requests.is_none());
+        env.app.back();
+        assert_eq!(env.app.view, View::Album(45));
+    }
+
+    #[test]
+    fn artist_responses_while_away_apply_to_retained_detail_and_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+
+        // A: all six responses land while on Home; Back shows data with no reload.
+        env.app.open_artist(77, "Daft Punk".to_owned());
+        let requests = requests_since(&mut env.api_cmds);
+        let profile = req_id_for(&requests, |r| matches!(r, ApiRequest::Artist { id: 77 }));
+        let top = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::ArtistTopTracks { id: 77 })
+        });
+        let albums = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Albums
+                }
+            )
+        });
+        let eps = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Eps
+                }
+            )
+        });
+        let singles = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Singles
+                }
+            )
+        });
+        let bio = req_id_for(&requests, |r| matches!(r, ApiRequest::ArtistBio { id: 77 }));
+        env.app.open_view(View::Home);
+        respond_ok(
+            &mut env.app,
+            profile,
+            ApiPayload::ArtistProfile(ArtistProfile {
+                id: 77,
+                name: "Daft Punk (Canonical)".to_owned(),
+                picture: Some("pic-77".to_owned()),
+            }),
+        );
+        assert_eq!(env.app.artist_detail.name, "Daft Punk (Canonical)");
+        assert!(env.app.artist_detail.loading);
+        respond_ok(
+            &mut env.app,
+            top,
+            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+        );
+        respond_ok(
+            &mut env.app,
+            albums,
+            ApiPayload::Albums(vec![sample_album(10, "Discovery")]),
+        );
+        respond_ok(
+            &mut env.app,
+            eps,
+            ApiPayload::Albums(vec![sample_album(11, "EP One")]),
+        );
+        respond_ok(
+            &mut env.app,
+            singles,
+            ApiPayload::Albums(vec![sample_album(12, "Single One")]),
+        );
+        assert!(
+            env.app.artist_detail.loading,
+            "bio is still pending while away"
+        );
+        respond_ok(&mut env.app, bio, ApiPayload::Bio("French duo".to_owned()));
+        assert_eq!(env.app.view, View::Home);
+        assert_eq!(env.app.artist_detail.picture.as_deref(), Some("pic-77"));
+        assert_eq!(env.app.artist_detail.bio.as_deref(), Some("French duo"));
+        assert_eq!(env.app.artist_detail.top_tracks.len(), 1);
+        assert_eq!(env.app.artist_detail.albums.len(), 1);
+        assert_eq!(env.app.artist_detail.eps.len(), 1);
+        assert_eq!(env.app.artist_detail.singles.len(), 1);
+        assert!(!env.app.artist_detail.loading);
+        assert!(env.app.artist_detail.error.is_none());
+        assert!(env.app.artist_requests.is_none());
+        env.app.back();
+        assert_eq!(
+            env.app.view,
+            View::Artist {
+                id: 77,
+                name: "Daft Punk".to_owned()
+            }
+        );
+        assert!(env.app.artist_detail_matches(77));
+        assert!(!env.app.artist_detail.loading);
+        assert_eq!(env.app.artist_detail.bio.as_deref(), Some("French duo"));
+        assert!(
+            requests_since(&mut env.api_cmds).is_empty(),
+            "Back to a settled retained artist must not reload"
+        );
+
+        // B: partial responses land while away; one section fails. Loading
+        // settles once every section settles and errors stay retryable.
+        env.app.open_artist(78, "Artist B".to_owned());
+        let requests = requests_since(&mut env.api_cmds);
+        let profile_b = req_id_for(&requests, |r| matches!(r, ApiRequest::Artist { id: 78 }));
+        let top_b = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::ArtistTopTracks { id: 78 })
+        });
+        let albums_b = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 78,
+                    kind: AlbumKind::Albums
+                }
+            )
+        });
+        let eps_b = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 78,
+                    kind: AlbumKind::Eps
+                }
+            )
+        });
+        let singles_b = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 78,
+                    kind: AlbumKind::Singles
+                }
+            )
+        });
+        let bio_b = req_id_for(&requests, |r| matches!(r, ApiRequest::ArtistBio { id: 78 }));
+        env.app.open_view(View::Home);
+        respond_ok(
+            &mut env.app,
+            profile_b,
+            ApiPayload::ArtistProfile(ArtistProfile {
+                id: 78,
+                name: "Artist B".to_owned(),
+                picture: None,
+            }),
+        );
+        respond_ok(
+            &mut env.app,
+            top_b,
+            ApiPayload::Tracks(vec![sample_track(2, 110)]),
+        );
+        respond_err(
+            &mut env.app,
+            albums_b,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert_eq!(
+            env.app.artist_detail.error.as_deref(),
+            Some(strings.artist_load_failed)
+        );
+        assert!(
+            env.app.artist_detail.loading,
+            "remaining sections are still pending"
+        );
+        respond_ok(
+            &mut env.app,
+            eps_b,
+            ApiPayload::Albums(vec![sample_album(21, "EP B")]),
+        );
+        respond_ok(
+            &mut env.app,
+            singles_b,
+            ApiPayload::Albums(vec![sample_album(22, "Single B")]),
+        );
+        respond_ok(&mut env.app, bio_b, ApiPayload::Bio("Bio B".to_owned()));
+        assert!(!env.app.artist_detail.loading);
+        assert!(env.app.artist_requests.is_none());
+        assert_eq!(
+            env.app.artist_detail.error.as_deref(),
+            Some(strings.artist_load_failed)
+        );
+        assert!(env.app.artist_detail.albums.is_empty());
+        assert_eq!(env.app.artist_detail.eps.len(), 1);
+        assert_eq!(env.app.artist_detail.singles.len(), 1);
+        assert_eq!(env.app.artist_detail.top_tracks.len(), 1);
+        env.app.back();
+        assert_eq!(
+            env.app.view,
+            View::Artist {
+                id: 78,
+                name: "Artist B".to_owned()
+            }
+        );
+        assert!(!env.app.artist_detail.loading);
+        assert!(env.app.artist_detail.error.is_some());
+        assert!(requests_since(&mut env.api_cmds).is_empty());
+
+        // C: only the optional bio fails while away -> no page error, settled loading.
+        env.app.open_artist(79, "Artist C".to_owned());
+        let requests = requests_since(&mut env.api_cmds);
+        let profile_c = req_id_for(&requests, |r| matches!(r, ApiRequest::Artist { id: 79 }));
+        let top_c = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::ArtistTopTracks { id: 79 })
+        });
+        let albums_c = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 79,
+                    kind: AlbumKind::Albums
+                }
+            )
+        });
+        let eps_c = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 79,
+                    kind: AlbumKind::Eps
+                }
+            )
+        });
+        let singles_c = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 79,
+                    kind: AlbumKind::Singles
+                }
+            )
+        });
+        let bio_c = req_id_for(&requests, |r| matches!(r, ApiRequest::ArtistBio { id: 79 }));
+        env.app.open_view(View::Home);
+        respond_err(
+            &mut env.app,
+            bio_c,
+            ApiError::Api {
+                status: 404,
+                message: "no bio".into(),
+            },
+        );
+        respond_ok(
+            &mut env.app,
+            profile_c,
+            ApiPayload::ArtistProfile(ArtistProfile {
+                id: 79,
+                name: "Artist C".to_owned(),
+                picture: None,
+            }),
+        );
+        respond_ok(
+            &mut env.app,
+            top_c,
+            ApiPayload::Tracks(vec![sample_track(3, 120)]),
+        );
+        respond_ok(&mut env.app, albums_c, ApiPayload::Albums(vec![]));
+        respond_ok(&mut env.app, eps_c, ApiPayload::Albums(vec![]));
+        respond_ok(&mut env.app, singles_c, ApiPayload::Albums(vec![]));
+        assert!(!env.app.artist_detail.loading);
+        assert!(env.app.artist_detail.error.is_none());
+        assert!(env.app.artist_detail.bio.is_none());
+        assert!(env.app.artist_requests.is_none());
+        env.app.back();
+        assert_eq!(
+            env.app.view,
+            View::Artist {
+                id: 79,
+                name: "Artist C".to_owned()
+            }
+        );
+        assert!(!env.app.artist_detail.loading);
+        assert!(env.app.artist_detail.error.is_none());
+    }
+
+    #[test]
+    fn artist_dispatch_failure_on_closed_worker_surfaces_error_and_no_spinner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        drop(env.api_cmds);
+        env.app.open_artist(77, "Daft Punk".to_owned());
+        assert_eq!(
+            env.app.view,
+            View::Artist {
+                id: 77,
+                name: "Daft Punk".to_owned()
+            }
+        );
+        assert!(
+            !env.app.artist_detail.loading,
+            "closed worker must not leave a loading spinner"
+        );
+        assert_eq!(
+            env.app.artist_detail.error.as_deref(),
+            Some(strings.artist_load_failed)
+        );
+        assert!(env.app.artist_requests.is_none());
+        assert!(env.app.artist_detail.picture.is_none());
+        assert!(env.app.artist_detail.top_tracks.is_empty());
+    }
+
+    #[test]
+    fn radio_stream_failure_or_mpv_error_before_started_never_toasts_radio_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        let radio_started = strings.radio_started;
+        let stream_error = strings.stream_error;
+
+        // Stream resolution fails for the radio's first track.
+        env.app.start_radio_track(5);
+        let requests = requests_since(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(11, 100), sample_track(12, 120)]),
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(11));
+        let (resolve_id, resolve_req) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            resolve_req,
+            ApiRequest::ResolveStream { track_id: 11, .. }
+        ));
+        respond_err(
+            &mut env.app,
+            resolve_id,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert!(
+            env.app.toasts.items.iter().any(|t| t.text == stream_error),
+            "the stream failure itself is surfaced"
+        );
+        assert!(
+            !env.app.toasts.items.iter().any(|t| t.text == radio_started),
+            "a failed stream before Started must never toast radio_started"
+        );
+
+        // Even when the fallback next radio track later resolves and starts,
+        // the unconfirmed radio attempt never produces the success toast.
+        let (next_resolve_id, next_req) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            next_req,
+            ApiRequest::ResolveStream { track_id: 12, .. }
+        ));
+        respond_stream(&mut env, next_resolve_id, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(
+            !env.app.toasts.items.iter().any(|t| t.text == radio_started),
+            "radio_started must stay cleared after a pre-Started failure"
+        );
+
+        // mpv reports an error after Play dispatch but before Started.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.start_radio_artist(3);
+        let requests = requests_since(&mut env2.api_cmds);
+        respond_ok(
+            &mut env2.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(21, 100)]),
+        );
+        let (resolve_id, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, resolve_id, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            !env2
+                .app
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.text == radio_started)
+        );
+        env2.app
+            .handle_player_event(PlayerEvent::Error("decode failed".into()));
+        assert!(matches!(env2.app.playback.status, PlaybackStatus::Error(_)));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        assert!(
+            !env2
+                .app
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.text == radio_started),
+            "mpv error before Started must never show radio_started"
+        );
+    }
+
+    #[test]
+    fn radio_intent_superseded_by_user_playback_or_newer_radio_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        let radio_started = strings.radio_started;
+
+        // 1. User play_now while the radio request is pending: the delayed
+        //    radio success must not replace the user's selection or toast.
+        let user_track = sample_track(50, 90);
+        env.app.start_radio_track(1);
+        let requests = requests_since(&mut env.api_cmds);
+        let radio1 = requests[0].0;
+        env.app.play_now(&[user_track.clone()], 0, false);
+        let _ = requests_since(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            radio1,
+            ApiPayload::Tracks(vec![sample_track(101, 100)]),
+        );
+        assert_eq!(
+            env.app.queue.current().map(|t| t.id),
+            Some(50),
+            "stale radio must not replace the user's play_now queue"
+        );
+        assert_eq!(env.app.queue.len(), 1);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(50));
+        assert!(
+            env.app.toasts.items.is_empty(),
+            "stale radio success must not toast: {:?}",
+            env.app
+                .toasts
+                .items
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        // 2. Enqueuing tracks while radio is pending also invalidates it;
+        //    a delayed error/empty response is ignored too (no error toast).
+        let _ = requests_since(&mut env.api_cmds);
+        env.app.start_radio_track(2);
+        let requests = requests_since(&mut env.api_cmds);
+        let radio2 = requests[0].0;
+        env.app.enqueue_tracks(&[sample_track(51, 80)]);
+        respond_err(
+            &mut env.app,
+            radio2,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert!(
+            env.app.toasts.items.is_empty(),
+            "stale radio error must not toast"
+        );
+        assert_eq!(
+            env.app.queue.len(),
+            2,
+            "the user's enqueued tracks must survive"
+        );
+
+        // 3. play_next_track also invalidates a pending radio request.
+        let _ = requests_since(&mut env.api_cmds);
+        env.app.start_radio_track(21);
+        let requests = requests_since(&mut env.api_cmds);
+        let radio21 = requests[0].0;
+        env.app.play_next_track(&sample_track(52, 70));
+        respond_ok(
+            &mut env.app,
+            radio21,
+            ApiPayload::Tracks(vec![sample_track(102, 100)]),
+        );
+        assert_eq!(
+            env.app
+                .queue
+                .playback_order()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![50, 52, 51]
+        );
+        assert!(env.app.toasts.items.is_empty());
+
+        // 4. Manual next invalidates the pending radio request.
+        let _ = requests_since(&mut env.api_cmds);
+        env.app.start_radio_track(22);
+        let requests = requests_since(&mut env.api_cmds);
+        let radio22 = requests[0].0;
+        env.app.next_manual();
+        let _ = requests_since(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            radio22,
+            ApiPayload::Tracks(vec![sample_track(103, 100)]),
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(52));
+        assert!(
+            !env.app.toasts.items.iter().any(|t| t.text == radio_started),
+            "superseded radio must not toast"
+        );
+
+        // 5. Newer radio supersedes older radio; the older response is
+        //    ignored and the newer one replaces the queue and plays.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.start_radio_track(3);
+        let requests = requests_since(&mut env2.api_cmds);
+        let radio_a = requests[0].0;
+        env2.app.start_radio_artist(4);
+        let requests = requests_since(&mut env2.api_cmds);
+        let radio_b = requests[0].0;
+        respond_ok(
+            &mut env2.app,
+            radio_a,
+            ApiPayload::Tracks(vec![sample_track(201, 100)]),
+        );
+        assert!(
+            env2.app.queue.is_empty(),
+            "superseded radio A must not replace the queue"
+        );
+        assert!(env2.app.toasts.items.is_empty());
+        respond_ok(
+            &mut env2.app,
+            radio_b,
+            ApiPayload::Tracks(vec![sample_track(202, 100), sample_track(203, 110)]),
+        );
+        assert_eq!(
+            env2.app
+                .queue
+                .playback_order()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![202, 203],
+            "the current radio replaces the queue"
+        );
+        assert_eq!(env2.app.queue.current().map(|t| t.id), Some(202));
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Loading);
+        assert!(
+            !env2
+                .app
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.text == radio_started),
+            "no success toast before playback is confirmed"
+        );
+        let (resolve_id, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, resolve_id, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(
+            env2.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Success, strings.radio_started))
+        );
+        let toast_count = env2.app.toasts.items.len();
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        assert_eq!(
+            env2.app.toasts.items.len(),
+            toast_count,
+            "a duplicate Started must not repeat radio_started"
+        );
+
+        // 6. A newer radio request on top of playing playback is still
+        //    current and replaces the queue when it returns.
+        let _ = requests_since(&mut env2.api_cmds);
+        env2.app.start_radio_track(6);
+        let requests = requests_since(&mut env2.api_cmds);
+        respond_ok(
+            &mut env2.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(204, 90)]),
+        );
+        assert_eq!(
+            env2.app
+                .queue
+                .playback_order()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![204]
+        );
+        assert_eq!(env2.app.queue.current().map(|t| t.id), Some(204));
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env2.app.playback.track.as_ref().map(|t| t.id), Some(204));
+    }
+
+    #[test]
+    fn starting_new_radio_clears_previous_radio_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        let radio_started = strings.radio_started;
+
+        // Radio A returns tracks and arms its playback confirmation.
+        env.app.start_radio_track(1);
+        let requests = requests_since(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(11, 100)]),
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(11));
+        let (resolve_a, _) = expect_api_request(&mut env.api_cmds);
+
+        // Requesting radio B before A emits Started must clear A's pending
+        // confirmation without stopping the current playback.
+        env.app.start_radio_artist(2);
+        let requests = requests_since(&mut env.api_cmds);
+        assert!(matches!(
+            requests[0].1,
+            ApiRequest::RadioArtist { artist_id: 2 }
+        ));
+        let radio_b = requests[0].0;
+
+        // A's stream resolves and A emits Started while B is still pending:
+        // this must NOT show the radio success toast.
+        respond_stream(&mut env, resolve_a, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert!(
+            !env.app.toasts.items.iter().any(|t| t.text == radio_started),
+            "requesting radio B must clear radio A's pending confirmation"
+        );
+
+        // B's response replaces the queue and B's own Started toasts normally.
+        respond_ok(
+            &mut env.app,
+            radio_b,
+            ApiPayload::Tracks(vec![sample_track(21, 120)]),
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(21));
+        let (resolve_b, _) = expect_api_request(&mut env.api_cmds);
+        respond_stream(&mut env, resolve_b, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Success, strings.radio_started)),
+            "radio B confirmation still works after clearing A"
+        );
+
+        // Same clearing behavior when the replacement is dispatched through
+        // `start_radio_track` (the artist dispatcher was exercised above).
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.start_radio_artist(9);
+        let requests = requests_since(&mut env2.api_cmds);
+        respond_ok(
+            &mut env2.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(31, 100)]),
+        );
+        let (resolve_a2, _) = expect_api_request(&mut env2.api_cmds);
+        env2.app.start_radio_track(10);
+        let requests = requests_since(&mut env2.api_cmds);
+        assert!(matches!(
+            requests[0].1,
+            ApiRequest::RadioTrack { track_id: 10 }
+        ));
+        let radio_b2 = requests[0].0;
+        respond_stream(&mut env2, resolve_a2, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        assert!(
+            !env2
+                .app
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.text == radio_started),
+            "requesting track radio must clear the previous station's confirmation"
+        );
+        respond_ok(
+            &mut env2.app,
+            radio_b2,
+            ApiPayload::Tracks(vec![sample_track(41, 110)]),
+        );
+        let (resolve_b2, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, resolve_b2, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(
+            env2.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Success, strings.radio_started)),
+            "the replacement track radio still confirms on its own Started"
+        );
+    }
+
+    #[test]
+    fn radio_responses_only_update_connectivity_while_current() {
+        // Stale transport failure after the user selected other playback must
+        // not mark the app offline.
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let user_track = sample_track(50, 90);
+        env.app.start_radio_track(1);
+        let requests = requests_since(&mut env.api_cmds);
+        let radio1 = requests[0].0;
+        env.app.play_now(&[user_track], 0, false);
+        let _ = requests_since(&mut env.api_cmds);
+        respond_err(&mut env.app, radio1, ApiError::Transport("timeout".into()));
+        assert!(
+            !env.app.offline,
+            "a superseded radio failure must not mark the app offline"
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(50));
+
+        // A current radio failure still updates connectivity as before; a
+        // stale success must not clear that newer offline state.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.start_radio_track(2);
+        let requests = requests_since(&mut env2.api_cmds);
+        respond_err(
+            &mut env2.app,
+            requests[0].0,
+            ApiError::Transport("offline".into()),
+        );
+        assert!(
+            env2.app.offline,
+            "the current radio request still updates connectivity"
+        );
+
+        env2.app.start_radio_track(3);
+        let requests = requests_since(&mut env2.api_cmds);
+        let stale_ok = requests[0].0;
+        env2.app.play_now(&[sample_track(51, 90)], 0, false);
+        let _ = requests_since(&mut env2.api_cmds);
+        respond_ok(
+            &mut env2.app,
+            stale_ok,
+            ApiPayload::Tracks(vec![sample_track(52, 100)]),
+        );
+        assert!(
+            env2.app.offline,
+            "a superseded radio success must not clear a newer offline state"
+        );
+        assert_eq!(env2.app.queue.current().map(|t| t.id), Some(51));
+
+        // The current radio request's success still clears offline.
+        env2.app.start_radio_track(4);
+        let requests = requests_since(&mut env2.api_cmds);
+        respond_ok(
+            &mut env2.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(53, 100)]),
+        );
+        assert!(
+            !env2.app.offline,
+            "the current radio success still updates connectivity"
+        );
+        assert_eq!(env2.app.queue.current().map(|t| t.id), Some(53));
+    }
+
+    #[test]
+    fn artist_disconnect_with_bio_only_pending_keeps_content_without_page_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        env.app.open_artist(77, "Daft Punk".to_owned());
+        let requests = requests_since(&mut env.api_cmds);
+        let profile = req_id_for(&requests, |r| matches!(r, ApiRequest::Artist { id: 77 }));
+        let top = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::ArtistTopTracks { id: 77 })
+        });
+        let albums = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Albums
+                }
+            )
+        });
+        let eps = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Eps
+                }
+            )
+        });
+        let singles = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Singles
+                }
+            )
+        });
+        let bio = req_id_for(&requests, |r| matches!(r, ApiRequest::ArtistBio { id: 77 }));
+
+        respond_ok(
+            &mut env.app,
+            profile,
+            ApiPayload::ArtistProfile(ArtistProfile {
+                id: 77,
+                name: "Daft Punk".to_owned(),
+                picture: Some("pic-77".to_owned()),
+            }),
+        );
+        respond_ok(
+            &mut env.app,
+            top,
+            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+        );
+        respond_ok(
+            &mut env.app,
+            albums,
+            ApiPayload::Albums(vec![sample_album(10, "Discovery")]),
+        );
+        respond_ok(&mut env.app, eps, ApiPayload::Albums(vec![]));
+        respond_ok(&mut env.app, singles, ApiPayload::Albums(vec![]));
+        assert!(
+            env.app.artist_detail.loading,
+            "only the optional biography is still pending"
+        );
+        assert!(env.app.artist_detail.error.is_none());
+        assert!(env.app.pending.contains_key(&bio));
+
+        // Worker disconnects while only the nonfatal biography is pending.
+        drop(env.api_tx);
+        env.app.drain_api_events();
+        assert!(
+            !env.app.artist_detail.loading,
+            "bio-only pending state must settle loading on disconnect"
+        );
+        assert!(
+            env.app.artist_detail.error.is_none(),
+            "optional biography pending must not raise the artist page error"
+        );
+        assert_eq!(env.app.artist_detail.picture.as_deref(), Some("pic-77"));
+        assert_eq!(env.app.artist_detail.top_tracks.len(), 1);
+        assert_eq!(env.app.artist_detail.albums.len(), 1);
+        assert!(env.app.artist_requests.is_none());
+        assert!(env.app.pending.is_empty());
+
+        // Required sections still pending + bio settled: disconnect DOES set
+        // the retryable page error.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.open_artist(78, "Artist B".to_owned());
+        let requests = requests_since(&mut env2.api_cmds);
+        let bio2 = req_id_for(&requests, |r| matches!(r, ApiRequest::ArtistBio { id: 78 }));
+        respond_ok(&mut env2.app, bio2, ApiPayload::Bio("Bio B".to_owned()));
+        assert!(env2.app.artist_detail.loading);
+        drop(env2.api_tx);
+        env2.app.drain_api_events();
+        assert!(!env2.app.artist_detail.loading);
+        assert_eq!(
+            env2.app.artist_detail.error.as_deref(),
+            Some(strings.artist_load_failed),
+            "required sections pending at disconnect must still surface Retry"
+        );
+        assert!(env2.app.artist_requests.is_none());
+        assert!(env2.app.pending.is_empty());
+    }
+
+    #[test]
+    fn radio_old_started_token_cannot_confirm_new_radio_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        let radio_started = strings.radio_started;
+
+        // Initial playback: Play token A is dispatched and awaits Started.
+        env.app.play_now(&[sample_track(50, 90)], 0, false);
+        let token_a = env.app.playback.attempt;
+        let (req_a, _) = expect_api_request(&mut env.api_cmds);
+        let _ = drain_player_cmds(&mut env.player_cmds); // Stop + ClearNext
+        respond_stream(&mut env, req_a, sample_stream(StreamCodec::Flac));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Play { token, .. }] if *token == token_a),
+            "initial Play carries token A: {cmds:?}"
+        );
+        assert!(env.app.playback.awaiting_start);
+
+        // Radio response replaces the queue and dispatches Play token B.
+        env.app.start_radio_track(5);
+        let requests = requests_since(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(11, 100), sample_track(12, 110)]),
+        );
+        let token_b = env.app.playback.attempt;
+        assert_ne!(token_a, token_b);
+        let (resolve_b, _) = expect_api_request(&mut env.api_cmds);
+        let _ = drain_player_cmds(&mut env.player_cmds); // radio Stop + ClearNext
+        respond_stream(&mut env, resolve_b, sample_stream(StreamCodec::Flac));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Play { token, .. }] if *token == token_b),
+            "radio Play carries token B: {cmds:?}"
+        );
+
+        // The previous track's acknowledgment (token A) was already queued:
+        // it must neither confirm B nor announce the radio station.
+        env.app
+            .handle_player_event(PlayerEvent::Started { token: token_a });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert!(
+            env.app.playback.awaiting_start,
+            "stale Started A must not clear B's await"
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(11));
+        assert!(
+            !env.app.toasts.items.iter().any(|t| t.text == radio_started),
+            "stale Started A must not show radio_started"
+        );
+
+        // The matching acknowledgment (token B) confirms playback and toasts.
+        env.app
+            .handle_player_event(PlayerEvent::Started { token: token_b });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(!env.app.playback.awaiting_start);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Success, strings.radio_started)),
+            "Started with token B confirms the radio attempt"
+        );
     }
 }

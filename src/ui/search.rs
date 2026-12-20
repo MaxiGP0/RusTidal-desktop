@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke};
 
 use crate::api::SearchKind;
-use crate::app::{App, LibraryTab, View};
+use crate::app::{App, LibraryTab};
 use crate::i18n::{self, Strings};
 use crate::search::{SEARCH_MIN_CHARS, SEARCH_TABS, TabState};
 use crate::ui::theme;
@@ -438,6 +438,7 @@ fn tracks_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                         Some(index as u32 + 1),
                         TrackRowActions {
                             play_on_double_click: false,
+                            duplicate_ordinal: widgets::track_duplicate_ordinal(&items, index),
                         },
                     );
                     if activated {
@@ -481,7 +482,7 @@ fn albums_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             } else {
                 for album in &items {
                     if widgets::show_album_row(ui, app, album) {
-                        app.open_view(View::Album(album.id));
+                        app.open_album(album.id);
                     }
                 }
             }
@@ -521,10 +522,7 @@ fn artists_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             } else {
                 for artist in &items {
                     if widgets::show_artist_row(ui, app, artist) {
-                        app.open_view(View::Artist {
-                            id: artist.id,
-                            name: artist.name.clone(),
-                        });
+                        app.open_artist(artist.id, artist.name.clone());
                     }
                 }
             }
@@ -626,7 +624,7 @@ mod tests {
     use eframe::egui::{Pos2, Rect, Shape};
 
     use crate::api::{Album, Artist, ArtistRef, Playlist, Track};
-    use crate::app::LoginUiState;
+    use crate::app::{LoginUiState, View};
     use crate::config::{APP_DIR, Config, ConfigWriter, Paths};
     use crate::i18n::Language;
 
@@ -704,6 +702,7 @@ mod tests {
             title: title.to_owned(),
             duration: 125,
             artists: vec![ArtistRef {
+                id: None,
                 name: "Artist".to_owned(),
             }],
             ..Default::default()
@@ -831,6 +830,7 @@ mod tests {
                 id: 5,
                 title: "Discovery".to_owned(),
                 artist: Some(ArtistRef {
+                    id: None,
                     name: "Daft Punk".to_owned(),
                 }),
                 ..Default::default()

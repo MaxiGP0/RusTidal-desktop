@@ -1670,7 +1670,8 @@ pub(crate) fn build_artist_map(resp: &Value) -> HashMap<String, Value> {
 }
 
 /// Every artist credited on a track, in relationship order. Ids absent from
-/// `included` are skipped rather than rendered blank.
+/// `included` are skipped rather than rendered blank; the numeric Tidal artist
+/// id is parsed from the relationship reference and kept on the [`ArtistRef`].
 pub(crate) fn extract_artists_from_track(
     track_obj: &Value,
     artist_map: &HashMap<String, Value>,
@@ -1682,31 +1683,39 @@ pub(crate) fn extract_artists_from_track(
         return Vec::new();
     };
     refs.iter()
-        .filter_map(|artist_ref| artist_ref.get("id").and_then(Value::as_str))
-        .filter_map(|id| artist_map.get(id))
-        .filter_map(|artist_obj| {
-            artist_obj
+        .filter_map(|artist_ref| {
+            let raw_id = artist_ref.get("id").and_then(Value::as_str)?;
+            let id = raw_id.parse::<u64>().ok().filter(|parsed| *parsed != 0);
+            let name = artist_map
+                .get(raw_id)?
                 .pointer("/attributes/name")
-                .and_then(Value::as_str)
-        })
-        .map(|name| ArtistRef {
-            name: name.to_owned(),
+                .and_then(Value::as_str)?;
+            Some(ArtistRef {
+                id,
+                name: name.to_owned(),
+            })
         })
         .collect()
 }
 
+/// Primary artist credited on an album: display name plus the numeric Tidal id
+/// parsed from the relationship reference when it is valid.
 pub(crate) fn extract_artist_from_album(
     album_obj: &Value,
     artist_map: &HashMap<String, Value>,
-) -> Option<String> {
-    let artist_id = album_obj
+) -> Option<ArtistRef> {
+    let raw_id = album_obj
         .pointer("/relationships/artists/data/0/id")
         .and_then(Value::as_str)?;
-    artist_map
-        .get(artist_id)
+    let id = raw_id.parse::<u64>().ok().filter(|parsed| *parsed != 0);
+    let name = artist_map
+        .get(raw_id)
         .and_then(|artist_obj| artist_obj.pointer("/attributes/name"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+        .and_then(Value::as_str)?;
+    Some(ArtistRef {
+        id,
+        name: name.to_owned(),
+    })
 }
 
 pub(crate) fn extract_album_id_from_track(track_obj: &Value) -> u64 {
@@ -1961,7 +1970,7 @@ pub(crate) fn build_album(
             .and_then(Value::as_str)
             .map(str::to_owned),
         cover,
-        artist: extract_artist_from_album(album_obj, artist_map).map(|name| ArtistRef { name }),
+        artist: extract_artist_from_album(album_obj, artist_map),
         media_metadata: extract_media_metadata(attrs),
         added_at: None,
         album_type: attrs
@@ -3460,10 +3469,11 @@ mod tests {
             "id": 123,
             "title": "Song",
             "duration": 245,
-            "artists": [{"name": "A"}, {"name": "B"}],
+            "artists": [{"id": 77, "name": "A"}, {"name": "B"}],
             "album": {
                 "id": 55,
                 "title": "Album",
+                "artist": {"id": 99, "name": "Album Artist"},
                 "cover": "abc-def",
                 "mediaMetadata": {"tags": ["LOSSLESS"]}
             },
@@ -3478,6 +3488,17 @@ mod tests {
         assert_eq!(track.id, 123);
         assert_eq!(track.artist_name(), "A");
         assert_eq!(track.artist_names(), "A, B");
+        assert_eq!(track.artists[0].id, Some(77));
+        assert_eq!(track.artists[0].artist_id(), Some(77));
+        assert_eq!(track.artists[1].id, None, "older payloads omit the id");
+        assert_eq!(
+            track
+                .album
+                .as_ref()
+                .and_then(|album| album.artist.as_ref())
+                .and_then(|artist| artist.id),
+            Some(99)
+        );
         assert_eq!(track.album_title(), "Album");
         assert_eq!(track.album_id(), Some(55));
         assert_eq!(track.cover(), Some("abc-def"));

@@ -411,6 +411,15 @@ mod tests {
         assert_eq!(first.release_date.as_deref(), Some("2013-05-20"));
         assert_eq!(first.album_type.as_deref(), Some("ALBUM"));
         assert_eq!(first.artist_name(), "Daft Punk");
+        assert_eq!(
+            first.artist.as_ref().and_then(|artist| artist.id),
+            Some(8847),
+            "album artist keeps the Tidal artist id from the relationship"
+        );
+        assert_eq!(
+            first.artist.as_ref().map(|a| a.artist_id()),
+            Some(Some(8847))
+        );
         assert_eq!(first.quality_badge(), Some("MAX"));
         assert_eq!(first.added_at.as_deref(), Some("2026-03-01T10:00:00.000Z"));
         assert_eq!(
@@ -428,6 +437,10 @@ mod tests {
         );
         assert_eq!(second.album_type.as_deref(), Some("EP"));
         assert_eq!(second.artist_name(), "Lambda Musique");
+        assert_eq!(
+            second.artist.as_ref().and_then(|artist| artist.id),
+            Some(27300885)
+        );
         assert_eq!(second.quality_badge(), Some("HI-FI"));
         assert_eq!(second.added_at.as_deref(), Some("2026-02-20T08:30:00.000Z"));
         assert_eq!(
@@ -490,6 +503,11 @@ mod tests {
         assert_eq!(album.release_date.as_deref(), Some("2001-03-12"));
         assert_eq!(album.album_type.as_deref(), Some("ALBUM"));
         assert_eq!(album.artist_name(), "Daft Punk");
+        assert_eq!(
+            album.artist.as_ref().and_then(|artist| artist.id),
+            Some(8847),
+            "album detail keeps the Tidal artist id"
+        );
         assert_eq!(album.quality_badge(), Some("MAX"));
         assert_eq!(album.cover.as_deref(), Some(still));
 
@@ -502,6 +520,28 @@ mod tests {
         assert_eq!(tracks[0].title, "One More Time");
         assert_eq!(tracks[0].duration, 320);
         assert_eq!(tracks[0].artist_names(), "Daft Punk");
+        assert_eq!(
+            tracks[0]
+                .artists
+                .iter()
+                .map(|artist| artist.id)
+                .collect::<Vec<_>>(),
+            vec![Some(8847)],
+            "track artists keep ids parsed from the relationship references"
+        );
+        assert_eq!(
+            tracks[0].artist.as_ref().and_then(|artist| artist.id),
+            Some(8847)
+        );
+        assert_eq!(
+            tracks[0]
+                .album
+                .as_ref()
+                .and_then(|album| album.artist.as_ref())
+                .and_then(|artist| artist.id),
+            Some(8847),
+            "the synthesized album artist copies the identified artist ref"
+        );
         assert_eq!(
             tracks[0].track_number,
             Some(1),
@@ -521,6 +561,15 @@ mod tests {
         assert_eq!(tracks[1].title, "Aerodynamic");
         assert_eq!(tracks[1].duration, 207);
         assert_eq!(tracks[1].artist_names(), "Daft Punk, Romanthony");
+        assert_eq!(
+            tracks[1]
+                .artists
+                .iter()
+                .map(|artist| (artist.id, artist.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(Some(8847), "Daft Punk"), (Some(555), "Romanthony")],
+            "multiple artists keep their own ids in relationship order"
+        );
         assert_eq!(
             tracks[1].track_number,
             Some(2),
