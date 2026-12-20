@@ -423,6 +423,11 @@ fn initial_playback_state(paths: &Paths, config: &mut Config) -> InitialPlayback
             session_restore_awaiting_owner: awaiting_owner,
         }
     };
+    // Stored profile whose owner cannot be determined yet (user_id missing, or
+    // only one token such as a refresh-only profile): keep waiting for
+    // same-generation metadata to identify the account before restoring.
+    let stored_profile = config.access_token.is_some() || config.refresh_token.is_some();
+    let owner_unknown = stored_profile && session_owner(config).is_none();
     match session::load_session_outcome(paths) {
         session::LoadOutcome::Loaded(saved) => {
             if let Some((queue, playback)) = restore_session_for_owner(saved, config) {
@@ -433,16 +438,12 @@ fn initial_playback_state(paths: &Paths, config: &mut Config) -> InitialPlayback
                     session_restore_awaiting_owner: false,
                 };
             }
-            // Loaded but owner unknown (tokens present, user_id not supplied
-            // yet): wait for metadata to identify the account.
-            let awaiting_owner = session_tokens_present(config) && config.user_id.is_none();
-            clean(config, None, awaiting_owner)
+            clean(config, None, owner_unknown)
         }
         session::LoadOutcome::Busy => {
-            let awaiting_owner = session_tokens_present(config) && config.user_id.is_none();
             let retry_at =
                 session_owner(config).map(|_| Instant::now() + SESSION_RESTORE_RETRY_INTERVAL);
-            clean(config, retry_at, awaiting_owner)
+            clean(config, retry_at, owner_unknown)
         }
         session::LoadOutcome::Missing | session::LoadOutcome::Corrupt => clean(config, None, false),
     }
@@ -1451,6 +1452,43 @@ impl App {
         self.last_session_save = Instant::now();
     }
 
+    /// Blocking, deadline-bounded owner-checked session flush for application
+    /// exit (wired into `graceful_shutdown`). Skips clean/signed-out/empty
+    /// sessions and never exceeds the shutdown budget.
+    fn save_session_on_exit(&mut self, deadline: Instant) {
+        if !self.session_dirty {
+            return;
+        }
+        let Some(owner) = session_owner(&self.config) else {
+            self.session_dirty = false;
+            return;
+        };
+        if self.queue.is_empty() && self.playback.track.is_none() {
+            self.session_dirty = false;
+            return;
+        }
+        let session = SessionFile {
+            queue: self.queue.snapshot(),
+            position_secs: self.session_position(),
+            owner_user_id: Some(owner),
+        };
+        match session::save_session_until(&self.paths, &session, deadline) {
+            Ok(session::SaveOutcome::Saved) => self.session_dirty = false,
+            Ok(session::SaveOutcome::SkippedOwnerMismatch) => {
+                tracing::info!(
+                    "session.json no se guarda al salir: config.json en disco pertenece a otra cuenta"
+                );
+            }
+            Ok(session::SaveOutcome::SkippedBusy) => {
+                tracing::warn!("session.lock ocupado al salir; sesión sin guardar");
+            }
+            Err(err) => {
+                tracing::error!(reason = %err, "no se pudo guardar la sesión al salir");
+            }
+        }
+        self.last_session_save = Instant::now();
+    }
+
     /// Time until the next session autosave wakeup, or `None` when there is
     /// nothing dirty to persist. A failed save keeps the session dirty, so the
     /// retry is scheduled one normal interval after the failed attempt.
@@ -1478,7 +1516,7 @@ impl App {
     }
 
     fn poll_playback_watchdog_at(&mut self, now: Instant) -> bool {
-        if !self.playback.awaiting_start || self.playback.watchdog_retried {
+        if !self.playback.awaiting_start {
             return false;
         }
         let Some(since) = self.playback.awaiting_since else {
@@ -1487,23 +1525,59 @@ impl App {
         if !awaiting_start_expired(now, since) {
             return false;
         }
-        // One explicit recovery per awaited lifecycle: the flag survives the
-        // recovery Play dispatch until its own Started confirms (or the user
-        // selects another track), so a silent player cannot loop the watchdog.
-        self.playback.watchdog_retried = true;
-        tracing::warn!("Started no confirmado a tiempo; reintentando Play explícito");
-        if let Some(track) = self
-            .playback
-            .track
-            .clone()
-            .or_else(|| self.queue.current().cloned())
-        {
-            self.start_track(track);
+        if !self.playback.watchdog_retried {
+            // One explicit recovery per awaited lifecycle: the flag survives
+            // the recovery Play dispatch until its own Started confirms (or the
+            // user selects another track), so a silent player cannot loop the
+            // watchdog. Preserve a pending resume point across the retry so its
+            // Started still seeks to the saved position.
             self.playback.watchdog_retried = true;
-        } else {
-            self.stop_playback_internal();
+            tracing::warn!("Started no confirmado a tiempo; reintentando Play explícito");
+            let resume = self.playback.resume_at;
+            if let Some(track) = self
+                .playback
+                .track
+                .clone()
+                .or_else(|| self.queue.current().cloned())
+            {
+                self.start_track(track);
+                self.playback.resume_at = resume;
+                self.playback.watchdog_retried = true;
+            } else {
+                self.stop_playback_internal();
+            }
+            return true;
         }
+        // The single explicit retry was already used and its accepted Play
+        // still produced neither confirmation nor an error: leave Loading for
+        // a terminal, manually retryable Error instead of looping forever.
+        self.fail_awaiting_start_watchdog();
         true
+    }
+
+    /// Terminal watchdog exhaustion: stop mpv, clear unconfirmed playback
+    /// state and surface a localized Error so Play/Pause can manually retry
+    /// the selected track. Keeps a pending resume point (and frozen position)
+    /// for that retry.
+    fn fail_awaiting_start_watchdog(&mut self) {
+        tracing::warn!("watchdog de Started agotado; se requiere reintento manual");
+        self.send_player(PlayerCmd::Stop);
+        self.send_player(PlayerCmd::ClearNext);
+        self.playback.attempt = self.playback.attempt.wrapping_add(1);
+        let resume = self.playback.resume_at;
+        let frozen = resume.unwrap_or_else(|| self.current_position());
+        self.clear_awaiting_start();
+        self.playback.play_request = None;
+        self.clear_prefetch();
+        self.playback.current_source = None;
+        self.playback.quality = None;
+        self.playback.position_base = frozen;
+        self.playback.position_at = None;
+        self.playback.resume_at = resume;
+        let message = i18n::strings(self.lang).playback_error.to_owned();
+        self.push_toast(message.clone());
+        self.playback.status = PlaybackStatus::Error(message);
+        self.mark_session_dirty();
     }
 
     /// Retries a session load that previously hit lock contention when due.
@@ -2627,6 +2701,7 @@ impl App {
                 .as_ref()
                 .is_none_or(|pending| pending.committed.is_some() && pending.ack.is_none());
             if self.session_write.is_none() && !self.session_write_dirty && login_done {
+                self.save_session_on_exit(deadline);
                 return;
             }
             if std::time::Instant::now() >= deadline {
@@ -2639,6 +2714,7 @@ impl App {
         // Drain any acknowledgement that landed just before the deadline.
         self.poll_persistence();
         self.poll_login_persistence();
+        self.save_session_on_exit(deadline);
     }
 }
 
@@ -2685,9 +2761,9 @@ impl eframe::App for App {
         if let Some(delay) = self.session_autosave_delay(self.last_session_save.elapsed()) {
             ui.ctx().request_repaint_after(delay);
         }
-        // Pending-start watchdog wakeup.
+        // Pending-start watchdog wakeup (also covers the exhausted-retry
+        // timeout that transitions to the terminal manual-retryable Error).
         if self.playback.awaiting_start
-            && !self.playback.watchdog_retried
             && let Some(since) = self.playback.awaiting_since
         {
             let delay = AWAITING_START_WATCHDOG
@@ -6932,11 +7008,9 @@ mod tests {
         );
         let _ = drain_player_cmds(&mut env.player_cmds); // Play
         let since2 = env.app.playback.awaiting_since.expect("awaiting timestamp");
-        assert!(
-            !env.app.poll_playback_watchdog_at(
-                since2 + AWAITING_START_WATCHDOG + Duration::from_secs(30)
-            )
-        );
+        assert!(!env.app.poll_playback_watchdog_at(
+            since2 + AWAITING_START_WATCHDOG - Duration::from_millis(500)
+        ));
         assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
         assert!(env.api_cmds.try_recv().is_err());
 
@@ -6946,8 +7020,298 @@ mod tests {
         assert!(!env.app.playback.awaiting_start);
         assert!(!env.app.playback.watchdog_retried);
         assert!(env.app.playback.awaiting_since.is_none());
+        let _ = drain_player_cmds(&mut env.player_cmds); // ClearNext from Started
+        assert!(
+            !env.app.poll_playback_watchdog_at(
+                since2 + AWAITING_START_WATCHDOG + Duration::from_secs(30)
+            )
+        );
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
         env.app.handle_player_event(PlayerEvent::TrackEnded);
         assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
         assert_eq!(env.app.queue.current(), None);
+    }
+
+    #[test]
+    fn refresh_only_startup_restores_matching_session_after_renewal_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        write_owner_session(&paths, Some(4242), 18.0);
+        let refresh_only = Config {
+            refresh_token: Some("stored-refresh".to_owned()),
+            ..Config::default()
+        };
+        let mut env = test_playback_env(&dir, refresh_only);
+        assert!(!env.app.signed_in());
+        assert!(env.app.queue.is_empty());
+        assert!(
+            env.app.session_restore_awaiting_owner,
+            "refresh-only startup must wait for owner metadata"
+        );
+
+        let mut update = login_token_update("renewed-access", "stored-refresh");
+        update.user_id = Some(4242);
+        env.app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: None,
+            update,
+        });
+        assert!(env.app.signed_in());
+        assert_eq!(env.app.config.user_id, Some(4242));
+        assert!(!env.app.session_restore_awaiting_owner);
+        assert_eq!(env.app.queue.len(), 2);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(1));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        assert_eq!(env.app.playback.position_base, 18.0);
+        drop(env);
+
+        // Renewal metadata naming a different owner must not restore.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = test_paths(&dir2);
+        write_owner_session(&paths2, Some(7), 18.0);
+        let refresh_only2 = Config {
+            refresh_token: Some("stored-refresh".to_owned()),
+            ..Config::default()
+        };
+        let mut env2 = test_playback_env(&dir2, refresh_only2);
+        let mut update2 = login_token_update("renewed-access", "stored-refresh");
+        update2.user_id = Some(4242);
+        env2.app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: None,
+            update: update2,
+        });
+        assert_eq!(env2.app.config.user_id, Some(4242));
+        assert!(!env2.app.session_restore_awaiting_owner);
+        assert!(env2.app.queue.is_empty());
+        assert_eq!(env2.app.playback.track, None);
+    }
+
+    #[test]
+    fn watchdog_second_timeout_moves_to_manual_retryable_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_playing(&mut env, &tracks, 0);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (prefetch_req, _) = expect_api_request(&mut env.api_cmds);
+        let stream_b = sample_stream(StreamCodec::Aac);
+        respond_stream(&mut env, prefetch_req, stream_b.clone());
+        let _ = drain_player_cmds(&mut env.player_cmds); // SetNext B
+
+        // EOF adoption of B; mpv never confirms with Started/NextFailed/Error.
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        let _ = drain_player_cmds(&mut env.player_cmds); // ClearNext from adoption
+        let since = env.app.playback.awaiting_since.unwrap();
+        assert!(
+            env.app.poll_playback_watchdog_at(
+                since + AWAITING_START_WATCHDOG + Duration::from_millis(1)
+            )
+        );
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Stop, PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+        let (req_b, _) = expect_api_request(&mut env.api_cmds);
+        respond_stream(&mut env, req_b, stream_b);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Play { track_id: 2, .. }]),
+            "{cmds:?}"
+        );
+        assert!(env.app.playback.awaiting_start);
+        assert!(env.app.playback.watchdog_retried);
+
+        // Recovery Play accepted but inert: second timeout becomes terminal
+        // manually-retryable Error instead of looping or staying Loading.
+        let since2 = env.app.playback.awaiting_since.unwrap();
+        assert!(!env.app.poll_playback_watchdog_at(
+            since2 + AWAITING_START_WATCHDOG - Duration::from_millis(500)
+        ));
+        assert!(env.app.playback.awaiting_start);
+        assert!(env.app.poll_playback_watchdog_at(
+            since2 + AWAITING_START_WATCHDOG + Duration::from_millis(1)
+        ));
+        let s = i18n::strings(Language::En);
+        assert_eq!(
+            env.app.playback.status,
+            PlaybackStatus::Error(s.playback_error.to_owned())
+        );
+        assert!(!env.app.playback.awaiting_start);
+        assert!(env.app.playback.current_source.is_none());
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
+        assert_eq!(
+            env.app.toast.as_ref().map(|t| t.message.as_str()),
+            Some(s.playback_error)
+        );
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Stop, PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+        // Terminal state is stable: no further watchdog retries or requests.
+        assert!(
+            !env.app.poll_playback_watchdog_at(
+                since2 + AWAITING_START_WATCHDOG + Duration::from_secs(30)
+            )
+        );
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+        assert!(env.api_cmds.try_recv().is_err());
+
+        // Play/Pause manually retries the selected track from Error.
+        env.app.toggle_play_pause();
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Stop, PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+        let (req_retry, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 2, .. }
+        ));
+        respond_stream(&mut env, req_retry, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
+    }
+
+    #[test]
+    fn watchdog_retry_preserves_pending_resume_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        write_owner_session(&paths, Some(1), 42.0);
+        let mut env = test_playback_env(&dir, signed_in_config());
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        env.app.toggle_play_pause();
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (req, _) = expect_api_request(&mut env.api_cmds);
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Play { track_id: 1, .. }]),
+            "{cmds:?}"
+        );
+        assert!(env.app.playback.awaiting_start);
+        assert_eq!(env.app.playback.resume_at, Some(42.0));
+        let since = env.app.playback.awaiting_since.unwrap();
+
+        // Watchdog explicit retry must keep the saved resume point.
+        assert!(
+            env.app.poll_playback_watchdog_at(
+                since + AWAITING_START_WATCHDOG + Duration::from_millis(1)
+            )
+        );
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(
+            env.app.playback.resume_at,
+            Some(42.0),
+            "watchdog retry must preserve resume_at"
+        );
+        assert_eq!(env.app.session_position(), 42.0);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Stop, PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+        let (req2, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 1, .. }
+        ));
+
+        // Confirmation seeks to the preserved resume point.
+        respond_stream(&mut env, req2, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(env.app.playback.resume_at, None);
+        assert_eq!(env.app.playback.position_base, 42.0);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.first(), Some(PlayerCmd::Seek(v)) if (*v - 42.0).abs() < 1e-9),
+            "expected Seek(42) after watchdog recovery Started: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_flushes_dirty_session_after_busy_autosave() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        let queued = QueueTrack::from(&sample_track(1, 180));
+        env.app.queue.play_now(&[queued], 0);
+        env.app.playback.duration = 180.0;
+        env.app.playback.position_base = 12.5;
+        env.app.session_dirty = true;
+        let paths = env.app.paths.clone();
+
+        // First autosave hits a held session lock and stays dirty, unsaved.
+        let lock = session::lock_session_for_tests(&paths).unwrap();
+        env.app.save_session_now();
+        assert!(env.app.session_dirty);
+        assert!(!paths.session_file().exists());
+        drop(lock);
+
+        // Exit path performs a blocking owner-checked save within budget.
+        env.app.graceful_shutdown();
+        assert!(!env.app.session_dirty);
+        let saved = session::load_session(&paths);
+        assert_eq!(saved.owner_user_id, Some(1));
+        assert_eq!(saved.queue.tracks.len(), 1);
+        assert_eq!(saved.queue.tracks[0].id, 1);
+        assert!(
+            (saved.position_secs - 12.5).abs() < 1e-6,
+            "unexpected saved position {}",
+            saved.position_secs
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_session_save_is_bounded_and_owner_checked() {
+        // Owner mismatch: exit save for A is skipped while disk belongs to B.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app
+            .queue
+            .play_now(&[QueueTrack::from(&sample_track(9, 100))], 0);
+        env.app.session_dirty = true;
+        write_owner_session(&paths, Some(2), 9.0);
+        env.app.graceful_shutdown();
+        let disk = session::load_session(&paths);
+        assert_eq!(
+            disk.owner_user_id,
+            Some(2),
+            "exit save must honor owner fence"
+        );
+        assert_eq!(disk.queue.tracks.len(), 2);
+        assert_eq!(disk.queue.tracks[0].id, 1);
+        assert_eq!(disk.position_secs, 9.0);
+
+        // Held session lock: exit save waits only within the shutdown budget.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        config::save_config(&env2.app.paths, &env2.app.config).unwrap();
+        env2.app
+            .queue
+            .play_now(&[QueueTrack::from(&sample_track(1, 180))], 0);
+        env2.app.session_dirty = true;
+        let lock2 = session::lock_session_for_tests(&env2.app.paths).unwrap();
+        let started = Instant::now();
+        env2.app.graceful_shutdown();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "exit session save must honor the shutdown deadline: {elapsed:?}"
+        );
+        assert!(env2.app.session_dirty, "locked session stays unsaved");
+        assert!(!env2.app.paths.session_file().exists());
+        drop(lock2);
     }
 }

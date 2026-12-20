@@ -5,14 +5,21 @@
 //! serialized across threads/processes, and the startup loader only quarantines
 //! a corrupt file while holding that lock (busy lock → defaults, no read/rename).
 //! A dedicated lock (instead of `config.lock`) keeps background `config.json`
-//! writes from ever making the loader fall back to defaults. Each save uses its
-//! own temp file (`session.json.<pid>.<seq>.tmp`) before the atomic rename so
-//! two writers can never share/mix temp bytes.
+//! writes from ever making the loader fall back to defaults.
+//!
+//! Saves additionally hold `config.lock` across the profile-owner check and the
+//! session commit (lock order everywhere: `session.lock` → `config.lock`) so a
+//! ConfigWriter cannot switch the on-disk profile owner between check and
+//! commit. The nonblocking autosave variant skips (`SkippedBusy`) when either
+//! lock is contended; the exit variant is bounded by the shutdown deadline.
+//! Each save uses its own temp file (`session.json.<pid>.<seq>.tmp`) before
+//! the atomic rename so two writers can never share/mix temp bytes.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
@@ -46,6 +53,36 @@ fn notify_save_lock_wait() {
         .take()
     {
         let _ = tx.send(());
+    }
+}
+
+#[cfg(test)]
+type SaveOwnerCheckedHook = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+#[cfg(test)]
+static SAVE_OWNER_CHECKED_HOOK: std::sync::Mutex<Option<SaveOwnerCheckedHook>> =
+    std::sync::Mutex::new(None);
+
+/// Test-only hook fired after the owner check passes and before the session
+/// file commit, pausing the saver so tests can probe which locks it holds.
+#[cfg(test)]
+pub(crate) fn set_save_owner_checked_hook(
+    hook: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+) {
+    *SAVE_OWNER_CHECKED_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+}
+
+fn notify_save_owner_checked() {
+    #[cfg(test)]
+    if let Some((checked_tx, release_rx)) = SAVE_OWNER_CHECKED_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        let _ = checked_tx.send(());
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
     }
 }
 
@@ -94,6 +131,30 @@ impl SessionLock {
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(err)) => {
                 Err(format!("no se pudo bloquear session.lock: {err}"))
+            }
+        }
+    }
+
+    /// Bounded blocking acquisition honoring a shutdown deadline (exit save).
+    fn acquire_until(paths: &Paths, deadline: Instant) -> Result<Self, String> {
+        let lock = Self::open(paths)?;
+        let deadline_error =
+            || "session.lock ocupado: límite de cierre alcanzado; sesión sin guardar".to_owned();
+        loop {
+            if Instant::now() >= deadline {
+                return Err(deadline_error());
+            }
+            match lock.file.try_lock() {
+                Ok(()) => {
+                    if Instant::now() >= deadline {
+                        return Err(deadline_error());
+                    }
+                    return Ok(lock);
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(2)),
+                Err(TryLockError::Error(err)) => {
+                    return Err(format!("no se pudo bloquear session.lock: {err}"));
+                }
             }
         }
     }
@@ -198,6 +259,10 @@ fn profile_owner_conflict(paths: &Paths, owner: Option<u64>) -> bool {
     }
 }
 
+/// Performs the owner check + atomic session commit. Callers must hold BOTH
+/// `session.lock` and `config.lock` (consistent order: session then config),
+/// so a concurrent ConfigWriter cannot switch the profile owner between the
+/// check and the rename.
 fn save_session_locked(paths: &Paths, s: &SessionFile) -> anyhow::Result<SaveOutcome> {
     if profile_owner_conflict(paths, s.owner_user_id) {
         tracing::info!(
@@ -205,6 +270,7 @@ fn save_session_locked(paths: &Paths, s: &SessionFile) -> anyhow::Result<SaveOut
         );
         return Ok(SaveOutcome::SkippedOwnerMismatch);
     }
+    notify_save_owner_checked();
     let mut bytes = serde_json::to_vec_pretty(s)?;
     bytes.push(b'\n');
     write_session_atomic(&paths.session_file(), &bytes)?;
@@ -212,22 +278,41 @@ fn save_session_locked(paths: &Paths, s: &SessionFile) -> anyhow::Result<SaveOut
 }
 
 /// Writes `s` to `session.json` atomically (unique temp file + rename) while
-/// holding the session lock, serializing concurrent writers, and only when the
-/// on-disk profile owner matches `s.owner_user_id`.
+/// holding `session.lock` then `config.lock` across the owner check and the
+/// commit, serializing concurrent writers and profile-owner changes.
 pub fn save_session(paths: &Paths, s: &SessionFile) -> anyhow::Result<SaveOutcome> {
     notify_save_lock_wait();
-    let _lock = SessionLock::acquire(paths).map_err(anyhow::Error::msg)?;
+    let _session_lock = SessionLock::acquire(paths).map_err(anyhow::Error::msg)?;
+    let _profile_lock = config::lock_profile(paths).map_err(anyhow::Error::msg)?;
     save_session_locked(paths, s)
 }
 
-/// Nonblocking save variant for the UI autosave path: never waits on the
-/// session lock. On contention returns [`SaveOutcome::SkippedBusy`] so the
-/// caller keeps the session dirty and retries on the next interval.
+/// Nonblocking save variant for the UI autosave path: acquires `session.lock`
+/// then `config.lock` nonblocking. If either is busy returns
+/// [`SaveOutcome::SkippedBusy`] without writing so the caller keeps the session
+/// dirty and retries on the next interval.
 pub fn try_save_session(paths: &Paths, s: &SessionFile) -> anyhow::Result<SaveOutcome> {
-    let _lock = match SessionLock::try_acquire(paths).map_err(anyhow::Error::msg)? {
+    let _session_lock = match SessionLock::try_acquire(paths).map_err(anyhow::Error::msg)? {
         Some(lock) => lock,
         None => return Ok(SaveOutcome::SkippedBusy),
     };
+    let _profile_lock = match config::try_lock_profile(paths).map_err(anyhow::Error::msg)? {
+        Some(lock) => lock,
+        None => return Ok(SaveOutcome::SkippedBusy),
+    };
+    save_session_locked(paths, s)
+}
+
+/// Deadline-bounded blocking save for application exit: acquires
+/// `session.lock` then `config.lock` only until `deadline`, then performs the
+/// owner check + atomic commit under both locks.
+pub fn save_session_until(
+    paths: &Paths,
+    s: &SessionFile,
+    deadline: Instant,
+) -> anyhow::Result<SaveOutcome> {
+    let _session_lock = SessionLock::acquire_until(paths, deadline).map_err(anyhow::Error::msg)?;
+    let _profile_lock = config::lock_profile_until(paths, deadline).map_err(anyhow::Error::msg)?;
     save_session_locked(paths, s)
 }
 
@@ -584,5 +669,116 @@ mod tests {
         let loaded = load_session(&paths);
         assert_eq!(loaded.owner_user_id, Some(1));
         assert_eq!(loaded.position_secs, 33.0);
+    }
+
+    #[test]
+    fn holding_config_lock_makes_try_save_session_busy_without_partial_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        write_config_owner(&paths, Some(1));
+        let old = session_with_one_track(Some(1), 5.0);
+        assert_eq!(save_session(&paths, &old).unwrap(), SaveOutcome::Saved);
+
+        let new = session_with_one_track(Some(1), 55.0);
+        let config_lock = crate::config::lock_profile(&paths).unwrap();
+        assert_eq!(
+            try_save_session(&paths, &new).unwrap(),
+            SaveOutcome::SkippedBusy,
+            "config.lock contention must skip autosave without writing"
+        );
+        // Loader is unaffected by config.lock and still sees the old snapshot.
+        let loaded = load_session(&paths);
+        assert_eq!(loaded.position_secs, 5.0);
+        let leftovers: Vec<_> = std::fs::read_dir(&paths.config_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "skipped save must not leave temp files: {leftovers:?}"
+        );
+        drop(config_lock);
+        assert_eq!(try_save_session(&paths, &new).unwrap(), SaveOutcome::Saved);
+        assert_eq!(load_session(&paths).position_secs, 55.0);
+    }
+
+    #[test]
+    fn owner_check_and_session_commit_hold_config_lock_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        write_config_owner(&paths, Some(1));
+        let session = session_with_one_track(Some(1), 22.0);
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        set_save_owner_checked_hook(Some((checked_tx, release_rx)));
+        let save_paths = paths.clone();
+        let saver = std::thread::spawn(move || save_session(&save_paths, &session));
+
+        checked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("saver must pass the owner check and pause before commit");
+        // Between owner check and commit the profile lock must be held so no
+        // ConfigWriter/other instance can switch the owner.
+        let probe = crate::config::try_lock_profile(&paths).unwrap();
+        let profile_lock_free = probe.is_some();
+        drop(probe);
+        let _ = release_tx.send(());
+        assert_eq!(saver.join().unwrap().unwrap(), SaveOutcome::Saved);
+        assert!(
+            !profile_lock_free,
+            "config.lock must be held across owner check + session commit"
+        );
+        let loaded = load_session(&paths);
+        assert_eq!(loaded.owner_user_id, Some(1));
+        assert_eq!(loaded.position_secs, 22.0);
+    }
+
+    #[test]
+    fn save_session_until_honors_deadline_and_owner_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        write_config_owner(&paths, Some(1));
+        let old = session_with_one_track(Some(1), 3.0);
+        assert_eq!(save_session(&paths, &old).unwrap(), SaveOutcome::Saved);
+
+        let lock = SessionLock::acquire(&paths).unwrap();
+        let new = session_with_one_track(Some(1), 33.0);
+        let started = std::time::Instant::now();
+        let result =
+            save_session_until(&paths, &new, started + std::time::Duration::from_millis(60));
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_err(),
+            "expired deadline must fail instead of writing: {result:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "bounded deadline took {elapsed:?}"
+        );
+        drop(lock);
+        assert_eq!(
+            load_session(&paths).position_secs,
+            3.0,
+            "no write may happen after the deadline expired"
+        );
+
+        let result = save_session_until(
+            &paths,
+            &new,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(result.unwrap(), SaveOutcome::Saved);
+        assert_eq!(load_session(&paths).position_secs, 33.0);
+
+        write_config_owner(&paths, Some(2));
+        let result = save_session_until(
+            &paths,
+            &new,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(result.unwrap(), SaveOutcome::SkippedOwnerMismatch);
+        assert_eq!(load_session(&paths).owner_user_id, Some(1));
     }
 }
