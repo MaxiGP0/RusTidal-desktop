@@ -125,6 +125,7 @@ mod tests {
             id,
             title: title.to_owned(),
             artists: vec![ArtistRef {
+                id: None,
                 name: artist.to_owned(),
             }],
             added_at: added_at.map(str::to_owned),
@@ -137,6 +138,7 @@ mod tests {
             id,
             title: title.to_owned(),
             artist: Some(ArtistRef {
+                id: None,
                 name: artist.to_owned(),
             }),
             added_at: added_at.map(str::to_owned),

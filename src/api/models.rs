@@ -8,7 +8,18 @@ pub const OPENAPI_BASE_V2: &str = "https://openapi.tidal.com/v2";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ArtistRef {
+    /// Numeric Tidal artist id when the source relationship carried one.
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
     pub name: String,
+}
+
+impl ArtistRef {
+    /// Numeric Tidal artist id when known (`None` for zero/absent ids).
+    pub fn artist_id(&self) -> Option<u64> {
+        self.id.filter(|id| *id != 0)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

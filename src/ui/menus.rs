@@ -17,6 +17,25 @@ fn menu_item(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
     ui.add_enabled(enabled, egui::Button::new(label)).clicked()
 }
 
+/// Credited artist identity for "Go to artist": only a real numeric id parsed
+/// from `ArtistRef` counts. Display-name matches are never used because two
+/// different artists can share a name and the opened profile is actionable
+/// (Follow/Unfollow mutates that id).
+fn track_artist_target(track: &Track) -> Option<(u64, String)> {
+    track
+        .artists
+        .iter()
+        .chain(track.artist.iter())
+        .find_map(|artist| artist.artist_id().map(|id| (id, artist.name.clone())))
+}
+
+fn album_artist_target(album: &Album) -> Option<(u64, String)> {
+    album
+        .artist
+        .as_ref()
+        .and_then(|artist| artist.artist_id().map(|id| (id, artist.name.clone())))
+}
+
 /// Where the tracks of `album_id` currently stand for Play / Add to queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AlbumTracksAccess {
@@ -47,8 +66,7 @@ fn album_tracks_access(app: &App, album_id: u64) -> AlbumTracksAccess {
 pub fn track_context_menu(ui: &mut egui::Ui, app: &mut App, track: &Track) {
     let s = i18n::strings(app.lang);
     let album_id = track.album_id().filter(|id| *id != 0);
-    let artist_name = track.artist_name().to_owned();
-    let artist_id = app.resolve_artist_id_by_name(&artist_name);
+    let artist_target = track_artist_target(track);
     let favorite_known = app.library.loaded[LibraryTab::Tracks.index()];
     let is_favorite = app.is_track_favorite(track.id);
     let share_url = track.share_url();
@@ -80,9 +98,9 @@ pub fn track_context_menu(ui: &mut egui::Ui, app: &mut App, track: &Track) {
         app.set_track_favorite(track.id, !is_favorite);
         ui.close();
     }
-    if menu_item(ui, s.go_to_artist, artist_id.is_some()) {
-        if let Some(id) = artist_id {
-            app.open_artist(id, artist_name);
+    if menu_item(ui, s.go_to_artist, artist_target.is_some()) {
+        if let Some((id, name)) = artist_target {
+            app.open_artist(id, name);
         }
         ui.close();
     }
@@ -111,8 +129,7 @@ pub fn album_context_menu(ui: &mut egui::Ui, app: &mut App, album: &Album) {
     let s = i18n::strings(app.lang);
     let access = album_tracks_access(app, album.id);
     let tracks_action_enabled = access != AlbumTracksAccess::Loading;
-    let artist_name = album.artist_name().to_owned();
-    let artist_id = app.resolve_artist_id_by_name(&artist_name);
+    let artist_target = album_artist_target(album);
     let favorite_known = app.library.loaded[LibraryTab::Albums.index()];
     let is_favorite = app.is_album_favorite(album.id);
     let share_url = album.share_url();
@@ -154,9 +171,9 @@ pub fn album_context_menu(ui: &mut egui::Ui, app: &mut App, album: &Album) {
         app.set_album_favorite(album.id, !is_favorite);
         ui.close();
     }
-    if menu_item(ui, s.go_to_artist, artist_id.is_some()) {
-        if let Some(id) = artist_id {
-            app.open_artist(id, artist_name);
+    if menu_item(ui, s.go_to_artist, artist_target.is_some()) {
+        if let Some((id, name)) = artist_target {
+            app.open_artist(id, name);
         }
         ui.close();
     }
@@ -390,6 +407,7 @@ mod tests {
             title: "Lanterns".to_owned(),
             duration: 200,
             artists: vec![ArtistRef {
+                id: Some(77),
                 name: "Band".to_owned(),
             }],
             album: Some(Album {
@@ -534,7 +552,8 @@ mod tests {
     fn track_menu_artist_and_like_items_disable_without_known_state() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut cmd_rx, _tx) = test_app(&dir);
-        let track = sample_track(6);
+        let mut track = sample_track(6);
+        track.artists[0].id = None;
         let ctx = egui::Context::default();
 
         // Membership unknown: Like is disabled and never mutates.
@@ -545,13 +564,129 @@ mod tests {
         assert!(!app.is_track_favorite(6));
         assert!(cmd_rx.try_recv().is_err());
 
-        // No followed artists / open artist can resolve "Band": Go to artist is
-        // disabled and does not navigate.
+        // The credited artist has no id: Go to artist is disabled and never
+        // resolves by display name.
         let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
             track_context_menu(ui, app, &track);
         });
         output.drop_without_applying_deltas();
         assert_eq!(app.view, View::Home);
+    }
+
+    #[test]
+    fn go_to_artist_uses_real_artist_id_and_never_display_name_ambiguity() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx, _tx) = test_app(&dir);
+        app.library.artists.push(crate::api::Artist {
+            id: 77,
+            name: "Band".to_owned(),
+            ..Default::default()
+        });
+        app.library.loaded[2] = true;
+        let ctx = egui::Context::default();
+
+        // 1. A same-name followed artist must not capture a track whose
+        //    credited ArtistRef has no id.
+        let mut anonymous_track = sample_track(30);
+        anonymous_track.artists[0].id = None;
+        let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
+            track_context_menu(ui, app, &anonymous_track);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.view,
+            View::Home,
+            "Go to artist must stay disabled without a real artist id, even with a same-name followed artist"
+        );
+
+        // 2. Same for album credits: a display-name match is never enough.
+        let anonymous_album = Album {
+            id: 9,
+            title: "Record".to_owned(),
+            artist: Some(ArtistRef {
+                id: None,
+                name: "Band".to_owned(),
+            }),
+            ..Album::default()
+        };
+        let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
+            album_context_menu(ui, app, &anonymous_album);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.view,
+            View::Home,
+            "album Go to artist must stay disabled when the album artist has no id"
+        );
+
+        // 3. A track with a real artist id opens exactly that id, even though
+        //    followed artist 77 shares the same display name "Band".
+        let mut identified_track = sample_track(31);
+        identified_track.artists[0].id = Some(88);
+        let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
+            track_context_menu(ui, app, &identified_track);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.view,
+            View::Artist {
+                id: 88,
+                name: "Band".to_owned()
+            },
+            "Go to artist must open the credited artist id, not the same-name followed artist"
+        );
+
+        // 4. While viewing an artist named "Band", an album credited to id 89
+        //    opens 89 (not the currently open 88). The anonymous track stays
+        //    disabled and does not reload the open artist either.
+        let _ = requests_since(&mut cmd_rx);
+        let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
+            track_context_menu(ui, app, &anonymous_track);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.view,
+            View::Artist {
+                id: 88,
+                name: "Band".to_owned()
+            }
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "anonymous track menu must not reload the open same-name artist"
+        );
+
+        let identified_album = Album {
+            id: 10,
+            title: "Other Record".to_owned(),
+            artist: Some(ArtistRef {
+                id: Some(89),
+                name: "Band".to_owned(),
+            }),
+            ..Album::default()
+        };
+        let output = click_label(&ctx, &mut app, "Go to artist", |ui, app| {
+            album_context_menu(ui, app, &identified_album);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.view,
+            View::Artist {
+                id: 89,
+                name: "Band".to_owned()
+            },
+            "album Go to artist must open the album artist id, not the same-name open artist"
+        );
+    }
+
+    fn requests_since(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
+    ) -> Vec<(u64, ApiRequest)> {
+        let mut out = Vec::new();
+        while let Ok(WorkerCmd::Request { id, req }) = rx.try_recv() {
+            out.push((id, req));
+        }
+        out
     }
 
     #[test]
@@ -563,6 +698,7 @@ mod tests {
             id: 9,
             title: "Record".to_owned(),
             artist: Some(ArtistRef {
+                id: None,
                 name: "Band".to_owned(),
             }),
             ..Album::default()

@@ -638,6 +638,12 @@ pub struct App {
     pub artist_detail: ArtistDetailState,
     /// Track waiting for the Task 16 "add to playlist" picker.
     pub pending_add_to_playlist: Option<u64>,
+    /// Newest radio request id whose response may still replace the queue.
+    /// Cleared when a newer radio starts or the user selects other playback.
+    radio_intent: Option<RequestId>,
+    /// Playback attempt waiting for mpv's `Started` to confirm a radio start;
+    /// only that confirmation shows the `radio_started` success toast.
+    radio_confirm_attempt: Option<u64>,
     /// Album id whose detail/tracks are currently loaded in `album_detail`.
     album_detail_id: u64,
     /// Active album detail requests (used to reject stale responses).
@@ -892,6 +898,8 @@ impl App {
             album_detail_id: 0,
             album_requests: None,
             artist_requests: None,
+            radio_intent: None,
+            radio_confirm_attempt: None,
             search: SearchState::default(),
             search_active: [None; 4],
             search_owned_ids_loading: false,
@@ -979,6 +987,8 @@ impl App {
             album_detail_id: 0,
             album_requests: None,
             artist_requests: None,
+            radio_intent: None,
+            radio_confirm_attempt: None,
             search: SearchState::default(),
             search_active: [None; 4],
             search_owned_ids_loading: false,
@@ -1316,32 +1326,6 @@ impl App {
     /// True when `artist_detail` holds the state loaded for `id`.
     pub fn artist_detail_matches(&self, id: u64) -> bool {
         self.artist_detail.id == id
-    }
-
-    /// Resolves an artist name to an id when it is known from the followed
-    /// artists or from the artist view currently open. Tidal `ArtistRef`s in
-    /// albums/tracks carry only a name, so menus cannot always resolve one.
-    pub fn resolve_artist_id_by_name(&self, name: &str) -> Option<u64> {
-        let needle = name.trim();
-        if needle.is_empty() {
-            return None;
-        }
-        if let View::Artist {
-            id,
-            name: view_name,
-        } = &self.view
-            && self.artist_detail.id == *id
-            && *id != 0
-            && (view_name.trim().eq_ignore_ascii_case(needle)
-                || self.artist_detail.name.trim().eq_ignore_ascii_case(needle))
-        {
-            return Some(*id);
-        }
-        self.library
-            .artists
-            .iter()
-            .find(|artist| artist.id != 0 && artist.name.trim().eq_ignore_ascii_case(needle))
-            .map(|artist| artist.id)
     }
 
     /// Opens `View::Album(id)` and dispatches the album header + tracks
@@ -1830,28 +1814,28 @@ impl App {
     }
 
     /// Starts a track radio station (`RadioTrack` -> `PendingKind::RadioTracks`).
+    /// A newer radio request supersedes any earlier pending one.
     pub fn start_radio_track(&mut self, track_id: u64) {
-        if self
-            .try_send(
-                ApiRequest::RadioTrack { track_id },
-                PendingKind::RadioTracks,
-            )
-            .is_none()
-        {
-            self.radio_dispatch_failed();
+        self.radio_intent = None;
+        match self.try_send(
+            ApiRequest::RadioTrack { track_id },
+            PendingKind::RadioTracks,
+        ) {
+            Some(request_id) => self.radio_intent = Some(request_id),
+            None => self.radio_dispatch_failed(),
         }
     }
 
     /// Starts an artist radio station (`RadioArtist` -> `PendingKind::RadioTracks`).
+    /// A newer radio request supersedes any earlier pending one.
     pub fn start_radio_artist(&mut self, artist_id: u64) {
-        if self
-            .try_send(
-                ApiRequest::RadioArtist { artist_id },
-                PendingKind::RadioTracks,
-            )
-            .is_none()
-        {
-            self.radio_dispatch_failed();
+        self.radio_intent = None;
+        match self.try_send(
+            ApiRequest::RadioArtist { artist_id },
+            PendingKind::RadioTracks,
+        ) {
+            Some(request_id) => self.radio_intent = Some(request_id),
+            None => self.radio_dispatch_failed(),
         }
     }
 
@@ -1861,12 +1845,29 @@ impl App {
         self.toast(ToastLevel::Error, message);
     }
 
-    fn handle_radio_tracks_response(&mut self, result: Result<ApiPayload, ApiError>) {
+    fn handle_radio_tracks_response(
+        &mut self,
+        request_id: RequestId,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        // Only the newest radio intent may commit. A delayed response for an
+        // earlier radio request (or one superseded by user playback/queue
+        // changes) is ignored entirely: no queue change, no shuffle persist,
+        // no toast.
+        if self.radio_intent != Some(request_id) {
+            return;
+        }
+        self.radio_intent = None;
         let strings = i18n::strings(self.lang);
         match result {
             Ok(ApiPayload::Tracks(tracks)) if !tracks.is_empty() => {
+                // `play_now` clears any previous radio confirmation and starts
+                // a fresh playback attempt; the success toast is deferred until
+                // mpv confirms that attempt with `Started`.
                 self.play_now(&tracks, 0, false);
-                self.toast(ToastLevel::Success, strings.radio_started);
+                if self.queue.current().is_some() {
+                    self.radio_confirm_attempt = Some(self.playback.attempt);
+                }
             }
             Ok(ApiPayload::Tracks(_)) => {
                 self.toast(ToastLevel::Error, strings.radio_empty);
@@ -1896,6 +1897,8 @@ impl App {
     /// Resets album/artist detail state, the pending add-to-playlist track and
     /// toasts (sign-out, session expiry, fresh login adoption, failed login).
     fn clear_detail_state(&mut self) {
+        self.radio_intent = None;
+        self.radio_confirm_attempt = None;
         self.album_detail = AlbumDetailState::default();
         self.artist_detail = ArtistDetailState::default();
         self.pending_add_to_playlist = None;
@@ -1921,6 +1924,8 @@ impl App {
     /// loading details surface a retryable error and pending entries release.
     fn settle_detail_on_worker_disconnect(&mut self) {
         let strings = i18n::strings(self.lang);
+        // A radio request still pending when the worker dies can never answer.
+        self.radio_intent = None;
         if let Some(reqs) = self.album_requests.take() {
             if self.album_detail_id == reqs.album_id {
                 if reqs.album.is_some() && self.album_detail.error.is_none() {
@@ -3442,6 +3447,7 @@ impl App {
     }
 
     fn fail_player_dispatch(&mut self) {
+        self.radio_confirm_attempt = None;
         self.clear_awaiting_start();
         self.playback.play_request = None;
         self.playback.quality = None;
@@ -3485,6 +3491,8 @@ impl App {
     /// sources so nothing can be replayed. The old owner's `session.json` is
     /// left untouched (signed out again).
     fn withdraw_playback_for_session_end(&mut self) {
+        self.radio_intent = None;
+        self.radio_confirm_attempt = None;
         self.covers.cancel_pending();
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
@@ -3601,6 +3609,8 @@ impl App {
     }
 
     fn begin_track(&mut self, track: QueueTrack, retire_current: bool) {
+        // A new attempt always invalidates any pending radio confirmation.
+        self.radio_confirm_attempt = None;
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
         self.clear_awaiting_start();
         if retire_current {
@@ -3643,6 +3653,11 @@ impl App {
     /// `shuffle` is applied before `play_now` so `start` stays first.
     #[allow(dead_code)] // Wired by the view tasks (albums, playlists, search).
     pub fn play_now(&mut self, tracks: &[Track], start: usize, shuffle: bool) {
+        // An explicit playback selection supersedes any pending radio intent
+        // and cancels an unconfirmed radio start. (The radio response handler
+        // re-arms `radio_confirm_attempt` for its own fresh attempt.)
+        self.radio_intent = None;
+        self.radio_confirm_attempt = None;
         let queue_tracks: Vec<QueueTrack> = tracks.iter().map(QueueTrack::from).collect();
         if shuffle != self.queue.shuffle_enabled() {
             self.queue.toggle_shuffle();
@@ -3659,6 +3674,9 @@ impl App {
     /// Appends tracks to the queue and refreshes the prefetched next entry.
     #[allow(dead_code)] // Wired by the view tasks (add to queue).
     pub fn enqueue_tracks(&mut self, tracks: &[Track]) {
+        // The user changed the queue: a pending radio response must no longer
+        // replace it.
+        self.radio_intent = None;
         let queue_tracks: Vec<QueueTrack> = tracks.iter().map(QueueTrack::from).collect();
         self.queue.enqueue(&queue_tracks);
         self.mark_session_dirty();
@@ -3668,6 +3686,8 @@ impl App {
     /// Inserts `track` right after the current entry and refreshes the prefetch.
     #[allow(dead_code)] // Wired by the view tasks ("play next").
     pub fn play_next_track(&mut self, track: &Track) {
+        // Inserting a track changes the queue: supersede pending radio intent.
+        self.radio_intent = None;
         self.queue.play_next(QueueTrack::from(track));
         self.mark_session_dirty();
         self.update_prefetch();
@@ -3682,6 +3702,8 @@ impl App {
                 if self.playback.current_source.is_some() {
                     self.send_player(PlayerCmd::TogglePause);
                 } else if let Some(track) = self.queue.current().cloned() {
+                    self.radio_intent = None;
+                    self.radio_confirm_attempt = None;
                     let resume = self.playback.resume_at;
                     self.start_track(track);
                     self.playback.resume_at = resume;
@@ -3690,6 +3712,8 @@ impl App {
             PlaybackStatus::Loading => {}
             PlaybackStatus::Stopped | PlaybackStatus::Error(_) => {
                 if let Some(track) = self.queue.current().cloned() {
+                    self.radio_intent = None;
+                    self.radio_confirm_attempt = None;
                     let resume = self.playback.resume_at;
                     self.start_track(track);
                     self.playback.resume_at = resume;
@@ -3702,6 +3726,8 @@ impl App {
     /// either retires the current lifecycle and starts the next entry, or stops
     /// at the end of the queue.
     pub fn next_manual(&mut self) {
+        self.radio_intent = None;
+        self.radio_confirm_attempt = None;
         match self.queue.advance(false) {
             NextAction::Play(track) => self.start_track(track),
             NextAction::ReplayCurrent => self.replay_current_inner(true),
@@ -3712,6 +3738,8 @@ impl App {
     /// Previous button: restarts the current track after 3 s (or at the start
     /// of the order), otherwise moves back one entry.
     pub fn previous_manual(&mut self) {
+        self.radio_intent = None;
+        self.radio_confirm_attempt = None;
         let position = self.current_position();
         match self.queue.previous(position) {
             NextAction::Play(track) => self.start_track(track),
@@ -4059,6 +4087,7 @@ impl App {
     /// for that retry.
     fn fail_awaiting_start_watchdog(&mut self) {
         tracing::warn!("watchdog de Started agotado; se requiere reintento manual");
+        self.radio_confirm_attempt = None;
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
@@ -4192,6 +4221,7 @@ impl App {
                     return;
                 }
                 tracing::warn!("mpv informó un error de reproducción");
+                self.radio_confirm_attempt = None;
                 let current = self.current_position();
                 self.playback.position_base = current;
                 self.playback.position_at = None;
@@ -4205,6 +4235,7 @@ impl App {
                     return;
                 }
                 tracing::warn!("mpv no está disponible");
+                self.radio_confirm_attempt = None;
                 let current = self.current_position();
                 self.playback.position_base = current;
                 self.playback.position_at = None;
@@ -4256,6 +4287,13 @@ impl App {
             if let Some(pos) = self.playback.resume_at.take() {
                 self.playback.position_base = pos;
                 self.send_player(PlayerCmd::Seek(pos));
+            }
+            // Radio success is only announced once mpv confirms the exact
+            // playback attempt that the radio response started.
+            if self.radio_confirm_attempt == Some(self.playback.attempt) {
+                self.radio_confirm_attempt = None;
+                let message = i18n::strings(self.lang).radio_started.to_owned();
+                self.toast(ToastLevel::Success, message);
             }
             // Task 17 hooks the lyrics request for the now-playing track here.
             self.update_prefetch();
@@ -4323,6 +4361,7 @@ impl App {
     /// immediately. EOF adoption passes `false`: B waits for its `Started`
     /// (or NextFailed/watchdog recovery).
     fn adopt_prefetched_track(&mut self, track: QueueTrack, stream: StreamInfo, confirmed: bool) {
+        self.radio_confirm_attempt = None;
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
         self.playback.watchdog_retried = false;
         self.playback.track = Some(track.clone());
@@ -4425,6 +4464,9 @@ impl App {
     /// Current-track stream resolution failed: surface a toast and apply the
     /// failure policy (skip ahead, stopping after [`MAX_STREAM_FAILURES`]).
     fn handle_current_stream_failure(&mut self) {
+        // A failed stream can never confirm the pending radio start, even if
+        // fallback tracks from the radio queue later begin playing.
+        self.radio_confirm_attempt = None;
         let message = i18n::strings(self.lang).stream_error.to_owned();
         self.toast(ToastLevel::Error, message);
         self.playback.play_request = None;
@@ -4454,6 +4496,7 @@ impl App {
     }
 
     fn stop_at_failure_cap(&mut self) {
+        self.radio_confirm_attempt = None;
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
@@ -4471,6 +4514,9 @@ impl App {
     /// Releases in-flight playback request markers for responses ignored by the
     /// session/generation gate so `Loading` can never hang forever.
     fn abandon_playback_request(&mut self, id: RequestId) {
+        if self.radio_intent == Some(id) {
+            self.radio_intent = None;
+        }
         if self.playback.play_request.is_some_and(|(req, _)| req == id) {
             self.playback.play_request = None;
             self.clear_awaiting_start();
@@ -4494,6 +4540,7 @@ impl App {
     /// true for manual restarts (Stop + ClearNext first) and false after a
     /// natural EOF where mpv already ended the entry.
     fn replay_current_inner(&mut self, retire_current: bool) {
+        self.radio_confirm_attempt = None;
         let Some(track) = self
             .queue
             .current()
@@ -4528,6 +4575,7 @@ impl App {
     /// queued next entry is cleared and the bar returns to its empty state when
     /// the queue has no current entry.
     fn stop_playback_internal(&mut self) {
+        self.radio_confirm_attempt = None;
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
@@ -4843,7 +4891,7 @@ impl App {
                         self.handle_artist_bio_response(id, artist_id, result);
                     }
                     Some(PendingKind::RadioTracks) => {
-                        self.handle_radio_tracks_response(result);
+                        self.handle_radio_tracks_response(id, result);
                     }
                     None => self.abandon_playback_request(id),
                 }
@@ -5497,6 +5545,8 @@ mod tests {
             album_detail_id: 0,
             album_requests: None,
             artist_requests: None,
+            radio_intent: None,
+            radio_confirm_attempt: None,
             search: SearchState::default(),
             search_active: [None; 4],
             search_owned_ids_loading: false,
@@ -7892,6 +7942,7 @@ mod tests {
                 ..Album::default()
             }),
             artists: vec![ArtistRef {
+                id: None,
                 name: "Band".to_owned(),
             }],
             ..Track::default()
@@ -13915,6 +13966,8 @@ mod tests {
         assert!(!app.artist_detail_matches(77));
         assert!(app.album_requests.is_none());
         assert!(app.artist_requests.is_none());
+        assert!(app.radio_intent.is_none());
+        assert!(app.radio_confirm_attempt.is_none());
     }
 
     #[test]
@@ -14670,21 +14723,45 @@ mod tests {
         assert_eq!(env.app.queue.current().map(|t| t.id), Some(11));
         assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(11));
-        assert_eq!(
-            env.app
+        assert!(
+            !env.app
                 .toasts
                 .items
-                .last()
-                .map(|t| (t.level, t.text.as_str())),
-            Some((crate::ui::toast::ToastLevel::Success, strings.radio_started))
+                .iter()
+                .any(|t| t.text == strings.radio_started),
+            "queue acceptance is not playback confirmation: no success toast before Started"
         );
         let (resolve_id, resolve_req) = expect_api_request(&mut env.api_cmds);
         assert!(matches!(
             resolve_req,
             ApiRequest::ResolveStream { track_id: 11, .. }
         ));
-        env.app.pending.remove(&resolve_id);
+        respond_stream(&mut env, resolve_id, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            !env.app
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.text == strings.radio_started),
+            "Play dispatch is still unconfirmed until mpv reports Started"
+        );
+        env.app.handle_player_event(PlayerEvent::Started);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Success, strings.radio_started)),
+            "radio_started success toast fires when Started confirms the radio attempt"
+        );
+        // Discard any prefetch request issued for the next radio entry.
+        let prefetch = requests_since(&mut env.api_cmds);
+        for (id, _) in prefetch {
+            env.app.pending.remove(&id);
+        }
 
         // Empty radio result: error toast and the current queue is untouched.
         env.app.start_radio_artist(9);
@@ -14902,6 +14979,8 @@ mod tests {
         let _ = requests_since(&mut rx);
         app.pending_add_to_playlist = Some(5);
         app.toast(crate::ui::toast::ToastLevel::Info, "visible toast");
+        app.radio_intent = Some(900);
+        app.radio_confirm_attempt = Some(901);
         app.artist_detail.id = 77;
         app.artist_detail.loading = true;
         app.sign_out();
@@ -14930,6 +15009,8 @@ mod tests {
         app2.open_album(42);
         let _ = requests_since(&mut rx2);
         app2.pending_add_to_playlist = Some(9);
+        app2.radio_intent = Some(902);
+        app2.radio_confirm_attempt = Some(903);
         app2.toast(crate::ui::toast::ToastLevel::Success, "radio started");
         app2.handle_api_event(ApiEvent::SessionExpired {
             session_generation: 1,
@@ -15503,5 +15584,291 @@ mod tests {
         assert!(env.app.artist_requests.is_none());
         assert!(env.app.artist_detail.picture.is_none());
         assert!(env.app.artist_detail.top_tracks.is_empty());
+    }
+
+    #[test]
+    fn radio_stream_failure_or_mpv_error_before_started_never_toasts_radio_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        let radio_started = strings.radio_started;
+        let stream_error = strings.stream_error;
+
+        // Stream resolution fails for the radio's first track.
+        env.app.start_radio_track(5);
+        let requests = requests_since(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(11, 100), sample_track(12, 120)]),
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(11));
+        let (resolve_id, resolve_req) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            resolve_req,
+            ApiRequest::ResolveStream { track_id: 11, .. }
+        ));
+        respond_err(
+            &mut env.app,
+            resolve_id,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert!(
+            env.app.toasts.items.iter().any(|t| t.text == stream_error),
+            "the stream failure itself is surfaced"
+        );
+        assert!(
+            !env.app.toasts.items.iter().any(|t| t.text == radio_started),
+            "a failed stream before Started must never toast radio_started"
+        );
+
+        // Even when the fallback next radio track later resolves and starts,
+        // the unconfirmed radio attempt never produces the success toast.
+        let (next_resolve_id, next_req) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            next_req,
+            ApiRequest::ResolveStream { track_id: 12, .. }
+        ));
+        respond_stream(&mut env, next_resolve_id, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(
+            !env.app.toasts.items.iter().any(|t| t.text == radio_started),
+            "radio_started must stay cleared after a pre-Started failure"
+        );
+
+        // mpv reports an error after Play dispatch but before Started.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.start_radio_artist(3);
+        let requests = requests_since(&mut env2.api_cmds);
+        respond_ok(
+            &mut env2.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(21, 100)]),
+        );
+        let (resolve_id, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, resolve_id, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            !env2
+                .app
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.text == radio_started)
+        );
+        env2.app
+            .handle_player_event(PlayerEvent::Error("decode failed".into()));
+        assert!(matches!(env2.app.playback.status, PlaybackStatus::Error(_)));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::Started);
+        assert!(
+            !env2
+                .app
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.text == radio_started),
+            "mpv error before Started must never show radio_started"
+        );
+    }
+
+    #[test]
+    fn radio_intent_superseded_by_user_playback_or_newer_radio_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        let radio_started = strings.radio_started;
+
+        // 1. User play_now while the radio request is pending: the delayed
+        //    radio success must not replace the user's selection or toast.
+        let user_track = sample_track(50, 90);
+        env.app.start_radio_track(1);
+        let requests = requests_since(&mut env.api_cmds);
+        let radio1 = requests[0].0;
+        env.app.play_now(&[user_track.clone()], 0, false);
+        let _ = requests_since(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            radio1,
+            ApiPayload::Tracks(vec![sample_track(101, 100)]),
+        );
+        assert_eq!(
+            env.app.queue.current().map(|t| t.id),
+            Some(50),
+            "stale radio must not replace the user's play_now queue"
+        );
+        assert_eq!(env.app.queue.len(), 1);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(50));
+        assert!(
+            env.app.toasts.items.is_empty(),
+            "stale radio success must not toast: {:?}",
+            env.app
+                .toasts
+                .items
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        // 2. Enqueuing tracks while radio is pending also invalidates it;
+        //    a delayed error/empty response is ignored too (no error toast).
+        let _ = requests_since(&mut env.api_cmds);
+        env.app.start_radio_track(2);
+        let requests = requests_since(&mut env.api_cmds);
+        let radio2 = requests[0].0;
+        env.app.enqueue_tracks(&[sample_track(51, 80)]);
+        respond_err(
+            &mut env.app,
+            radio2,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert!(
+            env.app.toasts.items.is_empty(),
+            "stale radio error must not toast"
+        );
+        assert_eq!(
+            env.app.queue.len(),
+            2,
+            "the user's enqueued tracks must survive"
+        );
+
+        // 3. play_next_track also invalidates a pending radio request.
+        let _ = requests_since(&mut env.api_cmds);
+        env.app.start_radio_track(21);
+        let requests = requests_since(&mut env.api_cmds);
+        let radio21 = requests[0].0;
+        env.app.play_next_track(&sample_track(52, 70));
+        respond_ok(
+            &mut env.app,
+            radio21,
+            ApiPayload::Tracks(vec![sample_track(102, 100)]),
+        );
+        assert_eq!(
+            env.app
+                .queue
+                .playback_order()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![50, 52, 51]
+        );
+        assert!(env.app.toasts.items.is_empty());
+
+        // 4. Manual next invalidates the pending radio request.
+        let _ = requests_since(&mut env.api_cmds);
+        env.app.start_radio_track(22);
+        let requests = requests_since(&mut env.api_cmds);
+        let radio22 = requests[0].0;
+        env.app.next_manual();
+        let _ = requests_since(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            radio22,
+            ApiPayload::Tracks(vec![sample_track(103, 100)]),
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(52));
+        assert!(
+            !env.app.toasts.items.iter().any(|t| t.text == radio_started),
+            "superseded radio must not toast"
+        );
+
+        // 5. Newer radio supersedes older radio; the older response is
+        //    ignored and the newer one replaces the queue and plays.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.start_radio_track(3);
+        let requests = requests_since(&mut env2.api_cmds);
+        let radio_a = requests[0].0;
+        env2.app.start_radio_artist(4);
+        let requests = requests_since(&mut env2.api_cmds);
+        let radio_b = requests[0].0;
+        respond_ok(
+            &mut env2.app,
+            radio_a,
+            ApiPayload::Tracks(vec![sample_track(201, 100)]),
+        );
+        assert!(
+            env2.app.queue.is_empty(),
+            "superseded radio A must not replace the queue"
+        );
+        assert!(env2.app.toasts.items.is_empty());
+        respond_ok(
+            &mut env2.app,
+            radio_b,
+            ApiPayload::Tracks(vec![sample_track(202, 100), sample_track(203, 110)]),
+        );
+        assert_eq!(
+            env2.app
+                .queue
+                .playback_order()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![202, 203],
+            "the current radio replaces the queue"
+        );
+        assert_eq!(env2.app.queue.current().map(|t| t.id), Some(202));
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Loading);
+        assert!(
+            !env2
+                .app
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.text == radio_started),
+            "no success toast before playback is confirmed"
+        );
+        let (resolve_id, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, resolve_id, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::Started);
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(
+            env2.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Success, strings.radio_started))
+        );
+        let toast_count = env2.app.toasts.items.len();
+        env2.app.handle_player_event(PlayerEvent::Started);
+        assert_eq!(
+            env2.app.toasts.items.len(),
+            toast_count,
+            "a duplicate Started must not repeat radio_started"
+        );
+
+        // 6. A newer radio request on top of playing playback is still
+        //    current and replaces the queue when it returns.
+        let _ = requests_since(&mut env2.api_cmds);
+        env2.app.start_radio_track(6);
+        let requests = requests_since(&mut env2.api_cmds);
+        respond_ok(
+            &mut env2.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(204, 90)]),
+        );
+        assert_eq!(
+            env2.app
+                .queue
+                .playback_order()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![204]
+        );
+        assert_eq!(env2.app.queue.current().map(|t| t.id), Some(204));
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env2.app.playback.track.as_ref().map(|t| t.id), Some(204));
     }
 }

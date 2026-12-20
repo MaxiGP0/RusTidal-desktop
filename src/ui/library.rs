@@ -440,6 +440,7 @@ mod tests {
                 title: "Beta Song".to_owned(),
                 duration: 180,
                 artists: vec![ArtistRef {
+                    id: None,
                     name: "Artist One".to_owned(),
                 }],
                 ..Default::default()
@@ -556,6 +557,7 @@ mod tests {
             id: 5,
             title: "Discovery".to_owned(),
             artist: Some(ArtistRef {
+                id: None,
                 name: "Daft Punk".to_owned(),
             }),
             ..Default::default()

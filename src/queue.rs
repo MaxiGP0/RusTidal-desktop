@@ -2024,13 +2024,16 @@ mod tests {
             title: "Ocean Drive".to_owned(),
             duration: 245,
             artist: Some(ArtistRef {
+                id: None,
                 name: "Fallback".to_owned(),
             }),
             artists: vec![
                 ArtistRef {
+                    id: None,
                     name: "Duke Dumont".to_owned(),
                 },
                 ArtistRef {
+                    id: None,
                     name: "Feature".to_owned(),
                 },
             ],
@@ -2094,6 +2097,7 @@ mod tests {
             id: 6,
             title: "Single".to_owned(),
             artist: Some(ArtistRef {
+                id: None,
                 name: "Solo".to_owned(),
             }),
             album: Some(Album {

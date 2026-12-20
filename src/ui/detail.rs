@@ -136,7 +136,11 @@ fn inline_error(ui: &mut egui::Ui, message: &str, retry_label: &str, on_retry: i
 /// Library/Search behavior.
 fn membership_banner(ui: &mut egui::Ui, app: &mut App, tab: LibraryTab, s: &'static Strings) {
     let index = tab.index();
-    if app.library.loaded[index] || app.library.loading[index] {
+    // Only an in-flight load hides the error: an uncertain favorite/follow
+    // change whose reconciliation load failed keeps `loaded == true`, and the
+    // detail view must still expose that error and its Retry so the user can
+    // recover without navigating back to Library.
+    if app.library.loading[index] {
         return;
     }
     let Some(message) = app.library.errors[index].clone() else {
@@ -756,22 +760,94 @@ mod tests {
         texts.iter().any(|text| text.contains(needle))
     }
 
-    fn render(app: &mut App) -> Vec<String> {
-        let ctx = egui::Context::default();
-        let input = egui::RawInput {
+    fn screen_input() -> egui::RawInput {
+        egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 800.0))),
             ..Default::default()
-        };
-        let output = ctx.run_ui(input, |ui| {
+        }
+    }
+
+    fn render_with_input(
+        ctx: &egui::Context,
+        app: &mut App,
+        input: egui::RawInput,
+    ) -> egui::FullOutput {
+        ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| match app.view.clone() {
                 crate::app::View::Album(id) => show_album(ui, app, id),
                 crate::app::View::Artist { id, name } => show_artist(ui, app, id, &name),
                 _ => {}
             });
-        });
+        })
+    }
+
+    fn render_with(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
+        render_with_input(ctx, app, screen_input())
+    }
+
+    fn render(app: &mut App) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let output = render_with(&ctx, app);
         let texts = rendered_texts(&output);
         output.drop_without_applying_deltas();
         texts
+    }
+
+    fn text_center(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+        fn walk(shape: &Shape, needle: &str, out: &mut Option<Pos2>) {
+            match shape {
+                Shape::Text(text) => {
+                    if out.is_none() && text.galley.text() == needle {
+                        *out = Some(text.pos + text.galley.size() / 2.0);
+                    }
+                }
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    /// Presses and releases the primary pointer on the first text matching
+    /// `label` in the current frame.
+    fn click_label(ctx: &egui::Context, app: &mut App, label: &str) {
+        let output = render_with(ctx, app);
+        let pos =
+            text_center(&output, label).unwrap_or_else(|| panic!("label {label:?} not rendered"));
+        output.drop_without_applying_deltas();
+        let press = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..screen_input()
+        };
+        let output = render_with_input(ctx, app, press);
+        output.drop_without_applying_deltas();
+        let release = egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..screen_input()
+        };
+        let output = render_with_input(ctx, app, release);
+        output.drop_without_applying_deltas();
     }
 
     fn track(id: u64, title: &str, duration: u32, number: u32, tag: &str) -> Track {
@@ -781,6 +857,7 @@ mod tests {
             duration,
             track_number: Some(number),
             artists: vec![crate::api::ArtistRef {
+                id: None,
                 name: "Daft Punk".to_owned(),
             }],
             album: Some(Album {
@@ -802,6 +879,7 @@ mod tests {
             number_of_tracks: Some(2),
             release_date: Some("2001-03-12".to_owned()),
             artist: Some(crate::api::ArtistRef {
+                id: None,
                 name: "Daft Punk".to_owned(),
             }),
             media_metadata: Some(MediaMetadata {
@@ -1040,6 +1118,7 @@ mod tests {
             release_date: Some("2001-03-12".to_owned()),
             album_type: Some(kind.to_owned()),
             artist: Some(crate::api::ArtistRef {
+                id: None,
                 name: "Daft Punk".to_owned(),
             }),
             media_metadata: Some(MediaMetadata {
@@ -1394,5 +1473,130 @@ mod tests {
         assert!(has(&texts, "Could not load the artist."), "{texts:?}");
         assert!(has(&texts, "Retry"), "{texts:?}");
         assert!(!has(&texts, "Loading…"), "{texts:?}");
+    }
+
+    #[test]
+    fn membership_banner_shows_with_loaded_cache_and_retry_recovers() {
+        use crate::app::LibraryTab;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_app(&dir);
+        let strings = i18n::strings(env.app.lang);
+        // Membership is cached as loaded (as after an uncertain favorite
+        // change whose reconciliation load then failed): the banner and its
+        // Retry must still be visible.
+        env.app.library.loaded[LibraryTab::Albums.index()] = true;
+        env.app.library.loaded[LibraryTab::Tracks.index()] = true;
+        env.app.library.errors[LibraryTab::Albums.index()] =
+            Some(strings.library_state_unconfirmed.to_owned());
+        env.app.open_album(42);
+        let requests = drain_requests(&mut env.cmds);
+        let album_req = find_request(&requests, |r| matches!(r, ApiRequest::Album { id: 42 }));
+        let tracks_req = find_request(&requests, |r| {
+            matches!(r, ApiRequest::AlbumTracks { id: 42 })
+        });
+        respond(
+            &mut env.app,
+            album_req,
+            Ok(ApiPayload::AlbumDetail {
+                album: discovery_album(),
+                cover: None,
+            }),
+        );
+        respond(
+            &mut env.app,
+            tracks_req,
+            Ok(ApiPayload::Tracks(vec![track(
+                1,
+                "One More Time",
+                320,
+                1,
+                "LOSSLESS",
+            )])),
+        );
+
+        // Album favorites banner (albums membership cached as loaded).
+        let ctx = egui::Context::default();
+        let texts = render(&mut env.app);
+        assert!(
+            has(&texts, strings.library_state_unconfirmed),
+            "loaded album favorites with an error must still show the banner: {texts:?}"
+        );
+        assert!(has(&texts, "Retry"), "{texts:?}");
+        click_label(&ctx, &mut env.app, "Retry");
+        let retry = drain_requests(&mut env.cmds);
+        assert_eq!(retry.len(), 1, "unexpected retry requests: {retry:?}");
+        assert!(matches!(retry[0].1, ApiRequest::FavoriteAlbums));
+        respond(
+            &mut env.app,
+            retry[0].0,
+            Ok(ApiPayload::FavoriteAlbums(FavoriteAlbums {
+                albums: vec![discovery_album()],
+                member_ids: [42].into_iter().collect(),
+            })),
+        );
+        let texts = render(&mut env.app);
+        assert!(
+            !has(&texts, strings.library_state_unconfirmed),
+            "successful Retry must clear the banner: {texts:?}"
+        );
+        assert!(!has(&texts, "Retry"), "{texts:?}");
+        assert!(env.app.is_album_favorite(42));
+
+        // Track favorites banner (tracks membership cached as loaded).
+        env.app.library.errors[LibraryTab::Tracks.index()] =
+            Some(strings.library_state_unconfirmed.to_owned());
+        let texts = render(&mut env.app);
+        assert!(
+            has(&texts, strings.library_state_unconfirmed),
+            "loaded track favorites with an error must still show the banner: {texts:?}"
+        );
+        assert!(has(&texts, "Retry"), "{texts:?}");
+        click_label(&ctx, &mut env.app, "Retry");
+        let retry = drain_requests(&mut env.cmds);
+        assert_eq!(retry.len(), 1, "unexpected retry requests: {retry:?}");
+        assert!(matches!(retry[0].1, ApiRequest::FavoriteTracks));
+        respond(
+            &mut env.app,
+            retry[0].0,
+            Ok(ApiPayload::FavoriteTracks(FavoriteTracks::default())),
+        );
+        let texts = render(&mut env.app);
+        assert!(
+            !has(&texts, strings.library_state_unconfirmed) && !has(&texts, "Retry"),
+            "successful tracks Retry must clear the banner: {texts:?}"
+        );
+
+        // Artist follows banner (artists membership cached as loaded).
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_app(&dir2);
+        let strings2 = i18n::strings(env2.app.lang);
+        env2.app.library.loaded[LibraryTab::Artists.index()] = true;
+        env2.app.library.loaded[LibraryTab::Tracks.index()] = true;
+        env2.app.open_artist(77, "Daft Punk".to_owned());
+        let _ = drain_requests(&mut env2.cmds);
+        env2.app.library.errors[LibraryTab::Artists.index()] =
+            Some(strings2.library_state_unconfirmed.to_owned());
+        let ctx2 = egui::Context::default();
+        let texts = render(&mut env2.app);
+        assert!(
+            has(&texts, strings2.library_state_unconfirmed),
+            "loaded artist follows with an error must still show the banner: {texts:?}"
+        );
+        assert!(has(&texts, "Retry"), "{texts:?}");
+        click_label(&ctx2, &mut env2.app, "Retry");
+        let retry = drain_requests(&mut env2.cmds);
+        assert_eq!(retry.len(), 1, "unexpected retry requests: {retry:?}");
+        assert!(matches!(retry[0].1, ApiRequest::FavoriteArtists));
+        respond(
+            &mut env2.app,
+            retry[0].0,
+            Ok(ApiPayload::FavoriteArtists(FavoriteArtists::default())),
+        );
+        let texts = render(&mut env2.app);
+        assert!(
+            !has(&texts, strings2.library_state_unconfirmed) && !has(&texts, "Retry"),
+            "successful artist Retry must clear the banner: {texts:?}"
+        );
     }
 }

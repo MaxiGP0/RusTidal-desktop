@@ -228,6 +228,7 @@ mod tests {
         assert_eq!(tracks[0].title, "One More Time");
         assert_eq!(tracks[0].duration, 320);
         assert_eq!(tracks[0].artist_names(), "Daft Punk");
+        assert_eq!(tracks[0].artists[0].id, Some(8847));
         assert_eq!(tracks[0].album_id(), Some(55));
         assert_eq!(tracks[0].album_title(), "Discovery");
         assert_eq!(tracks[0].quality_badge(), Some("MAX"));
