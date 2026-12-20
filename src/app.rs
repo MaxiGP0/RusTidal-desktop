@@ -1,18 +1,19 @@
 //! Application state and eframe integration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::api::{
-    ApiError, ApiEvent, ApiHandle, ApiPayload, ApiRequest, ClockFn, INITIAL_SESSION_GENERATION,
-    LOGIN_CANCELLED_CODE, PlaylistKind, RequestId, StreamInfo, TokenUpdate, Track,
-    spawn_api_worker, system_clock,
+    Album, ApiError, ApiEvent, ApiHandle, ApiPayload, ApiRequest, Artist, ClockFn,
+    INITIAL_SESSION_GENERATION, LOGIN_CANCELLED_CODE, Playlist, PlaylistKind, RequestId,
+    StreamInfo, TokenUpdate, Track, spawn_api_worker, system_clock,
 };
 use crate::config::{
-    self, Config, ConfigWriter, CredentialBinding, Paths, RepeatMode, RightPanelTab, WriteOutcome,
+    self, Config, ConfigWriter, CredentialBinding, Paths, RepeatMode, RightPanelTab, SortKey,
+    WriteOutcome,
 };
 use crate::covers::CoverCache;
 use crate::i18n::{self, Language, LanguagePref};
@@ -25,14 +26,49 @@ use crate::ui;
 /// instead of skipping forever.
 pub const MAX_STREAM_FAILURES: u8 = 5;
 
-/// Tabs of the Library view (consumed by the Library UI task).
-#[allow(dead_code)] // Variants are wired by the Library UI task.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Tabs of the Library view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LibraryTab {
+    #[default]
     Tracks,
     Albums,
     Artists,
     Playlists,
+}
+
+impl LibraryTab {
+    pub const ALL: [LibraryTab; 4] = [
+        LibraryTab::Tracks,
+        LibraryTab::Albums,
+        LibraryTab::Artists,
+        LibraryTab::Playlists,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            LibraryTab::Tracks => 0,
+            LibraryTab::Albums => 1,
+            LibraryTab::Artists => 2,
+            LibraryTab::Playlists => 3,
+        }
+    }
+}
+
+/// Loaded favorites/follows and per-tab load bookkeeping for the Library view.
+#[derive(Default)]
+pub struct LibraryState {
+    pub tab: LibraryTab,
+    pub tracks: Vec<Track>,
+    pub albums: Vec<Album>,
+    pub artists: Vec<Artist>,
+    pub playlists: Vec<Playlist>,
+    pub owned_ids: HashSet<String>,
+    pub loaded: [bool; 4],
+    pub loading: [bool; 4],
+    pub errors: [Option<String>; 4],
+    pub favorite_track_ids: HashSet<u64>,
+    pub favorite_album_ids: HashSet<u64>,
+    pub followed_artist_ids: HashSet<u64>,
 }
 
 /// Routable views of the shell.
@@ -78,9 +114,53 @@ pub enum LoginUiState {
 /// one variant per pending load/mutation.
 pub enum PendingKind {
     /// `ResolveStream` for the track becoming current (`start_track`).
-    PlayNow { track_id: u64 },
+    PlayNow {
+        track_id: u64,
+    },
     /// `ResolveStream` for the next track queued into mpv (`update_prefetch`).
-    PrefetchNext { track_id: u64 },
+    PrefetchNext {
+        track_id: u64,
+    },
+    FavoriteTracks,
+    FavoriteAlbums,
+    FavoriteArtists,
+    UserPlaylists,
+    OwnedPlaylistIds,
+    SetFavoriteTrack {
+        track_id: u64,
+        favorite: bool,
+    },
+    SetFavoriteAlbum {
+        album_id: u64,
+        favorite: bool,
+    },
+    SetFollowArtist {
+        artist_id: u64,
+        follow: bool,
+    },
+}
+
+/// Target of a favorite/follow mutation so responses can revert or reconcile
+/// the right collection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MutationTarget {
+    Track(u64),
+    Album(u64),
+    Artist(u64),
+}
+
+/// True when a failed favorite/follow mutation may still have been committed
+/// on Tidal: transport/timeout/parse failures and the unknown-outcome 3xx,
+/// 429 and 5xx answers that the worker marks with "outcome unknown". Direct
+/// 4xx rejections and `Unauthorized` are definitive and never reach this.
+fn mutation_outcome_unknown(err: &ApiError) -> bool {
+    match err {
+        ApiError::Transport(_) => true,
+        ApiError::Unauthorized(_) => false,
+        ApiError::Api { status, message } => {
+            *status == 429 || *status >= 500 || message.contains("outcome unknown")
+        }
+    }
 }
 
 /// Playback state shown by the now-playing bar.
@@ -318,6 +398,8 @@ pub struct App {
     volume_before_mute: u8,
     /// Active transient message (playback/stream errors).
     pub toast: Option<Toast>,
+    /// Library (favorites/follows) state.
+    pub library: LibraryState,
     /// When set, a contended startup/fresh-login session load is retried.
     session_restore_retry_at: Option<Instant>,
     /// Fresh login finished before `/sessions` supplied the account id; wait
@@ -535,6 +617,7 @@ impl App {
             last_session_save: Instant::now(),
             volume_before_mute,
             toast: None,
+            library: LibraryState::default(),
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
         }
@@ -606,6 +689,7 @@ impl App {
             last_session_save: Instant::now(),
             volume_before_mute,
             toast: None,
+            library: LibraryState::default(),
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
         }
@@ -767,7 +851,347 @@ impl App {
     }
 
     /// Hook where later tasks trigger the view-specific loads.
-    fn on_view_entered(&mut self) {}
+    fn on_view_entered(&mut self) {
+        if let View::Library(tab) = self.view {
+            self.library.tab = tab;
+            self.load_library_tab(tab);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Library (favorites/follows)
+    // -----------------------------------------------------------------
+
+    /// Switches the shell to the Library view on `tab` and triggers any
+    /// missing loads. Switching between Library tabs replaces the view without
+    /// growing the back stack; entering Library from another view pushes it.
+    pub fn open_library_tab(&mut self, tab: LibraryTab) {
+        self.library.tab = tab;
+        if matches!(self.view, View::Library(_)) {
+            self.view = View::Library(tab);
+            self.on_view_entered();
+        } else {
+            self.open_view(View::Library(tab));
+        }
+    }
+
+    /// Sends the tab's request(s) if its data is neither loaded nor loading.
+    pub fn load_library_tab(&mut self, tab: LibraryTab) {
+        self.start_library_load(tab, false);
+    }
+
+    /// Explicit Retry: re-issues the tab's request(s) even after a failure.
+    pub fn retry_library_tab(&mut self, tab: LibraryTab) {
+        self.start_library_load(tab, true);
+    }
+
+    /// Returns the persisted sort key for `tab`.
+    pub fn library_sort(&self, tab: LibraryTab) -> SortKey {
+        match tab {
+            LibraryTab::Tracks => self.config.prefs.sorts.tracks,
+            LibraryTab::Albums => self.config.prefs.sorts.albums,
+            LibraryTab::Artists => self.config.prefs.sorts.artists,
+            LibraryTab::Playlists => self.config.prefs.sorts.playlists,
+        }
+    }
+
+    /// Updates the tab's sort preference and persists the config.
+    pub fn set_library_sort(&mut self, tab: LibraryTab, key: SortKey) {
+        let slot = match tab {
+            LibraryTab::Tracks => &mut self.config.prefs.sorts.tracks,
+            LibraryTab::Albums => &mut self.config.prefs.sorts.albums,
+            LibraryTab::Artists => &mut self.config.prefs.sorts.artists,
+            LibraryTab::Playlists => &mut self.config.prefs.sorts.playlists,
+        };
+        if *slot != key {
+            *slot = key;
+            self.save_config();
+        }
+    }
+
+    pub fn is_track_favorite(&self, id: u64) -> bool {
+        self.library.favorite_track_ids.contains(&id)
+    }
+
+    pub fn is_album_favorite(&self, id: u64) -> bool {
+        self.library.favorite_album_ids.contains(&id)
+    }
+
+    pub fn is_artist_followed(&self, id: u64) -> bool {
+        self.library.followed_artist_ids.contains(&id)
+    }
+
+    /// Optimistically updates the track favorite set and sends the mutation.
+    pub fn set_track_favorite(&mut self, track_id: u64, favorite: bool) {
+        if favorite {
+            self.library.favorite_track_ids.insert(track_id);
+        } else {
+            self.library.favorite_track_ids.remove(&track_id);
+        }
+        self.send(
+            ApiRequest::SetFavoriteTrack { track_id, favorite },
+            PendingKind::SetFavoriteTrack { track_id, favorite },
+        );
+    }
+
+    /// Optimistically updates the album favorite set and sends the mutation.
+    pub fn set_album_favorite(&mut self, album_id: u64, favorite: bool) {
+        if favorite {
+            self.library.favorite_album_ids.insert(album_id);
+        } else {
+            self.library.favorite_album_ids.remove(&album_id);
+        }
+        self.send(
+            ApiRequest::SetFavoriteAlbum { album_id, favorite },
+            PendingKind::SetFavoriteAlbum { album_id, favorite },
+        );
+    }
+
+    /// Optimistically updates the followed-artist set and sends the mutation.
+    pub fn set_artist_follow(&mut self, artist_id: u64, follow: bool) {
+        if follow {
+            self.library.followed_artist_ids.insert(artist_id);
+        } else {
+            self.library.followed_artist_ids.remove(&artist_id);
+        }
+        self.send(
+            ApiRequest::SetFollowArtist { artist_id, follow },
+            PendingKind::SetFollowArtist { artist_id, follow },
+        );
+    }
+
+    fn start_library_load(&mut self, tab: LibraryTab, force: bool) {
+        let index = tab.index();
+        if self.library.loading[index] || (!force && self.library.loaded[index]) {
+            return;
+        }
+        self.library.errors[index] = None;
+        self.library.loading[index] = true;
+        match tab {
+            LibraryTab::Tracks => {
+                self.send(ApiRequest::FavoriteTracks, PendingKind::FavoriteTracks);
+            }
+            LibraryTab::Albums => {
+                self.send(ApiRequest::FavoriteAlbums, PendingKind::FavoriteAlbums);
+            }
+            LibraryTab::Artists => {
+                self.send(ApiRequest::FavoriteArtists, PendingKind::FavoriteArtists);
+            }
+            LibraryTab::Playlists => {
+                self.send(ApiRequest::UserPlaylists, PendingKind::UserPlaylists);
+                self.send(ApiRequest::OwnedPlaylistIds, PendingKind::OwnedPlaylistIds);
+            }
+        }
+    }
+
+    fn handle_favorite_tracks_response(&mut self, result: Result<ApiPayload, ApiError>) {
+        let index = LibraryTab::Tracks.index();
+        self.library.loading[index] = false;
+        match result {
+            Ok(ApiPayload::Tracks(tracks)) => {
+                self.library.favorite_track_ids = tracks.iter().map(|track| track.id).collect();
+                self.library.tracks = tracks;
+                self.library.loaded[index] = true;
+                self.library.errors[index] = None;
+            }
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al cargar pistas favoritas");
+                self.library.errors[index] =
+                    Some(i18n::strings(self.lang).library_load_failed.to_owned());
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "no se pudieron cargar las pistas favoritas");
+                self.library.errors[index] =
+                    Some(i18n::strings(self.lang).library_load_failed.to_owned());
+            }
+        }
+    }
+
+    fn handle_favorite_albums_response(&mut self, result: Result<ApiPayload, ApiError>) {
+        let index = LibraryTab::Albums.index();
+        self.library.loading[index] = false;
+        match result {
+            Ok(ApiPayload::Albums(albums)) => {
+                self.library.favorite_album_ids = albums.iter().map(|album| album.id).collect();
+                self.library.albums = albums;
+                self.library.loaded[index] = true;
+                self.library.errors[index] = None;
+            }
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al cargar álbumes favoritos");
+                self.library.errors[index] =
+                    Some(i18n::strings(self.lang).library_load_failed.to_owned());
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "no se pudieron cargar los álbumes favoritos");
+                self.library.errors[index] =
+                    Some(i18n::strings(self.lang).library_load_failed.to_owned());
+            }
+        }
+    }
+
+    fn handle_favorite_artists_response(&mut self, result: Result<ApiPayload, ApiError>) {
+        let index = LibraryTab::Artists.index();
+        self.library.loading[index] = false;
+        match result {
+            Ok(ApiPayload::Artists(artists)) => {
+                self.library.followed_artist_ids = artists.iter().map(|artist| artist.id).collect();
+                self.library.artists = artists;
+                self.library.loaded[index] = true;
+                self.library.errors[index] = None;
+            }
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al cargar artistas seguidos");
+                self.library.errors[index] =
+                    Some(i18n::strings(self.lang).library_load_failed.to_owned());
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "no se pudieron cargar los artistas seguidos");
+                self.library.errors[index] =
+                    Some(i18n::strings(self.lang).library_load_failed.to_owned());
+            }
+        }
+    }
+
+    fn handle_user_playlists_response(&mut self, result: Result<ApiPayload, ApiError>) {
+        let index = LibraryTab::Playlists.index();
+        match result {
+            Ok(ApiPayload::Playlists(playlists)) => self.library.playlists = playlists,
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al cargar playlists");
+                if self.library.errors[index].is_none() {
+                    self.library.errors[index] =
+                        Some(i18n::strings(self.lang).library_load_failed.to_owned());
+                }
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "no se pudieron cargar las playlists");
+                if self.library.errors[index].is_none() {
+                    self.library.errors[index] =
+                        Some(i18n::strings(self.lang).library_load_failed.to_owned());
+                }
+            }
+        }
+        self.finish_playlists_load();
+    }
+
+    fn handle_owned_playlist_ids_response(&mut self, result: Result<ApiPayload, ApiError>) {
+        let index = LibraryTab::Playlists.index();
+        match result {
+            Ok(ApiPayload::OwnedPlaylistIds(ids)) => self.library.owned_ids = ids,
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al cargar playlists propias");
+                if self.library.errors[index].is_none() {
+                    self.library.errors[index] =
+                        Some(i18n::strings(self.lang).library_load_failed.to_owned());
+                }
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "no se pudieron cargar las playlists propias");
+                if self.library.errors[index].is_none() {
+                    self.library.errors[index] =
+                        Some(i18n::strings(self.lang).library_load_failed.to_owned());
+                }
+            }
+        }
+        self.finish_playlists_load();
+    }
+
+    /// The Playlists tab issues two requests (`UserPlaylists` +
+    /// `OwnedPlaylistIds`); it only settles once neither remains in flight.
+    fn finish_playlists_load(&mut self) {
+        let index = LibraryTab::Playlists.index();
+        let still_pending = self.pending.values().any(|kind| {
+            matches!(
+                kind,
+                PendingKind::UserPlaylists | PendingKind::OwnedPlaylistIds
+            )
+        });
+        if still_pending {
+            return;
+        }
+        self.library.loading[index] = false;
+        self.library.loaded[index] = self.library.errors[index].is_none();
+    }
+
+    fn handle_favorite_mutation_result(
+        &mut self,
+        target: MutationTarget,
+        desired: bool,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        match result {
+            Ok(ApiPayload::Unit) => {}
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al actualizar un favorito");
+                self.reconcile_mutation_target(target);
+            }
+            Err(err) if mutation_outcome_unknown(&err) => {
+                tracing::warn!(
+                    reason = %err,
+                    "resultado incierto al actualizar un favorito; recargando la colección"
+                );
+                self.reconcile_mutation_target(target);
+            }
+            Err(_) => {
+                self.revert_mutation_target(target, desired);
+                let strings = i18n::strings(self.lang);
+                let message = match target {
+                    MutationTarget::Artist(_) => strings.toast_follow_failed,
+                    MutationTarget::Track(_) | MutationTarget::Album(_) => {
+                        strings.toast_favorite_failed
+                    }
+                };
+                self.push_toast(message.to_owned());
+            }
+        }
+    }
+
+    /// Reverts a definitely-rejected mutation, but only when no newer toggle
+    /// has already replaced the optimistic value.
+    fn revert_mutation_target(&mut self, target: MutationTarget, desired: bool) {
+        match target {
+            MutationTarget::Track(id) => {
+                if self.library.favorite_track_ids.contains(&id) == desired {
+                    if desired {
+                        self.library.favorite_track_ids.remove(&id);
+                    } else {
+                        self.library.favorite_track_ids.insert(id);
+                    }
+                }
+            }
+            MutationTarget::Album(id) => {
+                if self.library.favorite_album_ids.contains(&id) == desired {
+                    if desired {
+                        self.library.favorite_album_ids.remove(&id);
+                    } else {
+                        self.library.favorite_album_ids.insert(id);
+                    }
+                }
+            }
+            MutationTarget::Artist(id) => {
+                if self.library.followed_artist_ids.contains(&id) == desired {
+                    if desired {
+                        self.library.followed_artist_ids.remove(&id);
+                    } else {
+                        self.library.followed_artist_ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Outcome-unknown mutation: reload the authoritative collection so the
+    /// optimistic state is reconciled from server data instead of reverted
+    /// blindly. Keeps the tab loaded while reloading so rows stay visible.
+    fn reconcile_mutation_target(&mut self, target: MutationTarget) {
+        let tab = match target {
+            MutationTarget::Track(_) => LibraryTab::Tracks,
+            MutationTarget::Album(_) => LibraryTab::Albums,
+            MutationTarget::Artist(_) => LibraryTab::Artists,
+        };
+        self.start_library_load(tab, true);
+    }
 
     /// Persists the current configuration synchronously under the per-profile
     /// lock, logging (never panicking) on error. Background flows use the
@@ -880,6 +1304,7 @@ impl App {
         self.login_attempt = None;
         self.pending_login_save = None;
         self.pending.clear();
+        self.library = LibraryState::default();
         self.withdraw_playback_for_session_end();
         self.offline = false;
         self.sign_out_result = None;
@@ -2226,6 +2651,7 @@ impl App {
                     self.session_active = false;
                     self.session_reconnecting = false;
                     self.pending.clear();
+                    self.library = LibraryState::default();
                     self.withdraw_playback_for_session_end();
                     self.offline = false;
                     self.renewal_desired = false;
@@ -2268,6 +2694,42 @@ impl App {
                     }
                     Some(PendingKind::PrefetchNext { track_id }) => {
                         self.handle_prefetch_response(id, track_id, result);
+                    }
+                    Some(PendingKind::FavoriteTracks) => {
+                        self.handle_favorite_tracks_response(result);
+                    }
+                    Some(PendingKind::FavoriteAlbums) => {
+                        self.handle_favorite_albums_response(result);
+                    }
+                    Some(PendingKind::FavoriteArtists) => {
+                        self.handle_favorite_artists_response(result);
+                    }
+                    Some(PendingKind::UserPlaylists) => {
+                        self.handle_user_playlists_response(result);
+                    }
+                    Some(PendingKind::OwnedPlaylistIds) => {
+                        self.handle_owned_playlist_ids_response(result);
+                    }
+                    Some(PendingKind::SetFavoriteTrack { track_id, favorite }) => {
+                        self.handle_favorite_mutation_result(
+                            MutationTarget::Track(track_id),
+                            favorite,
+                            result,
+                        );
+                    }
+                    Some(PendingKind::SetFavoriteAlbum { album_id, favorite }) => {
+                        self.handle_favorite_mutation_result(
+                            MutationTarget::Album(album_id),
+                            favorite,
+                            result,
+                        );
+                    }
+                    Some(PendingKind::SetFollowArtist { artist_id, follow }) => {
+                        self.handle_favorite_mutation_result(
+                            MutationTarget::Artist(artist_id),
+                            follow,
+                            result,
+                        );
                     }
                     None => self.abandon_playback_request(id),
                 }
@@ -2592,6 +3054,7 @@ impl App {
         self.session_write_dirty = false;
         self.login = LoginUiState::Idle;
         self.login_attempt = None;
+        self.library = LibraryState::default();
         self.replace_view(View::Home);
         self.rescope_session_after_login();
         if follow_up_needed {
@@ -2627,6 +3090,7 @@ impl App {
         self.session_active = false;
         self.session_reconnecting = false;
         self.pending.clear();
+        self.library = LibraryState::default();
         self.withdraw_playback_for_session_end();
         self.offline = false;
         self.renewal_desired = false;
@@ -2654,6 +3118,7 @@ impl App {
         self.session_active = false;
         self.session_reconnecting = false;
         self.pending.clear();
+        self.library = LibraryState::default();
         self.withdraw_playback_for_session_end();
         self.renewal_desired = false;
         if let Err(signout_err) = self.api.sign_out() {
@@ -2879,6 +3344,7 @@ mod tests {
             last_session_save: Instant::now(),
             volume_before_mute,
             toast: None,
+            library: LibraryState::default(),
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
         };
@@ -7374,5 +7840,551 @@ mod tests {
         );
         assert!(path.is_file());
         assert_eq!(server.request_count(), 2);
+    }
+
+    // ---------------------------------------------------------------------
+    // Library (favorites/follows) tests (fake API channels, no network)
+    // ---------------------------------------------------------------------
+
+    fn sample_album(id: u64, title: &str) -> Album {
+        Album {
+            id,
+            title: title.to_owned(),
+            ..Album::default()
+        }
+    }
+
+    fn respond_ok(app: &mut App, id: RequestId, payload: ApiPayload) {
+        app.handle_api_event(ApiEvent::Response {
+            id,
+            session_generation: 1,
+            result: Ok(payload),
+        });
+    }
+
+    fn respond_err(app: &mut App, id: RequestId, error: ApiError) {
+        app.handle_api_event(ApiEvent::Response {
+            id,
+            session_generation: 1,
+            result: Err(error),
+        });
+    }
+
+    fn fill_library(app: &mut App) {
+        app.library.tracks = vec![sample_track(1, 180)];
+        app.library.albums = vec![sample_album(2, "Record")];
+        app.library.artists = vec![crate::api::Artist {
+            id: 3,
+            name: "Band".to_owned(),
+            ..Default::default()
+        }];
+        app.library.playlists = vec![crate::api::Playlist {
+            uuid: "owned".to_owned(),
+            title: "Mine".to_owned(),
+            ..Default::default()
+        }];
+        app.library.owned_ids.insert("owned".to_owned());
+        app.library.loaded = [true; 4];
+        app.library.favorite_track_ids.insert(1);
+        app.library.favorite_album_ids.insert(2);
+        app.library.followed_artist_ids.insert(3);
+    }
+
+    fn assert_library_cleared(app: &App) {
+        assert!(app.library.tracks.is_empty());
+        assert!(app.library.albums.is_empty());
+        assert!(app.library.artists.is_empty());
+        assert!(app.library.playlists.is_empty());
+        assert!(app.library.owned_ids.is_empty());
+        assert_eq!(app.library.loaded, [false; 4]);
+        assert_eq!(app.library.loading, [false; 4]);
+        assert!(app.library.errors.iter().all(Option::is_none));
+        assert!(app.library.favorite_track_ids.is_empty());
+        assert!(app.library.favorite_album_ids.is_empty());
+        assert!(app.library.followed_artist_ids.is_empty());
+        assert_eq!(app.library.tab, LibraryTab::Tracks);
+    }
+
+    #[test]
+    fn library_loads_tracks_populates_favorites_and_guards_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+
+        app.open_library_tab(LibraryTab::Tracks);
+        assert_eq!(app.view, View::Library(LibraryTab::Tracks));
+        assert_eq!(app.library.tab, LibraryTab::Tracks);
+        assert_eq!(app.nav_stack, vec![View::Home]);
+        assert!(app.library.loading[0]);
+        assert!(!app.library.loaded[0]);
+        let (req_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+
+        // Switching tabs inside Library replaces the view without growing history.
+        app.open_library_tab(LibraryTab::Albums);
+        assert_eq!(app.nav_stack, vec![View::Home]);
+        let (albums_req, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteAlbums));
+        app.load_library_tab(LibraryTab::Albums);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "loading guard must prevent duplicate requests"
+        );
+
+        respond_ok(
+            &mut app,
+            req_id,
+            ApiPayload::Tracks(vec![sample_track(11, 180), sample_track(22, 200)]),
+        );
+        assert!(app.library.loaded[0]);
+        assert!(!app.library.loading[0]);
+        assert!(app.library.errors[0].is_none());
+        assert_eq!(app.library.tracks.len(), 2);
+        assert!(app.is_track_favorite(11) && app.is_track_favorite(22));
+        assert!(!app.is_track_favorite(33));
+        app.load_library_tab(LibraryTab::Tracks);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "an already loaded tab must not re-request"
+        );
+
+        // Album load fills favorites the same way.
+        respond_ok(
+            &mut app,
+            albums_req,
+            ApiPayload::Albums(vec![sample_album(5, "Five")]),
+        );
+        assert!(app.library.loaded[1]);
+        assert!(app.is_album_favorite(5));
+        assert!(!app.is_album_favorite(6));
+    }
+
+    #[test]
+    fn library_failed_load_surfaces_error_and_retry_reissues() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+
+        app.open_library_tab(LibraryTab::Artists);
+        let (req_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteArtists));
+        respond_err(
+            &mut app,
+            req_id,
+            ApiError::Api {
+                status: 400,
+                message: "bad request".to_owned(),
+            },
+        );
+        assert!(!app.library.loaded[2]);
+        assert!(!app.library.loading[2]);
+        assert_eq!(
+            app.library.errors[2].as_deref(),
+            Some(i18n::strings(app.lang).library_load_failed)
+        );
+
+        app.retry_library_tab(LibraryTab::Artists);
+        assert!(app.library.errors[2].is_none());
+        assert!(app.library.loading[2]);
+        let (retry_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteArtists));
+        respond_ok(
+            &mut app,
+            retry_id,
+            ApiPayload::Artists(vec![crate::api::Artist {
+                id: 8,
+                name: "Eight".to_owned(),
+                ..Default::default()
+            }]),
+        );
+        assert!(app.library.loaded[2]);
+        assert!(!app.library.loading[2]);
+        assert!(app.is_artist_followed(8));
+    }
+
+    #[test]
+    fn library_playlists_waits_for_both_responses_and_handles_partial_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+
+        app.open_library_tab(LibraryTab::Playlists);
+        assert!(app.library.loading[3]);
+        let (playlists_req, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::UserPlaylists));
+        let (owned_req, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::OwnedPlaylistIds));
+
+        let owned_playlist = crate::api::Playlist {
+            uuid: "mine".to_owned(),
+            title: "Mine".to_owned(),
+            playlist_type: Some("USER".to_owned()),
+            ..Default::default()
+        };
+        respond_ok(
+            &mut app,
+            playlists_req,
+            ApiPayload::Playlists(vec![owned_playlist]),
+        );
+        assert!(
+            app.library.loading[3] && !app.library.loaded[3],
+            "playlists only finish loading once owned ids arrive too"
+        );
+        respond_ok(
+            &mut app,
+            owned_req,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["mine".to_owned()])),
+        );
+        assert!(app.library.loaded[3]);
+        assert!(!app.library.loading[3]);
+        assert!(app.library.errors[3].is_none());
+        assert_eq!(app.library.playlists.len(), 1);
+        assert_eq!(
+            app.library.playlists[0].kind(&app.library.owned_ids),
+            PlaylistKind::Yours
+        );
+
+        // Partial failure: the first error waits for the other in-flight part,
+        // then surfaces Retry without marking the tab loaded.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        app2.open_library_tab(LibraryTab::Playlists);
+        let (p_req, _) = expect_api_request(&mut cmd_rx2);
+        let (o_req, _) = expect_api_request(&mut cmd_rx2);
+        respond_ok(
+            &mut app2,
+            p_req,
+            ApiPayload::Playlists(vec![sample_playlist("saved")]),
+        );
+        respond_err(&mut app2, o_req, ApiError::Transport("offline".to_owned()));
+        assert!(!app2.library.loading[3]);
+        assert!(!app2.library.loaded[3]);
+        assert!(app2.library.errors[3].is_some());
+
+        app2.retry_library_tab(LibraryTab::Playlists);
+        assert!(app2.library.errors[3].is_none());
+        assert!(app2.library.loading[3]);
+        let (p_req2, req) = expect_api_request(&mut cmd_rx2);
+        assert!(matches!(req, ApiRequest::UserPlaylists));
+        let (o_req2, req) = expect_api_request(&mut cmd_rx2);
+        assert!(matches!(req, ApiRequest::OwnedPlaylistIds));
+        respond_err(&mut app2, p_req2, ApiError::Transport("offline".to_owned()));
+        assert!(
+            app2.library.loading[3],
+            "an error must not finish the load while the other part is in flight"
+        );
+        respond_ok(
+            &mut app2,
+            o_req2,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["mine".to_owned()])),
+        );
+        assert!(!app2.library.loading[3]);
+        assert!(!app2.library.loaded[3]);
+        assert!(app2.library.errors[3].is_some());
+    }
+
+    fn sample_playlist(uuid: &str) -> Playlist {
+        Playlist {
+            uuid: uuid.to_owned(),
+            title: "List".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn favorite_definite_rejection_reverts_optimistic_state_and_toasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+
+        app.library.favorite_track_ids.insert(7);
+        app.set_track_favorite(7, false);
+        assert!(!app.is_track_favorite(7), "optimistic removal applied");
+        let (id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 7,
+                favorite: false
+            }
+        ));
+        respond_err(
+            &mut app,
+            id,
+            ApiError::Api {
+                status: 403,
+                message: "forbidden".to_owned(),
+            },
+        );
+        assert!(
+            app.is_track_favorite(7),
+            "a definite 4xx rejection must revert the optimistic removal"
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(strings.toast_favorite_failed)
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "a definite rejection must not trigger a reconciling reload"
+        );
+
+        app.set_album_favorite(9, true);
+        assert!(app.is_album_favorite(9));
+        let (id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteAlbum {
+                album_id: 9,
+                favorite: true
+            }
+        ));
+        respond_err(
+            &mut app,
+            id,
+            ApiError::Unauthorized("session rejected".to_owned()),
+        );
+        assert!(
+            !app.is_album_favorite(9),
+            "Unauthorized is a definite rejection and must revert"
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(strings.toast_favorite_failed)
+        );
+
+        app.set_artist_follow(4, true);
+        assert!(app.is_artist_followed(4));
+        let (id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFollowArtist {
+                artist_id: 4,
+                follow: true
+            }
+        ));
+        respond_err(
+            &mut app,
+            id,
+            ApiError::Api {
+                status: 404,
+                message: "not found".to_owned(),
+            },
+        );
+        assert!(!app.is_artist_followed(4));
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(strings.toast_follow_failed)
+        );
+    }
+
+    #[test]
+    fn favorite_unknown_outcome_reloads_authoritative_collection_instead_of_reverting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app.library.favorite_track_ids = HashSet::from([1, 2]);
+        app.library.loaded[0] = true;
+
+        app.set_track_favorite(3, true);
+        assert!(app.is_track_favorite(3));
+        let (id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 3,
+                favorite: true
+            }
+        ));
+        respond_err(&mut app, id, ApiError::Transport("timeout".to_owned()));
+        assert!(
+            app.is_track_favorite(3),
+            "unknown outcome must not blindly revert the optimistic state"
+        );
+        assert!(app.library.loaded[0], "existing rows stay visible");
+        assert!(app.library.loading[0]);
+        assert!(
+            app.toast.is_none(),
+            "reconcile instead of reporting failure"
+        );
+        let (reload_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+
+        respond_ok(
+            &mut app,
+            reload_id,
+            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+        );
+        assert_eq!(app.library.tracks.len(), 1);
+        assert!(app.is_track_favorite(1));
+        assert!(
+            !app.is_track_favorite(3),
+            "authoritative reload reconciles the optimistic favorite away"
+        );
+        assert!(app.library.loaded[0] && !app.library.loading[0]);
+        assert!(app.library.errors[0].is_none());
+
+        // Worker-classified 5xx unknown outcome also reloads (album favorite).
+        app.library.loaded[1] = true;
+        app.set_album_favorite(42, true);
+        let (id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteAlbum {
+                album_id: 42,
+                favorite: true
+            }
+        ));
+        respond_err(
+            &mut app,
+            id,
+            ApiError::Api {
+                status: 503,
+                message: "set_favorite_album: outcome unknown — refresh favorites/albums before retrying: unavailable".to_owned(),
+            },
+        );
+        assert!(
+            app.is_album_favorite(42),
+            "5xx unknown outcome keeps optimistic state until reload"
+        );
+        let (album_reload, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteAlbums));
+        respond_ok(&mut app, album_reload, ApiPayload::Albums(vec![]));
+        assert!(!app.is_album_favorite(42));
+        assert!(app.library.loaded[1]);
+    }
+
+    #[test]
+    fn unknown_outcome_reload_failure_keeps_optimistic_state_and_surfaces_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app.library.favorite_track_ids = HashSet::from([1, 2]);
+        app.library.loaded[0] = true;
+
+        app.set_track_favorite(2, false);
+        let (id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 2,
+                favorite: false
+            }
+        ));
+        respond_err(
+            &mut app,
+            id,
+            ApiError::Transport("connection reset".to_owned()),
+        );
+        assert!(!app.is_track_favorite(2));
+        let (reload_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        respond_err(
+            &mut app,
+            reload_id,
+            ApiError::Transport("still offline".to_owned()),
+        );
+        assert!(
+            !app.is_track_favorite(2),
+            "failed reconcile keeps the optimistic display instead of corrupting it"
+        );
+        assert!(
+            app.library.loaded[0],
+            "rows stay visible with an error banner"
+        );
+        assert!(!app.library.loading[0]);
+        assert!(app.library.errors[0].is_some());
+
+        app.retry_library_tab(LibraryTab::Tracks);
+        assert!(app.library.errors[0].is_none());
+        assert!(app.library.loading[0]);
+        let (retry_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        respond_ok(
+            &mut app,
+            retry_id,
+            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+        );
+        assert!(app.is_track_favorite(1));
+        assert!(!app.is_track_favorite(2));
+        assert!(app.library.loaded[0]);
+
+        // Follow unknown outcome reloads FavoriteArtists and reconciles followed ids.
+        app.library.artists = vec![crate::api::Artist {
+            id: 5,
+            name: "Five".to_owned(),
+            ..Default::default()
+        }];
+        app.library.followed_artist_ids = HashSet::from([5]);
+        app.library.loaded[2] = true;
+        app.set_artist_follow(5, false);
+        let (id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFollowArtist {
+                artist_id: 5,
+                follow: false
+            }
+        ));
+        respond_err(&mut app, id, ApiError::Transport("timeout".to_owned()));
+        assert!(!app.is_artist_followed(5));
+        let (reload_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteArtists));
+        respond_ok(
+            &mut app,
+            reload_id,
+            ApiPayload::Artists(vec![crate::api::Artist {
+                id: 5,
+                name: "Five".to_owned(),
+                ..Default::default()
+            }]),
+        );
+        assert!(app.is_artist_followed(5));
+    }
+
+    #[test]
+    fn sign_out_expiry_and_fresh_login_clear_library_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        fill_library(&mut app);
+        app.sign_out();
+        assert_library_cleared(&app);
+
+        // Session expiry clears the library of that account as well.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        fill_library(&mut app2);
+        app2.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 1,
+            detail: "invalid_grant".to_owned(),
+        });
+        assert_library_cleared(&app2);
+
+        // A fresh login must not expose the previous account's library either.
+        fill_library(&mut app2);
+        app2.begin_login();
+        let attempt = app2.login_attempt.expect("login attempt");
+        app2.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 2,
+            login_attempt: Some(attempt),
+            update: login_token_update("new-access", "new-refresh"),
+        });
+        app2.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: attempt,
+            result: Ok(()),
+        });
+        wait_for_login_result(&mut app2);
+        assert!(app2.signed_in());
+        assert_eq!(app2.session_generation, Some(2));
+        assert_library_cleared(&app2);
+    }
+
+    #[test]
+    fn library_sort_preferences_persist_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        assert_eq!(app.library_sort(LibraryTab::Albums), SortKey::Alpha);
+        app.set_library_sort(LibraryTab::Albums, SortKey::Artist);
+        assert_eq!(app.library_sort(LibraryTab::Albums), SortKey::Artist);
+        let saved = config::load_config(&app.paths);
+        assert_eq!(saved.prefs.sorts.albums, SortKey::Artist);
+        assert_eq!(saved.prefs.sorts.tracks, SortKey::Alpha);
     }
 }

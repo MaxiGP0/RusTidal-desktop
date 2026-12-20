@@ -79,6 +79,27 @@ pub struct Strings {
     pub quality_aac: &'static str,
     pub playback_error: &'static str,
     pub stream_error: &'static str,
+    pub library_tracks: &'static str,
+    pub library_albums: &'static str,
+    pub library_artists: &'static str,
+    pub library_playlists: &'static str,
+    pub sort_label: &'static str,
+    pub sort_alpha: &'static str,
+    pub sort_date: &'static str,
+    pub sort_artist: &'static str,
+    pub tab_yours: &'static str,
+    pub tab_saved: &'static str,
+    pub tab_tidal: &'static str,
+    pub empty_library: &'static str,
+    pub library_load_failed: &'static str,
+    pub toast_favorite_failed: &'static str,
+    pub toast_follow_failed: &'static str,
+    pub quality_max_tooltip: &'static str,
+    pub quality_hifi_tooltip: &'static str,
+    pub favorite_add: &'static str,
+    pub favorite_remove: &'static str,
+    pub more_actions: &'static str,
+    pub library_track_count: &'static str,
 }
 
 /// Resolves the UI language: an explicit preference always wins; `System`
@@ -160,6 +181,27 @@ pub static STRINGS_ES: Strings = Strings {
     quality_aac: "AAC {kbps}",
     playback_error: "Error de reproducción",
     stream_error: "No se pudo obtener el audio de esta pista",
+    library_tracks: "Pistas",
+    library_albums: "Álbumes",
+    library_artists: "Artistas",
+    library_playlists: "Playlists",
+    sort_label: "Ordenar",
+    sort_alpha: "A–Z",
+    sort_date: "Recientes",
+    sort_artist: "Por artista",
+    tab_yours: "Tuyas",
+    tab_saved: "Guardadas",
+    tab_tidal: "De Tidal",
+    empty_library: "Todavía no hay nada en tu biblioteca.",
+    library_load_failed: "No se pudo cargar la biblioteca.",
+    toast_favorite_failed: "No se pudo actualizar el favorito.",
+    toast_follow_failed: "No se pudo actualizar el artista seguido.",
+    quality_max_tooltip: "Calidad máxima (HiRes Lossless)",
+    quality_hifi_tooltip: "Calidad Hi-Fi (Lossless)",
+    favorite_add: "Agregar a favoritos",
+    favorite_remove: "Quitar de favoritos",
+    more_actions: "Más opciones",
+    library_track_count: "{count} pistas",
 };
 
 pub static STRINGS_EN: Strings = Strings {
@@ -219,6 +261,27 @@ pub static STRINGS_EN: Strings = Strings {
     quality_aac: "AAC {kbps}",
     playback_error: "Playback error",
     stream_error: "Could not get the audio stream for this track",
+    library_tracks: "Tracks",
+    library_albums: "Albums",
+    library_artists: "Artists",
+    library_playlists: "Playlists",
+    sort_label: "Sort",
+    sort_alpha: "A–Z",
+    sort_date: "Recent",
+    sort_artist: "By artist",
+    tab_yours: "Yours",
+    tab_saved: "Saved",
+    tab_tidal: "From Tidal",
+    empty_library: "Nothing in your library yet.",
+    library_load_failed: "Could not load your library.",
+    toast_favorite_failed: "Could not update the favorite.",
+    toast_follow_failed: "Could not update the followed artist.",
+    quality_max_tooltip: "Max quality (HiRes Lossless)",
+    quality_hifi_tooltip: "Hi-Fi quality (Lossless)",
+    favorite_add: "Add to favorites",
+    favorite_remove: "Remove from favorites",
+    more_actions: "More options",
+    library_track_count: "{count} tracks",
 };
 
 #[cfg(test)]
@@ -311,6 +374,27 @@ mod tests {
             quality_aac,
             playback_error,
             stream_error,
+            library_tracks,
+            library_albums,
+            library_artists,
+            library_playlists,
+            sort_label,
+            sort_alpha,
+            sort_date,
+            sort_artist,
+            tab_yours,
+            tab_saved,
+            tab_tidal,
+            empty_library,
+            library_load_failed,
+            toast_favorite_failed,
+            toast_follow_failed,
+            quality_max_tooltip,
+            quality_hifi_tooltip,
+            favorite_add,
+            favorite_remove,
+            more_actions,
+            library_track_count,
         } = *s;
         BTreeMap::from([
             ("app_name", app_name),
@@ -369,6 +453,27 @@ mod tests {
             ("quality_aac", quality_aac),
             ("playback_error", playback_error),
             ("stream_error", stream_error),
+            ("library_tracks", library_tracks),
+            ("library_albums", library_albums),
+            ("library_artists", library_artists),
+            ("library_playlists", library_playlists),
+            ("sort_label", sort_label),
+            ("sort_alpha", sort_alpha),
+            ("sort_date", sort_date),
+            ("sort_artist", sort_artist),
+            ("tab_yours", tab_yours),
+            ("tab_saved", tab_saved),
+            ("tab_tidal", tab_tidal),
+            ("empty_library", empty_library),
+            ("library_load_failed", library_load_failed),
+            ("toast_favorite_failed", toast_favorite_failed),
+            ("toast_follow_failed", toast_follow_failed),
+            ("quality_max_tooltip", quality_max_tooltip),
+            ("quality_hifi_tooltip", quality_hifi_tooltip),
+            ("favorite_add", favorite_add),
+            ("favorite_remove", favorite_remove),
+            ("more_actions", more_actions),
+            ("library_track_count", library_track_count),
         ])
     }
 
@@ -376,7 +481,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 56, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 77, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
@@ -393,7 +498,14 @@ mod tests {
 
         // Proper nouns / loanwords and technical unit formats shared verbatim
         // by both locales.
-        let shared = ["app_name", "nav_playlists", "quality_flac", "quality_aac"];
+        let shared = [
+            "app_name",
+            "nav_playlists",
+            "quality_flac",
+            "quality_aac",
+            "library_playlists",
+            "sort_alpha",
+        ];
         for (field, es_value) in &es {
             if shared.contains(field) {
                 assert_eq!(

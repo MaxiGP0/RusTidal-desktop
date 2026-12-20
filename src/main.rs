@@ -7,6 +7,7 @@ mod auth;
 mod config;
 mod covers;
 mod i18n;
+mod library;
 mod player;
 mod queue;
 mod session;

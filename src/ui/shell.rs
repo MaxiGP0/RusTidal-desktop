@@ -140,6 +140,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     }
     expire_toast(ui, app);
     let s = i18n::strings(app.lang);
+    // Widgets without `&App` (quality badge/heart tooltips) read the active
+    // language from egui temp data.
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::unique(crate::ui::widgets::LANGUAGE_TEMP_KEY),
+            app.lang,
+        );
+    });
 
     // Full-width now-playing bar first so it spans the whole window bottom
     // (side panels sit above it).
@@ -363,9 +371,13 @@ fn nav_item(ui: &mut egui::Ui, app: &mut App, item: NavItem, label: &'static str
     };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, NAV_ROW_HEIGHT), sense);
     if enabled && response.clicked() {
-        let target = item.target();
-        if app.view != target {
-            app.open_view(target);
+        if item == NavItem::Library {
+            app.open_library_tab(LibraryTab::Tracks);
+        } else {
+            let target = item.target();
+            if app.view != target {
+                app.open_view(target);
+            }
         }
     }
     let hovered = enabled && response.hovered();
@@ -506,6 +518,10 @@ fn paint_nav_icon(p: &egui::Painter, rect: Rect, item: NavItem, color: Color32) 
 fn content(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     if shows_login(&app.view, app.session_usable()) {
         app.show_login(ui);
+        return;
+    }
+    if matches!(app.view, View::Library(_)) {
+        crate::ui::library::show(ui, app);
         return;
     }
     let title = view_title(&app.view, s);
@@ -870,5 +886,86 @@ mod tests {
                 "waiting state must not start a new flow"
             );
         }
+    }
+
+    fn rendered_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn signed_in_library_view_routes_to_library_and_triggers_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::at(
+            dir.path().join("roaming").join(crate::config::APP_DIR),
+            dir.path().join("local").join(crate::config::APP_DIR),
+        );
+        let (cmds, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_event_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = crate::config::ConfigWriter::spawn(paths.clone());
+        let config = crate::config::Config {
+            access_token: Some("access".into()),
+            refresh_token: Some("refresh".into()),
+            expires_at: Some("2030-01-01T00:00:00Z".into()),
+            user_id: Some(1),
+            ..Default::default()
+        };
+        let mut app = App::new_for_tests(
+            paths,
+            config,
+            Language::En,
+            crate::api::ApiHandle { cmds },
+            api_rx,
+            writer,
+            LoginUiState::Idle,
+        );
+
+        app.open_library_tab(LibraryTab::Tracks);
+        assert_eq!(app.view, View::Library(LibraryTab::Tracks));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(crate::api::worker::WorkerCmd::Request {
+                req: crate::api::ApiRequest::FavoriteTracks,
+                ..
+            })
+        ));
+
+        // Loaded empty library renders inside the shell (no login gate).
+        app.library.loading[0] = false;
+        app.library.loaded[0] = true;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| show(ui, &mut app));
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Nothing in your library yet."),
+            "shell must render the Library view content: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Sign in with your Tidal account"),
+            "signed-in Library must not show the login title"
+        );
     }
 }

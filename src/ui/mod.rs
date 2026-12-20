@@ -3,6 +3,7 @@
 //! Every visible label comes from [`crate::i18n::strings`]; UI modules never
 //! hardcode user-facing copy.
 
+pub mod library;
 pub mod login;
 pub mod now_playing;
 pub mod shell;
