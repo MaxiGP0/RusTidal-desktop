@@ -5,7 +5,7 @@ use eframe::egui::{
 };
 
 use crate::api::{Album, Artist, Playlist, Track};
-use crate::app::App;
+use crate::app::{App, LibraryTab};
 use crate::covers::{
     CoverSize, cache_file_name, cover_bytes_uri_for_name, cover_header_valid, read_cached_cover,
 };
@@ -62,13 +62,32 @@ pub fn quality_badge(ui: &mut egui::Ui, badge: Option<&str>) {
 /// runs once per click; the returned response carries the click state,
 /// pointing-hand cursor and localized tooltip.
 pub fn heart_button(ui: &mut egui::Ui, active: bool, on_click: impl FnOnce()) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-    let hovered = response.hovered();
+    heart_button_enabled(ui, active, true, on_click)
+}
+
+/// Heart toggle that can be unavailable (`enabled == false`): renders dimmed,
+/// has no hover cursor/tooltip and ignores clicks, so rows never mutate from
+/// an unverified membership baseline.
+pub fn heart_button_enabled(
+    ui: &mut egui::Ui,
+    active: bool,
+    enabled: bool,
+    on_click: impl FnOnce(),
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
+    let hovered = enabled && response.hovered();
     if hovered {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), theme::SURFACE);
     }
-    let color = if active {
+    let color = if !enabled {
+        theme::TEXT_SECONDARY.gamma_multiply(0.35)
+    } else if active {
         theme::ACCENT
     } else if hovered {
         theme::TEXT
@@ -76,6 +95,9 @@ pub fn heart_button(ui: &mut egui::Ui, active: bool, on_click: impl FnOnce()) ->
         theme::TEXT_SECONDARY
     };
     paint_heart(ui.painter(), rect.center(), 17.0, color, active);
+    if !enabled {
+        return response;
+    }
     let strings = i18n::strings(current_language(ui));
     let tooltip = if active {
         strings.favorite_remove
@@ -89,6 +111,12 @@ pub fn heart_button(ui: &mut egui::Ui, active: bool, on_click: impl FnOnce()) ->
         on_click();
     }
     response
+}
+
+/// Row favorite/follow toggles require the corresponding membership set to be
+/// loaded successfully; until then they stay unavailable.
+fn membership_known(app: &App, tab: LibraryTab) -> bool {
+    app.library.loaded[tab.index()]
 }
 
 fn paint_heart(painter: &egui::Painter, center: Pos2, size: f32, color: Color32, filled: bool) {
@@ -281,9 +309,10 @@ pub fn show_track_row(
             )
             .on_hover_text(strings.more_actions);
         let _more_clicked = more.clicked(); // Task 14 opens the shared menu here.
+        let toggle_enabled = membership_known(app, LibraryTab::Tracks);
         let active = app.is_track_favorite(track.id);
         let toggled = std::cell::Cell::new(false);
-        let _ = heart_button(ui, active, || toggled.set(true));
+        let _ = heart_button_enabled(ui, active, toggle_enabled, || toggled.set(true));
         if toggled.get() {
             app.set_track_favorite(track.id, !active);
         }
@@ -329,9 +358,10 @@ pub fn show_album_row(ui: &mut egui::Ui, app: &mut App, album: &Album) -> bool {
     );
     child.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        let toggle_enabled = membership_known(app, LibraryTab::Albums);
         let active = app.is_album_favorite(album.id);
         let toggled = std::cell::Cell::new(false);
-        let _ = heart_button(ui, active, || toggled.set(true));
+        let _ = heart_button_enabled(ui, active, toggle_enabled, || toggled.set(true));
         if toggled.get() {
             app.set_album_favorite(album.id, !active);
         }
@@ -360,9 +390,10 @@ pub fn show_artist_row(ui: &mut egui::Ui, app: &mut App, artist: &Artist) -> boo
     two_line_text(&mut child, text_w, &artist.name, "", 14.0, 12.5);
     child.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        let toggle_enabled = membership_known(app, LibraryTab::Artists);
         let active = app.is_artist_followed(artist.id);
         let toggled = std::cell::Cell::new(false);
-        let _ = heart_button(ui, active, || toggled.set(true));
+        let _ = heart_button_enabled(ui, active, toggle_enabled, || toggled.set(true));
         if toggled.get() {
             app.set_artist_follow(artist.id, !active);
         }
@@ -1062,6 +1093,61 @@ mod tests {
         output.drop_without_applying_deltas();
         assert!(clicked, "releasing over the heart must report a click");
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn disabled_heart_button_ignores_clicks() {
+        let ctx = egui::Context::default();
+        let mut rect = Rect::NOTHING;
+        let output = ctx.run_ui(raw_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                rect = heart_button_enabled(ui, false, false, || {}).rect;
+            });
+        });
+        output.drop_without_applying_deltas();
+        assert!(rect.is_positive());
+
+        let pos = rect.center();
+        let press = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 240.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(press, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                heart_button_enabled(ui, false, false, || {});
+            });
+        });
+        output.drop_without_applying_deltas();
+
+        let mut calls = 0;
+        let mut clicked = true;
+        let release = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 240.0))),
+            events: vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(release, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                clicked = heart_button_enabled(ui, false, false, || calls += 1).clicked();
+            });
+        });
+        output.drop_without_applying_deltas();
+        assert!(!clicked, "a disabled heart must not report a click");
+        assert_eq!(calls, 0, "a disabled heart must not invoke its callback");
     }
 
     #[test]

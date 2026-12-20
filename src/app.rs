@@ -9,7 +9,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::api::{
     Album, ApiError, ApiEvent, ApiHandle, ApiPayload, ApiRequest, Artist, ClockFn, FavoriteAlbums,
     FavoriteArtists, FavoriteTracks, INITIAL_SESSION_GENERATION, LOGIN_CANCELLED_CODE, Playlist,
-    PlaylistKind, RequestId, StreamInfo, TokenUpdate, Track, spawn_api_worker, system_clock,
+    PlaylistKind, RequestId, SearchKind, StreamInfo, TokenUpdate, Track, spawn_api_worker,
+    system_clock,
 };
 use crate::config::{
     self, Config, ConfigWriter, CredentialBinding, Paths, RepeatMode, RightPanelTab, SortKey,
@@ -19,6 +20,7 @@ use crate::covers::CoverCache;
 use crate::i18n::{self, Language, LanguagePref};
 use crate::player::{self, PlaySource, PlayerCmd, PlayerEvent, PlayerHandle};
 use crate::queue::{NextAction, PeekNext, Queue, QueueTrack};
+use crate::search::{SEARCH_MIN_CHARS, SearchState, TabState};
 use crate::session::{self, SessionFile};
 use crate::ui;
 
@@ -69,6 +71,7 @@ pub struct LibraryState {
     pub artists: Vec<Artist>,
     pub playlists: Vec<Playlist>,
     pub owned_ids: HashSet<String>,
+    pub owned_ids_loaded: bool,
     pub loaded: [bool; 4],
     pub loading: [bool; 4],
     pub errors: [Option<String>; 4],
@@ -144,6 +147,16 @@ pub enum PendingKind {
         artist_id: u64,
         follow: bool,
     },
+    /// `Search` for `kind` on `query`; `append` is true for `Cargar más`
+    /// continuation pages and false for a fresh first page.
+    Search {
+        kind: SearchKind,
+        query: String,
+        append: bool,
+    },
+    /// `OwnedPlaylistIds` issued by Search so playlist ownership is classified
+    /// without depending on the Library Playlists tab being opened.
+    SearchOwnedPlaylistIds,
 }
 
 /// Entity addressed by a favorite/follow mutation coordinator entry.
@@ -507,6 +520,22 @@ pub struct App {
     pub toast: Option<Toast>,
     /// Library (favorites/follows) state.
     pub library: LibraryState,
+    /// Search view state: query text, active tab and per-tab paginated results.
+    pub search: SearchState,
+    /// Current active request id per search tab, in [`SEARCH_TABS`] order
+    /// (Tracks, Albums, Artists, Playlists). Responses from superseded ids
+    /// are ignored so abandoned/replaced requests can never settle newer
+    /// state.
+    search_active: [Option<RequestId>; 4],
+    /// True while Search's playlist ownership lookup is in flight.
+    search_owned_ids_loading: bool,
+    /// True when the last Search playlist ownership lookup failed; explicit
+    /// Retry (or re-entering Search) resets it.
+    search_owned_ids_failed: bool,
+    /// Newest issued `OwnedPlaylistIds` request id across Library and Search
+    /// paths. Only this request may publish the shared ownership snapshot or
+    /// its failure status; older completions are ignored for snapshot/status.
+    owned_ids_request: Option<RequestId>,
     /// Per-entity favorite/follow mutation coordinator (serializes requests).
     favorite_mutations: HashMap<FavoriteEntity, FavoriteMutation>,
     /// Set when a forced library reload is requested while one is in flight;
@@ -734,6 +763,11 @@ impl App {
             volume_before_mute,
             toast: None,
             library: LibraryState::default(),
+            search: SearchState::default(),
+            search_active: [None; 4],
+            search_owned_ids_loading: false,
+            search_owned_ids_failed: false,
+            owned_ids_request: None,
             favorite_mutations: HashMap::new(),
             library_reload_after: [false; 4],
             library_mutation_rev: [0; 4],
@@ -810,6 +844,11 @@ impl App {
             volume_before_mute,
             toast: None,
             library: LibraryState::default(),
+            search: SearchState::default(),
+            search_active: [None; 4],
+            search_owned_ids_loading: false,
+            search_owned_ids_failed: false,
+            owned_ids_request: None,
             favorite_mutations: HashMap::new(),
             library_reload_after: [false; 4],
             library_mutation_rev: [0; 4],
@@ -888,6 +927,7 @@ impl App {
         // Library work can never be answered once the worker is gone, even
         // when no login reconnect is pending: settle spinners and mutations.
         self.settle_library_on_worker_disconnect();
+        self.settle_search_on_worker_disconnect();
         if !self.session_reconnecting {
             return;
         }
@@ -1079,11 +1119,27 @@ impl App {
         self.on_view_entered();
     }
 
-    /// Hook where later tasks trigger the view-specific loads.
+    /// Hook where view-specific loads and focus flags are updated on entry.
     fn on_view_entered(&mut self) {
-        if let View::Library(tab) = self.view {
-            self.library.tab = tab;
-            self.load_library_tab(tab);
+        match self.view {
+            View::Library(tab) => {
+                self.library.tab = tab;
+                self.load_library_tab(tab);
+            }
+            View::Search => {
+                // Entering Search (nav click, Ctrl+F or Back) requests input
+                // focus; the Search view consumes the flag once requested.
+                self.search.focused = true;
+                // Row toggles need the favorite/follow baseline, and playlist
+                // navigation needs ownership ids, even when Library was never
+                // opened. Both use guarded dispatchers (no duplicates).
+                self.load_search_memberships();
+                self.retry_search_ownership();
+            }
+            _ => {}
+        }
+        if !matches!(self.view, View::Search) {
+            self.search.focused = false;
         }
     }
 
@@ -1292,6 +1348,7 @@ impl App {
         self.library_reload_after = [false; 4];
         self.library_mutation_rev = [0; 4];
         self.library_load_rev = [0; 4];
+        self.owned_ids_request = None;
     }
 
     /// Bumps the tab's mutation revision so any favorites GET issued earlier
@@ -1363,10 +1420,14 @@ impl App {
                 let playlists = self
                     .try_send(ApiRequest::UserPlaylists, PendingKind::UserPlaylists)
                     .is_some();
-                let owned = self
-                    .try_send(ApiRequest::OwnedPlaylistIds, PendingKind::OwnedPlaylistIds)
-                    .is_some();
-                playlists && owned
+                let owned =
+                    self.try_send(ApiRequest::OwnedPlaylistIds, PendingKind::OwnedPlaylistIds);
+                if let Some(request_id) = owned {
+                    // Every ownership dispatch records the newest request id;
+                    // older/library-vs-search completions cannot publish.
+                    self.owned_ids_request = Some(request_id);
+                }
+                playlists && owned.is_some()
             }
         };
         if !dispatched {
@@ -1633,20 +1694,32 @@ impl App {
         self.finish_playlists_load();
     }
 
-    fn handle_owned_playlist_ids_response(&mut self, result: Result<ApiPayload, ApiError>) {
+    fn handle_owned_playlist_ids_response(
+        &mut self,
+        id: RequestId,
+        result: Result<ApiPayload, ApiError>,
+    ) {
         let index = LibraryTab::Playlists.index();
+        // Only the newest ownership request may publish the snapshot or its
+        // error; stale completions still settle the Playlists load below.
+        let is_latest = self.owned_ids_request == Some(id);
         match result {
-            Ok(ApiPayload::OwnedPlaylistIds(ids)) => self.library.owned_ids = ids,
+            Ok(ApiPayload::OwnedPlaylistIds(ids)) => {
+                if is_latest {
+                    self.library.owned_ids = ids;
+                    self.library.owned_ids_loaded = true;
+                }
+            }
             Ok(_) => {
                 tracing::warn!("respuesta inesperada al cargar playlists propias");
-                if self.library.errors[index].is_none() {
+                if is_latest && self.library.errors[index].is_none() {
                     self.library.errors[index] =
                         Some(i18n::strings(self.lang).library_load_failed.to_owned());
                 }
             }
             Err(err) => {
                 tracing::warn!(reason = %err, "no se pudieron cargar las playlists propias");
-                if self.library.errors[index].is_none() {
+                if is_latest && self.library.errors[index].is_none() {
                     self.library.errors[index] =
                         Some(i18n::strings(self.lang).library_load_failed.to_owned());
                 }
@@ -1786,6 +1859,549 @@ impl App {
         self.maybe_start_deferred_reload(tab);
     }
 
+    // -----------------------------------------------------------------
+    // Search
+    // -----------------------------------------------------------------
+
+    /// Resets all search state and releases search pending entries (sign-out,
+    /// session expiry, fresh login adoption, failed login).
+    fn clear_search_state(&mut self) {
+        self.search = SearchState::default();
+        self.search_active = [None; 4];
+        self.search_owned_ids_loading = false;
+        self.search_owned_ids_failed = false;
+        self.pending.retain(|_, kind| {
+            !matches!(
+                kind,
+                PendingKind::Search { .. } | PendingKind::SearchOwnedPlaylistIds
+            )
+        });
+    }
+
+    /// Clears results for the current query while keeping the typed text,
+    /// active tab and focus flag. In-flight search responses become stale
+    /// because every active request id is invalidated.
+    pub fn clear_search_results(&mut self) {
+        self.search.clear_results();
+        self.search_active = [None; 4];
+    }
+
+    /// Loads the favorite/follow membership sets Search row toggles depend on
+    /// through the guarded Library loaders, so entering Search (before Library
+    /// was ever opened) never shows unknown toggles as inactive and avoids
+    /// duplicate requests.
+    fn load_search_memberships(&mut self) {
+        if !self.session_usable() {
+            return;
+        }
+        self.load_library_tab(LibraryTab::Tracks);
+        self.load_library_tab(LibraryTab::Albums);
+        self.load_library_tab(LibraryTab::Artists);
+    }
+
+    /// True while Search's playlist ownership lookup is in flight.
+    pub fn search_ownership_loading(&self) -> bool {
+        self.search_owned_ids_loading && !self.library.owned_ids_loaded
+    }
+
+    /// True when Search's playlist ownership lookup failed and can be
+    /// retried.
+    pub fn search_ownership_failed(&self) -> bool {
+        self.search_owned_ids_failed && !self.library.owned_ids_loaded
+    }
+
+    /// Ensures playlist ownership ids are available for Search classification.
+    /// Dispatches at most one dedicated, guarded request; a failure waits for
+    /// explicit Retry instead of re-requesting every frame.
+    pub fn ensure_search_ownership(&mut self) {
+        if !self.session_usable()
+            || self.library.owned_ids_loaded
+            || self.search_owned_ids_loading
+            || self.search_owned_ids_failed
+        {
+            return;
+        }
+        self.dispatch_search_ownership();
+    }
+
+    /// Explicit Retry (or Search re-entry) for a failed ownership lookup.
+    pub fn retry_search_ownership(&mut self) {
+        if !self.session_usable() || self.library.owned_ids_loaded || self.search_owned_ids_loading
+        {
+            return;
+        }
+        self.search_owned_ids_failed = false;
+        self.dispatch_search_ownership();
+    }
+
+    fn dispatch_search_ownership(&mut self) {
+        if self.library.owned_ids_loaded || self.search_owned_ids_loading {
+            return;
+        }
+        // A Library Playlists load already fetches ownership ids; avoid a
+        // duplicate request and let its response populate the shared state.
+        if self
+            .pending
+            .values()
+            .any(|kind| matches!(kind, PendingKind::OwnedPlaylistIds))
+        {
+            return;
+        }
+        match self.try_send(
+            ApiRequest::OwnedPlaylistIds,
+            PendingKind::SearchOwnedPlaylistIds,
+        ) {
+            Some(id) => {
+                // Record the newest ownership request id across both dispatch
+                // paths; older completions cannot publish over this one.
+                self.owned_ids_request = Some(id);
+                self.search_owned_ids_loading = true;
+                self.search_owned_ids_failed = false;
+            }
+            None => {
+                self.search_owned_ids_loading = false;
+                self.search_owned_ids_failed = true;
+            }
+        }
+    }
+
+    fn handle_search_owned_playlist_ids_response(
+        &mut self,
+        id: RequestId,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        self.search_owned_ids_loading = false;
+        // Stale ownership completions must not overwrite a newer snapshot or
+        // its failure status; they only clear this request's loading flag.
+        if self.owned_ids_request != Some(id) {
+            return;
+        }
+        match result {
+            Ok(ApiPayload::OwnedPlaylistIds(ids)) => {
+                self.library.owned_ids = ids;
+                self.library.owned_ids_loaded = true;
+                self.search_owned_ids_failed = false;
+            }
+            _ => {
+                self.search_owned_ids_failed = true;
+            }
+        }
+    }
+
+    /// Opens a searched playlist only once ownership ids are authoritative;
+    /// returns false without navigating while classification is unknown so a
+    /// wrong `View::Playlist { kind }` can never be committed.
+    pub fn open_search_playlist(&mut self, playlist: &Playlist) -> bool {
+        if !self.library.owned_ids_loaded {
+            return false;
+        }
+        let kind = playlist.kind(&self.library.owned_ids);
+        self.open_view(View::Playlist {
+            uuid: playlist.uuid.clone(),
+            kind,
+            title: playlist.title.clone(),
+        });
+        true
+    }
+
+    /// Handles Ctrl+F: only a usable signed-in session can open Search; opens
+    /// the view when needed and requests focus on the search field.
+    pub fn handle_search_shortcut(&mut self, pressed: bool) -> bool {
+        if !pressed || !self.session_usable() {
+            return false;
+        }
+        if self.view != View::Search {
+            self.open_view(View::Search);
+        }
+        self.search.focused = true;
+        true
+    }
+
+    /// Starts a fresh search for `query`: resets the four tab states, records
+    /// `last_searched`, clears any pending debounce clock and requests the
+    /// first page of the active tab. Other tabs load lazily when selected.
+    pub fn start_search(&mut self, query: String) {
+        let query = query.trim().to_owned();
+        if query.chars().count() < SEARCH_MIN_CHARS {
+            return;
+        }
+        self.search.tracks = TabState::default();
+        self.search.albums = TabState::default();
+        self.search.artists = TabState::default();
+        self.search.playlists = TabState::default();
+        self.search_active = [None; 4];
+        self.search.last_searched = Some(query.clone());
+        self.search.last_edit = None;
+        let kind = self.search.tab;
+        self.dispatch_search(kind, query, None, false);
+    }
+
+    /// Switches the active search tab. Abandons only the previous tab's
+    /// in-flight request (invalidating its request id and clearing loading);
+    /// completed rows, `loaded`, `total` and `next` are preserved for all
+    /// tabs, so returning can show the rows and resume pagination. Entering an
+    /// unloaded tab for the current searched query requests its first page
+    /// lazily.
+    pub fn select_search_tab(&mut self, kind: SearchKind) {
+        if self.search.tab == kind {
+            return;
+        }
+        let previous = self.search.tab;
+        if self.search_tab_loading(previous) {
+            self.abandon_search_tab(previous);
+        }
+        self.search.tab = kind;
+        let Some(query) = self.search.last_searched.clone() else {
+            return;
+        };
+        if self.search_tab_needs_initial(kind) {
+            self.dispatch_search(kind, query, None, false);
+        }
+    }
+
+    /// Abandons a tab's in-flight request without discarding completed pages:
+    /// the active request id is invalidated so any late response is ignored,
+    /// and loading is cleared. Rows, `loaded`, `total` and `next` stay intact.
+    fn abandon_search_tab(&mut self, kind: SearchKind) {
+        self.search_active[search_kind_index(kind)] = None;
+        self.set_search_tab_loading(kind, false);
+    }
+
+    /// Requests the next page of the active tab's current results.
+    pub fn load_more_search(&mut self, kind: SearchKind) {
+        if kind != self.search.tab {
+            return;
+        }
+        let Some(query) = self.search.last_searched.clone() else {
+            return;
+        };
+        let (loading, loaded, next) = self.search_tab_progress(kind);
+        if loading || !loaded {
+            return;
+        }
+        let Some(next) = next else {
+            return;
+        };
+        self.dispatch_search(kind, query, Some(next), true);
+    }
+
+    /// Explicit Retry for the active tab: a failed first page is requested
+    /// again from scratch; a failed continuation keeps the loaded rows and
+    /// retries the saved `next` link.
+    pub fn retry_search_tab(&mut self, kind: SearchKind) {
+        if kind != self.search.tab {
+            return;
+        }
+        let Some(query) = self.search.last_searched.clone() else {
+            return;
+        };
+        let (loading, loaded, next) = self.search_tab_progress(kind);
+        if loading {
+            return;
+        }
+        if loaded {
+            if let Some(next) = next {
+                self.dispatch_search(kind, query, Some(next), true);
+            }
+        } else {
+            self.reset_search_tab(kind);
+            self.dispatch_search(kind, query, None, false);
+        }
+    }
+
+    fn dispatch_search(
+        &mut self,
+        kind: SearchKind,
+        query: String,
+        next: Option<String>,
+        append: bool,
+    ) {
+        self.set_search_tab_loading(kind, true);
+        let index = search_kind_index(kind);
+        self.search_active[index] = None;
+        let request = ApiRequest::Search {
+            kind,
+            query: query.clone(),
+            next,
+        };
+        let pending = PendingKind::Search {
+            kind,
+            query,
+            append,
+        };
+        match self.try_send(request, pending) {
+            Some(id) => self.search_active[index] = Some(id),
+            None => self.fail_search_tab(kind),
+        }
+    }
+
+    fn fail_search_tab(&mut self, kind: SearchKind) {
+        let message = i18n::strings(self.lang).search_load_failed.to_owned();
+        self.set_search_tab_error(kind, message);
+    }
+
+    fn set_search_tab_loading(&mut self, kind: SearchKind, loading: bool) {
+        match kind {
+            SearchKind::Tracks => {
+                self.search.tracks.loading = loading;
+                if loading {
+                    self.search.tracks.error = None;
+                }
+            }
+            SearchKind::Albums => {
+                self.search.albums.loading = loading;
+                if loading {
+                    self.search.albums.error = None;
+                }
+            }
+            SearchKind::Artists => {
+                self.search.artists.loading = loading;
+                if loading {
+                    self.search.artists.error = None;
+                }
+            }
+            SearchKind::Playlists => {
+                self.search.playlists.loading = loading;
+                if loading {
+                    self.search.playlists.error = None;
+                }
+            }
+        }
+    }
+
+    fn set_search_tab_error(&mut self, kind: SearchKind, message: String) {
+        match kind {
+            SearchKind::Tracks => {
+                self.search.tracks.loading = false;
+                self.search.tracks.error = Some(message);
+            }
+            SearchKind::Albums => {
+                self.search.albums.loading = false;
+                self.search.albums.error = Some(message);
+            }
+            SearchKind::Artists => {
+                self.search.artists.loading = false;
+                self.search.artists.error = Some(message);
+            }
+            SearchKind::Playlists => {
+                self.search.playlists.loading = false;
+                self.search.playlists.error = Some(message);
+            }
+        }
+    }
+
+    fn reset_search_tab(&mut self, kind: SearchKind) {
+        self.search_active[search_kind_index(kind)] = None;
+        match kind {
+            SearchKind::Tracks => self.search.tracks = TabState::default(),
+            SearchKind::Albums => self.search.albums = TabState::default(),
+            SearchKind::Artists => self.search.artists = TabState::default(),
+            SearchKind::Playlists => self.search.playlists = TabState::default(),
+        }
+    }
+
+    fn search_tab_loading(&self, kind: SearchKind) -> bool {
+        match kind {
+            SearchKind::Tracks => self.search.tracks.loading,
+            SearchKind::Albums => self.search.albums.loading,
+            SearchKind::Artists => self.search.artists.loading,
+            SearchKind::Playlists => self.search.playlists.loading,
+        }
+    }
+
+    /// True when the tab has no results, no request in flight and no error:
+    /// selecting it should lazily request its first page for `last_searched`.
+    fn search_tab_needs_initial(&self, kind: SearchKind) -> bool {
+        match kind {
+            SearchKind::Tracks => {
+                let tab = &self.search.tracks;
+                !tab.loaded && !tab.loading && tab.error.is_none()
+            }
+            SearchKind::Albums => {
+                let tab = &self.search.albums;
+                !tab.loaded && !tab.loading && tab.error.is_none()
+            }
+            SearchKind::Artists => {
+                let tab = &self.search.artists;
+                !tab.loaded && !tab.loading && tab.error.is_none()
+            }
+            SearchKind::Playlists => {
+                let tab = &self.search.playlists;
+                !tab.loaded && !tab.loading && tab.error.is_none()
+            }
+        }
+    }
+
+    /// Returns `(loading, loaded, next)` for the tab's pagination bookkeeping.
+    fn search_tab_progress(&self, kind: SearchKind) -> (bool, bool, Option<String>) {
+        match kind {
+            SearchKind::Tracks => (
+                self.search.tracks.loading,
+                self.search.tracks.loaded,
+                self.search.tracks.next.clone(),
+            ),
+            SearchKind::Albums => (
+                self.search.albums.loading,
+                self.search.albums.loaded,
+                self.search.albums.next.clone(),
+            ),
+            SearchKind::Artists => (
+                self.search.artists.loading,
+                self.search.artists.loaded,
+                self.search.artists.next.clone(),
+            ),
+            SearchKind::Playlists => (
+                self.search.playlists.loading,
+                self.search.playlists.loaded,
+                self.search.playlists.next.clone(),
+            ),
+        }
+    }
+
+    /// True when a Search response no longer belongs to the tab's current
+    /// active request (query, active tab, request id and loading state must
+    /// all match).
+    fn search_response_superseded(
+        &self,
+        id: RequestId,
+        kind: SearchKind,
+        query: &str,
+        append: bool,
+    ) -> bool {
+        let index = search_kind_index(kind);
+        if self.search.last_searched.as_deref() != Some(query)
+            || kind != self.search.tab
+            || self.search_active[index] != Some(id)
+        {
+            return true;
+        }
+        let (loading, loaded, _) = self.search_tab_progress(kind);
+        !loading || (append && !loaded)
+    }
+
+    /// True when the response may update the shared `offline` flag. Stale or
+    /// superseded completions (Search request ids, favorite mutation ids,
+    /// playback request ids, ownership snapshot ordering) must not flip
+    /// connectivity: an abandoned failure must not mark the shell offline and
+    /// an abandoned success must not clear a genuine offline state.
+    fn response_updates_connectivity(&self, id: RequestId, kind: &Option<PendingKind>) -> bool {
+        match kind {
+            Some(PendingKind::Search {
+                kind,
+                query,
+                append,
+            }) => !self.search_response_superseded(id, *kind, query, *append),
+            Some(PendingKind::SetFavoriteTrack { track_id, favorite }) => {
+                self.favorite_mutation_in_flight(FavoriteEntity::Track(*track_id))
+                    == Some((id, *favorite))
+            }
+            Some(PendingKind::SetFavoriteAlbum { album_id, favorite }) => {
+                self.favorite_mutation_in_flight(FavoriteEntity::Album(*album_id))
+                    == Some((id, *favorite))
+            }
+            Some(PendingKind::SetFollowArtist { artist_id, follow }) => {
+                self.favorite_mutation_in_flight(FavoriteEntity::Artist(*artist_id))
+                    == Some((id, *follow))
+            }
+            Some(PendingKind::PlayNow { track_id }) => {
+                self.playback.play_request == Some((id, *track_id))
+            }
+            Some(PendingKind::PrefetchNext { track_id }) => {
+                self.playback.prefetch_request == Some((id, *track_id))
+                    && self.playback.prefetch_attempt == self.playback.attempt
+            }
+            Some(PendingKind::OwnedPlaylistIds) | Some(PendingKind::SearchOwnedPlaylistIds) => {
+                self.owned_ids_request == Some(id)
+            }
+            _ => true,
+        }
+    }
+
+    fn favorite_mutation_in_flight(&self, entity: FavoriteEntity) -> Option<(RequestId, bool)> {
+        self.favorite_mutations
+            .get(&entity)
+            .and_then(|state| state.in_flight)
+    }
+
+    /// Applies a search response only when it belongs to the latest searched
+    /// query, the active tab, the tab's current active request id, and only
+    /// while that tab is awaiting it. Superseded responses are rejected before
+    /// touching items/next/total/error/loading.
+    fn handle_search_response(
+        &mut self,
+        id: RequestId,
+        kind: SearchKind,
+        query: String,
+        append: bool,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        if self.search_response_superseded(id, kind, &query, append) {
+            return;
+        }
+        let index = search_kind_index(kind);
+        self.search_active[index] = None;
+        let message = i18n::strings(self.lang).search_load_failed.to_owned();
+        let Ok(payload) = result else {
+            self.set_search_tab_error(kind, message);
+            return;
+        };
+        let applied = match kind {
+            SearchKind::Tracks => match payload {
+                ApiPayload::SearchTracks(page) => {
+                    self.search.tracks.apply_page(page, append);
+                    true
+                }
+                _ => false,
+            },
+            SearchKind::Albums => match payload {
+                ApiPayload::SearchAlbums(page) => {
+                    self.search.albums.apply_page(page, append);
+                    true
+                }
+                _ => false,
+            },
+            SearchKind::Artists => match payload {
+                ApiPayload::SearchArtists(page) => {
+                    self.search.artists.apply_page(page, append);
+                    true
+                }
+                _ => false,
+            },
+            SearchKind::Playlists => match payload {
+                ApiPayload::SearchPlaylists(page) => {
+                    self.search.playlists.apply_page(page, append);
+                    true
+                }
+                _ => false,
+            },
+        };
+        if !applied {
+            self.set_search_tab_error(kind, message);
+        }
+    }
+
+    /// Settles in-flight search tabs when the API worker disappears: loading
+    /// tabs become retryable errors (preserving already loaded rows) and
+    /// search pending entries are released.
+    fn settle_search_on_worker_disconnect(&mut self) {
+        let message = i18n::strings(self.lang).search_load_failed.to_owned();
+        settle_tab_on_failure(&mut self.search.tracks, &message);
+        settle_tab_on_failure(&mut self.search.albums, &message);
+        settle_tab_on_failure(&mut self.search.artists, &message);
+        settle_tab_on_failure(&mut self.search.playlists, &message);
+        self.search_active = [None; 4];
+        if self.search_owned_ids_loading {
+            self.search_owned_ids_loading = false;
+            self.search_owned_ids_failed = true;
+        }
+        self.pending.retain(|_, kind| {
+            !matches!(
+                kind,
+                PendingKind::Search { .. } | PendingKind::SearchOwnedPlaylistIds
+            )
+        });
+    }
+
     /// Persists the current configuration synchronously under the per-profile
     /// lock, logging (never panicking) on error. Background flows use the
     /// ordered [`ConfigWriter`].
@@ -1898,6 +2514,7 @@ impl App {
         self.pending_login_save = None;
         self.pending.clear();
         self.clear_library_state();
+        self.clear_search_state();
         self.withdraw_playback_for_session_end();
         self.offline = false;
         self.sign_out_result = None;
@@ -3245,6 +3862,7 @@ impl App {
                     self.session_reconnecting = false;
                     self.pending.clear();
                     self.clear_library_state();
+                    self.clear_search_state();
                     self.withdraw_playback_for_session_end();
                     self.offline = false;
                     self.renewal_desired = false;
@@ -3276,10 +3894,24 @@ impl App {
                     self.abandon_playback_request(id);
                     return;
                 }
-                match &result {
-                    Ok(_) => self.offline = false,
-                    Err(ApiError::Transport(_)) => self.offline = true,
-                    Err(_) => {}
+                // A superseded/abandoned Search response is ignored entirely
+                // (including shared connectivity) after pending cleanup.
+                if matches!(
+                    &kind,
+                    Some(PendingKind::Search {
+                        kind,
+                        query,
+                        append,
+                    }) if self.search_response_superseded(id, *kind, query, *append)
+                ) {
+                    return;
+                }
+                if self.response_updates_connectivity(id, &kind) {
+                    match &result {
+                        Ok(_) => self.offline = false,
+                        Err(ApiError::Transport(_)) => self.offline = true,
+                        Err(_) => {}
+                    }
                 }
                 match kind {
                     Some(PendingKind::PlayNow { track_id }) => {
@@ -3301,7 +3933,7 @@ impl App {
                         self.handle_user_playlists_response(result);
                     }
                     Some(PendingKind::OwnedPlaylistIds) => {
-                        self.handle_owned_playlist_ids_response(result);
+                        self.handle_owned_playlist_ids_response(id, result);
                     }
                     Some(PendingKind::SetFavoriteTrack { track_id, favorite }) => {
                         self.handle_favorite_mutation_result(
@@ -3326,6 +3958,16 @@ impl App {
                             follow,
                             result,
                         );
+                    }
+                    Some(PendingKind::Search {
+                        kind,
+                        query,
+                        append,
+                    }) => {
+                        self.handle_search_response(id, kind, query, append, result);
+                    }
+                    Some(PendingKind::SearchOwnedPlaylistIds) => {
+                        self.handle_search_owned_playlist_ids_response(id, result);
                     }
                     None => self.abandon_playback_request(id),
                 }
@@ -3651,6 +4293,7 @@ impl App {
         self.login = LoginUiState::Idle;
         self.login_attempt = None;
         self.clear_library_state();
+        self.clear_search_state();
         self.replace_view(View::Home);
         self.rescope_session_after_login();
         if follow_up_needed {
@@ -3687,6 +4330,7 @@ impl App {
         self.session_reconnecting = false;
         self.pending.clear();
         self.clear_library_state();
+        self.clear_search_state();
         self.withdraw_playback_for_session_end();
         self.offline = false;
         self.renewal_desired = false;
@@ -3715,6 +4359,7 @@ impl App {
         self.session_reconnecting = false;
         self.pending.clear();
         self.clear_library_state();
+        self.clear_search_state();
         self.withdraw_playback_for_session_end();
         self.renewal_desired = false;
         if let Err(signout_err) = self.api.sign_out() {
@@ -3791,6 +4436,27 @@ impl App {
     }
 }
 
+/// Position of a search tab in the fixed [`crate::search::SEARCH_TABS`] order.
+fn search_kind_index(kind: SearchKind) -> usize {
+    match kind {
+        SearchKind::Tracks => 0,
+        SearchKind::Albums => 1,
+        SearchKind::Artists => 2,
+        SearchKind::Playlists => 3,
+    }
+}
+
+/// Settles an in-flight tab load after the API worker disappeared: a loading
+/// tab becomes a retryable error while preserving any loaded rows/next link.
+fn settle_tab_on_failure<T>(tab: &mut TabState<T>, message: &str) {
+    if tab.loading {
+        tab.loading = false;
+        if tab.error.is_none() {
+            tab.error = Some(message.to_owned());
+        }
+    }
+}
+
 fn merge_token_update_into(cfg: &mut Config, update: TokenUpdate) {
     cfg.access_token = Some(update.access_token);
     if let Some(refresh_token) = update.refresh_token {
@@ -3834,6 +4500,11 @@ impl eframe::App for App {
         if let Some(delay) = self.session_autosave_delay(self.last_session_save.elapsed()) {
             ui.ctx().request_repaint_after(delay);
         }
+        // Ctrl+F opens Search and requests input focus for a usable session.
+        let search_shortcut = ui
+            .ctx()
+            .input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
+        self.handle_search_shortcut(search_shortcut);
         // Pending-start watchdog wakeup (also covers the exhausted-retry
         // timeout that transitions to the terminal manual-retryable Error).
         if self.playback.awaiting_start
@@ -3941,6 +4612,11 @@ mod tests {
             volume_before_mute,
             toast: None,
             library: LibraryState::default(),
+            search: SearchState::default(),
+            search_active: [None; 4],
+            search_owned_ids_loading: false,
+            search_owned_ids_failed: false,
+            owned_ids_request: None,
             favorite_mutations: HashMap::new(),
             library_reload_after: [false; 4],
             library_mutation_rev: [0; 4],
@@ -8538,6 +9214,7 @@ mod tests {
         assert!(app.library.artists.is_empty());
         assert!(app.library.playlists.is_empty());
         assert!(app.library.owned_ids.is_empty());
+        assert!(!app.library.owned_ids_loaded);
         assert_eq!(app.library.loaded, [false; 4]);
         assert_eq!(app.library.loading, [false; 4]);
         assert!(app.library.errors.iter().all(Option::is_none));
@@ -10912,5 +11589,1391 @@ mod tests {
             .get(&FavoriteEntity::Track(1))
             .expect("fresh mutation in flight");
         assert!(state.in_flight.is_some());
+    }
+
+    // ---------------------------------------------------------------------
+    // Search tests (fake API channels, no network)
+    // ---------------------------------------------------------------------
+
+    use crate::api::SearchPage;
+
+    fn search_tracks_page(
+        tracks: Vec<Track>,
+        next: Option<&str>,
+        total: Option<u32>,
+    ) -> ApiPayload {
+        ApiPayload::SearchTracks(SearchPage {
+            items: tracks,
+            next: next.map(str::to_owned),
+            total,
+        })
+    }
+
+    fn search_albums_page(
+        albums: Vec<Album>,
+        next: Option<&str>,
+        total: Option<u32>,
+    ) -> ApiPayload {
+        ApiPayload::SearchAlbums(SearchPage {
+            items: albums,
+            next: next.map(str::to_owned),
+            total,
+        })
+    }
+
+    fn sample_artist(id: u64, name: &str) -> Artist {
+        Artist {
+            id,
+            name: name.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn fill_search(app: &mut App) {
+        let now = Instant::now();
+        app.search.on_text_changed("daft".into(), now);
+        app.search.last_searched = Some("daft".into());
+        app.search.tab = SearchKind::Albums;
+        app.search.tracks = TabState {
+            items: vec![sample_track(1, 100)],
+            next: Some("tracks-next".into()),
+            total: Some(1),
+            loading: true,
+            error: None,
+            loaded: true,
+        };
+        app.search.albums = TabState {
+            items: vec![sample_album(2, "Discovery")],
+            next: None,
+            total: Some(1),
+            loading: false,
+            error: Some("boom".into()),
+            loaded: true,
+        };
+        app.search.artists = TabState {
+            items: vec![sample_artist(3, "Band")],
+            next: Some("artists-next".into()),
+            total: None,
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        app.search.playlists = TabState {
+            items: vec![Playlist {
+                uuid: "pl".into(),
+                title: "List".into(),
+                ..Default::default()
+            }],
+            next: None,
+            total: Some(2),
+            loading: true,
+            error: None,
+            loaded: true,
+        };
+    }
+
+    fn assert_tab_default<T>(tab: &TabState<T>) {
+        assert!(tab.items.is_empty());
+        assert_eq!(tab.next, None);
+        assert_eq!(tab.total, None);
+        assert!(!tab.loading);
+        assert_eq!(tab.error, None);
+        assert!(!tab.loaded);
+    }
+
+    fn assert_search_cleared(app: &App) {
+        assert_eq!(app.search.query, "");
+        assert_eq!(app.search.tab, SearchKind::Tracks);
+        assert!(!app.search.focused);
+        assert_eq!(app.search.last_edit, None);
+        assert_eq!(app.search.last_searched, None);
+        assert_eq!(app.search_active, [None; 4]);
+        assert!(!app.search_owned_ids_loading && !app.search_owned_ids_failed);
+        assert_tab_default(&app.search.tracks);
+        assert_tab_default(&app.search.albums);
+        assert_tab_default(&app.search.artists);
+        assert_tab_default(&app.search.playlists);
+        assert!(
+            app.pending
+                .values()
+                .all(|kind| !matches!(kind, PendingKind::Search { .. })),
+            "search pending entries must be released"
+        );
+    }
+
+    #[test]
+    fn search_submit_and_debounce_dispatch_reset_tabs_and_apply_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+
+        app.open_view(View::Search);
+        assert_eq!(app.view, View::Search);
+        assert!(app.search.focused, "entering Search requests focus");
+        let _ = drain_search_preloads(&mut cmd_rx);
+
+        // Too-short queries and debounce boundaries never dispatch.
+        app.start_search(" a ".into());
+        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(app.search.last_searched, None);
+
+        let t0 = Instant::now();
+        app.search.on_text_changed("da".into(), t0);
+        assert_eq!(
+            app.search.pending_debounce(t0 + Duration::from_millis(349)),
+            None
+        );
+        let due = app
+            .search
+            .pending_debounce(t0 + Duration::from_millis(350))
+            .expect("due at 350ms");
+        assert_eq!(due, "da");
+        app.start_search(due);
+        assert_eq!(app.search.last_searched.as_deref(), Some("da"));
+        assert_eq!(app.search.last_edit, None);
+        assert!(app.search.tracks.loading);
+        let (req_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search { kind: SearchKind::Tracks, ref query, next: None } if query == "da"
+        ));
+        assert!(matches!(
+            app.pending.get(&req_id),
+            Some(PendingKind::Search { kind: SearchKind::Tracks, query, append: false }) if query == "da"
+        ));
+
+        respond_ok(
+            &mut app,
+            req_id,
+            search_tracks_page(
+                vec![sample_track(11, 180), sample_track(22, 200)],
+                Some("cursor-2"),
+                Some(12),
+            ),
+        );
+        assert!(app.search.tracks.loaded);
+        assert!(!app.search.tracks.loading);
+        assert_eq!(app.search.tracks.error, None);
+        assert_eq!(app.search.tracks.items.len(), 2);
+        assert_eq!(app.search.tracks.next.as_deref(), Some("cursor-2"));
+        assert_eq!(app.search.tracks.total, Some(12));
+        assert!(
+            !app.pending.contains_key(&req_id),
+            "pending id removed on response"
+        );
+
+        // Immediate submit trims and starts a fresh search, resetting tabs.
+        app.search.query = "  daft punk  ".into();
+        let submitted = app.search.submit_now().expect("valid submit");
+        assert_eq!(submitted, "daft punk");
+        app.start_search(submitted);
+        assert_eq!(app.search.last_searched.as_deref(), Some("daft punk"));
+        assert!(app.search.tracks.loading);
+        assert!(!app.search.tracks.loaded);
+        assert!(app.search.tracks.items.is_empty());
+        assert_eq!(app.search.tracks.total, None);
+        let (_submit_req, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search { kind: SearchKind::Tracks, ref query, next: None } if query == "daft punk"
+        ));
+    }
+
+    #[test]
+    fn search_lazy_tabs_abandon_inactive_loads_and_load_on_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.open_view(View::Search);
+        let _ = drain_search_preloads(&mut cmd_rx);
+        app.start_search("daft".into());
+        let (tracks_req, _) = expect_api_request(&mut cmd_rx);
+        assert!(app.search.tracks.loading);
+
+        // Switching tabs while Tracks is loading abandons that request and
+        // lazily requests the newly selected tab.
+        app.select_search_tab(SearchKind::Albums);
+        assert_eq!(app.search.tab, SearchKind::Albums);
+        assert!(!app.search.tracks.loading && !app.search.tracks.loaded);
+        let (albums_req, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search { kind: SearchKind::Albums, ref query, next: None } if query == "daft"
+        ));
+        assert!(app.search.albums.loading);
+
+        // A late response for a tab that is no longer active is ignored and
+        // does not disturb the active tab's loading state.
+        respond_ok(
+            &mut app,
+            tracks_req,
+            search_tracks_page(vec![sample_track(1, 100)], Some("t2"), Some(1)),
+        );
+        assert!(
+            !app.search.tracks.loaded && app.search.tracks.items.is_empty(),
+            "response for an inactive tab must be ignored"
+        );
+        assert!(app.search.albums.loading);
+
+        respond_ok(
+            &mut app,
+            albums_req,
+            search_albums_page(vec![sample_album(5, "Discovery")], None, Some(1)),
+        );
+        assert!(app.search.albums.loaded && !app.search.albums.loading);
+        assert_eq!(app.search.albums.items.len(), 1);
+        assert_eq!(app.search.albums.total, Some(1));
+
+        // Switching back lazily loads Tracks now that it is active again.
+        app.select_search_tab(SearchKind::Tracks);
+        assert!(app.search.tracks.loading);
+        let (tracks_req2, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search {
+                kind: SearchKind::Tracks,
+                ..
+            }
+        ));
+        respond_ok(
+            &mut app,
+            tracks_req2,
+            search_tracks_page(vec![sample_track(2, 180)], None, Some(1)),
+        );
+        assert!(app.search.tracks.loaded && app.search.tracks.items.len() == 1);
+
+        // Already loaded tabs are not requested again.
+        app.select_search_tab(SearchKind::Albums);
+        assert!(cmd_rx.try_recv().is_err());
+        app.select_search_tab(SearchKind::Tracks);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // A failed lazy tab shows its error and waits for explicit Retry.
+        app.select_search_tab(SearchKind::Artists);
+        let (artists_req, _) = expect_api_request(&mut cmd_rx);
+        respond_err(
+            &mut app,
+            artists_req,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert!(!app.search.artists.loading && !app.search.artists.loaded);
+        assert_eq!(
+            app.search.artists.error.as_deref(),
+            Some(i18n::strings(app.lang).search_load_failed)
+        );
+        app.select_search_tab(SearchKind::Playlists);
+        let (_playlists_req, _) = expect_api_request(&mut cmd_rx);
+        app.select_search_tab(SearchKind::Artists);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "errored tab must not auto-request again on select"
+        );
+
+        app.retry_search_tab(SearchKind::Artists);
+        assert!(app.search.artists.loading && app.search.artists.error.is_none());
+        let (artists_retry, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search { kind: SearchKind::Artists, ref query, next: None } if query == "daft"
+        ));
+        respond_ok(
+            &mut app,
+            artists_retry,
+            ApiPayload::SearchArtists(SearchPage {
+                items: vec![sample_artist(8, "Justice")],
+                next: None,
+                total: Some(1),
+            }),
+        );
+        assert!(app.search.artists.loaded && app.search.artists.items.len() == 1);
+    }
+
+    #[test]
+    fn search_stale_query_responses_are_ignored_without_clearing_newer_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.open_view(View::Search);
+        let _ = drain_search_preloads(&mut cmd_rx);
+
+        app.start_search("daft".into());
+        let (req1, _) = expect_api_request(&mut cmd_rx);
+        app.start_search("justice".into());
+        let (req2, _) = expect_api_request(&mut cmd_rx);
+        app.start_search("muse".into());
+        let (req3, _) = expect_api_request(&mut cmd_rx);
+        assert!(app.search.tracks.loading);
+        assert_eq!(app.search.last_searched.as_deref(), Some("muse"));
+
+        // Stale error for the first query must not touch the newest request.
+        respond_err(&mut app, req1, ApiError::Transport("timeout".into()));
+        assert!(app.search.tracks.loading);
+        assert_eq!(app.search.tracks.error, None);
+
+        // Stale success for the second query is dropped entirely.
+        respond_ok(
+            &mut app,
+            req2,
+            search_tracks_page(vec![sample_track(9, 100)], None, Some(1)),
+        );
+        assert!(
+            app.search.tracks.loading,
+            "stale query response must not clear newer loading"
+        );
+        assert!(!app.search.tracks.loaded && app.search.tracks.items.is_empty());
+        assert_eq!(app.search.tracks.total, None);
+
+        // The current query's response applies.
+        respond_ok(
+            &mut app,
+            req3,
+            search_tracks_page(vec![sample_track(3, 200)], None, Some(1)),
+        );
+        assert!(app.search.tracks.loaded && !app.search.tracks.loading);
+        assert_eq!(app.search.tracks.items.len(), 1);
+        assert_eq!(app.search.tracks.items[0].id, 3);
+        assert!(
+            !app.pending.contains_key(&req1)
+                && !app.pending.contains_key(&req2)
+                && !app.pending.contains_key(&req3),
+            "search pending ids are released as their responses arrive"
+        );
+    }
+
+    #[test]
+    fn search_pagination_appends_keeps_total_and_guards_duplicate_load_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.open_view(View::Search);
+        let _ = drain_search_preloads(&mut cmd_rx);
+        app.start_search("daft".into());
+        let (first_req, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(
+            &mut app,
+            first_req,
+            search_tracks_page(
+                vec![sample_track(1, 100), sample_track(2, 120)],
+                Some("/cursor/2"),
+                Some(5),
+            ),
+        );
+
+        app.load_more_search(SearchKind::Tracks);
+        let (more_req, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search {
+                kind: SearchKind::Tracks,
+                ref query,
+                next: Some(ref next),
+            } if query == "daft" && next == "/cursor/2"
+        ));
+        assert!(matches!(
+            app.pending.get(&more_req),
+            Some(PendingKind::Search { kind: SearchKind::Tracks, query, append: true }) if query == "daft"
+        ));
+        assert!(app.search.tracks.loading && app.search.tracks.loaded);
+        assert_eq!(app.search.tracks.items.len(), 2);
+        assert_eq!(app.search.tracks.next.as_deref(), Some("/cursor/2"));
+
+        // Duplicate clicks while the continuation is in flight are ignored.
+        app.load_more_search(SearchKind::Tracks);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Continuation pages omit `total`: the first-page total is preserved.
+        respond_ok(
+            &mut app,
+            more_req,
+            search_tracks_page(vec![sample_track(3, 140), sample_track(4, 160)], None, None),
+        );
+        let ids: Vec<u64> = app.search.tracks.items.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        assert_eq!(app.search.tracks.total, Some(5));
+        assert_eq!(app.search.tracks.next, None);
+        assert!(app.search.tracks.loaded && !app.search.tracks.loading);
+        assert_eq!(app.search.tracks.error, None);
+
+        // No further page: load_more is a no-op.
+        app.load_more_search(SearchKind::Tracks);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Only the active tab can paginate.
+        app.select_search_tab(SearchKind::Albums);
+        let (_albums_req, _) = expect_api_request(&mut cmd_rx);
+        app.load_more_search(SearchKind::Tracks);
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn search_errors_retry_and_dispatch_failure_settle_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang).search_load_failed.to_owned();
+        app.open_view(View::Search);
+        let _ = drain_search_preloads(&mut cmd_rx);
+        app.start_search("daft".into());
+        let (req1, _) = expect_api_request(&mut cmd_rx);
+
+        // Initial failure: error state, Retry reissues from scratch.
+        respond_err(&mut app, req1, ApiError::Transport("offline".into()));
+        assert!(!app.search.tracks.loading && !app.search.tracks.loaded);
+        assert_eq!(app.search.tracks.error.as_deref(), Some(strings.as_str()));
+
+        app.retry_search_tab(SearchKind::Tracks);
+        assert!(app.search.tracks.loading && app.search.tracks.error.is_none());
+        let (req2, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(
+            &mut app,
+            req2,
+            search_tracks_page(vec![sample_track(1, 100)], Some("next-2"), Some(3)),
+        );
+        assert!(app.search.tracks.loaded);
+
+        // Payload variant mismatch on a continuation surfaces the error and
+        // keeps the loaded rows and saved cursor.
+        app.load_more_search(SearchKind::Tracks);
+        let (req3, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(
+            &mut app,
+            req3,
+            search_albums_page(vec![sample_album(9, "Wrong")], None, Some(1)),
+        );
+        assert!(!app.search.tracks.loading);
+        assert_eq!(app.search.tracks.error.as_deref(), Some(strings.as_str()));
+        assert!(app.search.tracks.loaded && app.search.tracks.items.len() == 1);
+        assert_eq!(app.search.tracks.next.as_deref(), Some("next-2"));
+
+        // Retry resumes the continuation with the saved cursor (append).
+        app.retry_search_tab(SearchKind::Tracks);
+        assert!(app.search.tracks.loading && app.search.tracks.error.is_none());
+        let (req4, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search {
+                kind: SearchKind::Tracks,
+                next: Some(ref next),
+                ..
+            } if next == "next-2"
+        ));
+        assert!(matches!(
+            app.pending.get(&req4),
+            Some(PendingKind::Search {
+                kind: SearchKind::Tracks,
+                append: true,
+                ..
+            })
+        ));
+        respond_ok(
+            &mut app,
+            req4,
+            search_tracks_page(vec![sample_track(2, 120), sample_track(3, 140)], None, None),
+        );
+        assert_eq!(app.search.tracks.items.len(), 3);
+        assert_eq!(app.search.tracks.total, Some(3));
+        assert_eq!(app.search.tracks.next, None);
+        assert_eq!(app.search.tracks.error, None);
+        assert!(!app.search.tracks.loading && app.search.tracks.loaded);
+
+        // Dispatch failure when the worker channel is closed must not leave a
+        // spinner or a stale pending entry, for initial loads and load-more.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        drop(cmd_rx2);
+        app2.open_view(View::Search);
+        app2.start_search("daft".into());
+        assert!(!app2.search.tracks.loading && !app2.search.tracks.loaded);
+        assert_eq!(app2.search.tracks.error.as_deref(), Some(strings.as_str()));
+        assert!(app2.pending.is_empty());
+        app2.retry_search_tab(SearchKind::Tracks);
+        assert!(!app2.search.tracks.loading);
+        assert_eq!(app2.search.tracks.error.as_deref(), Some(strings.as_str()));
+        assert!(app2.pending.is_empty());
+
+        app2.search.tracks = TabState {
+            items: vec![sample_track(1, 100)],
+            next: Some("next-2".into()),
+            total: Some(2),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        app2.load_more_search(SearchKind::Tracks);
+        assert!(!app2.search.tracks.loading);
+        assert_eq!(app2.search.tracks.error.as_deref(), Some(strings.as_str()));
+        assert!(app2.search.tracks.loaded);
+        assert_eq!(app2.search.tracks.items.len(), 1);
+        assert_eq!(app2.search.tracks.next.as_deref(), Some("next-2"));
+        assert!(app2.pending.is_empty());
+    }
+
+    #[test]
+    fn search_clear_results_and_session_end_clear_search_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app_with_config(&dir, signed_in_config());
+
+        // clear_search_results resets tabs, last_searched and active request
+        // ids, keeps the typed query, active tab and focus flag.
+        fill_search(&mut app);
+        app.search_active[0] = Some(77);
+        app.clear_search_results();
+        assert_eq!(app.search_active, [None; 4]);
+        assert_tab_default(&app.search.tracks);
+        assert_tab_default(&app.search.albums);
+        assert_tab_default(&app.search.artists);
+        assert_tab_default(&app.search.playlists);
+        assert_eq!(app.search.last_searched, None);
+        assert_eq!(app.search.query, "daft");
+        assert_eq!(app.search.tab, SearchKind::Albums);
+        assert!(app.search.focused);
+
+        // Sign-out clears the whole search state.
+        fill_search(&mut app);
+        app.sign_out();
+        assert_search_cleared(&app);
+
+        // Session expiry clears it as well (including pending search ids).
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        fill_search(&mut app2);
+        app2.pending.insert(
+            999,
+            PendingKind::Search {
+                kind: SearchKind::Tracks,
+                query: "daft".into(),
+                append: false,
+            },
+        );
+        app2.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 1,
+            detail: "invalid_grant".into(),
+        });
+        assert_search_cleared(&app2);
+
+        // A fresh login must not expose the previous account's search state.
+        fill_search(&mut app2);
+        app2.pending.insert(
+            1000,
+            PendingKind::Search {
+                kind: SearchKind::Albums,
+                query: "daft".into(),
+                append: true,
+            },
+        );
+        app2.begin_login();
+        let attempt = app2.login_attempt.expect("login attempt");
+        app2.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 2,
+            login_attempt: Some(attempt),
+            update: login_token_update("new-access", "new-refresh"),
+        });
+        app2.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: attempt,
+            result: Ok(()),
+        });
+        wait_for_login_result(&mut app2);
+        assert!(app2.signed_in());
+        assert_search_cleared(&app2);
+    }
+
+    #[test]
+    fn search_shortcut_opens_and_focuses_only_for_usable_session() {
+        // Signed out: Ctrl+F is ignored and never hijacks the Login screen.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(&dir);
+        assert!(!app.handle_search_shortcut(true));
+        assert_eq!(app.view, View::Home);
+        assert!(!app.search.focused);
+        assert!(app.nav_stack.is_empty());
+
+        // Signed in with a usable session: Ctrl+F opens Search with focus.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _rx2) = test_app_with_config(&dir2, signed_in_config());
+        assert!(!app2.handle_search_shortcut(false));
+        assert_eq!(app2.view, View::Home);
+        assert!(!app2.search.focused);
+
+        assert!(app2.handle_search_shortcut(true));
+        assert_eq!(app2.view, View::Search);
+        assert_eq!(app2.nav_stack, vec![View::Home]);
+        assert!(app2.search.focused);
+
+        // Pressing Ctrl+F again on Search does not grow history.
+        assert!(app2.handle_search_shortcut(true));
+        assert_eq!(app2.nav_stack, vec![View::Home]);
+        assert!(app2.search.focused);
+
+        // Leaving Search clears the focus flag; returning requests focus again.
+        app2.open_view(View::Home);
+        assert!(!app2.search.focused);
+        app2.open_view(View::Search);
+        assert!(app2.search.focused);
+        app2.back();
+        assert_eq!(app2.view, View::Home);
+        assert!(!app2.search.focused);
+    }
+
+    #[test]
+    fn worker_disconnect_and_session_gate_settle_or_ignore_search_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.open_view(View::Search);
+        let mut preloads = Vec::new();
+        while let Ok(WorkerCmd::Request { req, .. }) = env.api_cmds.try_recv() {
+            preloads.push(req);
+        }
+        assert!(
+            preloads
+                .iter()
+                .any(|req| matches!(req, ApiRequest::FavoriteTracks))
+                && preloads
+                    .iter()
+                    .any(|req| matches!(req, ApiRequest::OwnedPlaylistIds)),
+            "entering Search preloads membership and ownership: {preloads:?}"
+        );
+        env.app.start_search("daft".into());
+        let _ = expect_api_request(&mut env.api_cmds);
+        assert!(env.app.search.tracks.loading);
+
+        drop(env.api_tx);
+        env.app.drain_api_events();
+        let strings = i18n::strings(env.app.lang);
+        assert!(!env.app.search.tracks.loading, "loading must not hang");
+        assert!(!env.app.search.tracks.loaded);
+        assert_eq!(
+            env.app.search.tracks.error.as_deref(),
+            Some(strings.search_load_failed)
+        );
+        assert!(env.app.pending.is_empty());
+
+        // Retry still works through the live command channel.
+        env.app.retry_search_tab(SearchKind::Tracks);
+        assert!(env.app.search.tracks.loading && env.app.search.tracks.error.is_none());
+        let (req_id, _) = expect_api_request(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            req_id,
+            search_tracks_page(vec![sample_track(1, 100)], None, Some(1)),
+        );
+        assert!(env.app.search.tracks.loaded && env.app.search.tracks.items.len() == 1);
+
+        // A response carrying a discarded session generation is ignored.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        app2.open_view(View::Search);
+        let _ = drain_search_preloads(&mut cmd_rx2);
+        app2.start_search("daft".into());
+        let (stale_id, _) = expect_api_request(&mut cmd_rx2);
+        app2.handle_api_event(ApiEvent::Response {
+            id: stale_id,
+            session_generation: 99,
+            result: Ok(search_tracks_page(
+                vec![sample_track(1, 100)],
+                None,
+                Some(1),
+            )),
+        });
+        assert!(
+            app2.search.tracks.loading,
+            "stale generation must not apply"
+        );
+        assert!(!app2.search.tracks.loaded);
+        assert!(
+            !app2.pending.contains_key(&stale_id),
+            "pending id is still released"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // CodeRabbit PR #10 fix round 1 tests
+    // ---------------------------------------------------------------------
+
+    fn drain_search_preloads(
+        cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
+    ) -> Vec<(RequestId, ApiRequest)> {
+        let mut out = Vec::new();
+        while let Ok(WorkerCmd::Request { id, req }) = cmd_rx.try_recv() {
+            out.push((id, req));
+        }
+        out
+    }
+
+    #[test]
+    fn search_superseded_same_tab_request_ids_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.open_view(View::Search);
+        let _ = drain_search_preloads(&mut cmd_rx);
+
+        // Original Tracks request -> switch away -> return: a second Tracks
+        // request is dispatched while the first is still in flight.
+        app.start_search("daft".into());
+        let (old_req, _) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            app.pending.get(&old_req),
+            Some(PendingKind::Search {
+                kind: SearchKind::Tracks,
+                ..
+            })
+        ));
+        app.select_search_tab(SearchKind::Albums);
+        let (albums_req, _) = expect_api_request(&mut cmd_rx);
+        app.select_search_tab(SearchKind::Tracks);
+        let (new_req, _) = expect_api_request(&mut cmd_rx);
+        assert_ne!(old_req, new_req);
+        assert!(app.search.tracks.loading);
+
+        // The superseded request's error must not settle the replacement.
+        respond_err(&mut app, old_req, ApiError::Transport("timeout".into()));
+        assert!(
+            app.search.tracks.loading,
+            "superseded error must not clear newer loading"
+        );
+        assert_eq!(app.search.tracks.error, None);
+        assert!(!app.search.tracks.loaded);
+        assert!(app.pending.contains_key(&new_req));
+        assert!(
+            !app.pending.contains_key(&old_req),
+            "pending id is still cleaned up for superseded responses"
+        );
+
+        // The current request's success applies; the abandoned Albums
+        // response arriving later is ignored.
+        respond_ok(
+            &mut app,
+            new_req,
+            search_tracks_page(vec![sample_track(21, 100)], None, Some(1)),
+        );
+        assert!(app.search.tracks.loaded && !app.search.tracks.loading);
+        assert_eq!(app.search.tracks.items.len(), 1);
+        assert_eq!(app.search.tracks.items[0].id, 21);
+        assert!(!app.pending.contains_key(&new_req));
+        respond_ok(
+            &mut app,
+            albums_req,
+            search_albums_page(vec![sample_album(9, "Late")], None, Some(1)),
+        );
+        assert!(app.search.albums.items.is_empty() && !app.search.albums.loaded);
+
+        // A superseded first-page success arriving while a newer continuation
+        // is loading must not replace the rows or clear its loading flag.
+        app.start_search("justice".into());
+        let (abandoned_first, _) = expect_api_request(&mut cmd_rx);
+        app.select_search_tab(SearchKind::Albums);
+        let (_albums_req2, _) = expect_api_request(&mut cmd_rx);
+        app.select_search_tab(SearchKind::Tracks);
+        let (fresh_first, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(
+            &mut app,
+            fresh_first,
+            search_tracks_page(
+                vec![sample_track(1, 100), sample_track(2, 110)],
+                Some("cursor-2"),
+                Some(5),
+            ),
+        );
+        app.load_more_search(SearchKind::Tracks);
+        let (continuation_req, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(
+            &mut app,
+            abandoned_first,
+            search_tracks_page(vec![sample_track(99, 100)], None, Some(1)),
+        );
+        assert!(
+            app.search.tracks.loading,
+            "superseded first page must not clear continuation loading"
+        );
+        let ids: Vec<u64> = app.search.tracks.items.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(app.search.tracks.total, Some(5));
+        assert_eq!(app.search.tracks.next.as_deref(), Some("cursor-2"));
+        respond_ok(
+            &mut app,
+            continuation_req,
+            search_tracks_page(vec![sample_track(3, 120)], None, None),
+        );
+        let ids: Vec<u64> = app.search.tracks.items.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert!(!app.search.tracks.loading && app.search.tracks.loaded);
+    }
+
+    #[test]
+    fn search_tab_switch_preserves_completed_pages_when_abandoning_continuation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.open_view(View::Search);
+        let _ = drain_search_preloads(&mut cmd_rx);
+
+        app.start_search("daft".into());
+        let (page1_req, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(
+            &mut app,
+            page1_req,
+            search_tracks_page(
+                vec![sample_track(1, 100), sample_track(2, 110)],
+                Some("/cursor/2"),
+                Some(5),
+            ),
+        );
+        app.load_more_search(SearchKind::Tracks);
+        let (more_req, _) = expect_api_request(&mut cmd_rx);
+        assert!(app.search.tracks.loading);
+
+        // Leaving Tracks abandons only the pending continuation: completed
+        // rows, total and next cursor stay available.
+        app.select_search_tab(SearchKind::Albums);
+        assert_eq!(app.search.tab, SearchKind::Albums);
+        assert!(!app.search.tracks.loading);
+        assert!(app.search.tracks.loaded);
+        let ids: Vec<u64> = app.search.tracks.items.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(app.search.tracks.total, Some(5));
+        assert_eq!(app.search.tracks.next.as_deref(), Some("/cursor/2"));
+        let (_albums_req, _) = expect_api_request(&mut cmd_rx);
+        assert!(app.search.albums.loading);
+
+        // The late continuation response is ignored (inactive tab and
+        // superseded request id).
+        respond_ok(
+            &mut app,
+            more_req,
+            search_tracks_page(vec![sample_track(3, 130)], None, None),
+        );
+        assert_eq!(app.search.tracks.items.len(), 2);
+        assert_eq!(app.search.tracks.total, Some(5));
+        assert_eq!(app.search.tracks.next.as_deref(), Some("/cursor/2"));
+
+        // Returning to Tracks keeps the rows and does not refetch page one.
+        app.select_search_tab(SearchKind::Tracks);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "loaded Tracks must not refetch page one"
+        );
+        assert!(app.search.tracks.loaded);
+        assert_eq!(app.search.tracks.items.len(), 2);
+        assert_eq!(app.search.tracks.next.as_deref(), Some("/cursor/2"));
+
+        // Pagination resumes from the preserved cursor.
+        app.load_more_search(SearchKind::Tracks);
+        let (resume_req, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search {
+                kind: SearchKind::Tracks,
+                next: Some(ref next),
+                ..
+            } if next == "/cursor/2"
+        ));
+        respond_ok(
+            &mut app,
+            resume_req,
+            search_tracks_page(vec![sample_track(3, 130)], None, None),
+        );
+        let ids: Vec<u64> = app.search.tracks.items.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(app.search.tracks.total, Some(5));
+        assert_eq!(app.search.tracks.next, None);
+
+        // Abandoning an initial load (no completed rows) still re-requests on
+        // return, and the abandoned response is ignored by request id.
+        app.start_search("muse".into());
+        let (tracks_initial, _) = expect_api_request(&mut cmd_rx);
+        app.select_search_tab(SearchKind::Artists);
+        assert!(!app.search.tracks.loading && !app.search.tracks.loaded);
+        let (_artists_req, _) = expect_api_request(&mut cmd_rx);
+        app.select_search_tab(SearchKind::Tracks);
+        assert!(app.search.tracks.loading);
+        let (fresh_req, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search { kind: SearchKind::Tracks, ref query, next: None } if query == "muse"
+        ));
+        respond_err(&mut app, tracks_initial, ApiError::Transport("late".into()));
+        assert!(app.search.tracks.loading && app.search.tracks.error.is_none());
+        respond_ok(
+            &mut app,
+            fresh_req,
+            search_tracks_page(vec![sample_track(9, 90)], None, Some(1)),
+        );
+        assert!(app.search.tracks.loaded && app.search.tracks.items.len() == 1);
+    }
+
+    #[test]
+    fn search_entry_preloads_membership_and_ownership_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        assert!(app.library.owned_ids.is_empty());
+
+        app.open_view(View::Search);
+        let preloads = drain_search_preloads(&mut cmd_rx);
+        assert_eq!(
+            preloads.len(),
+            4,
+            "Search entry must load 3 membership sets + ownership ids: {preloads:?}"
+        );
+        let find = |pred: &dyn Fn(&ApiRequest) -> bool| {
+            preloads
+                .iter()
+                .find(|(_, req)| pred(req))
+                .map(|(id, _)| *id)
+                .expect("expected preload request")
+        };
+        let fav_tracks = find(&|req| matches!(req, ApiRequest::FavoriteTracks));
+        let fav_albums = find(&|req| matches!(req, ApiRequest::FavoriteAlbums));
+        let fav_artists = find(&|req| matches!(req, ApiRequest::FavoriteArtists));
+        let ownership = find(&|req| matches!(req, ApiRequest::OwnedPlaylistIds));
+        assert!(matches!(
+            app.pending.get(&ownership),
+            Some(PendingKind::SearchOwnedPlaylistIds)
+        ));
+
+        // Re-entering Search (or a render frame) never duplicates in-flight
+        // preloads.
+        app.open_view(View::Search);
+        assert!(cmd_rx.try_recv().is_err(), "preloads must not duplicate");
+
+        respond_ok(&mut app, fav_tracks, fav_tracks_with_members(vec![], &[7]));
+        respond_ok(&mut app, fav_albums, fav_albums_with_members(vec![], &[8]));
+        respond_ok(
+            &mut app,
+            fav_artists,
+            fav_artists_with_members(vec![], &[9]),
+        );
+        assert!(app.library.loaded[0] && app.library.loaded[1] && app.library.loaded[2]);
+        assert!(app.is_track_favorite(7));
+        assert!(app.is_album_favorite(8));
+        assert!(app.is_artist_followed(9));
+
+        respond_ok(
+            &mut app,
+            ownership,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["owned-pl".to_owned()])),
+        );
+        assert!(app.library.owned_ids_loaded);
+        assert!(app.library.owned_ids.contains("owned-pl"));
+    }
+
+    #[test]
+    fn search_ownership_failure_is_retryable_without_looping() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.open_view(View::Search);
+        let preloads = drain_search_preloads(&mut cmd_rx);
+        let ownership = preloads
+            .iter()
+            .find(|(_, req)| matches!(req, ApiRequest::OwnedPlaylistIds))
+            .map(|(id, _)| *id)
+            .expect("ownership request");
+        respond_err(
+            &mut app,
+            ownership,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert!(app.search_ownership_failed());
+        assert!(!app.library.owned_ids_loaded);
+        assert!(!app.search_ownership_loading());
+
+        // Repeated ensure calls do not loop requests after a failure.
+        app.ensure_search_ownership();
+        app.ensure_search_ownership();
+        while cmd_rx.try_recv().is_ok() {}
+        app.ensure_search_ownership();
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Retry reissues the dedicated ownership request.
+        app.retry_search_ownership();
+        let (retry_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::OwnedPlaylistIds));
+        assert!(matches!(
+            app.pending.get(&retry_id),
+            Some(PendingKind::SearchOwnedPlaylistIds)
+        ));
+        assert!(app.search_ownership_loading());
+        respond_ok(
+            &mut app,
+            retry_id,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["owned-pl".to_owned()])),
+        );
+        assert!(!app.search_ownership_failed() && !app.search_ownership_loading());
+        assert!(app.library.owned_ids_loaded);
+    }
+
+    #[test]
+    fn search_continuation_refusal_400_stays_online_and_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.open_view(View::Search);
+        while env.api_cmds.try_recv().is_ok() {}
+        env.app.start_search("daft".into());
+        let (first_id, _) = expect_api_request(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            first_id,
+            search_tracks_page(vec![sample_track(1, 100)], Some("/cursor/2"), Some(3)),
+        );
+        env.app.load_more_search(SearchKind::Tracks);
+        let (more_id, _) = expect_api_request(&mut env.api_cmds);
+        respond_err(
+            &mut env.app,
+            more_id,
+            ApiError::Api {
+                status: 400,
+                message: "refusing authenticated continuation outside the configured API origin: https://evil.example".into(),
+            },
+        );
+        let strings = i18n::strings(env.app.lang);
+        assert!(
+            !env.app.offline,
+            "link refusal must not mark the app offline"
+        );
+        assert!(
+            !env.app.session_reconnecting,
+            "link refusal must not enter reconnect-pending"
+        );
+        assert!(env.app.session_usable(), "signed-in shell stays usable");
+        assert!(env.app.signed_in());
+        assert_eq!(
+            env.app.search.tracks.error.as_deref(),
+            Some(strings.search_load_failed)
+        );
+        assert!(env.app.search.tracks.loaded && !env.app.search.tracks.loading);
+        assert_eq!(env.app.search.tracks.items.len(), 1);
+        assert_eq!(env.app.search.tracks.next.as_deref(), Some("/cursor/2"));
+
+        // Retry works and appends the continuation.
+        env.app.retry_search_tab(SearchKind::Tracks);
+        let (retry_id, req) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            req,
+            ApiRequest::Search {
+                kind: SearchKind::Tracks,
+                next: Some(ref next),
+                ..
+            } if next == "/cursor/2"
+        ));
+        respond_ok(
+            &mut env.app,
+            retry_id,
+            search_tracks_page(vec![sample_track(2, 120)], None, None),
+        );
+        assert_eq!(env.app.search.tracks.items.len(), 2);
+        assert_eq!(env.app.search.tracks.error, None);
+
+        // A rejected continuation link is a definitive failure, never an
+        // outcome-unknown mutation.
+        assert!(!mutation_outcome_unknown(&ApiError::Api {
+            status: 400,
+            message: "refusing authenticated continuation outside the configured API origin".into(),
+        }));
+    }
+
+    #[test]
+    fn search_playlist_activation_requires_ownership_before_classifying() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let owned = Playlist {
+            uuid: "owned-pl".to_owned(),
+            title: "My Mix".to_owned(),
+            playlist_type: Some("USER".to_owned()),
+            ..Default::default()
+        };
+        let other = Playlist {
+            uuid: "other-pl".to_owned(),
+            title: "Someone Else".to_owned(),
+            playlist_type: Some("USER".to_owned()),
+            ..Default::default()
+        };
+
+        app.open_view(View::Search);
+        let preloads = drain_search_preloads(&mut cmd_rx);
+        let ownership = preloads
+            .iter()
+            .find(|(_, req)| matches!(req, ApiRequest::OwnedPlaylistIds))
+            .map(|(id, _)| *id)
+            .expect("ownership request must be dispatched on Search entry");
+
+        // Before ownership is known, activation cannot commit a wrong kind.
+        assert!(!app.open_search_playlist(&owned));
+        assert_eq!(app.view, View::Search);
+        assert!(app.library.owned_ids.is_empty());
+
+        respond_ok(
+            &mut app,
+            ownership,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["owned-pl".to_owned()])),
+        );
+
+        // Owned playlist with playlistType USER is classified as Yours.
+        assert!(app.open_search_playlist(&owned));
+        assert_eq!(
+            app.view,
+            View::Playlist {
+                uuid: "owned-pl".into(),
+                kind: PlaylistKind::Yours,
+                title: "My Mix".into(),
+            }
+        );
+        app.back();
+        assert_eq!(app.view, View::Search);
+        // A non-owned USER playlist stays User.
+        assert!(app.open_search_playlist(&other));
+        assert_eq!(
+            app.view,
+            View::Playlist {
+                uuid: "other-pl".into(),
+                kind: PlaylistKind::User,
+                title: "Someone Else".into(),
+            }
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // CodeRabbit PR #10 fix round 2 (bounded final)
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn search_stale_transport_does_not_change_connectivity_or_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = signed_in_config();
+        cfg.expires_at = Some((Utc::now() + TimeDelta::seconds(61)).to_rfc3339());
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, cfg);
+        assert!(app.session_usable());
+        app.open_view(View::Search);
+        let _ = drain_search_preloads(&mut cmd_rx);
+
+        app.start_search("daft".into());
+        let (stale_req, _) = expect_api_request(&mut cmd_rx);
+        app.select_search_tab(SearchKind::Albums);
+        let (_albums_req, _) = expect_api_request(&mut cmd_rx);
+        app.select_search_tab(SearchKind::Tracks);
+        let (fresh_req, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(
+            &mut app,
+            fresh_req,
+            search_tracks_page(vec![sample_track(1, 100)], None, Some(1)),
+        );
+        assert!(!app.offline);
+
+        // Abandoned request returns Transport after the newer request succeeded.
+        respond_err(&mut app, stale_req, ApiError::Transport("timeout".into()));
+        assert!(
+            !app.offline,
+            "abandoned Transport must not mark the app offline"
+        );
+        assert!(!app.session_reconnecting);
+        assert!(app.session_active && app.session_usable());
+        assert!(app.search.tracks.loaded && app.search.tracks.error.is_none());
+        assert!(!app.pending.contains_key(&stale_req));
+
+        // At/past the cached-token refresh boundary the stale failure must
+        // still not move the shell into reconnect-pending.
+        app.config.expires_at = Some((Utc::now() - TimeDelta::seconds(1)).to_rfc3339());
+        assert!(app.poll_session_expiry().is_none());
+        assert!(!app.session_reconnecting);
+        assert!(app.session_active);
+        assert!(app.session_usable());
+
+        // Active request Transport still marks offline as before.
+        app.config.expires_at = Some((Utc::now() + TimeDelta::seconds(61)).to_rfc3339());
+        app.start_search("justice".into());
+        let (active_req, _) = expect_api_request(&mut cmd_rx);
+        respond_err(&mut app, active_req, ApiError::Transport("down".into()));
+        assert!(app.offline, "active Transport marks offline");
+        assert!(app.session_usable(), "still outside the refresh boundary");
+
+        // A superseded success must not clear offline either.
+        app.start_search("alpha".into());
+        let (old_success, _) = expect_api_request(&mut cmd_rx);
+        app.start_search("beta".into());
+        let (new_active, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(
+            &mut app,
+            old_success,
+            search_tracks_page(vec![sample_track(9, 90)], None, Some(1)),
+        );
+        assert!(app.offline, "superseded success must not clear offline");
+        assert!(
+            app.search.tracks.loading,
+            "superseded success must not settle the newer request"
+        );
+        respond_err(
+            &mut app,
+            new_active,
+            ApiError::Transport("still down".into()),
+        );
+        assert!(app.offline);
+        assert_eq!(
+            app.search.tracks.error.as_deref(),
+            Some(i18n::strings(app.lang).search_load_failed)
+        );
+    }
+
+    #[test]
+    fn ownership_snapshots_keep_only_latest_request() {
+        // Case A: Search ownership id1 issued first, Library ownership id2
+        // issued second; older completes first, then newer.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.open_view(View::Search);
+        let preloads = drain_search_preloads(&mut cmd_rx);
+        let search_owned = preloads
+            .iter()
+            .find(|(_, req)| matches!(req, ApiRequest::OwnedPlaylistIds))
+            .map(|(id, _)| *id)
+            .expect("search ownership request");
+
+        app.load_library_tab(LibraryTab::Playlists);
+        let (first_lib, first_req) = expect_api_request(&mut cmd_rx);
+        let (second_lib, second_req) = expect_api_request(&mut cmd_rx);
+        let (user_playlists, library_owned) = match (&first_req, &second_req) {
+            (ApiRequest::UserPlaylists, ApiRequest::OwnedPlaylistIds) => (first_lib, second_lib),
+            (ApiRequest::OwnedPlaylistIds, ApiRequest::UserPlaylists) => (second_lib, first_lib),
+            other => panic!("unexpected Playlists load requests: {other:?}"),
+        };
+        assert_ne!(search_owned, library_owned);
+
+        // Stale (older) Search success must not publish its snapshot.
+        respond_ok(
+            &mut app,
+            search_owned,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["old".to_owned()])),
+        );
+        assert!(
+            !app.library.owned_ids_loaded,
+            "stale ownership snapshot must not become authoritative"
+        );
+        assert!(app.library.owned_ids.is_empty());
+        assert!(!app.search_ownership_failed());
+        // ensure_search_ownership must defer while the newer Library request
+        // is still pending.
+        app.ensure_search_ownership();
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "must not start a third ownership request while latest is pending"
+        );
+
+        // Newer Library success publishes the new snapshot.
+        respond_ok(
+            &mut app,
+            library_owned,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["new".to_owned()])),
+        );
+        assert!(app.library.owned_ids_loaded);
+        assert!(app.library.owned_ids.contains("new") && !app.library.owned_ids.contains("old"));
+        // Task 12 Playlists load finishes coherently once both requests settle.
+        respond_ok(&mut app, user_playlists, ApiPayload::Playlists(vec![]));
+        assert!(!app.library.loading[3] && app.library.loaded[3]);
+
+        // Case B: newer completes first, then older stale success arrives.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        app2.open_view(View::Search);
+        let preloads = drain_search_preloads(&mut cmd_rx2);
+        let search_owned2 = preloads
+            .iter()
+            .find(|(_, req)| matches!(req, ApiRequest::OwnedPlaylistIds))
+            .unwrap()
+            .0;
+        app2.load_library_tab(LibraryTab::Playlists);
+        let (_user2, _) = expect_api_request(&mut cmd_rx2);
+        let (library_owned2, _) = expect_api_request(&mut cmd_rx2);
+        respond_ok(
+            &mut app2,
+            library_owned2,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["fresh".to_owned()])),
+        );
+        assert!(app2.library.owned_ids_loaded);
+        respond_ok(
+            &mut app2,
+            search_owned2,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["stale".to_owned()])),
+        );
+        assert!(
+            app2.library.owned_ids.contains("fresh") && !app2.library.owned_ids.contains("stale")
+        );
+        assert!(!app2.search_ownership_failed());
+
+        // Case C: stale failure must not overwrite newer status or offline.
+        let dir3 = tempfile::tempdir().unwrap();
+        let (mut app3, mut cmd_rx3) = test_app_with_config(&dir3, signed_in_config());
+        app3.open_view(View::Search);
+        let preloads = drain_search_preloads(&mut cmd_rx3);
+        let search_owned3 = preloads
+            .iter()
+            .find(|(_, req)| matches!(req, ApiRequest::OwnedPlaylistIds))
+            .unwrap()
+            .0;
+        app3.load_library_tab(LibraryTab::Playlists);
+        let (_user3, _) = expect_api_request(&mut cmd_rx3);
+        let (library_owned3, _) = expect_api_request(&mut cmd_rx3);
+        respond_ok(
+            &mut app3,
+            library_owned3,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["fresh".to_owned()])),
+        );
+        respond_err(
+            &mut app3,
+            search_owned3,
+            ApiError::Transport("stale failure".into()),
+        );
+        assert!(app3.library.owned_ids_loaded && app3.library.owned_ids.contains("fresh"));
+        assert!(
+            !app3.search_ownership_failed(),
+            "stale failure must not mark ownership failed"
+        );
+        assert!(
+            !app3.offline,
+            "stale ownership failure must not mark offline"
+        );
+
+        // Case D: Library-first then Search-second defers while Library's
+        // ownership request is pending; after Library failure, Search's own
+        // request recovers.
+        let dir4 = tempfile::tempdir().unwrap();
+        let (mut app4, mut cmd_rx4) = test_app_with_config(&dir4, signed_in_config());
+        app4.load_library_tab(LibraryTab::Playlists);
+        let (first4, first4_req) = expect_api_request(&mut cmd_rx4);
+        let (second4, second4_req) = expect_api_request(&mut cmd_rx4);
+        let (user4, library_owned4) = match (&first4_req, &second4_req) {
+            (ApiRequest::UserPlaylists, ApiRequest::OwnedPlaylistIds) => (first4, second4),
+            (ApiRequest::OwnedPlaylistIds, ApiRequest::UserPlaylists) => (second4, first4),
+            other => panic!("unexpected Playlists load requests: {other:?}"),
+        };
+        app4.open_view(View::Search);
+        let preloads4 = drain_search_preloads(&mut cmd_rx4);
+        assert!(
+            preloads4
+                .iter()
+                .all(|(_, req)| !matches!(req, ApiRequest::OwnedPlaylistIds)),
+            "Search must defer to pending Library ownership request: {preloads4:?}"
+        );
+        app4.ensure_search_ownership();
+        assert!(cmd_rx4.try_recv().is_err());
+        respond_err(
+            &mut app4,
+            library_owned4,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert!(!app4.library.owned_ids_loaded);
+        app4.ensure_search_ownership();
+        let (search_owned4, req) = expect_api_request(&mut cmd_rx4);
+        assert!(matches!(req, ApiRequest::OwnedPlaylistIds));
+        assert!(matches!(
+            app4.pending.get(&search_owned4),
+            Some(PendingKind::SearchOwnedPlaylistIds)
+        ));
+        respond_ok(
+            &mut app4,
+            search_owned4,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["recovered".to_owned()])),
+        );
+        assert!(app4.library.owned_ids_loaded && app4.library.owned_ids.contains("recovered"));
+        respond_ok(&mut app4, user4, ApiPayload::Playlists(vec![]));
+        assert!(!app4.library.loading[3]);
     }
 }

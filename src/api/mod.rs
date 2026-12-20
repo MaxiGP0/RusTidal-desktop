@@ -1259,6 +1259,12 @@ impl ApiClient {
     /// to an arbitrary link. Missing client-supplied `include`/`countryCode`
     /// params are appended per send attempt from that attempt's metadata
     /// snapshot, preserving server-supplied query parameters.
+    ///
+    /// A malformed link or a policy refusal (foreign origin / embedded
+    /// credentials) is a page-local rejection reported as a non-transport
+    /// `ApiError::Api { status: 400 }`, so callers keep the signed-in shell
+    /// and their page-level Retry instead of treating it as lost connectivity.
+    /// Only a misconfigured API base URL remains `ApiError::Transport`.
     fn openapi_link_plan(
         &self,
         link: &str,
@@ -1271,10 +1277,13 @@ impl ApiClient {
                 "unsupported API base URL scheme".to_owned(),
             ));
         }
+        let invalid_link = || ApiError::Api {
+            status: 400,
+            message: "invalid continuation URL".to_owned(),
+        };
         let trimmed = link.trim();
         let url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            reqwest::Url::parse(trimmed)
-                .map_err(|_| ApiError::Transport("invalid continuation URL".to_owned()))?
+            reqwest::Url::parse(trimmed).map_err(|_| invalid_link())?
         } else {
             let base_str = base.as_str().trim_end_matches('/');
             let joined = if let Some(rest) = trimmed.strip_prefix("/v2/") {
@@ -1282,8 +1291,7 @@ impl ApiClient {
             } else {
                 format!("{base_str}/{}", trimmed.trim_start_matches('/'))
             };
-            reqwest::Url::parse(&joined)
-                .map_err(|_| ApiError::Transport("invalid continuation URL".to_owned()))?
+            reqwest::Url::parse(&joined).map_err(|_| invalid_link())?
         };
         let same_origin = url.scheme() == base.scheme()
             && url.host_str() == base.host_str()
@@ -1291,10 +1299,13 @@ impl ApiClient {
             && url.username().is_empty()
             && url.password().is_none();
         if !same_origin {
-            return Err(ApiError::Transport(format!(
-                "refusing authenticated continuation outside the configured API origin: {}",
-                url.origin().ascii_serialization()
-            )));
+            return Err(ApiError::Api {
+                status: 400,
+                message: format!(
+                    "refusing authenticated continuation outside the configured API origin: {}",
+                    url.origin().ascii_serialization()
+                ),
+            });
         }
         let has_include = url.query_pairs().any(|(key, _)| key == "include");
         let has_country = url.query_pairs().any(|(key, _)| key == "countryCode");
@@ -3674,7 +3685,7 @@ mod tests {
             .await
             .expect_err("off-origin continuation must be rejected");
         assert!(
-            matches!(&err, ApiError::Transport(message) if message.contains("origin")),
+            matches!(&err, ApiError::Api { status: 400, message } if message.contains("origin")),
             "unexpected error: {err:?}"
         );
         assert!(
@@ -3706,7 +3717,7 @@ mod tests {
             .await
             .expect_err("scheme downgrade must be rejected");
         assert!(
-            matches!(&err, ApiError::Transport(message) if message.contains("origin")),
+            matches!(&err, ApiError::Api { status: 400, message } if message.contains("origin")),
             "unexpected error: {err:?}"
         );
         assert!(
@@ -3749,6 +3760,102 @@ mod tests {
                 .await
                 .unwrap_or_default()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_or_credentialed_continuation_is_api_400_while_invalid_base_stays_transport()
+    {
+        let server = MockServer::start().await;
+        let cfg = fresh_config("fresh-token");
+        let (client, _rx) = client_for(&cfg, &server);
+
+        // Malformed continuation URL: page-local refusal, never Transport.
+        let err = client
+            .search_albums("q", Some("https://[::1"))
+            .await
+            .expect_err("malformed continuation URL must be rejected");
+        assert!(
+            matches!(&err, ApiError::Api { status: 400, .. }),
+            "malformed continuation must be a page-level 4xx: {err:?}"
+        );
+
+        // Embedded credentials on the configured origin (same scheme, host and
+        // port as the mock server) are refused by the credential checks, not by
+        // a scheme mismatch; the secret must never leak into the message.
+        let base = server.uri();
+        let authority = base
+            .strip_prefix("http://")
+            .expect("mock server base must be http");
+        let credentialed =
+            format!("http://user:topsecret@{authority}/v2/searchResults/abc/relationships/albums");
+        let err = client
+            .search_albums("q", Some(&credentialed))
+            .await
+            .expect_err("credentialed continuation must be rejected");
+        match &err {
+            ApiError::Api {
+                status: 400,
+                message,
+            } => {
+                assert!(message.contains("origin"), "unexpected message: {message}");
+                assert!(
+                    !message.contains("topsecret") && !message.contains("user"),
+                    "embedded credentials must not be echoed: {message}"
+                );
+            }
+            other => panic!("expected Api 400 for credentialed link, got {other:?}"),
+        }
+        assert!(
+            recorded(&server).await.is_empty(),
+            "refused continuations must not send requests or refresh credentials"
+        );
+
+        // Control: the same URL without embedded credentials is followed as a
+        // normal same-origin continuation (proves the rejection above came from
+        // the credential checks rather than a scheme/host/port mismatch).
+        Mock::given(method("GET"))
+            .and(path("/v2/searchResults/abc/relationships/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {"id": "20115556", "type": "albums"}
+                ],
+                "included": [
+                    {"id": "20115556", "type": "albums", "attributes": {"title": "Discovery"}}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let control = format!("{base}/v2/searchResults/abc/relationships/albums");
+        let page = client
+            .search_albums("q", Some(&control))
+            .await
+            .expect("credential-free same-origin continuation must be followed");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].title, "Discovery");
+        assert_eq!(
+            recorded(&server).await.len(),
+            1,
+            "only the credential-free control link may reach the API"
+        );
+
+        // A misconfigured API base URL is an environment error and stays
+        // Transport so it is handled as such.
+        let (tx, _rx2) = unbounded_channel();
+        let bad_endpoints = Endpoints {
+            auth: format!("{}/oauth2", server.uri()),
+            v1: format!("{}/v1", server.uri()),
+            v2: "://not a url".to_owned(),
+        };
+        let bad_client = ApiClient::new(&cfg, bad_endpoints, tx);
+        let err = bad_client
+            .search_albums("q", Some("https://evil.example/v2/searchResults/x"))
+            .await
+            .expect_err("invalid configured base URL must fail");
+        assert!(
+            matches!(&err, ApiError::Transport(message) if message.contains("invalid API base URL")),
+            "invalid configured base URL must stay Transport: {err:?}"
         );
     }
 
@@ -4192,7 +4299,7 @@ mod tests {
             .await
             .expect_err("foreign continuation must be rejected");
         assert!(
-            matches!(&err, ApiError::Transport(message) if message.contains("origin")),
+            matches!(&err, ApiError::Api { status: 400, message } if message.contains("origin")),
             "unexpected error: {err:?}"
         );
         assert!(
@@ -4203,7 +4310,9 @@ mod tests {
             .get_openapi_link(&off_origin, None)
             .await
             .expect_err("direct foreign link must be rejected");
-        assert!(matches!(&err, ApiError::Transport(message) if message.contains("origin")));
+        assert!(
+            matches!(&err, ApiError::Api { status: 400, message } if message.contains("origin"))
+        );
         assert!(recorded(&server).await.is_empty());
         assert!(
             foreign
@@ -4252,7 +4361,7 @@ mod tests {
             .await
             .expect_err("foreign next link must be rejected before token refresh");
         assert!(
-            matches!(&err, ApiError::Transport(message) if message.contains("origin")),
+            matches!(&err, ApiError::Api { status: 400, message } if message.contains("origin")),
             "unexpected error: {err:?}"
         );
         let requests = recorded(&server).await;

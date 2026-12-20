@@ -102,6 +102,14 @@ pub struct Strings {
     pub favorite_remove: &'static str,
     pub more_actions: &'static str,
     pub library_track_count: &'static str,
+    pub search_placeholder: &'static str,
+    pub search_hint: &'static str,
+    pub search_no_results: &'static str,
+    pub search_tab_with_count: &'static str,
+    pub load_more: &'static str,
+    pub search_clear: &'static str,
+    pub search_load_failed: &'static str,
+    pub search_playlist_ownership_failed: &'static str,
 }
 
 /// Resolves the UI language: an explicit preference always wins; `System`
@@ -206,6 +214,14 @@ pub static STRINGS_ES: Strings = Strings {
     favorite_remove: "Quitar de favoritos",
     more_actions: "Más opciones",
     library_track_count: "{count} pistas",
+    search_placeholder: "Buscar pistas, álbumes, artistas o playlists…",
+    search_hint: "Escribe al menos 2 caracteres para buscar.",
+    search_no_results: "No se encontraron resultados.",
+    search_tab_with_count: "{tab} ({count})",
+    load_more: "Cargar más",
+    search_clear: "Limpiar búsqueda",
+    search_load_failed: "No se pudieron cargar los resultados de búsqueda.",
+    search_playlist_ownership_failed: "No se pudo verificar la propiedad de las playlists.",
 };
 
 pub static STRINGS_EN: Strings = Strings {
@@ -288,6 +304,14 @@ pub static STRINGS_EN: Strings = Strings {
     favorite_remove: "Remove from favorites",
     more_actions: "More options",
     library_track_count: "{count} tracks",
+    search_placeholder: "Search tracks, albums, artists or playlists…",
+    search_hint: "Type at least 2 characters to search.",
+    search_no_results: "No results found.",
+    search_tab_with_count: "{tab} ({count})",
+    load_more: "Load more",
+    search_clear: "Clear search",
+    search_load_failed: "Could not load search results.",
+    search_playlist_ownership_failed: "Could not verify playlist ownership.",
 };
 
 #[cfg(test)]
@@ -403,6 +427,14 @@ mod tests {
             favorite_remove,
             more_actions,
             library_track_count,
+            search_placeholder,
+            search_hint,
+            search_no_results,
+            search_tab_with_count,
+            load_more,
+            search_clear,
+            search_load_failed,
+            search_playlist_ownership_failed,
         } = *s;
         BTreeMap::from([
             ("app_name", app_name),
@@ -484,6 +516,17 @@ mod tests {
             ("favorite_remove", favorite_remove),
             ("more_actions", more_actions),
             ("library_track_count", library_track_count),
+            ("search_placeholder", search_placeholder),
+            ("search_hint", search_hint),
+            ("search_no_results", search_no_results),
+            ("search_tab_with_count", search_tab_with_count),
+            ("load_more", load_more),
+            ("search_clear", search_clear),
+            ("search_load_failed", search_load_failed),
+            (
+                "search_playlist_ownership_failed",
+                search_playlist_ownership_failed,
+            ),
         ])
     }
 
@@ -491,7 +534,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 79, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 87, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
@@ -515,6 +558,7 @@ mod tests {
             "quality_aac",
             "library_playlists",
             "sort_alpha",
+            "search_tab_with_count",
         ];
         for (field, es_value) in &es {
             if shared.contains(field) {

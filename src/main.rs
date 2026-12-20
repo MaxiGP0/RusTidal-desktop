@@ -10,6 +10,7 @@ mod i18n;
 mod library;
 mod player;
 mod queue;
+mod search;
 mod session;
 mod ui;
 
