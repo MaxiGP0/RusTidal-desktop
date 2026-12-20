@@ -92,6 +92,8 @@ pub struct Strings {
     pub tab_tidal: &'static str,
     pub empty_library: &'static str,
     pub library_load_failed: &'static str,
+    pub library_state_unconfirmed: &'static str,
+    pub library_favorite_unconfirmed: &'static str,
     pub toast_favorite_failed: &'static str,
     pub toast_follow_failed: &'static str,
     pub quality_max_tooltip: &'static str,
@@ -194,6 +196,8 @@ pub static STRINGS_ES: Strings = Strings {
     tab_tidal: "De Tidal",
     empty_library: "Todavía no hay nada en tu biblioteca.",
     library_load_failed: "No se pudo cargar la biblioteca.",
+    library_state_unconfirmed: "No se pudo confirmar el estado de tus favoritos.",
+    library_favorite_unconfirmed: "No se pudo confirmar este favorito tras varios intentos.",
     toast_favorite_failed: "No se pudo actualizar el favorito.",
     toast_follow_failed: "No se pudo actualizar el artista seguido.",
     quality_max_tooltip: "Calidad máxima (HiRes Lossless)",
@@ -274,6 +278,8 @@ pub static STRINGS_EN: Strings = Strings {
     tab_tidal: "From Tidal",
     empty_library: "Nothing in your library yet.",
     library_load_failed: "Could not load your library.",
+    library_state_unconfirmed: "Your favorites state could not be confirmed.",
+    library_favorite_unconfirmed: "This favorite could not be confirmed after several attempts.",
     toast_favorite_failed: "Could not update the favorite.",
     toast_follow_failed: "Could not update the followed artist.",
     quality_max_tooltip: "Max quality (HiRes Lossless)",
@@ -387,6 +393,8 @@ mod tests {
             tab_tidal,
             empty_library,
             library_load_failed,
+            library_state_unconfirmed,
+            library_favorite_unconfirmed,
             toast_favorite_failed,
             toast_follow_failed,
             quality_max_tooltip,
@@ -466,6 +474,8 @@ mod tests {
             ("tab_tidal", tab_tidal),
             ("empty_library", empty_library),
             ("library_load_failed", library_load_failed),
+            ("library_state_unconfirmed", library_state_unconfirmed),
+            ("library_favorite_unconfirmed", library_favorite_unconfirmed),
             ("toast_favorite_failed", toast_favorite_failed),
             ("toast_follow_failed", toast_follow_failed),
             ("quality_max_tooltip", quality_max_tooltip),
@@ -481,7 +491,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 77, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 79, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

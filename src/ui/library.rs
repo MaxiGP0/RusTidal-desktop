@@ -580,4 +580,26 @@ mod tests {
         let texts = run_frame(&mut app);
         assert!(has(&texts, "Justice"), "{texts:?}");
     }
+
+    #[test]
+    fn library_renders_inline_error_with_loaded_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.view = View::Library(LibraryTab::Tracks);
+        app.library.tab = LibraryTab::Tracks;
+        app.library.loaded[0] = true;
+        app.library.errors[0] = Some("Could not load your library.".to_owned());
+        app.library.tracks = vec![Track {
+            id: 1,
+            title: "Still Visible".to_owned(),
+            duration: 100,
+            ..Default::default()
+        }];
+        app.library.favorite_track_ids = [1].into();
+
+        let texts = run_frame(&mut app);
+        assert!(has(&texts, "Still Visible"), "{texts:?}");
+        assert!(has(&texts, "Could not load your library."), "{texts:?}");
+        assert!(has(&texts, "Retry"), "{texts:?}");
+    }
 }

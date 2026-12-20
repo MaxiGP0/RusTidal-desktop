@@ -22,6 +22,12 @@ use crate::queue::{NextAction, PeekNext, Queue, QueueTrack};
 use crate::session::{self, SessionFile};
 use crate::ui;
 
+/// Maximum consecutive automatic follow-up writes dispatched from snapshot
+/// reconciliation for one favorite/follow entity after uncertain outcomes.
+/// Once exceeded, the entity settles to the authoritative snapshot and shows
+/// a terminal error instead of extending the write/reload loop.
+pub const MAX_FAVORITE_RECONCILE_ATTEMPTS: u8 = 2;
+
 /// Maximum consecutive stream-resolution failures before the controller stops
 /// instead of skipping forever.
 pub const MAX_STREAM_FAILURES: u8 = 5;
@@ -237,6 +243,9 @@ struct FavoriteMutation {
     in_flight: Option<(RequestId, bool)>,
     queued: Option<bool>,
     awaiting_reconcile: bool,
+    /// Consecutive automatic follow-up writes dispatched from snapshot
+    /// reconciliation for this entity; reset by user-initiated actions.
+    reconcile_attempts: u8,
 }
 
 impl FavoriteMutation {
@@ -889,13 +898,20 @@ impl App {
             LoginUiState::Failed(i18n::strings(self.lang).login_reconnect_failed.to_owned());
     }
 
-    /// Settles library loads/mutations when the API worker disappears:
-    /// loading tabs become errors with Retry, in-flight mutations revert to
-    /// their confirmed baseline with a toast, awaiting-reconcile intents stay
-    /// optimistic but surface a tab error with Retry, and library pending
-    /// entries are released.
+    /// Settles library loads/mutations when the API worker disappears.
+    /// Loading tabs become errors with Retry (preserving previously loaded
+    /// content). Dispatched in-flight mutations are outcome-unknown (the
+    /// server may have committed before the response was lost): their latest
+    /// desired intent (including any queued newer choice) stays optimistic,
+    /// no failure toast is shown, `in_flight` is cleared into
+    /// `awaiting_reconcile`, and affected tabs surface the localized
+    /// "unconfirmed" error so Retry can reload. Awaiting-reconcile intents
+    /// stay pending; library pending entries are released.
     fn settle_library_on_worker_disconnect(&mut self) {
         let failed = i18n::strings(self.lang).library_load_failed.to_owned();
+        let unconfirmed = i18n::strings(self.lang)
+            .library_state_unconfirmed
+            .to_owned();
         for index in 0..4 {
             if self.library.loading[index] {
                 self.library.loading[index] = false;
@@ -904,30 +920,50 @@ impl App {
                 }
             }
         }
-        let in_flight: Vec<(FavoriteEntity, bool)> = self
+        let in_flight: Vec<(FavoriteEntity, FavoriteMutation)> = self
             .favorite_mutations
             .iter()
-            .filter_map(|(entity, state)| state.in_flight.map(|_| (*entity, state.confirmed)))
+            .filter(|(_, state)| state.in_flight.is_some())
+            .map(|(entity, state)| (*entity, *state))
             .collect();
-        for (entity, confirmed) in in_flight {
-            self.favorite_mutations.remove(&entity);
-            entity.set_favorite(&mut self.library, confirmed);
+        for (entity, state) in in_flight {
+            let latest = state
+                .queued
+                .or_else(|| state.in_flight.map(|(_, desired)| desired))
+                .unwrap_or(state.confirmed);
+            self.favorite_mutations.insert(
+                entity,
+                FavoriteMutation {
+                    confirmed: state.confirmed,
+                    in_flight: None,
+                    queued: Some(latest),
+                    awaiting_reconcile: true,
+                    reconcile_attempts: state.reconcile_attempts,
+                },
+            );
+            entity.set_favorite(&mut self.library, latest);
             self.bump_library_mutation_rev(entity.tab());
-            self.push_favorite_failure_toast(entity);
-            self.reconcile_settled_entity_rows(entity);
         }
-        let mut tabs_needing_retry: Vec<LibraryTab> = self
+        let mut awaiting_tabs: Vec<LibraryTab> = self
             .favorite_mutations
             .iter()
             .filter(|(_, state)| state.awaiting_reconcile)
             .map(|(entity, _)| entity.tab())
             .collect();
+        awaiting_tabs.sort_by_key(|tab| tab.index());
+        awaiting_tabs.dedup();
+        for tab in awaiting_tabs {
+            let index = tab.index();
+            self.library.loading[index] = false;
+            self.library.errors[index] = Some(unconfirmed.clone());
+        }
+        let mut reload_tabs: Vec<LibraryTab> = Vec::new();
         for index in 0..4 {
             if self.library_reload_after[index] {
-                tabs_needing_retry.push(LibraryTab::ALL[index]);
+                reload_tabs.push(LibraryTab::ALL[index]);
             }
         }
-        for tab in tabs_needing_retry {
+        for tab in reload_tabs {
             let index = tab.index();
             self.library.loading[index] = false;
             if self.library.errors[index].is_none() {
@@ -1144,6 +1180,8 @@ impl App {
             if state.in_flight.is_some() || state.awaiting_reconcile {
                 if let Some(mutation) = self.favorite_mutations.get_mut(&entity) {
                     mutation.queued = Some(desired);
+                    // A user-initiated click starts a fresh bounded attempt budget.
+                    mutation.reconcile_attempts = 0;
                 }
                 self.bump_library_mutation_rev(entity.tab());
                 return;
@@ -1152,6 +1190,15 @@ impl App {
         }
         self.dispatch_favorite_mutation(entity, desired, previous);
         self.maybe_start_deferred_reload(entity.tab());
+    }
+
+    /// True when the coordinator holds a pending optimistic addition for
+    /// `entity` (in-flight, queued or awaiting reconciliation whose latest
+    /// desired intent is `true`).
+    fn has_pending_optimistic_true(&self, entity: FavoriteEntity) -> bool {
+        self.favorite_mutations
+            .get(&entity)
+            .is_some_and(|state| state.latest_desired())
     }
 
     /// Dispatches one favorite/follow request. When the worker channel is
@@ -1164,6 +1211,16 @@ impl App {
         desired: bool,
         confirmed: bool,
     ) {
+        self.dispatch_favorite_mutation_with_attempts(entity, desired, confirmed, 0);
+    }
+
+    fn dispatch_favorite_mutation_with_attempts(
+        &mut self,
+        entity: FavoriteEntity,
+        desired: bool,
+        confirmed: bool,
+        reconcile_attempts: u8,
+    ) {
         let (request, kind) = entity.request(desired);
         let tab = entity.tab();
         if let Some(request_id) = self.try_send(request, kind) {
@@ -1174,6 +1231,7 @@ impl App {
                     in_flight: Some((request_id, desired)),
                     queued: None,
                     awaiting_reconcile: false,
+                    reconcile_attempts,
                 },
             );
             self.bump_library_mutation_rev(tab);
@@ -1313,7 +1371,8 @@ impl App {
         };
         if !dispatched {
             self.library.loading[index] = false;
-            self.library.loaded[index] = false;
+            // Preserve previous loaded/content: a loaded tab keeps showing
+            // cached rows with the inline error banner + Retry.
             self.library.errors[index] =
                 Some(i18n::strings(self.lang).library_load_failed.to_owned());
             self.library_reload_after[index] = false;
@@ -1332,13 +1391,21 @@ impl App {
     /// per-entity mutations:
     /// - entities awaiting reconciliation adopt the snapshot as confirmed and
     ///   either clear (latest desired == snapshot) or send one follow-up
-    ///   request (latest desired != snapshot) while keeping the desired UI;
+    ///   request (latest desired != snapshot) while keeping the desired UI,
+    ///   bounded by [`MAX_FAVORITE_RECONCILE_ATTEMPTS`] consecutive automatic
+    ///   retries — beyond the cap the entity settles to the snapshot and a
+    ///   terminal error is returned and toasted;
     /// - entities with an in-flight request keep their confirmed baseline,
     ///   in-flight/queued state and optimistic overlay;
     /// - all other entities adopt the snapshot membership.
-    fn apply_favorite_snapshot(&mut self, tab: LibraryTab, snapshot: &HashSet<u64>) {
+    fn apply_favorite_snapshot(
+        &mut self,
+        tab: LibraryTab,
+        snapshot: &HashSet<u64>,
+    ) -> Option<String> {
         let mut optimistic = snapshot.clone();
-        let mut follow_ups: Vec<(FavoriteEntity, bool, bool)> = Vec::new();
+        let mut follow_ups: Vec<(FavoriteEntity, bool, bool, u8)> = Vec::new();
+        let mut terminal: Option<String> = None;
         let pending_entities: Vec<FavoriteEntity> = self
             .favorite_mutations
             .keys()
@@ -1355,12 +1422,28 @@ impl App {
                 let latest = state.queued.unwrap_or(snapshot_value);
                 self.favorite_mutations.remove(&entity);
                 if latest != snapshot_value {
-                    if latest {
-                        optimistic.insert(id);
+                    if state.reconcile_attempts >= MAX_FAVORITE_RECONCILE_ATTEMPTS {
+                        // Bounded reconciliation exhausted: settle to the
+                        // authoritative snapshot (optimistic already holds it)
+                        // and surface a terminal error instead of another write.
+                        terminal = Some(
+                            i18n::strings(self.lang)
+                                .library_favorite_unconfirmed
+                                .to_owned(),
+                        );
                     } else {
-                        optimistic.remove(&id);
+                        if latest {
+                            optimistic.insert(id);
+                        } else {
+                            optimistic.remove(&id);
+                        }
+                        follow_ups.push((
+                            entity,
+                            latest,
+                            snapshot_value,
+                            state.reconcile_attempts.saturating_add(1),
+                        ));
                     }
-                    follow_ups.push((entity, latest, snapshot_value));
                 }
             } else if state.in_flight.is_some() {
                 let latest = state.latest_desired();
@@ -1379,18 +1462,26 @@ impl App {
             LibraryTab::Artists => self.library.followed_artist_ids = optimistic,
             LibraryTab::Playlists => {}
         }
-        for (entity, desired, confirmed) in follow_ups {
-            self.dispatch_favorite_mutation(entity, desired, confirmed);
+        if let Some(message) = terminal.clone() {
+            self.push_toast(message);
         }
+        for (entity, desired, confirmed, attempts) in follow_ups {
+            self.dispatch_favorite_mutation_with_attempts(entity, desired, confirmed, attempts);
+        }
+        terminal
     }
 
     /// Preserves existing rows for relationship members whose included object
-    /// was missing/unparseable in a fresh snapshot. Rows whose id is not a
-    /// member of the authoritative snapshot are dropped.
+    /// was missing/unparseable in a fresh snapshot, or for entities with a
+    /// pending optimistic addition intent (in-flight/queued/awaiting) whose
+    /// row would otherwise vanish before the addition settles. Settled
+    /// nonmembers without pending intent are dropped.
     fn merge_favorite_track_rows(&self, rows: &mut Vec<Track>, member_ids: &HashSet<u64>) {
         let mut seen: HashSet<u64> = rows.iter().map(|track| track.id).collect();
         for track in &self.library.tracks {
-            if member_ids.contains(&track.id) && !seen.contains(&track.id) {
+            let keep = member_ids.contains(&track.id)
+                || self.has_pending_optimistic_true(FavoriteEntity::Track(track.id));
+            if keep && !seen.contains(&track.id) {
                 seen.insert(track.id);
                 rows.push(track.clone());
             }
@@ -1400,7 +1491,9 @@ impl App {
     fn merge_favorite_album_rows(&self, rows: &mut Vec<Album>, member_ids: &HashSet<u64>) {
         let mut seen: HashSet<u64> = rows.iter().map(|album| album.id).collect();
         for album in &self.library.albums {
-            if member_ids.contains(&album.id) && !seen.contains(&album.id) {
+            let keep = member_ids.contains(&album.id)
+                || self.has_pending_optimistic_true(FavoriteEntity::Album(album.id));
+            if keep && !seen.contains(&album.id) {
                 seen.insert(album.id);
                 rows.push(album.clone());
             }
@@ -1410,7 +1503,9 @@ impl App {
     fn merge_favorite_artist_rows(&self, rows: &mut Vec<Artist>, member_ids: &HashSet<u64>) {
         let mut seen: HashSet<u64> = rows.iter().map(|artist| artist.id).collect();
         for artist in &self.library.artists {
-            if member_ids.contains(&artist.id) && !seen.contains(&artist.id) {
+            let keep = member_ids.contains(&artist.id)
+                || self.has_pending_optimistic_true(FavoriteEntity::Artist(artist.id));
+            if keep && !seen.contains(&artist.id) {
                 seen.insert(artist.id);
                 rows.push(artist.clone());
             }
@@ -1427,12 +1522,12 @@ impl App {
                     );
                     self.library_reload_after[index] = true;
                 } else {
-                    self.apply_favorite_snapshot(LibraryTab::Tracks, &member_ids);
+                    let terminal = self.apply_favorite_snapshot(LibraryTab::Tracks, &member_ids);
                     let mut rows = tracks;
                     self.merge_favorite_track_rows(&mut rows, &member_ids);
                     self.library.tracks = rows;
                     self.library.loaded[index] = true;
-                    self.library.errors[index] = None;
+                    self.library.errors[index] = terminal;
                 }
             }
             Ok(_) => {
@@ -1459,12 +1554,12 @@ impl App {
                     );
                     self.library_reload_after[index] = true;
                 } else {
-                    self.apply_favorite_snapshot(LibraryTab::Albums, &member_ids);
+                    let terminal = self.apply_favorite_snapshot(LibraryTab::Albums, &member_ids);
                     let mut rows = albums;
                     self.merge_favorite_album_rows(&mut rows, &member_ids);
                     self.library.albums = rows;
                     self.library.loaded[index] = true;
-                    self.library.errors[index] = None;
+                    self.library.errors[index] = terminal;
                 }
             }
             Ok(_) => {
@@ -1494,12 +1589,12 @@ impl App {
                     );
                     self.library_reload_after[index] = true;
                 } else {
-                    self.apply_favorite_snapshot(LibraryTab::Artists, &member_ids);
+                    let terminal = self.apply_favorite_snapshot(LibraryTab::Artists, &member_ids);
                     let mut rows = artists;
                     self.merge_favorite_artist_rows(&mut rows, &member_ids);
                     self.library.artists = rows;
                     self.library.loaded[index] = true;
-                    self.library.errors[index] = None;
+                    self.library.errors[index] = terminal;
                 }
             }
             Ok(_) => {
@@ -1682,6 +1777,7 @@ impl App {
                 in_flight: None,
                 queued: Some(latest),
                 awaiting_reconcile: true,
+                reconcile_attempts: state.reconcile_attempts,
             },
         );
         entity.set_favorite(&mut self.library, latest);
@@ -9084,6 +9180,9 @@ mod tests {
 
     #[test]
     fn worker_disconnect_settles_library_loads_and_mutations() {
+        // In-flight mutation with a newer queued choice: disconnect is
+        // outcome-unknown, not a definite failure. The latest intent stays
+        // optimistic, no failure toast, and the tab surfaces "unconfirmed".
         let dir = tempfile::tempdir().unwrap();
         let mut env = test_playback_env(&dir, signed_in_config());
         env.app.library.tracks = vec![sample_track(1, 100)];
@@ -9092,6 +9191,7 @@ mod tests {
 
         env.app.set_track_favorite(1, false);
         let _ = expect_api_request(&mut env.api_cmds);
+        env.app.set_track_favorite(1, true);
         env.app.retry_library_tab(LibraryTab::Tracks);
         let _ = expect_api_request(&mut env.api_cmds);
         assert!(env.app.library.loading[0]);
@@ -9101,23 +9201,26 @@ mod tests {
         drop(env.api_tx);
         env.app.drain_api_events();
 
+        let strings = i18n::strings(env.app.lang);
         assert!(!env.app.library.loading[0], "loading must not hang");
-        assert!(
-            env.app.library.errors[0].is_some(),
-            "tab error + Retry must surface"
-        );
-        assert!(
-            env.app.favorite_mutations.is_empty(),
-            "in-flight mutation must not linger"
+        assert_eq!(
+            env.app.library.errors[0].as_deref(),
+            Some(strings.library_state_unconfirmed),
+            "affected tab surfaces the unconfirmed state error"
         );
         assert!(
             env.app.is_track_favorite(1),
-            "unsent/lost mutation reverts to the confirmed baseline"
+            "latest queued intent stays optimistic on outcome-unknown disconnect"
         );
-        assert_eq!(
-            env.app.toast.as_ref().map(|toast| toast.message.as_str()),
-            Some(i18n::strings(env.app.lang).toast_favorite_failed)
-        );
+        assert!(env.app.toast.is_none(), "no definite failure toast");
+        match env.app.favorite_mutations.get(&FavoriteEntity::Track(1)) {
+            Some(state) => {
+                assert!(state.awaiting_reconcile);
+                assert!(state.in_flight.is_none());
+                assert_eq!(state.queued, Some(true));
+            }
+            None => panic!("in-flight mutation must become awaiting-reconcile"),
+        }
         assert!(
             env.app.pending.values().all(|kind| !matches!(
                 kind,
@@ -9134,28 +9237,76 @@ mod tests {
         );
         assert_eq!(env.app.library_reload_after, [false; 4]);
 
-        // Awaiting-reconcile intent is kept optimistically with a tab error
-        // and Retry once the worker goes away.
+        // Retry issues a fresh reload whose snapshot reconciles the intent.
+        env.app.retry_library_tab(LibraryTab::Tracks);
+        assert!(env.app.library.loading[0]);
+        let (r_id, req) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        respond_ok(
+            &mut env.app,
+            r_id,
+            fav_tracks_payload(vec![sample_track(1, 100)]),
+        );
+        assert!(env.app.is_track_favorite(1));
+        assert!(env.app.favorite_mutations.is_empty());
+        assert!(env.app.library.errors[0].is_none());
+        assert!(env.app.library.loaded[0] && !env.app.library.loading[0]);
+        assert!(env.app.library.tracks.iter().any(|track| track.id == 1));
+        assert!(env.api_cmds.try_recv().is_err());
+
+        // Single in-flight removal: optimistic false is kept (not reverted),
+        // tab error is unconfirmed, and a Retry snapshot resolves it.
         let dir2 = tempfile::tempdir().unwrap();
         let mut env2 = test_playback_env(&dir2, signed_in_config());
         env2.app.library.tracks = vec![sample_track(1, 100)];
         env2.app.library.favorite_track_ids = HashSet::from([1]);
         env2.app.library.loaded[0] = true;
         env2.app.set_track_favorite(1, false);
-        let (a_id, _) = expect_api_request(&mut env2.api_cmds);
+        let _ = expect_api_request(&mut env2.api_cmds);
+        drop(env2.api_tx);
+        env2.app.drain_api_events();
+        assert!(!env2.app.is_track_favorite(1));
+        assert!(env2.app.toast.is_none());
+        assert_eq!(
+            env2.app.library.errors[0].as_deref(),
+            Some(strings.library_state_unconfirmed)
+        );
+        assert!(env2.app.library.tracks.iter().any(|track| track.id == 1));
+        env2.app.retry_library_tab(LibraryTab::Tracks);
+        let (r_id, req) = expect_api_request(&mut env2.api_cmds);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        respond_ok(&mut env2.app, r_id, fav_tracks_with_members(vec![], &[]));
+        assert!(!env2.app.is_track_favorite(1));
+        assert!(env2.app.favorite_mutations.is_empty());
+        assert!(env2.app.library.tracks.is_empty());
+        assert!(env2.app.library.loaded[0] && !env2.app.library.loading[0]);
+
+        // Awaiting-reconcile intent is kept optimistically with the
+        // unconfirmed tab error and Retry once the worker goes away.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut env3 = test_playback_env(&dir3, signed_in_config());
+        env3.app.library.tracks = vec![sample_track(1, 100)];
+        env3.app.library.favorite_track_ids = HashSet::from([1]);
+        env3.app.library.loaded[0] = true;
+        env3.app.set_track_favorite(1, false);
+        let (a_id, _) = expect_api_request(&mut env3.api_cmds);
         respond_err(
-            &mut env2.app,
+            &mut env3.app,
             a_id,
             ApiError::Transport("timeout".to_owned()),
         );
-        let _ = expect_api_request(&mut env2.api_cmds); // reload in flight
-        drop(env2.api_tx);
-        env2.app.drain_api_events();
-        assert!(!env2.app.library.loading[0]);
-        assert!(env2.app.library.errors[0].is_some());
-        assert!(!env2.app.is_track_favorite(1), "intent stays optimistic");
+        let _ = expect_api_request(&mut env3.api_cmds); // reload in flight
+        drop(env3.api_tx);
+        env3.app.drain_api_events();
+        assert!(!env3.app.library.loading[0]);
+        assert_eq!(
+            env3.app.library.errors[0].as_deref(),
+            Some(strings.library_state_unconfirmed)
+        );
+        assert!(!env3.app.is_track_favorite(1), "intent stays optimistic");
+        assert!(env3.app.toast.is_none());
         assert!(
-            env2.app
+            env3.app
                 .favorite_mutations
                 .values()
                 .all(|state| state.awaiting_reconcile),
@@ -10458,5 +10609,308 @@ mod tests {
             Some(i18n::strings(app4.lang).toast_favorite_failed)
         );
         assert!(cmd_rx4.try_recv().is_err());
+    }
+
+    // ---------------------------------------------------------------------
+    // CodeRabbit PR #9 fix round 2 (bounded final)
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn pending_optimistic_additions_preserve_rows_in_snapshot_merge() {
+        // Tracks: favorite -> unfavorite (in flight) -> re-favorite (queued)
+        // -> removal unknown -> reload snapshot absent -> queued addition is
+        // dispatched and the existing row must be preserved while pending.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app.library.favorite_track_ids = HashSet::from([1, 2]);
+        app.library.loaded[0] = true;
+
+        app.set_track_favorite(1, false);
+        let (a_id, _) = expect_api_request(&mut cmd_rx);
+        app.set_track_favorite(1, true);
+        assert!(app.is_track_favorite(1));
+        respond_err(&mut app, a_id, ApiError::Transport("timeout".to_owned()));
+        let (r_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        respond_ok(
+            &mut app,
+            r_id,
+            fav_tracks_with_members(vec![sample_track(2, 100)], &[2]),
+        );
+        assert!(
+            app.is_track_favorite(1),
+            "queued addition remains optimistic after the snapshot"
+        );
+        assert!(app.is_track_favorite(2));
+        assert!(
+            app.library.tracks.iter().any(|track| track.id == 1),
+            "existing row is preserved while the optimistic addition is pending"
+        );
+        assert!(app.library.tracks.iter().any(|track| track.id == 2));
+        let (add_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 1,
+                favorite: true
+            }
+        ));
+        respond_ok(&mut app, add_id, ApiPayload::Unit);
+        assert!(app.is_track_favorite(1));
+        assert!(app.library.tracks.iter().any(|track| track.id == 1));
+        assert!(app.favorite_mutations.is_empty());
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Same scenario ending in a definite rejection: the pending addition
+        // is settled to nonmember and the row is pruned.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        app2.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app2.library.favorite_track_ids = HashSet::from([1, 2]);
+        app2.library.loaded[0] = true;
+        app2.set_track_favorite(1, false);
+        let (a_id, _) = expect_api_request(&mut cmd_rx2);
+        app2.set_track_favorite(1, true);
+        respond_err(&mut app2, a_id, ApiError::Transport("timeout".to_owned()));
+        let (r_id, _) = expect_api_request(&mut cmd_rx2);
+        respond_ok(
+            &mut app2,
+            r_id,
+            fav_tracks_with_members(vec![sample_track(2, 100)], &[2]),
+        );
+        assert!(app2.library.tracks.iter().any(|track| track.id == 1));
+        let (add_id, _) = expect_api_request(&mut cmd_rx2);
+        respond_err(
+            &mut app2,
+            add_id,
+            ApiError::Api {
+                status: 403,
+                message: "forbidden".to_owned(),
+            },
+        );
+        assert!(!app2.is_track_favorite(1));
+        assert!(
+            !app2.library.tracks.iter().any(|track| track.id == 1),
+            "settled rejection drops the pending optimistic row"
+        );
+
+        // Albums: same pending optimistic addition keeps its row.
+        let dir3 = tempfile::tempdir().unwrap();
+        let (mut app3, mut cmd_rx3) = test_app_with_config(&dir3, signed_in_config());
+        app3.library.albums = vec![sample_album(9, "Nine"), sample_album(10, "Ten")];
+        app3.library.favorite_album_ids = HashSet::from([9, 10]);
+        app3.library.loaded[1] = true;
+        app3.set_album_favorite(9, false);
+        let (a_id, _) = expect_api_request(&mut cmd_rx3);
+        app3.set_album_favorite(9, true);
+        respond_err(&mut app3, a_id, ApiError::Transport("timeout".to_owned()));
+        let (r_id, req) = expect_api_request(&mut cmd_rx3);
+        assert!(matches!(req, ApiRequest::FavoriteAlbums));
+        respond_ok(
+            &mut app3,
+            r_id,
+            fav_albums_with_members(vec![sample_album(10, "Ten")], &[10]),
+        );
+        assert!(app3.is_album_favorite(9));
+        assert!(
+            app3.library.albums.iter().any(|album| album.id == 9),
+            "album row is preserved while the optimistic addition is pending"
+        );
+        let (add_id, req) = expect_api_request(&mut cmd_rx3);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteAlbum {
+                album_id: 9,
+                favorite: true
+            }
+        ));
+        respond_ok(&mut app3, add_id, ApiPayload::Unit);
+        assert!(app3.is_album_favorite(9));
+        assert!(app3.library.albums.iter().any(|album| album.id == 9));
+        assert!(cmd_rx3.try_recv().is_err());
+
+        // Artists: same pending optimistic follow keeps its row.
+        let dir4 = tempfile::tempdir().unwrap();
+        let (mut app4, mut cmd_rx4) = test_app_with_config(&dir4, signed_in_config());
+        let artist = |id: u64, name: &str| crate::api::Artist {
+            id,
+            name: name.to_owned(),
+            ..Default::default()
+        };
+        app4.library.artists = vec![artist(5, "Five"), artist(6, "Six")];
+        app4.library.followed_artist_ids = HashSet::from([5, 6]);
+        app4.library.loaded[2] = true;
+        app4.set_artist_follow(5, false);
+        let (a_id, _) = expect_api_request(&mut cmd_rx4);
+        app4.set_artist_follow(5, true);
+        respond_err(&mut app4, a_id, ApiError::Transport("timeout".to_owned()));
+        let (r_id, req) = expect_api_request(&mut cmd_rx4);
+        assert!(matches!(req, ApiRequest::FavoriteArtists));
+        respond_ok(
+            &mut app4,
+            r_id,
+            fav_artists_with_members(vec![artist(6, "Six")], &[6]),
+        );
+        assert!(app4.is_artist_followed(5));
+        assert!(
+            app4.library.artists.iter().any(|entry| entry.id == 5),
+            "artist row is preserved while the optimistic follow is pending"
+        );
+        let (add_id, req) = expect_api_request(&mut cmd_rx4);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFollowArtist {
+                artist_id: 5,
+                follow: true
+            }
+        ));
+        respond_ok(&mut app4, add_id, ApiPayload::Unit);
+        assert!(app4.is_artist_followed(5));
+        assert!(app4.library.artists.iter().any(|entry| entry.id == 5));
+        assert!(cmd_rx4.try_recv().is_err());
+    }
+
+    #[test]
+    fn forced_refresh_dispatch_failure_keeps_loaded_rows_with_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.library.tracks = vec![sample_track(1, 100)];
+        app.library.favorite_track_ids = HashSet::from([1]);
+        app.library.loaded[0] = true;
+        drop(cmd_rx);
+
+        app.retry_library_tab(LibraryTab::Tracks);
+        assert!(
+            app.library.loaded[0],
+            "previously loaded tab keeps its cached rows on refresh dispatch failure"
+        );
+        assert!(!app.library.loading[0]);
+        assert_eq!(
+            app.library.errors[0].as_deref(),
+            Some(i18n::strings(app.lang).library_load_failed)
+        );
+        assert_eq!(app.library.tracks.len(), 1);
+        assert!(app.favorite_mutations.is_empty());
+
+        // A tab that was never loaded stays unloaded and shows a full error.
+        app.retry_library_tab(LibraryTab::Albums);
+        assert!(!app.library.loaded[1]);
+        assert!(!app.library.loading[1]);
+        assert!(app.library.errors[1].is_some());
+
+        // Loaded Playlists keeps its loaded flag too.
+        app.library.loaded[3] = true;
+        app.retry_library_tab(LibraryTab::Playlists);
+        assert!(app.library.loaded[3]);
+        assert!(!app.library.loading[3]);
+        assert!(app.library.errors[3].is_some());
+        assert!(app.pending.is_empty());
+    }
+
+    #[test]
+    fn uncertain_followups_are_capped_with_terminal_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.library.tracks = vec![sample_track(2, 100)];
+        app.library.favorite_track_ids = HashSet::from([2]);
+        app.library.loaded[0] = true;
+        let terminal = i18n::strings(app.lang).library_favorite_unconfirmed;
+
+        // Initial user write -> uncertain.
+        app.set_track_favorite(1, true);
+        let (m0, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 1,
+                favorite: true
+            }
+        ));
+        respond_err(&mut app, m0, ApiError::Transport("timeout".to_owned()));
+
+        // Automatic retry #1: uncertain -> reload disagrees -> follow-up #1.
+        let (r0, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        respond_ok(
+            &mut app,
+            r0,
+            fav_tracks_with_members(vec![sample_track(2, 100)], &[2]),
+        );
+        assert!(app.is_track_favorite(1));
+        assert!(app.library.errors[0].is_none());
+        assert!(app.toast.is_none());
+        let (m1, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 1,
+                favorite: true
+            }
+        ));
+        respond_err(&mut app, m1, ApiError::Transport("timeout".to_owned()));
+
+        // Automatic retry #2: uncertain -> reload disagrees -> follow-up #2.
+        let (r1, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        respond_ok(
+            &mut app,
+            r1,
+            fav_tracks_with_members(vec![sample_track(2, 100)], &[2]),
+        );
+        assert!(app.is_track_favorite(1));
+        assert!(app.library.errors[0].is_none());
+        let (m2, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 1,
+                favorite: true
+            }
+        ));
+        respond_err(&mut app, m2, ApiError::Transport("timeout".to_owned()));
+
+        // Next disagreeing snapshot exceeds the cap: settle to the
+        // authoritative snapshot, surface terminal error, dispatch nothing.
+        let (r2, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        respond_ok(
+            &mut app,
+            r2,
+            fav_tracks_with_members(vec![sample_track(2, 100)], &[2]),
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "capped reconciliation must not dispatch another automatic write"
+        );
+        assert!(
+            !app.is_track_favorite(1),
+            "entity settles to the authoritative snapshot membership"
+        );
+        assert!(app.is_track_favorite(2));
+        assert!(app.favorite_mutations.is_empty());
+        assert_eq!(app.library.errors[0].as_deref(), Some(terminal));
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(terminal)
+        );
+        assert!(app.library.loaded[0] && !app.library.loading[0]);
+
+        // A manual toggle afterwards starts a fresh attempt with a reset cap.
+        app.set_track_favorite(1, true);
+        assert!(app.is_track_favorite(1));
+        let (_fresh_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 1,
+                favorite: true
+            }
+        ));
+        let state = app
+            .favorite_mutations
+            .get(&FavoriteEntity::Track(1))
+            .expect("fresh mutation in flight");
+        assert!(state.in_flight.is_some());
     }
 }
