@@ -1153,4 +1153,246 @@ mod tests {
         assert!(has(&texts, "Could not load the artist."), "{texts:?}");
         assert!(has(&texts, "Retry"), "{texts:?}");
     }
+
+    #[test]
+    fn detail_responses_landing_while_away_render_after_back_without_spinner() {
+        // Album: both responses land while on Home; Back renders the loaded
+        // album and tracks instead of a permanent spinner.
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_app(&dir);
+        env.app.open_album(42);
+        let requests = drain_requests(&mut env.cmds);
+        let album_req = find_request(&requests, |r| matches!(r, ApiRequest::Album { id: 42 }));
+        let tracks_req = find_request(&requests, |r| {
+            matches!(r, ApiRequest::AlbumTracks { id: 42 })
+        });
+        env.app.open_view(crate::app::View::Home);
+        respond(
+            &mut env.app,
+            album_req,
+            Ok(ApiPayload::AlbumDetail {
+                album: discovery_album(),
+                cover: None,
+            }),
+        );
+        respond(
+            &mut env.app,
+            tracks_req,
+            Ok(ApiPayload::Tracks(vec![track(
+                1,
+                "One More Time",
+                320,
+                1,
+                "LOSSLESS",
+            )])),
+        );
+        env.app.back();
+        let texts = render(&mut env.app);
+        for expected in ["Discovery", "Daft Punk", "One More Time", "Shuffle"] {
+            assert!(has(&texts, expected), "missing {expected:?}: {texts:?}");
+        }
+        assert!(
+            !has(&texts, "Loading…") && !has(&texts, "Retry"),
+            "settled album must not show spinner or Retry: {texts:?}"
+        );
+
+        // Album tracks fail while away: returning shows the retryable tracks
+        // error with the loaded header, not an endless spinner.
+        env.app.open_album(43);
+        let requests = drain_requests(&mut env.cmds);
+        let album_req = find_request(&requests, |r| matches!(r, ApiRequest::Album { id: 43 }));
+        let tracks_req = find_request(&requests, |r| {
+            matches!(r, ApiRequest::AlbumTracks { id: 43 })
+        });
+        env.app.open_view(crate::app::View::Home);
+        respond(
+            &mut env.app,
+            album_req,
+            Ok(ApiPayload::AlbumDetail {
+                album: Album {
+                    id: 43,
+                    title: "Broken Tracks".to_owned(),
+                    ..Album::default()
+                },
+                cover: None,
+            }),
+        );
+        respond(
+            &mut env.app,
+            tracks_req,
+            Err(crate::api::ApiError::Api {
+                status: 500,
+                message: "boom".to_owned(),
+            }),
+        );
+        env.app.back();
+        let texts = render(&mut env.app);
+        assert!(has(&texts, "Broken Tracks"), "{texts:?}");
+        assert!(has(&texts, "Could not load the album tracks."), "{texts:?}");
+        assert!(has(&texts, "Retry"), "{texts:?}");
+        assert!(!has(&texts, "Loading…"), "{texts:?}");
+
+        // Artist: all responses land while away; Back renders the header,
+        // popular tracks and album buckets without a spinner.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_app(&dir2);
+        env2.app.open_artist(77, "Daft Punk".to_owned());
+        let requests = drain_requests(&mut env2.cmds);
+        let profile_req = find_request(&requests, |r| matches!(r, ApiRequest::Artist { id: 77 }));
+        let top_req = find_request(&requests, |r| {
+            matches!(r, ApiRequest::ArtistTopTracks { id: 77 })
+        });
+        let albums_req = find_request(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: crate::api::AlbumKind::Albums
+                }
+            )
+        });
+        let eps_req = find_request(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: crate::api::AlbumKind::Eps
+                }
+            )
+        });
+        let singles_req = find_request(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: crate::api::AlbumKind::Singles
+                }
+            )
+        });
+        let bio_req = find_request(&requests, |r| matches!(r, ApiRequest::ArtistBio { id: 77 }));
+        env2.app.open_view(crate::app::View::Home);
+        respond(
+            &mut env2.app,
+            profile_req,
+            Ok(ApiPayload::ArtistProfile(ArtistProfile {
+                id: 77,
+                name: "Daft Punk".to_owned(),
+                picture: None,
+            })),
+        );
+        respond(
+            &mut env2.app,
+            top_req,
+            Ok(ApiPayload::Tracks(vec![track(
+                1,
+                "One More Time",
+                320,
+                1,
+                "LOSSLESS",
+            )])),
+        );
+        respond(
+            &mut env2.app,
+            albums_req,
+            Ok(ApiPayload::Albums(vec![Album {
+                id: 5,
+                title: "Discovery".to_owned(),
+                ..Album::default()
+            }])),
+        );
+        respond(&mut env2.app, eps_req, Ok(ApiPayload::Albums(vec![])));
+        respond(&mut env2.app, singles_req, Ok(ApiPayload::Albums(vec![])));
+        respond(
+            &mut env2.app,
+            bio_req,
+            Ok(ApiPayload::Bio("Bio".to_owned())),
+        );
+        env2.app.back();
+        let texts = render(&mut env2.app);
+        for expected in ["Daft Punk", "Artist radio", "One More Time", "Popular"] {
+            assert!(has(&texts, expected), "missing {expected:?}: {texts:?}");
+        }
+        assert!(
+            !has(&texts, "Loading…") && !has(&texts, "Retry"),
+            "settled artist must not show spinner or Retry: {texts:?}"
+        );
+        env2.app.artist_detail.tab = ArtistTab::Albums;
+        let texts = render(&mut env2.app);
+        assert!(has(&texts, "Discovery"), "{texts:?}");
+        assert!(!has(&texts, "Loading…"), "{texts:?}");
+
+        // Artist with a section failure while away: returning shows data plus
+        // the retryable error banner, never a spinner.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut env3 = test_app(&dir3);
+        env3.app.open_artist(78, "Artist B".to_owned());
+        let requests = drain_requests(&mut env3.cmds);
+        let profile_req = find_request(&requests, |r| matches!(r, ApiRequest::Artist { id: 78 }));
+        let top_req = find_request(&requests, |r| {
+            matches!(r, ApiRequest::ArtistTopTracks { id: 78 })
+        });
+        let album_reqs: Vec<u64> = requests
+            .iter()
+            .filter(|(_, r)| matches!(r, ApiRequest::ArtistAlbums { id: 78, .. }))
+            .map(|(id, _)| *id)
+            .collect();
+        let bio_req = find_request(&requests, |r| matches!(r, ApiRequest::ArtistBio { id: 78 }));
+        assert_eq!(album_reqs.len(), 3);
+        env3.app.open_view(crate::app::View::Home);
+        respond(
+            &mut env3.app,
+            profile_req,
+            Ok(ApiPayload::ArtistProfile(ArtistProfile {
+                id: 78,
+                name: "Artist B".to_owned(),
+                picture: None,
+            })),
+        );
+        respond(
+            &mut env3.app,
+            top_req,
+            Ok(ApiPayload::Tracks(vec![track(
+                2, "Survives", 120, 1, "LOSSLESS",
+            )])),
+        );
+        respond(
+            &mut env3.app,
+            album_reqs[0],
+            Err(crate::api::ApiError::Api {
+                status: 500,
+                message: "boom".to_owned(),
+            }),
+        );
+        respond(
+            &mut env3.app,
+            album_reqs[1],
+            Err(crate::api::ApiError::Api {
+                status: 500,
+                message: "boom".to_owned(),
+            }),
+        );
+        respond(
+            &mut env3.app,
+            album_reqs[2],
+            Err(crate::api::ApiError::Api {
+                status: 500,
+                message: "boom".to_owned(),
+            }),
+        );
+        respond(
+            &mut env3.app,
+            bio_req,
+            Err(crate::api::ApiError::Api {
+                status: 500,
+                message: "boom".to_owned(),
+            }),
+        );
+        env3.app.back();
+        let texts = render(&mut env3.app);
+        assert!(has(&texts, "Artist B"), "{texts:?}");
+        assert!(has(&texts, "Survives"), "{texts:?}");
+        assert!(has(&texts, "Could not load the artist."), "{texts:?}");
+        assert!(has(&texts, "Retry"), "{texts:?}");
+        assert!(!has(&texts, "Loading…"), "{texts:?}");
+    }
 }

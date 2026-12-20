@@ -1465,8 +1465,17 @@ impl App {
         })() else {
             return;
         };
-        if self.view != View::Album(album_id) || self.album_detail_id != album_id {
-            if reqs.is_done() {
+        // The request table matched, so this response belongs to the retained
+        // detail target. Apply it even while another view is on screen (e.g.
+        // the user navigated away while requests were in flight) so returning
+        // via Back or re-opening the album shows the settled data/error; only
+        // connectivity (see `response_updates_connectivity`) is view-gated.
+        if self.album_detail_id != album_id {
+            if reqs.is_done()
+                && self
+                    .album_requests
+                    .is_some_and(|active| active.album_id == album_id)
+            {
                 self.album_requests = None;
             }
             return;
@@ -1506,8 +1515,14 @@ impl App {
         })() else {
             return;
         };
-        if self.view != View::Album(album_id) || self.album_detail_id != album_id {
-            if reqs.is_done() {
+        // See `handle_album_detail_response`: retained-target responses settle
+        // the detail state even when the album view is not currently shown.
+        if self.album_detail_id != album_id {
+            if reqs.is_done()
+                && self
+                    .album_requests
+                    .is_some_and(|active| active.album_id == album_id)
+            {
                 self.album_requests = None;
             }
             return;
@@ -1574,8 +1589,21 @@ impl App {
             albums: [None; 3],
             bio: None,
         };
-        reqs.profile = self.try_send(ApiRequest::Artist { id }, PendingKind::ArtistProfile(id));
-        reqs.top_tracks = self.try_send(
+        let mut dispatch_failed = false;
+        let mut send = |slot: &mut Option<RequestId>, req: ApiRequest, kind: PendingKind| {
+            let request_id = self.try_send(req, kind);
+            if request_id.is_none() {
+                dispatch_failed = true;
+            }
+            *slot = request_id;
+        };
+        send(
+            &mut reqs.profile,
+            ApiRequest::Artist { id },
+            PendingKind::ArtistProfile(id),
+        );
+        send(
+            &mut reqs.top_tracks,
             ApiRequest::ArtistTopTracks { id },
             PendingKind::ArtistTopTracks(id),
         );
@@ -1583,7 +1611,8 @@ impl App {
             .into_iter()
             .enumerate()
         {
-            reqs.albums[index] = self.try_send(
+            send(
+                &mut reqs.albums[index],
                 ApiRequest::ArtistAlbums { id, kind },
                 PendingKind::ArtistAlbums {
                     artist_id: id,
@@ -1591,10 +1620,19 @@ impl App {
                 },
             );
         }
-        reqs.bio = self.try_send(ApiRequest::ArtistBio { id }, PendingKind::ArtistBio(id));
+        send(
+            &mut reqs.bio,
+            ApiRequest::ArtistBio { id },
+            PendingKind::ArtistBio(id),
+        );
+        // Mirror `load_album`: any sub-request that could not be dispatched is
+        // surfaced through the page-level error so its section never silently
+        // stays empty. The dispatch `send` closure ends here so `self` is free.
+        if dispatch_failed {
+            self.artist_detail.error = Some(strings.artist_load_failed.to_owned());
+        }
         if reqs.is_done() {
             self.artist_detail.loading = false;
-            self.artist_detail.error = Some(strings.artist_load_failed.to_owned());
             self.artist_requests = None;
         } else {
             self.artist_detail.loading = true;
@@ -1645,9 +1683,19 @@ impl App {
         }
     }
 
-    fn drop_stale_artist_request(&mut self, artist_id: u64, reqs: ArtistRequests) -> bool {
-        if !self.artist_detail_current(artist_id) {
-            if reqs.is_done() {
+    /// Drops bookkeeping for a matched request whose retained artist detail
+    /// state no longer belongs to `artist_id` (defensive mismatch). Returns
+    /// true when the response must not be applied. Note the current *view* is
+    /// deliberately not checked: responses for the retained detail target are
+    /// applied even while another view is on screen so returning via Back or
+    /// re-opening the artist shows settled data/errors instead of a spinner.
+    fn drop_mismatched_artist_request(&mut self, artist_id: u64, reqs: ArtistRequests) -> bool {
+        if self.artist_detail.id != artist_id {
+            if reqs.is_done()
+                && self
+                    .artist_requests
+                    .is_some_and(|active| active.artist_id == artist_id)
+            {
                 self.artist_requests = None;
             }
             return true;
@@ -1665,7 +1713,7 @@ impl App {
         else {
             return;
         };
-        if self.drop_stale_artist_request(artist_id, reqs) {
+        if self.drop_mismatched_artist_request(artist_id, reqs) {
             return;
         }
         match result {
@@ -1707,7 +1755,7 @@ impl App {
         else {
             return;
         };
-        if self.drop_stale_artist_request(artist_id, reqs) {
+        if self.drop_mismatched_artist_request(artist_id, reqs) {
             return;
         }
         match result {
@@ -1736,7 +1784,7 @@ impl App {
         else {
             return;
         };
-        if self.drop_stale_artist_request(artist_id, reqs) {
+        if self.drop_mismatched_artist_request(artist_id, reqs) {
             return;
         }
         match result {
@@ -1764,7 +1812,7 @@ impl App {
         let Some(reqs) = self.match_artist_request(artist_id, request_id, |r| &mut r.bio) else {
             return;
         };
-        if self.drop_stale_artist_request(artist_id, reqs) {
+        if self.drop_mismatched_artist_request(artist_id, reqs) {
             return;
         }
         // The biography is optional decoration: a failure never blocks the
@@ -14061,19 +14109,25 @@ mod tests {
         assert_eq!(env.app.album_detail.tracks.len(), 1);
         assert!(!env.app.album_detail.loading);
 
-        // Navigating away before the response arrives discards it.
+        // Opening a different album before the old responses arrive discards
+        // them without touching the newly retained target's state.
         env.app.open_album(44);
         let third = requests_since(&mut env.api_cmds);
         let album_44 = req_id_for(&third, |req| matches!(req, ApiRequest::Album { id: 44 }));
         let tracks_44 = req_id_for(&third, |req| {
             matches!(req, ApiRequest::AlbumTracks { id: 44 })
         });
-        env.app.open_view(View::Home);
+        env.app.open_album(46);
+        let fourth = requests_since(&mut env.api_cmds);
+        let album_46 = req_id_for(&fourth, |req| matches!(req, ApiRequest::Album { id: 46 }));
+        let _tracks_46 = req_id_for(&fourth, |req| {
+            matches!(req, ApiRequest::AlbumTracks { id: 46 })
+        });
         respond_ok(
             &mut env.app,
             album_44,
             ApiPayload::AlbumDetail {
-                album: sample_album(44, "Left Behind"),
+                album: sample_album(44, "Stale Album"),
                 cover: None,
             },
         );
@@ -14084,6 +14138,24 @@ mod tests {
         );
         assert!(env.app.album_detail.album.is_none());
         assert!(env.app.album_detail.tracks.is_empty());
+        assert!(env.app.album_detail.loading, "album 46 is still pending");
+        assert!(env.app.album_detail_matches(46));
+        respond_ok(
+            &mut env.app,
+            album_46,
+            ApiPayload::AlbumDetail {
+                album: sample_album(46, "Current 46"),
+                cover: None,
+            },
+        );
+        assert_eq!(
+            env.app
+                .album_detail
+                .album
+                .as_ref()
+                .map(|a| a.title.as_str()),
+            Some("Current 46")
+        );
     }
 
     #[test]
@@ -14914,5 +14986,522 @@ mod tests {
             !env2.app.offline,
             "stale artist failure must not update connectivity"
         );
+    }
+
+    #[test]
+    fn album_responses_while_away_apply_to_retained_detail_and_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+
+        // A: both responses land while on Home; Back shows loaded data with
+        // no reload request and no spinner.
+        env.app.open_album(42);
+        let requests = requests_since(&mut env.api_cmds);
+        let album_req = req_id_for(&requests, |r| matches!(r, ApiRequest::Album { id: 42 }));
+        let tracks_req = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::AlbumTracks { id: 42 })
+        });
+        env.app.open_view(View::Home);
+        assert_eq!(env.app.view, View::Home);
+        respond_ok(
+            &mut env.app,
+            album_req,
+            ApiPayload::AlbumDetail {
+                album: sample_album(42, "Discovery"),
+                cover: Some("cover-42".into()),
+            },
+        );
+        assert_eq!(
+            env.app
+                .album_detail
+                .album
+                .as_ref()
+                .map(|a| a.title.as_str()),
+            Some("Discovery")
+        );
+        assert!(
+            env.app.album_detail.loading,
+            "tracks are still pending while away"
+        );
+        respond_ok(
+            &mut env.app,
+            tracks_req,
+            ApiPayload::Tracks(vec![sample_track(1, 180), sample_track(2, 200)]),
+        );
+        assert_eq!(
+            env.app.view,
+            View::Home,
+            "applying a retained response must not navigate"
+        );
+        assert_eq!(env.app.album_detail.tracks.len(), 2);
+        assert!(!env.app.album_detail.loading);
+        assert!(env.app.album_detail.error.is_none());
+        assert!(env.app.album_detail.tracks_error.is_none());
+        assert!(env.app.album_requests.is_none());
+        env.app.back();
+        assert_eq!(env.app.view, View::Album(42));
+        assert!(env.app.album_detail_matches(42));
+        assert_eq!(env.app.album_detail.tracks.len(), 2);
+        assert!(!env.app.album_detail.loading);
+        assert!(
+            requests_since(&mut env.api_cmds).is_empty(),
+            "Back to a settled retained album must not reload"
+        );
+
+        // Re-opening the same album from Home also keeps the settled data.
+        env.app.open_view(View::Home);
+        env.app.open_album(42);
+        assert_eq!(env.app.view, View::Album(42));
+        assert_eq!(env.app.album_detail.tracks.len(), 2);
+        assert!(!env.app.album_detail.loading);
+        assert!(
+            requests_since(&mut env.api_cmds).is_empty(),
+            "re-opening the same retained album must not reload"
+        );
+
+        // B: header arrives before leaving, tracks arrive after leaving.
+        env.app.open_album(43);
+        let requests = requests_since(&mut env.api_cmds);
+        let album_req = req_id_for(&requests, |r| matches!(r, ApiRequest::Album { id: 43 }));
+        let tracks_req = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::AlbumTracks { id: 43 })
+        });
+        env.app.open_view(View::Home);
+        respond_ok(
+            &mut env.app,
+            album_req,
+            ApiPayload::AlbumDetail {
+                album: sample_album(43, "Header First"),
+                cover: None,
+            },
+        );
+        assert_eq!(
+            env.app
+                .album_detail
+                .album
+                .as_ref()
+                .map(|a| a.title.as_str()),
+            Some("Header First")
+        );
+        assert!(
+            env.app.album_detail.loading,
+            "tracks are still pending after the header lands"
+        );
+        respond_ok(
+            &mut env.app,
+            tracks_req,
+            ApiPayload::Tracks(vec![sample_track(3, 90)]),
+        );
+        assert!(!env.app.album_detail.loading);
+        assert_eq!(env.app.album_detail.tracks.len(), 1);
+        env.app.back();
+        assert_eq!(env.app.view, View::Album(43));
+        assert_eq!(env.app.album_detail.tracks.len(), 1);
+        assert!(requests_since(&mut env.api_cmds).is_empty());
+
+        // C: tracks fail while away -> retryable tracks_error, loading false,
+        // and tracks-only Retry works after returning.
+        env.app.open_album(44);
+        let requests = requests_since(&mut env.api_cmds);
+        let album_req = req_id_for(&requests, |r| matches!(r, ApiRequest::Album { id: 44 }));
+        let tracks_req = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::AlbumTracks { id: 44 })
+        });
+        env.app.open_view(View::Home);
+        respond_ok(
+            &mut env.app,
+            album_req,
+            ApiPayload::AlbumDetail {
+                album: sample_album(44, "Tracks Failed"),
+                cover: None,
+            },
+        );
+        respond_err(
+            &mut env.app,
+            tracks_req,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert_eq!(
+            env.app
+                .album_detail
+                .album
+                .as_ref()
+                .map(|a| a.title.as_str()),
+            Some("Tracks Failed")
+        );
+        assert_eq!(
+            env.app.album_detail.tracks_error.as_deref(),
+            Some(strings.album_tracks_load_failed)
+        );
+        assert!(env.app.album_detail.error.is_none());
+        assert!(!env.app.album_detail.loading);
+        assert!(env.app.album_requests.is_none());
+        env.app.back();
+        assert_eq!(env.app.view, View::Album(44));
+        env.app.retry_album_tracks(44);
+        let retry = requests_since(&mut env.api_cmds);
+        assert_eq!(retry.len(), 1);
+        assert!(matches!(retry[0].1, ApiRequest::AlbumTracks { id: 44 }));
+        respond_ok(
+            &mut env.app,
+            retry[0].0,
+            ApiPayload::Tracks(vec![sample_track(4, 80)]),
+        );
+        assert_eq!(env.app.album_detail.tracks.len(), 1);
+        assert!(!env.app.album_detail.loading);
+        assert!(env.app.album_detail.tracks_error.is_none());
+
+        // D: all requests fail while away -> errors settle retryably (loading false).
+        env.app.open_album(45);
+        let requests = requests_since(&mut env.api_cmds);
+        let album_req = req_id_for(&requests, |r| matches!(r, ApiRequest::Album { id: 45 }));
+        let tracks_req = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::AlbumTracks { id: 45 })
+        });
+        env.app.open_view(View::Home);
+        respond_err(
+            &mut env.app,
+            album_req,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert_eq!(
+            env.app.album_detail.error.as_deref(),
+            Some(strings.album_load_failed)
+        );
+        assert!(
+            env.app.album_detail.loading,
+            "tracks are still pending after the header fails"
+        );
+        respond_err(
+            &mut env.app,
+            tracks_req,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert_eq!(
+            env.app.album_detail.tracks_error.as_deref(),
+            Some(strings.album_tracks_load_failed)
+        );
+        assert!(!env.app.album_detail.loading);
+        assert!(env.app.album_requests.is_none());
+        env.app.back();
+        assert_eq!(env.app.view, View::Album(45));
+    }
+
+    #[test]
+    fn artist_responses_while_away_apply_to_retained_detail_and_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+
+        // A: all six responses land while on Home; Back shows data with no reload.
+        env.app.open_artist(77, "Daft Punk".to_owned());
+        let requests = requests_since(&mut env.api_cmds);
+        let profile = req_id_for(&requests, |r| matches!(r, ApiRequest::Artist { id: 77 }));
+        let top = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::ArtistTopTracks { id: 77 })
+        });
+        let albums = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Albums
+                }
+            )
+        });
+        let eps = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Eps
+                }
+            )
+        });
+        let singles = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Singles
+                }
+            )
+        });
+        let bio = req_id_for(&requests, |r| matches!(r, ApiRequest::ArtistBio { id: 77 }));
+        env.app.open_view(View::Home);
+        respond_ok(
+            &mut env.app,
+            profile,
+            ApiPayload::ArtistProfile(ArtistProfile {
+                id: 77,
+                name: "Daft Punk (Canonical)".to_owned(),
+                picture: Some("pic-77".to_owned()),
+            }),
+        );
+        assert_eq!(env.app.artist_detail.name, "Daft Punk (Canonical)");
+        assert!(env.app.artist_detail.loading);
+        respond_ok(
+            &mut env.app,
+            top,
+            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+        );
+        respond_ok(
+            &mut env.app,
+            albums,
+            ApiPayload::Albums(vec![sample_album(10, "Discovery")]),
+        );
+        respond_ok(
+            &mut env.app,
+            eps,
+            ApiPayload::Albums(vec![sample_album(11, "EP One")]),
+        );
+        respond_ok(
+            &mut env.app,
+            singles,
+            ApiPayload::Albums(vec![sample_album(12, "Single One")]),
+        );
+        assert!(
+            env.app.artist_detail.loading,
+            "bio is still pending while away"
+        );
+        respond_ok(&mut env.app, bio, ApiPayload::Bio("French duo".to_owned()));
+        assert_eq!(env.app.view, View::Home);
+        assert_eq!(env.app.artist_detail.picture.as_deref(), Some("pic-77"));
+        assert_eq!(env.app.artist_detail.bio.as_deref(), Some("French duo"));
+        assert_eq!(env.app.artist_detail.top_tracks.len(), 1);
+        assert_eq!(env.app.artist_detail.albums.len(), 1);
+        assert_eq!(env.app.artist_detail.eps.len(), 1);
+        assert_eq!(env.app.artist_detail.singles.len(), 1);
+        assert!(!env.app.artist_detail.loading);
+        assert!(env.app.artist_detail.error.is_none());
+        assert!(env.app.artist_requests.is_none());
+        env.app.back();
+        assert_eq!(
+            env.app.view,
+            View::Artist {
+                id: 77,
+                name: "Daft Punk".to_owned()
+            }
+        );
+        assert!(env.app.artist_detail_matches(77));
+        assert!(!env.app.artist_detail.loading);
+        assert_eq!(env.app.artist_detail.bio.as_deref(), Some("French duo"));
+        assert!(
+            requests_since(&mut env.api_cmds).is_empty(),
+            "Back to a settled retained artist must not reload"
+        );
+
+        // B: partial responses land while away; one section fails. Loading
+        // settles once every section settles and errors stay retryable.
+        env.app.open_artist(78, "Artist B".to_owned());
+        let requests = requests_since(&mut env.api_cmds);
+        let profile_b = req_id_for(&requests, |r| matches!(r, ApiRequest::Artist { id: 78 }));
+        let top_b = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::ArtistTopTracks { id: 78 })
+        });
+        let albums_b = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 78,
+                    kind: AlbumKind::Albums
+                }
+            )
+        });
+        let eps_b = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 78,
+                    kind: AlbumKind::Eps
+                }
+            )
+        });
+        let singles_b = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 78,
+                    kind: AlbumKind::Singles
+                }
+            )
+        });
+        let bio_b = req_id_for(&requests, |r| matches!(r, ApiRequest::ArtistBio { id: 78 }));
+        env.app.open_view(View::Home);
+        respond_ok(
+            &mut env.app,
+            profile_b,
+            ApiPayload::ArtistProfile(ArtistProfile {
+                id: 78,
+                name: "Artist B".to_owned(),
+                picture: None,
+            }),
+        );
+        respond_ok(
+            &mut env.app,
+            top_b,
+            ApiPayload::Tracks(vec![sample_track(2, 110)]),
+        );
+        respond_err(
+            &mut env.app,
+            albums_b,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert_eq!(
+            env.app.artist_detail.error.as_deref(),
+            Some(strings.artist_load_failed)
+        );
+        assert!(
+            env.app.artist_detail.loading,
+            "remaining sections are still pending"
+        );
+        respond_ok(
+            &mut env.app,
+            eps_b,
+            ApiPayload::Albums(vec![sample_album(21, "EP B")]),
+        );
+        respond_ok(
+            &mut env.app,
+            singles_b,
+            ApiPayload::Albums(vec![sample_album(22, "Single B")]),
+        );
+        respond_ok(&mut env.app, bio_b, ApiPayload::Bio("Bio B".to_owned()));
+        assert!(!env.app.artist_detail.loading);
+        assert!(env.app.artist_requests.is_none());
+        assert_eq!(
+            env.app.artist_detail.error.as_deref(),
+            Some(strings.artist_load_failed)
+        );
+        assert!(env.app.artist_detail.albums.is_empty());
+        assert_eq!(env.app.artist_detail.eps.len(), 1);
+        assert_eq!(env.app.artist_detail.singles.len(), 1);
+        assert_eq!(env.app.artist_detail.top_tracks.len(), 1);
+        env.app.back();
+        assert_eq!(
+            env.app.view,
+            View::Artist {
+                id: 78,
+                name: "Artist B".to_owned()
+            }
+        );
+        assert!(!env.app.artist_detail.loading);
+        assert!(env.app.artist_detail.error.is_some());
+        assert!(requests_since(&mut env.api_cmds).is_empty());
+
+        // C: only the optional bio fails while away -> no page error, settled loading.
+        env.app.open_artist(79, "Artist C".to_owned());
+        let requests = requests_since(&mut env.api_cmds);
+        let profile_c = req_id_for(&requests, |r| matches!(r, ApiRequest::Artist { id: 79 }));
+        let top_c = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::ArtistTopTracks { id: 79 })
+        });
+        let albums_c = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 79,
+                    kind: AlbumKind::Albums
+                }
+            )
+        });
+        let eps_c = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 79,
+                    kind: AlbumKind::Eps
+                }
+            )
+        });
+        let singles_c = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 79,
+                    kind: AlbumKind::Singles
+                }
+            )
+        });
+        let bio_c = req_id_for(&requests, |r| matches!(r, ApiRequest::ArtistBio { id: 79 }));
+        env.app.open_view(View::Home);
+        respond_err(
+            &mut env.app,
+            bio_c,
+            ApiError::Api {
+                status: 404,
+                message: "no bio".into(),
+            },
+        );
+        respond_ok(
+            &mut env.app,
+            profile_c,
+            ApiPayload::ArtistProfile(ArtistProfile {
+                id: 79,
+                name: "Artist C".to_owned(),
+                picture: None,
+            }),
+        );
+        respond_ok(
+            &mut env.app,
+            top_c,
+            ApiPayload::Tracks(vec![sample_track(3, 120)]),
+        );
+        respond_ok(&mut env.app, albums_c, ApiPayload::Albums(vec![]));
+        respond_ok(&mut env.app, eps_c, ApiPayload::Albums(vec![]));
+        respond_ok(&mut env.app, singles_c, ApiPayload::Albums(vec![]));
+        assert!(!env.app.artist_detail.loading);
+        assert!(env.app.artist_detail.error.is_none());
+        assert!(env.app.artist_detail.bio.is_none());
+        assert!(env.app.artist_requests.is_none());
+        env.app.back();
+        assert_eq!(
+            env.app.view,
+            View::Artist {
+                id: 79,
+                name: "Artist C".to_owned()
+            }
+        );
+        assert!(!env.app.artist_detail.loading);
+        assert!(env.app.artist_detail.error.is_none());
+    }
+
+    #[test]
+    fn artist_dispatch_failure_on_closed_worker_surfaces_error_and_no_spinner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        drop(env.api_cmds);
+        env.app.open_artist(77, "Daft Punk".to_owned());
+        assert_eq!(
+            env.app.view,
+            View::Artist {
+                id: 77,
+                name: "Daft Punk".to_owned()
+            }
+        );
+        assert!(
+            !env.app.artist_detail.loading,
+            "closed worker must not leave a loading spinner"
+        );
+        assert_eq!(
+            env.app.artist_detail.error.as_deref(),
+            Some(strings.artist_load_failed)
+        );
+        assert!(env.app.artist_requests.is_none());
+        assert!(env.app.artist_detail.picture.is_none());
+        assert!(env.app.artist_detail.top_tracks.is_empty());
     }
 }
