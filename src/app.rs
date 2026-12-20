@@ -503,6 +503,10 @@ pub struct App {
     /// Set when a forced library reload is requested while one is in flight;
     /// completion starts another forced reload so no reconciliation is lost.
     library_reload_after: [bool; 4],
+    /// Per-tab revision bumped on every favorite/follow mutation transition.
+    library_mutation_rev: [u64; 4],
+    /// Tab revision captured when each favorites GET was actually issued.
+    library_load_rev: [u64; 4],
     /// When set, a contended startup/fresh-login session load is retried.
     session_restore_retry_at: Option<Instant>,
     /// Fresh login finished before `/sessions` supplied the account id; wait
@@ -723,6 +727,8 @@ impl App {
             library: LibraryState::default(),
             favorite_mutations: HashMap::new(),
             library_reload_after: [false; 4],
+            library_mutation_rev: [0; 4],
+            library_load_rev: [0; 4],
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
         }
@@ -797,6 +803,8 @@ impl App {
             library: LibraryState::default(),
             favorite_mutations: HashMap::new(),
             library_reload_after: [false; 4],
+            library_mutation_rev: [0; 4],
+            library_load_rev: [0; 4],
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
         }
@@ -1058,6 +1066,7 @@ impl App {
                 if let Some(mutation) = self.favorite_mutations.get_mut(&entity) {
                     mutation.queued = Some(desired);
                 }
+                self.bump_library_mutation_rev(entity.tab());
                 return;
             }
             self.favorite_mutations.remove(&entity);
@@ -1082,6 +1091,7 @@ impl App {
                 awaiting_reconcile: false,
             },
         );
+        self.bump_library_mutation_rev(entity.tab());
     }
 
     /// Resets all library/favorites state and pending mutation coordination
@@ -1090,14 +1100,54 @@ impl App {
         self.library = LibraryState::default();
         self.favorite_mutations.clear();
         self.library_reload_after = [false; 4];
+        self.library_mutation_rev = [0; 4];
+        self.library_load_rev = [0; 4];
+    }
+
+    /// Bumps the tab's mutation revision so any favorites GET issued earlier
+    /// is recognized as causally stale when its snapshot arrives.
+    fn bump_library_mutation_rev(&mut self, tab: LibraryTab) {
+        let slot = &mut self.library_mutation_rev[tab.index()];
+        *slot = slot.wrapping_add(1);
+    }
+
+    /// True while any entity of `tab` has an actual mutation request in
+    /// flight (awaiting-reconcile entities without an in-flight request do not
+    /// block authoritative reloads; they are waiting for the snapshot).
+    fn has_active_favorite_mutation(&self, tab: LibraryTab) -> bool {
+        self.favorite_mutations
+            .iter()
+            .any(|(entity, state)| entity.tab() == tab && state.in_flight.is_some())
+    }
+
+    /// A favorites snapshot is stale when any mutation transition happened
+    /// since its GET was issued or a mutation for the tab is still in flight.
+    fn favorites_snapshot_is_stale(&self, tab: LibraryTab) -> bool {
+        let index = tab.index();
+        self.library_mutation_rev[index] != self.library_load_rev[index]
+            || self.has_active_favorite_mutation(tab)
+    }
+
+    /// Starts a pending forced reload once the tab is idle and every mutation
+    /// for it settled, so reload GETs never race favorite/follow writes.
+    fn maybe_start_deferred_reload(&mut self, tab: LibraryTab) {
+        let index = tab.index();
+        if self.library_reload_after[index]
+            && !self.library.loading[index]
+            && !self.has_active_favorite_mutation(tab)
+        {
+            self.library_reload_after[index] = false;
+            self.start_library_load(tab, true);
+        }
     }
 
     fn start_library_load(&mut self, tab: LibraryTab, force: bool) {
         let index = tab.index();
         if self.library.loading[index] {
             if force {
-                // Never drop a forced reconciliation: finish_library_load starts
-                // another reload once the in-flight one settles.
+                // Never drop a forced reconciliation: maybe_start_deferred_reload
+                // issues another reload once the in-flight one settles and all
+                // active mutations for the tab drain.
                 self.library_reload_after[index] = true;
             }
             return;
@@ -1108,6 +1158,7 @@ impl App {
         self.library.errors[index] = None;
         self.library.loading[index] = true;
         self.library_reload_after[index] = false;
+        self.library_load_rev[index] = self.library_mutation_rev[index];
         match tab {
             LibraryTab::Tracks => {
                 self.send(ApiRequest::FavoriteTracks, PendingKind::FavoriteTracks);
@@ -1125,15 +1176,12 @@ impl App {
         }
     }
 
-    /// Settles a single-collection load and honors any forced reload requested
-    /// while it was in flight.
+    /// Settles a single-collection load and starts a deferred reload if one is
+    /// pending and no mutation for the tab is still in flight.
     fn finish_library_load(&mut self, tab: LibraryTab) {
         let index = tab.index();
         self.library.loading[index] = false;
-        if self.library_reload_after[index] {
-            self.library_reload_after[index] = false;
-            self.start_library_load(tab, true);
-        }
+        self.maybe_start_deferred_reload(tab);
     }
 
     /// Reconciles an authoritative favorites/follows snapshot with pending
@@ -1192,15 +1240,71 @@ impl App {
         }
     }
 
+    /// Keeps existing rows for optimistic favorites that are still pending
+    /// (in-flight follow-up) when a fresh snapshot lacks them yet.
+    fn preserve_optimistic_track_rows(&self, rows: &mut Vec<Track>) {
+        let mut seen: HashSet<u64> = rows.iter().map(|track| track.id).collect();
+        for track in &self.library.tracks {
+            if !seen.contains(&track.id)
+                && self.library.favorite_track_ids.contains(&track.id)
+                && self
+                    .favorite_mutations
+                    .contains_key(&FavoriteEntity::Track(track.id))
+            {
+                seen.insert(track.id);
+                rows.push(track.clone());
+            }
+        }
+    }
+
+    fn preserve_optimistic_album_rows(&self, rows: &mut Vec<Album>) {
+        let mut seen: HashSet<u64> = rows.iter().map(|album| album.id).collect();
+        for album in &self.library.albums {
+            if !seen.contains(&album.id)
+                && self.library.favorite_album_ids.contains(&album.id)
+                && self
+                    .favorite_mutations
+                    .contains_key(&FavoriteEntity::Album(album.id))
+            {
+                seen.insert(album.id);
+                rows.push(album.clone());
+            }
+        }
+    }
+
+    fn preserve_optimistic_artist_rows(&self, rows: &mut Vec<Artist>) {
+        let mut seen: HashSet<u64> = rows.iter().map(|artist| artist.id).collect();
+        for artist in &self.library.artists {
+            if !seen.contains(&artist.id)
+                && self.library.followed_artist_ids.contains(&artist.id)
+                && self
+                    .favorite_mutations
+                    .contains_key(&FavoriteEntity::Artist(artist.id))
+            {
+                seen.insert(artist.id);
+                rows.push(artist.clone());
+            }
+        }
+    }
+
     fn handle_favorite_tracks_response(&mut self, result: Result<ApiPayload, ApiError>) {
         let index = LibraryTab::Tracks.index();
         match result {
             Ok(ApiPayload::Tracks(tracks)) => {
-                let snapshot: HashSet<u64> = tracks.iter().map(|track| track.id).collect();
-                self.apply_favorite_snapshot(LibraryTab::Tracks, &snapshot);
-                self.library.tracks = tracks;
-                self.library.loaded[index] = true;
-                self.library.errors[index] = None;
+                if self.favorites_snapshot_is_stale(LibraryTab::Tracks) {
+                    tracing::debug!(
+                        "instantánea de pistas favoritas obsoleta; se descarta y se recarga"
+                    );
+                    self.library_reload_after[index] = true;
+                } else {
+                    let snapshot: HashSet<u64> = tracks.iter().map(|track| track.id).collect();
+                    self.apply_favorite_snapshot(LibraryTab::Tracks, &snapshot);
+                    let mut rows = tracks;
+                    self.preserve_optimistic_track_rows(&mut rows);
+                    self.library.tracks = rows;
+                    self.library.loaded[index] = true;
+                    self.library.errors[index] = None;
+                }
             }
             Ok(_) => {
                 tracing::warn!("respuesta inesperada al cargar pistas favoritas");
@@ -1220,11 +1324,20 @@ impl App {
         let index = LibraryTab::Albums.index();
         match result {
             Ok(ApiPayload::Albums(albums)) => {
-                let snapshot: HashSet<u64> = albums.iter().map(|album| album.id).collect();
-                self.apply_favorite_snapshot(LibraryTab::Albums, &snapshot);
-                self.library.albums = albums;
-                self.library.loaded[index] = true;
-                self.library.errors[index] = None;
+                if self.favorites_snapshot_is_stale(LibraryTab::Albums) {
+                    tracing::debug!(
+                        "instantánea de álbumes favoritos obsoleta; se descarta y se recarga"
+                    );
+                    self.library_reload_after[index] = true;
+                } else {
+                    let snapshot: HashSet<u64> = albums.iter().map(|album| album.id).collect();
+                    self.apply_favorite_snapshot(LibraryTab::Albums, &snapshot);
+                    let mut rows = albums;
+                    self.preserve_optimistic_album_rows(&mut rows);
+                    self.library.albums = rows;
+                    self.library.loaded[index] = true;
+                    self.library.errors[index] = None;
+                }
             }
             Ok(_) => {
                 tracing::warn!("respuesta inesperada al cargar álbumes favoritos");
@@ -1244,11 +1357,20 @@ impl App {
         let index = LibraryTab::Artists.index();
         match result {
             Ok(ApiPayload::Artists(artists)) => {
-                let snapshot: HashSet<u64> = artists.iter().map(|artist| artist.id).collect();
-                self.apply_favorite_snapshot(LibraryTab::Artists, &snapshot);
-                self.library.artists = artists;
-                self.library.loaded[index] = true;
-                self.library.errors[index] = None;
+                if self.favorites_snapshot_is_stale(LibraryTab::Artists) {
+                    tracing::debug!(
+                        "instantánea de artistas seguidos obsoleta; se descarta y se recarga"
+                    );
+                    self.library_reload_after[index] = true;
+                } else {
+                    let snapshot: HashSet<u64> = artists.iter().map(|artist| artist.id).collect();
+                    self.apply_favorite_snapshot(LibraryTab::Artists, &snapshot);
+                    let mut rows = artists;
+                    self.preserve_optimistic_artist_rows(&mut rows);
+                    self.library.artists = rows;
+                    self.library.loaded[index] = true;
+                    self.library.errors[index] = None;
+                }
             }
             Ok(_) => {
                 tracing::warn!("respuesta inesperada al cargar artistas seguidos");
@@ -1323,10 +1445,7 @@ impl App {
         }
         self.library.loading[index] = false;
         self.library.loaded[index] = self.library.errors[index].is_none();
-        if self.library_reload_after[index] {
-            self.library_reload_after[index] = false;
-            self.start_library_load(LibraryTab::Playlists, true);
-        }
+        self.maybe_start_deferred_reload(LibraryTab::Playlists);
     }
 
     fn handle_favorite_mutation_result(
@@ -1365,6 +1484,8 @@ impl App {
         let Some(state) = self.favorite_mutations.get(&entity).copied() else {
             return;
         };
+        let tab = entity.tab();
+        self.bump_library_mutation_rev(tab);
         let confirmed = desired;
         match state.queued {
             Some(queued) if queued != confirmed => {
@@ -1381,12 +1502,15 @@ impl App {
                 entity.set_favorite(&mut self.library, confirmed);
             }
         }
+        self.maybe_start_deferred_reload(tab);
     }
 
     fn on_favorite_mutation_rejected(&mut self, entity: FavoriteEntity) {
         let Some(state) = self.favorite_mutations.get(&entity).copied() else {
             return;
         };
+        let tab = entity.tab();
+        self.bump_library_mutation_rev(tab);
         let confirmed = state.confirmed;
         match state.queued {
             Some(queued) if queued != confirmed => {
@@ -1413,15 +1537,18 @@ impl App {
                 self.push_toast(message.to_owned());
             }
         }
+        self.maybe_start_deferred_reload(tab);
     }
 
-    /// Outcome unknown: keep the latest desired intent optimistically and wait
-    /// for an authoritative reload to resolve the entity. A forced reload is
-    /// queued behind any reload already in flight so it is never dropped.
+    /// Outcome unknown: keep the latest desired intent optimistically and
+    /// request an authoritative reload. The reload is deferred while any other
+    /// mutation for the same tab is still in flight so its GET cannot race
+    /// those writes.
     fn on_favorite_mutation_unknown(&mut self, entity: FavoriteEntity, desired: bool) {
         let Some(state) = self.favorite_mutations.get(&entity).copied() else {
             return;
         };
+        let tab = entity.tab();
         let latest = state.queued.unwrap_or(desired);
         self.favorite_mutations.insert(
             entity,
@@ -1433,7 +1560,9 @@ impl App {
             },
         );
         entity.set_favorite(&mut self.library, latest);
-        self.start_library_load(entity.tab(), true);
+        self.bump_library_mutation_rev(tab);
+        self.library_reload_after[tab.index()] = true;
+        self.maybe_start_deferred_reload(tab);
     }
 
     /// Persists the current configuration synchronously under the per-profile
@@ -3593,6 +3722,8 @@ mod tests {
             library: LibraryState::default(),
             favorite_mutations: HashMap::new(),
             library_reload_after: [false; 4],
+            library_mutation_rev: [0; 4],
+            library_load_rev: [0; 4],
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
         };
@@ -8156,6 +8287,8 @@ mod tests {
             "pending mutation coordination must clear with the library"
         );
         assert_eq!(app.library_reload_after, [false; 4]);
+        assert_eq!(app.library_mutation_rev, [0; 4]);
+        assert_eq!(app.library_load_rev, [0; 4]);
     }
 
     #[test]
@@ -8686,19 +8819,6 @@ mod tests {
     // Review fix round 1: serialized mutations + reconciliation coordination
     // ---------------------------------------------------------------------
 
-    fn drain_api_requests(
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
-    ) -> Vec<(RequestId, ApiRequest)> {
-        let mut out = Vec::new();
-        while let Ok(command) = rx.try_recv() {
-            match command {
-                WorkerCmd::Request { id, req } => out.push((id, req)),
-                other => panic!("unexpected worker command {other:?}"),
-            }
-        }
-        out
-    }
-
     #[test]
     fn favorite_rejections_with_rapid_toggles_converge_to_confirmed_state() {
         let dir = tempfile::tempdir().unwrap();
@@ -8911,45 +9031,30 @@ mod tests {
             "follow-up reload waits for the in-flight reload to finish"
         );
 
-        // First reload returns the old authoritative snapshot (both favorite):
-        // both awaiting entities need follow-up requests, and the queued
-        // forced reload is issued immediately after.
+        // First reload returns the old authoritative snapshot (both favorite),
+        // but the second unknown bumped the tab revision since R1 was issued:
+        // the stale snapshot is discarded and the queued forced reload starts.
         respond_ok(
             &mut app,
             r1_id,
             ApiPayload::Tracks(vec![sample_track(1, 100), sample_track(2, 100)]),
         );
-        let requests = drain_api_requests(&mut cmd_rx);
-        let mut follow_ups = Vec::new();
-        let mut reload2 = None;
-        for (id, req) in requests {
-            match req {
-                ApiRequest::SetFavoriteTrack { track_id, favorite } => {
-                    follow_ups.push((id, track_id, favorite));
-                }
-                ApiRequest::FavoriteTracks => reload2 = Some(id),
-                other => panic!("unexpected request {other:?}"),
-            }
-        }
-        assert_eq!(follow_ups.len(), 2, "each awaiting entity gets a request");
         assert!(
-            follow_ups
-                .iter()
-                .any(|(_, track_id, favorite)| *track_id == 1 && !*favorite)
+            app.library.tracks.len() == 2,
+            "stale snapshot rows must not replace existing rows"
         );
+        assert!(!app.is_track_favorite(1) && !app.is_track_favorite(2));
+        let (r2_id, req) = expect_api_request(&mut cmd_rx);
         assert!(
-            follow_ups
-                .iter()
-                .any(|(_, track_id, favorite)| *track_id == 2 && !*favorite)
+            matches!(req, ApiRequest::FavoriteTracks),
+            "a second forced reload must be issued"
         );
-        let r2_id = reload2.expect("a second forced reload must be issued");
         assert!(app.library.loading[0], "second reload keeps loading true");
-        assert!(!app.is_track_favorite(1) && !app.is_track_favorite(2));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "no follow-up mutations are dispatched from a discarded snapshot"
+        );
 
-        for (id, _, _) in follow_ups {
-            respond_ok(&mut app, id, ApiPayload::Unit);
-        }
-        assert!(!app.is_track_favorite(1) && !app.is_track_favorite(2));
         respond_ok(&mut app, r2_id, ApiPayload::Tracks(vec![]));
         assert!(!app.is_track_favorite(1) && !app.is_track_favorite(2));
         assert!(app.library.tracks.is_empty());
@@ -8984,14 +9089,27 @@ mod tests {
             ApiPayload::Tracks(vec![sample_track(1, 100)]),
         );
         assert!(app.is_track_favorite(1));
+        let (r2_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(
+            matches!(req, ApiRequest::FavoriteTracks),
+            "toggle during the reload makes its snapshot stale and forces a fresh reload"
+        );
+        assert!(app.library.loading[0]);
+        respond_ok(
+            &mut app,
+            r2_id,
+            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+        );
+        assert!(app.is_track_favorite(1));
         assert!(
             cmd_rx.try_recv().is_err(),
-            "snapshot matches queued intent: no follow-up request"
+            "fresh snapshot matches queued intent: no follow-up request"
         );
         assert!(app.library.loaded[0] && !app.library.loading[0]);
 
         // A reload returning stale authoritative state while a mutation is in
-        // flight keeps the optimistic overlay; the mutation then settles.
+        // flight keeps the optimistic overlay; the mutation settles, then the
+        // deferred reload runs.
         let dir2 = tempfile::tempdir().unwrap();
         let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
         app2.library.tracks = vec![sample_track(1, 100)];
@@ -9013,10 +9131,18 @@ mod tests {
         );
         assert!(
             cmd_rx2.try_recv().is_err(),
-            "in-flight mutation must not be duplicated by the reload"
+            "in-flight mutation blocks the queued reload and is not duplicated"
         );
         respond_ok(&mut app2, m_id, ApiPayload::Unit);
         assert!(!app2.is_track_favorite(1));
+        let (r2_id, req) = expect_api_request(&mut cmd_rx2);
+        assert!(
+            matches!(req, ApiRequest::FavoriteTracks),
+            "deferred reload starts once the mutation settles"
+        );
+        respond_ok(&mut app2, r2_id, ApiPayload::Tracks(vec![]));
+        assert!(!app2.is_track_favorite(1));
+        assert!(app2.library.tracks.is_empty());
         assert!(cmd_rx2.try_recv().is_err());
         assert!(!app2.library.loading[0] && app2.library.loaded[0]);
     }
@@ -9220,5 +9346,389 @@ mod tests {
         });
         assert!(app.library.favorite_track_ids.is_empty());
         assert!(!app.library.loading[0] && !app.library.loaded[0]);
+    }
+
+    // ---------------------------------------------------------------------
+    // Review fix round 2: causal ordering for stale snapshots/reloads
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn stale_reload_after_mutation_success_is_discarded_and_rerun() {
+        // Part 1: tracks — M succeeds first, then stale reload R returns the
+        // snapshot captured before M. It must be discarded and replaced.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app.library.favorite_track_ids = HashSet::from([1, 2]);
+        app.library.loaded[0] = true;
+
+        app.set_track_favorite(1, false);
+        let (m_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 1,
+                favorite: false
+            }
+        ));
+        app.retry_library_tab(LibraryTab::Tracks);
+        let (r_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+
+        respond_ok(&mut app, m_id, ApiPayload::Unit);
+        assert!(!app.is_track_favorite(1));
+        assert!(cmd_rx.try_recv().is_err());
+
+        respond_ok(
+            &mut app,
+            r_id,
+            ApiPayload::Tracks(vec![sample_track(1, 100), sample_track(2, 100)]),
+        );
+        assert!(
+            !app.is_track_favorite(1),
+            "stale snapshot must not restore old membership after M succeeded"
+        );
+        assert!(
+            app.library.tracks.iter().any(|track| track.id == 1),
+            "stale snapshot must not replace existing rows"
+        );
+        let (r2_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(
+            matches!(req, ApiRequest::FavoriteTracks),
+            "discarding a stale snapshot schedules a fresh reload"
+        );
+        assert!(app.library.loading[0]);
+        assert!(app.library.loaded[0]);
+        respond_ok(
+            &mut app,
+            r2_id,
+            ApiPayload::Tracks(vec![sample_track(2, 100)]),
+        );
+        assert!(!app.is_track_favorite(1));
+        assert!(app.is_track_favorite(2));
+        assert_eq!(
+            app.library
+                .tracks
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(app.library.loaded[0] && !app.library.loading[0]);
+        assert!(app.library.errors[0].is_none());
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Part 2: optimistic re-favorite row must survive a stale reload that
+        // omits it; the deferred reload waits for the re-favorite to settle.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        app2.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app2.library.favorite_track_ids = HashSet::from([1, 2]);
+        app2.library.loaded[0] = true;
+
+        app2.set_track_favorite(1, false);
+        let (off_id, _) = expect_api_request(&mut cmd_rx2);
+        app2.retry_library_tab(LibraryTab::Tracks);
+        let (r_id, req) = expect_api_request(&mut cmd_rx2);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        app2.set_track_favorite(1, true);
+        assert!(app2.is_track_favorite(1));
+        respond_ok(&mut app2, off_id, ApiPayload::Unit);
+        let (on_id, req) = expect_api_request(&mut cmd_rx2);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 1,
+                favorite: true
+            }
+        ));
+        assert!(app2.is_track_favorite(1));
+
+        respond_ok(
+            &mut app2,
+            r_id,
+            ApiPayload::Tracks(vec![sample_track(2, 100)]),
+        );
+        assert!(
+            app2.is_track_favorite(1),
+            "stale reload must not erase the optimistic re-favorite"
+        );
+        assert!(
+            app2.library.tracks.iter().any(|track| track.id == 1),
+            "optimistic re-favorite row must not be erased"
+        );
+        assert!(
+            cmd_rx2.try_recv().is_err(),
+            "deferred reload waits while the re-favorite request is in flight"
+        );
+        respond_ok(&mut app2, on_id, ApiPayload::Unit);
+        let (r2_id, req) = expect_api_request(&mut cmd_rx2);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        respond_ok(
+            &mut app2,
+            r2_id,
+            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+        );
+        assert!(app2.is_track_favorite(1));
+        assert_eq!(
+            app2.library
+                .tracks
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(app2.library.loaded[0] && !app2.library.loading[0]);
+        assert!(cmd_rx2.try_recv().is_err());
+
+        // Part 3: artists — stale snapshot after follow success discarded.
+        let dir3 = tempfile::tempdir().unwrap();
+        let (mut app3, mut cmd_rx3) = test_app_with_config(&dir3, signed_in_config());
+        let artist = |id: u64, name: &str| crate::api::Artist {
+            id,
+            name: name.to_owned(),
+            ..Default::default()
+        };
+        app3.library.artists = vec![artist(5, "Five"), artist(6, "Six")];
+        app3.library.followed_artist_ids = HashSet::from([5, 6]);
+        app3.library.loaded[2] = true;
+        app3.set_artist_follow(5, false);
+        let (m_id, req) = expect_api_request(&mut cmd_rx3);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFollowArtist {
+                artist_id: 5,
+                follow: false
+            }
+        ));
+        app3.retry_library_tab(LibraryTab::Artists);
+        let (r_id, req) = expect_api_request(&mut cmd_rx3);
+        assert!(matches!(req, ApiRequest::FavoriteArtists));
+        respond_ok(&mut app3, m_id, ApiPayload::Unit);
+        respond_ok(
+            &mut app3,
+            r_id,
+            ApiPayload::Artists(vec![artist(5, "Five"), artist(6, "Six")]),
+        );
+        assert!(
+            !app3.is_artist_followed(5),
+            "stale artist snapshot must be discarded"
+        );
+        assert!(app3.library.artists.iter().any(|entry| entry.id == 5));
+        let (r2_id, req) = expect_api_request(&mut cmd_rx3);
+        assert!(matches!(req, ApiRequest::FavoriteArtists));
+        respond_ok(
+            &mut app3,
+            r2_id,
+            ApiPayload::Artists(vec![artist(6, "Six")]),
+        );
+        assert!(!app3.is_artist_followed(5));
+        assert!(app3.is_artist_followed(6));
+        assert_eq!(app3.library.artists.len(), 1);
+        assert!(app3.library.loaded[2] && !app3.library.loading[2]);
+        assert!(cmd_rx3.try_recv().is_err());
+    }
+
+    #[test]
+    fn deferred_reload_waits_for_followup_mutation_to_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app.library.favorite_track_ids = HashSet::from([1, 2]);
+        app.library.loaded[0] = true;
+
+        app.set_track_favorite(1, false);
+        let (a_id, _) = expect_api_request(&mut cmd_rx);
+        respond_err(&mut app, a_id, ApiError::Transport("timeout".to_owned()));
+        let (r1_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+
+        // Queue a reload while R1 is in flight (no revision change).
+        app.retry_library_tab(LibraryTab::Tracks);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "retry while loading only queues a deferred reload"
+        );
+
+        // Fresh snapshot still shows track 1 as favorite -> follow-up F.
+        respond_ok(
+            &mut app,
+            r1_id,
+            ApiPayload::Tracks(vec![sample_track(1, 100), sample_track(2, 100)]),
+        );
+        assert!(!app.is_track_favorite(1));
+        let (f_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 1,
+                favorite: false
+            }
+        ));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "queued reload must wait for the follow-up mutation to settle"
+        );
+        assert!(app.library.loaded[0] && !app.library.loading[0]);
+
+        respond_ok(&mut app, f_id, ApiPayload::Unit);
+        assert!(!app.is_track_favorite(1));
+        let (r2_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(
+            matches!(req, ApiRequest::FavoriteTracks),
+            "deferred reload is issued once the follow-up settles"
+        );
+        assert!(app.library.loading[0]);
+        respond_ok(
+            &mut app,
+            r2_id,
+            ApiPayload::Tracks(vec![sample_track(2, 100)]),
+        );
+        assert!(!app.is_track_favorite(1));
+        assert!(app.is_track_favorite(2));
+        assert_eq!(
+            app.library
+                .tracks
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(app.library.loaded[0] && !app.library.loading[0]);
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_reload_during_followup_mutation_is_discarded_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app.library.favorite_track_ids = HashSet::from([1, 2]);
+        app.library.loaded[0] = true;
+
+        // Unknown mutation -> reload R1 applies fresh snapshot and dispatches F.
+        app.set_track_favorite(1, false);
+        let (a_id, _) = expect_api_request(&mut cmd_rx);
+        respond_err(&mut app, a_id, ApiError::Transport("timeout".to_owned()));
+        let (r1_id, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(
+            &mut app,
+            r1_id,
+            ApiPayload::Tracks(vec![sample_track(1, 100), sample_track(2, 100)]),
+        );
+        let (f_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 1,
+                favorite: false
+            }
+        ));
+        assert!(!app.is_track_favorite(1));
+
+        // An immediate reload Rstale is issued while F is still in flight.
+        app.retry_library_tab(LibraryTab::Tracks);
+        let (stale_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+
+        // F succeeds first; then Rstale arrives with the pre-F snapshot.
+        respond_ok(&mut app, f_id, ApiPayload::Unit);
+        respond_ok(
+            &mut app,
+            stale_id,
+            ApiPayload::Tracks(vec![sample_track(1, 100), sample_track(2, 100)]),
+        );
+        assert!(
+            !app.is_track_favorite(1),
+            "stale reload after follow-up success must not restore favorite"
+        );
+        assert!(app.library.tracks.iter().any(|track| track.id == 1));
+        let (r2_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(
+            matches!(req, ApiRequest::FavoriteTracks),
+            "stale snapshot is replaced by a fresh reload"
+        );
+        respond_ok(
+            &mut app,
+            r2_id,
+            ApiPayload::Tracks(vec![sample_track(2, 100)]),
+        );
+        assert!(!app.is_track_favorite(1));
+        assert!(app.is_track_favorite(2));
+        assert_eq!(
+            app.library
+                .tracks
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(app.library.loaded[0] && !app.library.loading[0]);
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn toggle_during_inflight_reload_preserves_optimistic_row_and_converges() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app.library.favorite_track_ids = HashSet::from([1, 2]);
+        app.library.loaded[0] = true;
+
+        app.retry_library_tab(LibraryTab::Tracks);
+        let (r_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+
+        // Toggle during the reload: optimistic row/id must stay visible.
+        app.set_track_favorite(1, false);
+        let (m_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 1,
+                favorite: false
+            }
+        ));
+        assert!(!app.is_track_favorite(1));
+
+        // Reload returns the pre-toggle snapshot: discard, keep row/id.
+        respond_ok(
+            &mut app,
+            r_id,
+            ApiPayload::Tracks(vec![sample_track(1, 100), sample_track(2, 100)]),
+        );
+        assert!(
+            !app.is_track_favorite(1),
+            "stale reload must not erase the in-flight toggle"
+        );
+        assert!(
+            app.library.tracks.iter().any(|track| track.id == 1),
+            "row list stays intact during the stale discard"
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "deferred reload waits for the in-flight mutation"
+        );
+
+        respond_ok(&mut app, m_id, ApiPayload::Unit);
+        let (r2_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        respond_ok(
+            &mut app,
+            r2_id,
+            ApiPayload::Tracks(vec![sample_track(2, 100)]),
+        );
+        assert!(!app.is_track_favorite(1));
+        assert!(app.is_track_favorite(2));
+        assert_eq!(
+            app.library
+                .tracks
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(app.library.loaded[0] && !app.library.loading[0]);
+        assert!(cmd_rx.try_recv().is_err());
     }
 }
