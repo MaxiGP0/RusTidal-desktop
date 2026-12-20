@@ -1,4 +1,4 @@
-//! Integración con el proceso `mpv`: búsqueda del ejecutable, named pipe de
+﻿//! Integración con el proceso `mpv`: búsqueda del ejecutable, named pipe de
 //! IPC en Windows, argumentos de lanzamiento y codificación/decodificación de
 //! mensajes JSON por línea.
 
@@ -313,8 +313,10 @@ pub(crate) fn parse_ipc_message(line: &str) -> Option<IpcMessage> {
             .and_then(|value| value.as_u64());
         return match event {
             "start-file" => Some(IpcMessage::StartFile { playlist_entry_id }),
+            // Placeholder token 0: the worker replaces it with the token of the
+            // entry that actually started before emitting `PlayerEvent::Started { token: 0 }`.
             "file-loaded" => Some(IpcMessage::Event {
-                event: PlayerEvent::Started,
+                event: PlayerEvent::Started { token: 0 },
                 playlist_entry_id,
             }),
             "end-file" => match object.get("reason").and_then(|value| value.as_str()) {
@@ -504,7 +506,7 @@ mod tests {
     fn parse_ipc_line_maps_events_and_property_ids() {
         assert_eq!(
             parse_ipc_line(r#"{"event":"file-loaded"}"#),
-            Some(PlayerEvent::Started)
+            Some(PlayerEvent::Started { token: 0 })
         );
         assert_eq!(
             parse_ipc_line(r#"{"event":"end-file","reason":"eof"}"#),
@@ -874,14 +876,14 @@ mod tests {
         assert_eq!(
             parse_ipc_message(r#"{"event":"file-loaded","playlist_entry_id":6}"#),
             Some(IpcMessage::Event {
-                event: PlayerEvent::Started,
+                event: PlayerEvent::Started { token: 0 },
                 playlist_entry_id: Some(6),
             })
         );
         assert_eq!(
             parse_ipc_message(r#"{"event":"file-loaded"}"#),
             Some(IpcMessage::Event {
-                event: PlayerEvent::Started,
+                event: PlayerEvent::Started { token: 0 },
                 playlist_entry_id: None,
             })
         );

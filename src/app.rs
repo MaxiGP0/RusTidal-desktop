@@ -1817,6 +1817,10 @@ impl App {
     /// A newer radio request supersedes any earlier pending one.
     pub fn start_radio_track(&mut self, track_id: u64) {
         self.radio_intent = None;
+        // A new radio request supersedes the previous station's pending
+        // confirmation (existing playback keeps going; only the stale success
+        // notification is cancelled).
+        self.radio_confirm_attempt = None;
         match self.try_send(
             ApiRequest::RadioTrack { track_id },
             PendingKind::RadioTracks,
@@ -1830,6 +1834,8 @@ impl App {
     /// A newer radio request supersedes any earlier pending one.
     pub fn start_radio_artist(&mut self, artist_id: u64) {
         self.radio_intent = None;
+        // See `start_radio_track`: cancel any obsolete pending confirmation.
+        self.radio_confirm_attempt = None;
         match self.try_send(
             ApiRequest::RadioArtist { artist_id },
             PendingKind::RadioTracks,
@@ -1943,12 +1949,34 @@ impl App {
                 self.album_detail.error = Some(strings.album_load_failed.to_owned());
             }
         }
-        self.artist_requests = None;
-        if self.artist_detail.loading {
-            self.artist_detail.loading = false;
-            if self.artist_detail.error.is_none() {
+        // Artist detail: the biography is optional decoration. If every
+        // required section (profile, top tracks, album buckets) already settled
+        // and only the bio request was still pending, settle `loading` without
+        // raising the page-level error (matching the bio response handler).
+        let artist_requests = self.artist_requests.take();
+        let required_pending = match artist_requests {
+            Some(reqs) if self.artist_detail.id == reqs.artist_id => {
+                reqs.profile.is_some()
+                    || reqs.top_tracks.is_some()
+                    || reqs.albums.iter().any(Option::is_some)
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if required_pending {
+            if self.artist_detail.id != 0 && self.artist_detail.error.is_none() {
                 self.artist_detail.error = Some(strings.artist_load_failed.to_owned());
             }
+        } else if artist_requests.is_none()
+            && self.artist_detail.loading
+            && self.artist_detail.error.is_none()
+        {
+            // Defensive: loading without tracked requests is inconsistent;
+            // leave a retryable error instead of an endless spinner.
+            self.artist_detail.error = Some(strings.artist_load_failed.to_owned());
+        }
+        if self.artist_detail.loading {
+            self.artist_detail.loading = false;
         }
         self.pending.retain(|_, kind| {
             !matches!(
@@ -3182,6 +3210,10 @@ impl App {
                         .artist_requests
                         .is_some_and(|reqs| reqs.artist_id == *artist_id && reqs.bio == Some(id))
             }
+            // Radio connectivity only reflects the newest radio request still
+            // allowed to commit; superseded radio failures/successes must not
+            // flip or clear the app's offline state.
+            Some(PendingKind::RadioTracks) => self.radio_intent == Some(id),
             _ => true,
         }
     }
@@ -3437,7 +3469,14 @@ impl App {
     /// player channel accepted the command. On a closed channel the failure is
     /// surfaced as a localized `Error` + toast instead of leaving `Loading`.
     fn dispatch_play(&mut self, track_id: u64, source: PlaySource) -> bool {
-        if self.send_player(PlayerCmd::Play { track_id, source }) {
+        // The playback attempt is the token echoed back on `Started`; a stale
+        // acknowledgment from an older attempt carries a different token.
+        let token = self.playback.attempt;
+        if self.send_player(PlayerCmd::Play {
+            track_id,
+            source,
+            token,
+        }) {
             self.mark_awaiting_start(false);
             true
         } else {
@@ -4154,7 +4193,7 @@ impl App {
     /// Central handler for player-worker events (`mpv` lifecycle + state).
     pub fn handle_player_event(&mut self, ev: PlayerEvent) {
         match ev {
-            PlayerEvent::Started => self.handle_player_started(),
+            PlayerEvent::Started { token } => self.handle_player_started(token),
             PlayerEvent::TrackEnded => self.handle_track_ended(),
             PlayerEvent::Paused(paused) => {
                 // Ignore stale pause replies while Loading/awaiting start or
@@ -4271,14 +4310,20 @@ impl App {
         }
     }
 
-    fn handle_player_started(&mut self) {
+    fn handle_player_started(&mut self, token: u64) {
         if self.playback.status == PlaybackStatus::Stopped {
             // Late `file-loaded` from a stopped/superseded lifecycle: ignore.
             return;
         }
         if self.playback.awaiting_start {
             // Confirmation of the current attempt (Play dispatched, gapless
-            // prefetch adopted, or a retried Play after a worker error).
+            // prefetch adopted, or a retried Play after a worker error). An
+            // acknowledgment carrying another attempt's token (e.g. queued
+            // before the worker processed the new Stop/Play) is stale and must
+            // neither confirm this attempt nor announce radio playback.
+            if token != self.playback.attempt {
+                return;
+            }
             self.clear_awaiting_start();
             self.playback.status = PlaybackStatus::Playing;
             self.playback.position_at = Some(Instant::now());
@@ -4302,8 +4347,10 @@ impl App {
         // No start pending: only a media-error recovery where mpv auto-advanced
         // to the queued prefetch entry is meaningful. Any other Started belongs
         // to a superseded/duplicate attempt and is ignored. That Started is
-        // also B's confirmation, so adopt B already confirmed.
+        // also B's confirmation, so adopt B already confirmed; it must carry
+        // the token assigned to the prefetched entry (attempt + 1).
         if matches!(self.playback.status, PlaybackStatus::Error(_))
+            && token == self.playback.attempt.wrapping_add(1)
             && self.playback.prefetched_attempt == self.playback.attempt
             && let PeekNext::Track(track) = self.queue.peek_next(true)
             && let Some((id, stream)) = self.playback.prefetched.clone()
@@ -4444,9 +4491,14 @@ impl App {
                         PlaybackStatus::Playing | PlaybackStatus::Paused
                     );
                 if still_next && mpv_ready {
+                    // Gapless adoption (or media-error auto-advance) bumps the
+                    // attempt by exactly one; the prefetched entry carries that
+                    // future token so its Started matches the adopted attempt.
+                    let token = self.playback.attempt.wrapping_add(1);
                     self.send_player(PlayerCmd::SetNext {
                         track_id,
                         source: PlaySource::Stream(stream.clone()),
+                        token,
                     });
                     self.playback.prefetched = Some((track_id, stream));
                     self.playback.prefetched_attempt = self.playback.attempt;
@@ -8053,13 +8105,15 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [PlayerCmd::Play { track_id: 2, source: PlaySource::Stream(s) }] if *s == flac
+                [PlayerCmd::Play { track_id: 2, source: PlaySource::Stream(s), .. }] if *s == flac
             ),
             "{cmds:?}"
         );
 
         // Started -> Playing and prefetch next (track 3): ClearNext + resolve.
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert!(env.app.playback.position_at.is_some());
         let (prefetch_req, request) = expect_api_request(&mut env.api_cmds);
@@ -8082,7 +8136,7 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [PlayerCmd::SetNext { track_id: 3, source: PlaySource::Stream(s) }] if *s == next_stream
+                [PlayerCmd::SetNext { track_id: 3, source: PlaySource::Stream(s), .. }] if *s == next_stream
             ),
             "{cmds:?}"
         );
@@ -8180,7 +8234,9 @@ mod tests {
             "{cmds:?}"
         );
 
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(env.app.playback.resume_at, None);
         assert_eq!(env.app.playback.position_base, 42.0);
@@ -8264,7 +8320,9 @@ mod tests {
         let (req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         let (prefetch_req, request) = expect_api_request(&mut env.api_cmds);
         assert!(matches!(
             request,
@@ -8289,7 +8347,9 @@ mod tests {
         assert_eq!(env.app.playback.play_request, Some((req2, 2)));
         respond_stream(&mut env, req2, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         let _ = drain_player_cmds(&mut env.player_cmds);
         assert!(env.api_cmds.try_recv().is_err(), "no next after last track");
 
@@ -8318,7 +8378,9 @@ mod tests {
         let stream = sample_stream(StreamCodec::Flac);
         respond_stream(&mut env, req, stream.clone());
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert!(
             env.api_cmds.try_recv().is_err(),
             "repeat-track does not prefetch"
@@ -8340,11 +8402,13 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [PlayerCmd::Play { track_id: 1, source: PlaySource::Stream(s) }] if *s == stream
+                [PlayerCmd::Play { track_id: 1, source: PlaySource::Stream(s), .. }] if *s == stream
             ),
             "{cmds:?}"
         );
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
     }
 
@@ -8361,7 +8425,9 @@ mod tests {
         let (req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         let _ = drain_player_cmds(&mut env.player_cmds); // ClearNext
         let (prefetch_req, request) = expect_api_request(&mut env.api_cmds);
         assert!(matches!(
@@ -8420,7 +8486,9 @@ mod tests {
         let (req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         let _ = drain_player_cmds(&mut env.player_cmds);
 
         // Pause toggle -> worker command; Paused events drive the status.
@@ -8586,7 +8654,9 @@ mod tests {
         let (req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         let (prefetch_req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, prefetch_req, sample_stream(StreamCodec::Aac));
         let _ = drain_player_cmds(&mut env.player_cmds);
@@ -8633,7 +8703,9 @@ mod tests {
         let (req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         env.app.handle_player_event(PlayerEvent::Position(12.0));
         assert!(env.app.session_dirty);
         config::save_config(&env.app.paths, &env.app.config).unwrap();
@@ -8672,7 +8744,9 @@ mod tests {
             matches!(cmds.as_slice(), [PlayerCmd::Play { track_id, .. }] if *track_id == tracks[start].id),
             "{cmds:?}"
         );
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         stream
     }
 
@@ -8714,7 +8788,9 @@ mod tests {
         // Stale lifecycle events from A arrive while B is still resolving:
         // none may skip, stop or corrupt B.
         env.app.handle_player_event(PlayerEvent::TrackEnded);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         env.app.handle_player_event(PlayerEvent::Position(170.0));
         env.app.handle_player_event(PlayerEvent::Duration(999.0));
         env.app.handle_player_event(PlayerEvent::Paused(true));
@@ -8737,11 +8813,13 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [PlayerCmd::Play { track_id: 2, source: PlaySource::Stream(s) }] if *s == stream_b
+                [PlayerCmd::Play { track_id: 2, source: PlaySource::Stream(s), .. }] if *s == stream_b
             ),
             "{cmds:?}"
         );
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
         assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
@@ -8778,7 +8856,9 @@ mod tests {
 
         // The worker relaunches mpv and retries the same Play successfully.
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(
             env.app.playback.status,
             PlaybackStatus::Playing,
@@ -8897,11 +8977,13 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [PlayerCmd::Play { track_id: 2, source: PlaySource::Stream(s) }] if *s == stream_b
+                [PlayerCmd::Play { track_id: 2, source: PlaySource::Stream(s), .. }] if *s == stream_b
             ),
             "{cmds:?}"
         );
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
     }
@@ -9199,7 +9281,9 @@ mod tests {
         assert!(env.app.playback.awaiting_start);
         assert!(!env.app.playback.awaiting_gapless);
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert!(!env.app.playback.awaiting_start);
         assert!(!env.app.playback.awaiting_gapless);
         assert_eq!(env.app.playback.attempt, attempt_a);
@@ -9222,7 +9306,9 @@ mod tests {
         assert_eq!(env.app.playback.prefetched_attempt, 0);
         let _ = drain_player_cmds(&mut env.player_cmds);
         let _ = expect_api_request(&mut env.api_cmds); // prefetch C started at adoption
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert!(!env.app.playback.awaiting_start);
         assert!(!env.app.playback.awaiting_gapless);
         assert_eq!(env.app.playback.attempt, attempt_b);
@@ -9257,7 +9343,11 @@ mod tests {
         assert!(matches!(env.app.playback.status, PlaybackStatus::Error(_)));
         assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
 
-        env.app.handle_player_event(PlayerEvent::Started);
+        // B was queued via SetNext with the token of the attempt it becomes
+        // (current attempt + 1).
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt.wrapping_add(1),
+        });
         assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
@@ -9395,7 +9485,9 @@ mod tests {
         // After Started clears resume_at, normal live position is saved.
         respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.resume_at, None);
         assert_eq!(env.app.playback.position_base, 42.0);
         env.app.handle_player_event(PlayerEvent::Position(50.0));
@@ -9707,7 +9799,9 @@ mod tests {
         assert!(env.api_cmds.try_recv().is_err());
 
         // Confirmation clears awaiting/watchdog state and EOF works again.
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert!(!env.app.playback.awaiting_start);
         assert!(!env.app.playback.watchdog_retried);
@@ -9868,7 +9962,9 @@ mod tests {
         ));
         respond_stream(&mut env, req_retry, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
     }
@@ -9920,7 +10016,9 @@ mod tests {
         // Confirmation seeks to the preserved resume point.
         respond_stream(&mut env, req2, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(env.app.playback.resume_at, None);
         assert_eq!(env.app.playback.position_base, 42.0);
@@ -14746,7 +14844,9 @@ mod tests {
                 .any(|t| t.text == strings.radio_started),
             "Play dispatch is still unconfirmed until mpv reports Started"
         );
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(
             env.app
@@ -15634,7 +15734,9 @@ mod tests {
         ));
         respond_stream(&mut env, next_resolve_id, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env.player_cmds);
-        env.app.handle_player_event(PlayerEvent::Started);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert!(
             !env.app.toasts.items.iter().any(|t| t.text == radio_started),
@@ -15666,7 +15768,9 @@ mod tests {
             .handle_player_event(PlayerEvent::Error("decode failed".into()));
         assert!(matches!(env2.app.playback.status, PlaybackStatus::Error(_)));
         let _ = drain_player_cmds(&mut env2.player_cmds);
-        env2.app.handle_player_event(PlayerEvent::Started);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
         assert!(
             !env2
                 .app
@@ -15830,7 +15934,9 @@ mod tests {
         let (resolve_id, _) = expect_api_request(&mut env2.api_cmds);
         respond_stream(&mut env2, resolve_id, sample_stream(StreamCodec::Flac));
         let _ = drain_player_cmds(&mut env2.player_cmds);
-        env2.app.handle_player_event(PlayerEvent::Started);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
         assert_eq!(env2.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(
             env2.app
@@ -15841,7 +15947,9 @@ mod tests {
             Some((crate::ui::toast::ToastLevel::Success, strings.radio_started))
         );
         let toast_count = env2.app.toasts.items.len();
-        env2.app.handle_player_event(PlayerEvent::Started);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
         assert_eq!(
             env2.app.toasts.items.len(),
             toast_count,
@@ -15870,5 +15978,367 @@ mod tests {
         assert_eq!(env2.app.queue.current().map(|t| t.id), Some(204));
         assert_eq!(env2.app.playback.status, PlaybackStatus::Loading);
         assert_eq!(env2.app.playback.track.as_ref().map(|t| t.id), Some(204));
+    }
+
+    #[test]
+    fn starting_new_radio_clears_previous_radio_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        let radio_started = strings.radio_started;
+
+        // Radio A returns tracks and arms its playback confirmation.
+        env.app.start_radio_track(1);
+        let requests = requests_since(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(11, 100)]),
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(11));
+        let (resolve_a, _) = expect_api_request(&mut env.api_cmds);
+
+        // Requesting radio B before A emits Started must clear A's pending
+        // confirmation without stopping the current playback.
+        env.app.start_radio_artist(2);
+        let requests = requests_since(&mut env.api_cmds);
+        assert!(matches!(
+            requests[0].1,
+            ApiRequest::RadioArtist { artist_id: 2 }
+        ));
+        let radio_b = requests[0].0;
+
+        // A's stream resolves and A emits Started while B is still pending:
+        // this must NOT show the radio success toast.
+        respond_stream(&mut env, resolve_a, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert!(
+            !env.app.toasts.items.iter().any(|t| t.text == radio_started),
+            "requesting radio B must clear radio A's pending confirmation"
+        );
+
+        // B's response replaces the queue and B's own Started toasts normally.
+        respond_ok(
+            &mut env.app,
+            radio_b,
+            ApiPayload::Tracks(vec![sample_track(21, 120)]),
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(21));
+        let (resolve_b, _) = expect_api_request(&mut env.api_cmds);
+        respond_stream(&mut env, resolve_b, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Success, strings.radio_started)),
+            "radio B confirmation still works after clearing A"
+        );
+
+        // Same clearing behavior when the replacement is dispatched through
+        // `start_radio_track` (the artist dispatcher was exercised above).
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.start_radio_artist(9);
+        let requests = requests_since(&mut env2.api_cmds);
+        respond_ok(
+            &mut env2.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(31, 100)]),
+        );
+        let (resolve_a2, _) = expect_api_request(&mut env2.api_cmds);
+        env2.app.start_radio_track(10);
+        let requests = requests_since(&mut env2.api_cmds);
+        assert!(matches!(
+            requests[0].1,
+            ApiRequest::RadioTrack { track_id: 10 }
+        ));
+        let radio_b2 = requests[0].0;
+        respond_stream(&mut env2, resolve_a2, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        assert!(
+            !env2
+                .app
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.text == radio_started),
+            "requesting track radio must clear the previous station's confirmation"
+        );
+        respond_ok(
+            &mut env2.app,
+            radio_b2,
+            ApiPayload::Tracks(vec![sample_track(41, 110)]),
+        );
+        let (resolve_b2, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, resolve_b2, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(
+            env2.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Success, strings.radio_started)),
+            "the replacement track radio still confirms on its own Started"
+        );
+    }
+
+    #[test]
+    fn radio_responses_only_update_connectivity_while_current() {
+        // Stale transport failure after the user selected other playback must
+        // not mark the app offline.
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let user_track = sample_track(50, 90);
+        env.app.start_radio_track(1);
+        let requests = requests_since(&mut env.api_cmds);
+        let radio1 = requests[0].0;
+        env.app.play_now(&[user_track], 0, false);
+        let _ = requests_since(&mut env.api_cmds);
+        respond_err(&mut env.app, radio1, ApiError::Transport("timeout".into()));
+        assert!(
+            !env.app.offline,
+            "a superseded radio failure must not mark the app offline"
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(50));
+
+        // A current radio failure still updates connectivity as before; a
+        // stale success must not clear that newer offline state.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.start_radio_track(2);
+        let requests = requests_since(&mut env2.api_cmds);
+        respond_err(
+            &mut env2.app,
+            requests[0].0,
+            ApiError::Transport("offline".into()),
+        );
+        assert!(
+            env2.app.offline,
+            "the current radio request still updates connectivity"
+        );
+
+        env2.app.start_radio_track(3);
+        let requests = requests_since(&mut env2.api_cmds);
+        let stale_ok = requests[0].0;
+        env2.app.play_now(&[sample_track(51, 90)], 0, false);
+        let _ = requests_since(&mut env2.api_cmds);
+        respond_ok(
+            &mut env2.app,
+            stale_ok,
+            ApiPayload::Tracks(vec![sample_track(52, 100)]),
+        );
+        assert!(
+            env2.app.offline,
+            "a superseded radio success must not clear a newer offline state"
+        );
+        assert_eq!(env2.app.queue.current().map(|t| t.id), Some(51));
+
+        // The current radio request's success still clears offline.
+        env2.app.start_radio_track(4);
+        let requests = requests_since(&mut env2.api_cmds);
+        respond_ok(
+            &mut env2.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(53, 100)]),
+        );
+        assert!(
+            !env2.app.offline,
+            "the current radio success still updates connectivity"
+        );
+        assert_eq!(env2.app.queue.current().map(|t| t.id), Some(53));
+    }
+
+    #[test]
+    fn artist_disconnect_with_bio_only_pending_keeps_content_without_page_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        env.app.open_artist(77, "Daft Punk".to_owned());
+        let requests = requests_since(&mut env.api_cmds);
+        let profile = req_id_for(&requests, |r| matches!(r, ApiRequest::Artist { id: 77 }));
+        let top = req_id_for(&requests, |r| {
+            matches!(r, ApiRequest::ArtistTopTracks { id: 77 })
+        });
+        let albums = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Albums
+                }
+            )
+        });
+        let eps = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Eps
+                }
+            )
+        });
+        let singles = req_id_for(&requests, |r| {
+            matches!(
+                r,
+                ApiRequest::ArtistAlbums {
+                    id: 77,
+                    kind: AlbumKind::Singles
+                }
+            )
+        });
+        let bio = req_id_for(&requests, |r| matches!(r, ApiRequest::ArtistBio { id: 77 }));
+
+        respond_ok(
+            &mut env.app,
+            profile,
+            ApiPayload::ArtistProfile(ArtistProfile {
+                id: 77,
+                name: "Daft Punk".to_owned(),
+                picture: Some("pic-77".to_owned()),
+            }),
+        );
+        respond_ok(
+            &mut env.app,
+            top,
+            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+        );
+        respond_ok(
+            &mut env.app,
+            albums,
+            ApiPayload::Albums(vec![sample_album(10, "Discovery")]),
+        );
+        respond_ok(&mut env.app, eps, ApiPayload::Albums(vec![]));
+        respond_ok(&mut env.app, singles, ApiPayload::Albums(vec![]));
+        assert!(
+            env.app.artist_detail.loading,
+            "only the optional biography is still pending"
+        );
+        assert!(env.app.artist_detail.error.is_none());
+        assert!(env.app.pending.contains_key(&bio));
+
+        // Worker disconnects while only the nonfatal biography is pending.
+        drop(env.api_tx);
+        env.app.drain_api_events();
+        assert!(
+            !env.app.artist_detail.loading,
+            "bio-only pending state must settle loading on disconnect"
+        );
+        assert!(
+            env.app.artist_detail.error.is_none(),
+            "optional biography pending must not raise the artist page error"
+        );
+        assert_eq!(env.app.artist_detail.picture.as_deref(), Some("pic-77"));
+        assert_eq!(env.app.artist_detail.top_tracks.len(), 1);
+        assert_eq!(env.app.artist_detail.albums.len(), 1);
+        assert!(env.app.artist_requests.is_none());
+        assert!(env.app.pending.is_empty());
+
+        // Required sections still pending + bio settled: disconnect DOES set
+        // the retryable page error.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.open_artist(78, "Artist B".to_owned());
+        let requests = requests_since(&mut env2.api_cmds);
+        let bio2 = req_id_for(&requests, |r| matches!(r, ApiRequest::ArtistBio { id: 78 }));
+        respond_ok(&mut env2.app, bio2, ApiPayload::Bio("Bio B".to_owned()));
+        assert!(env2.app.artist_detail.loading);
+        drop(env2.api_tx);
+        env2.app.drain_api_events();
+        assert!(!env2.app.artist_detail.loading);
+        assert_eq!(
+            env2.app.artist_detail.error.as_deref(),
+            Some(strings.artist_load_failed),
+            "required sections pending at disconnect must still surface Retry"
+        );
+        assert!(env2.app.artist_requests.is_none());
+        assert!(env2.app.pending.is_empty());
+    }
+
+    #[test]
+    fn radio_old_started_token_cannot_confirm_new_radio_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        let radio_started = strings.radio_started;
+
+        // Initial playback: Play token A is dispatched and awaits Started.
+        env.app.play_now(&[sample_track(50, 90)], 0, false);
+        let token_a = env.app.playback.attempt;
+        let (req_a, _) = expect_api_request(&mut env.api_cmds);
+        let _ = drain_player_cmds(&mut env.player_cmds); // Stop + ClearNext
+        respond_stream(&mut env, req_a, sample_stream(StreamCodec::Flac));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Play { token, .. }] if *token == token_a),
+            "initial Play carries token A: {cmds:?}"
+        );
+        assert!(env.app.playback.awaiting_start);
+
+        // Radio response replaces the queue and dispatches Play token B.
+        env.app.start_radio_track(5);
+        let requests = requests_since(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            requests[0].0,
+            ApiPayload::Tracks(vec![sample_track(11, 100), sample_track(12, 110)]),
+        );
+        let token_b = env.app.playback.attempt;
+        assert_ne!(token_a, token_b);
+        let (resolve_b, _) = expect_api_request(&mut env.api_cmds);
+        let _ = drain_player_cmds(&mut env.player_cmds); // radio Stop + ClearNext
+        respond_stream(&mut env, resolve_b, sample_stream(StreamCodec::Flac));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Play { token, .. }] if *token == token_b),
+            "radio Play carries token B: {cmds:?}"
+        );
+
+        // The previous track's acknowledgment (token A) was already queued:
+        // it must neither confirm B nor announce the radio station.
+        env.app
+            .handle_player_event(PlayerEvent::Started { token: token_a });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert!(
+            env.app.playback.awaiting_start,
+            "stale Started A must not clear B's await"
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(11));
+        assert!(
+            !env.app.toasts.items.iter().any(|t| t.text == radio_started),
+            "stale Started A must not show radio_started"
+        );
+
+        // The matching acknowledgment (token B) confirms playback and toasts.
+        env.app
+            .handle_player_event(PlayerEvent::Started { token: token_b });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(!env.app.playback.awaiting_start);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((crate::ui::toast::ToastLevel::Success, strings.radio_started)),
+            "Started with token B confirms the radio attempt"
+        );
     }
 }

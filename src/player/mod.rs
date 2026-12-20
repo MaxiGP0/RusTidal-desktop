@@ -74,8 +74,19 @@ pub enum PlaySource {
 #[allow(dead_code)] // Lo envía la UI; el worker maneja todos los comandos.
 #[derive(Debug)]
 pub enum PlayerCmd {
-    Play { track_id: u64, source: PlaySource },
-    SetNext { track_id: u64, source: PlaySource },
+    Play {
+        track_id: u64,
+        source: PlaySource,
+        /// App-assigned playback token echoed on `PlayerEvent::Started`.
+        token: u64,
+    },
+    SetNext {
+        track_id: u64,
+        source: PlaySource,
+        /// App-assigned token for the prefetched entry, echoed if it starts
+        /// (gaplessly or after a media-error auto-advance).
+        token: u64,
+    },
     ClearNext,
     TogglePause,
     SetPaused(bool),
@@ -90,8 +101,11 @@ pub enum PlayerCmd {
 pub enum PlayerEvent {
     /// mpv ausente, falló el lanzamiento o el pipe nunca apareció.
     Unavailable(String),
-    /// `file-loaded`.
-    Started,
+    /// `file-loaded` for the entry started by `Play`/`SetNext` carrying
+    /// `token`; the app matches it against its current expected playback token.
+    Started {
+        token: u64,
+    },
     /// `end-file` con `reason == "eof"`.
     TrackEnded,
     /// `SetNext` fue rechazado por mpv (respuesta de error al `loadfile
@@ -397,6 +411,8 @@ struct NextEntry {
     request_id: u64,
     entry_id: Option<u64>,
     manifest: Option<u64>,
+    /// App-assigned token echoed if this entry becomes the current one.
+    token: u64,
 }
 
 /// Intento de `Play` vigente esperando el reply de su `loadfile replace`.
@@ -414,6 +430,8 @@ struct LingeringEntry {
     request_id: Option<u64>,
     entry_id: Option<u64>,
     registration: Option<u64>,
+    /// Token de la entrada original, preservado por si mpv ya la hizo actual.
+    token: u64,
 }
 
 /// Hijo cuya salida no se pudo confirmar todavía. Se retiene para reintentar
@@ -671,6 +689,9 @@ struct Worker {
     desired_volume: Option<u8>,
     /// `playlist_entry_id` de la entrada actual, si mpv lo informó.
     current_entry: Option<u64>,
+    /// Token de la entrada actual (del `Play` o del `SetNext` promovido),
+    /// emitido con el próximo `Started` que confirme esa entrada.
+    current_token: Option<u64>,
     /// Registro de manifiesto multiparte de la entrada actual.
     current_manifest: Option<u64>,
     /// Hay una entrada actual viva en mpv (cargando o reproduciendo). Separado
@@ -742,6 +763,7 @@ impl Worker {
             stop_requested: false,
             desired_volume: None,
             current_entry: None,
+            current_token: None,
             current_manifest: None,
             current_live: false,
             current_pending_load: None,
@@ -841,7 +863,9 @@ impl Worker {
 
     fn handle_ipc_event(&mut self, event: PlayerEvent, playlist_entry_id: Option<u64>) {
         match event {
-            PlayerEvent::Started => self.handle_started(playlist_entry_id),
+            // The parser's placeholder token is replaced by the worker with
+            // the token of the entry that actually started.
+            PlayerEvent::Started { .. } => self.handle_started(playlist_entry_id),
             PlayerEvent::TrackEnded => self.handle_track_ended(playlist_entry_id),
             PlayerEvent::Paused(paused) => {
                 self.paused = paused;
@@ -1006,9 +1030,14 @@ impl Worker {
                 }
             }
         }
+        let Some(token) = self.current_token else {
+            // No tracked Play/SetNext owns this entry: never emit an
+            // unattributed Started acknowledgment.
+            return;
+        };
         self.active = true;
         self.current_live = true;
-        self.emit(PlayerEvent::Started);
+        self.emit(PlayerEvent::Started { token });
     }
 
     /// ¿El evento (`end-file`) corresponde a la entrada actual viva? Si el
@@ -1062,6 +1091,7 @@ impl Worker {
         };
         self.current_manifest = next.manifest;
         self.current_entry = started_entry.or(next.entry_id);
+        self.current_token = Some(next.token);
         self.current_live = true;
         self.current_pending_load = next.entry_id.is_none().then_some(next.request_id);
     }
@@ -1090,6 +1120,7 @@ impl Worker {
         });
         self.current_manifest = revived;
         self.current_entry = Some(entry_id);
+        self.current_token = Some(lingering.token);
         self.current_live = true;
         self.current_pending_load = None;
         true
@@ -1101,6 +1132,7 @@ impl Worker {
         }
         self.active = false;
         self.retire_current_manifest();
+        self.current_token = None;
         if let Some(finished) = self.current_entry.take() {
             self.stale_entries.insert(finished);
         }
@@ -1125,6 +1157,7 @@ impl Worker {
         }
         self.active = false;
         self.current_live = false;
+        self.current_token = None;
         if let Some(failed) = self.current_entry.take() {
             self.stale_entries.insert(failed);
         }
@@ -1210,6 +1243,7 @@ impl Worker {
             self.active = false;
             self.current_live = false;
             self.current_entry = None;
+            self.current_token = None;
             self.current_pending_load = None;
             self.retire_current_manifest();
             self.emit(PlayerEvent::Error(format!(
@@ -1252,6 +1286,7 @@ impl Worker {
             self.active = false;
             self.current_live = false;
             self.current_entry = None;
+            self.current_token = None;
             self.retire_current_manifest();
             self.emit(PlayerEvent::NextFailed(format!(
                 "mpv failed to queue the next track: {error}"
@@ -1262,11 +1297,18 @@ impl Worker {
 
     async fn handle_cmd(&mut self, cmd: PlayerCmd) -> bool {
         match cmd {
-            PlayerCmd::Play { track_id, source } => {
+            PlayerCmd::Play {
+                track_id,
+                source,
+                token,
+            } => {
                 self.paused = false;
                 self.stop_requested = false;
                 // Cualquier Play anterior pendiente queda superado: su reply se ignora.
                 self.play_pending = None;
+                // Token de la entrada que este Play va a cargar; los Started de
+                // entradas anteriores no deben heredarlo.
+                self.current_token = Some(token);
                 // `stale_start_hint` se conserva: un `file-loaded` viejo sin id
                 // todavía puede llegar después de este Play y no debe emitirse
                 // como `Started` de la entrada nueva.
@@ -1329,7 +1371,11 @@ impl Worker {
                     }
                 }
             }
-            PlayerCmd::SetNext { track_id, source } => {
+            PlayerCmd::SetNext {
+                track_id,
+                source,
+                token,
+            } => {
                 if self.session.is_none() {
                     return true;
                 }
@@ -1348,6 +1394,7 @@ impl Worker {
                     request_id,
                     entry_id: None,
                     manifest: new_manifest,
+                    token,
                 });
                 // Re-arma el avance automático si venía de un Stop.
                 self.stop_requested = false;
@@ -1402,6 +1449,7 @@ impl Worker {
                     self.stale_entries.insert(current);
                 }
                 self.current_pending_load = None;
+                self.current_token = None;
                 self.play_pending = None;
                 self.start_hint = None;
                 self.retire_all_manifests();
@@ -1587,6 +1635,7 @@ impl Worker {
                 request_id,
                 entry_id: next.entry_id,
                 registration,
+                token: next.token,
             });
             self.enforce_lingering_cap();
         }
@@ -1813,6 +1862,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from("cualquiera.wav")),
             })
@@ -1828,6 +1878,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 2,
                 source: PlaySource::Local(PathBuf::from("otra.wav")),
             })
@@ -1887,6 +1938,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(wav),
             })
@@ -1895,7 +1947,7 @@ mod tests {
         let started = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match events.recv().await {
-                    Some(PlayerEvent::Started) => break,
+                    Some(PlayerEvent::Started { token: 0 }) => break,
                     Some(PlayerEvent::Unavailable(msg)) | Some(PlayerEvent::Error(msg)) => {
                         panic!("mpv falló antes de Started: {msg}")
                     }
@@ -1965,6 +2017,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(m3u),
             })
@@ -1975,7 +2028,7 @@ mod tests {
         let started = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match events.recv().await {
-                    Some(PlayerEvent::Started) => break,
+                    Some(PlayerEvent::Started { token: 0 }) => break,
                     Some(PlayerEvent::Unavailable(msg)) | Some(PlayerEvent::Error(msg)) => {
                         panic!("mpv falló antes de Started: {msg}")
                     }
@@ -2409,6 +2462,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
             })
@@ -2449,7 +2503,7 @@ mod tests {
         conn.send_property(5, json!("flac")).await;
         conn.send_property(6, json!(73.6)).await;
         let expected = [
-            PlayerEvent::Started,
+            PlayerEvent::Started { token: 0 },
             PlayerEvent::Position(12.5),
             PlayerEvent::Duration(200.0),
             PlayerEvent::Paused(false),
@@ -2542,6 +2596,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 2,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
             })
@@ -2561,6 +2616,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 3,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\c.wav")),
             })
@@ -2625,6 +2681,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
             })
@@ -2634,10 +2691,10 @@ mod tests {
         assert_eq!(uri, r"C:\music\a.wav");
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
 
         // mpv muere: el pipe se cierra → Error("mpv closed unexpectedly").
         drop(conn);
@@ -2654,12 +2711,16 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 2,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
             })
             .unwrap();
         let got = wait_event(&mut events, Duration::from_secs(3), |event| {
-            matches!(event, PlayerEvent::Unavailable(_) | PlayerEvent::Started)
+            matches!(
+                event,
+                PlayerEvent::Unavailable(_) | PlayerEvent::Started { token: 0 }
+            )
         })
         .await;
         assert!(
@@ -2667,13 +2728,15 @@ mod tests {
             "sin pipe nuevo debe emitir Unavailable, llegó {got:?}"
         );
 
-        // Otro Play con el pipe disponible relanza mpv y reconecta.
+        // Otro Play con el pipe disponible relanza mpv y reconecta; el token
+        // original del comando se conserva a través del relanzamiento.
         let server2 = ServerOptions::new()
             .create(&pipe)
             .expect("crear segunda instancia del pipe");
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 77,
                 track_id: 3,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\c.wav")),
             })
@@ -2691,10 +2754,14 @@ mod tests {
         assert_eq!(uri, r"C:\music\c.wav");
         conn2.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 77 })
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(
+            got,
+            PlayerEvent::Started { token: 77 },
+            "relaunching mpv for the same Play keeps its originating token"
+        );
 
         let shutdown_started = Instant::now();
         let outcome = handle.shutdown_blocking(Duration::from_secs(3));
@@ -2719,6 +2786,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
             })
@@ -2863,6 +2931,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
             })
@@ -2875,10 +2944,10 @@ mod tests {
         conn.send_start_file(1).await;
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
 
         // Un redirect de una entrada ajena a la actual se ignora y la pista sigue activa.
         conn.send_redirect(99, 100).await;
@@ -2899,7 +2968,7 @@ mod tests {
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(
                 event,
-                PlayerEvent::Error(_) | PlayerEvent::TrackEnded | PlayerEvent::Started
+                PlayerEvent::Error(_) | PlayerEvent::TrackEnded | PlayerEvent::Started { token: 0 }
             )
         })
         .await;
@@ -2917,6 +2986,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 2,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
             })
@@ -2927,10 +2997,10 @@ mod tests {
         conn.send_load_accepted(second_request_id, Some(2)).await;
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
 
         // Stop: los `file-loaded`/`end-file` encolados después se ignoran.
         handle.cmds.send(PlayerCmd::Stop).unwrap();
@@ -2956,6 +3026,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 3,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\c.wav")),
             })
@@ -2966,10 +3037,10 @@ mod tests {
         assert_eq!(next_uri, r"C:\music\c.wav");
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
         assert_eq!(
             read_poll_batch(&mut conn, Duration::from_secs(2))
                 .await
@@ -2997,6 +3068,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
             })
@@ -3010,7 +3082,10 @@ mod tests {
         conn.send_command_error(first_play_id, "unrecognized file format")
             .await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Error(_) | PlayerEvent::Started)
+            matches!(
+                event,
+                PlayerEvent::Error(_) | PlayerEvent::Started { token: 0 }
+            )
         })
         .await;
         assert_eq!(
@@ -3027,6 +3102,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 2,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
             })
@@ -3045,6 +3121,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 3,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\c.wav")),
             })
@@ -3069,6 +3146,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 4,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\d.wav")),
             })
@@ -3112,6 +3190,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 10,
                 source: multi("10"),
             })
@@ -3125,7 +3204,7 @@ mod tests {
         conn.send_start_file(1).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
 
@@ -3133,6 +3212,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 11,
                 source: multi("11"),
             })
@@ -3145,6 +3225,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 12,
                 source: multi("12"),
             })
@@ -3176,6 +3257,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 13,
                 source: multi("13"),
             })
@@ -3209,7 +3291,7 @@ mod tests {
         assert!(file12.is_file(), "12 sigue lingering tras ClearNext");
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
         assert_eq!(manifest_status(&uri13).await, reqwest::StatusCode::OK);
@@ -3240,6 +3322,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 14,
                 source: multi("14"),
             })
@@ -3250,6 +3333,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 15,
                 source: multi("15"),
             })
@@ -3269,7 +3353,7 @@ mod tests {
         // Fallo de reproducción (end-file error) retira el actual (15).
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
         conn.send_end_file("error").await;
@@ -3291,6 +3375,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 16,
                 source: multi("16"),
             })
@@ -3339,6 +3424,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 21,
                 source: PlaySource::Stream(multipart_stream(&[
                     "https://cdn.example/21a.flac",
@@ -3402,6 +3488,7 @@ mod tests {
 
         let keep_going = worker
             .handle_cmd(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
             })
@@ -3430,6 +3517,7 @@ mod tests {
         // Un Play posterior sobre la sesión nueva escribe una sola vez, sin reintentos.
         let keep_going = worker
             .handle_cmd(PlayerCmd::Play {
+                token: 0,
                 track_id: 2,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
             })
@@ -3463,6 +3551,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: multipart_source("a"),
             })
@@ -3472,7 +3561,7 @@ mod tests {
         conn.send_load_accepted(rid_a, Some(1)).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
 
@@ -3480,6 +3569,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 2,
                 source: multipart_source("b"),
             })
@@ -3492,6 +3582,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 3,
                 source: multipart_source("c"),
             })
@@ -3523,10 +3614,10 @@ mod tests {
         conn.send_load_accepted(rid_c, Some(3)).await;
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
         assert_eq!(
             manifest_status(&uri_b).await,
             reqwest::StatusCode::NOT_FOUND,
@@ -3585,6 +3676,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: multipart_source("a"),
             })
@@ -3594,12 +3686,13 @@ mod tests {
         conn.send_load_accepted(rid_a, Some(1)).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 2,
                 source: multipart_source("b"),
             })
@@ -3628,7 +3721,7 @@ mod tests {
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(
                 event,
-                PlayerEvent::Error(_) | PlayerEvent::TrackEnded | PlayerEvent::Started
+                PlayerEvent::Error(_) | PlayerEvent::TrackEnded | PlayerEvent::Started { token: 0 }
             )
         })
         .await;
@@ -3671,6 +3764,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: multipart_source("a"),
             })
@@ -3680,13 +3774,14 @@ mod tests {
         conn.send_load_accepted(rid_a, Some(1)).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
 
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 2,
                 source: multipart_source("b"),
             })
@@ -3699,6 +3794,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 3,
                 source: multipart_source("c"),
             })
@@ -3706,7 +3802,10 @@ mod tests {
         let (rid_c, uri_c) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
         conn.send_command_error(rid_c, "invalid parameter").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Error(_) | PlayerEvent::Started)
+            matches!(
+                event,
+                PlayerEvent::Error(_) | PlayerEvent::Started { token: 0 }
+            )
         })
         .await;
         assert_eq!(
@@ -3747,6 +3846,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: multipart_source("a"),
             })
@@ -3757,7 +3857,7 @@ mod tests {
         conn.send_start_file(1).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
 
@@ -3765,6 +3865,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 2,
                 source: multipart_source("b"),
             })
@@ -3777,6 +3878,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 3,
                 source: multipart_source("c"),
             })
@@ -3832,7 +3934,7 @@ mod tests {
         assert_eq!(manifest_status(&uri_c).await, reqwest::StatusCode::OK);
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
 
@@ -3872,6 +3974,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 10,
                 source: source.clone(),
             })
@@ -3881,13 +3984,14 @@ mod tests {
         conn.send_load_accepted(rid_first, Some(1)).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
 
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 10,
                 source,
             })
@@ -3925,7 +4029,7 @@ mod tests {
         );
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
 
@@ -3967,6 +4071,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: multipart_source("a"),
             })
@@ -3977,13 +4082,14 @@ mod tests {
         conn.send_start_file(1).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
 
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 2,
                 source: multipart_source("b"),
             })
@@ -4032,11 +4138,11 @@ mod tests {
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(
                 event,
-                PlayerEvent::Started | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
+                PlayerEvent::Started { token: 0 } | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
             )
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
         assert_eq!(manifest_status(&uri_b).await, reqwest::StatusCode::OK);
 
         // El EOF de B (entry 2) sí se acepta: TrackEnded y se retira su registro.
@@ -4056,6 +4162,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 3,
                 source: multipart_source("c"),
             })
@@ -4065,12 +4172,13 @@ mod tests {
         conn.send_start_file(3).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 4,
                 source: multipart_source("d"),
             })
@@ -4128,6 +4236,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: multipart_source("a"),
             })
@@ -4138,12 +4247,13 @@ mod tests {
         conn.send_start_file(1).await;
         conn.send_event("file-loaded").await;
         wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started)
+            matches!(event, PlayerEvent::Started { token: 0 })
         })
         .await;
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 2,
                 source: multipart_source("b"),
             })
@@ -4156,6 +4266,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::SetNext {
+                token: 0,
                 track_id: 3,
                 source: multipart_source("c"),
             })
@@ -4193,11 +4304,11 @@ mod tests {
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(
                 event,
-                PlayerEvent::Started | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
+                PlayerEvent::Started { token: 0 } | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
             )
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
         assert_eq!(manifest_status(&uri_b).await, reqwest::StatusCode::OK);
 
         // EOF de B (entry 2) → TrackEnded; recién ahora se retira B y C pasa a
@@ -4225,11 +4336,11 @@ mod tests {
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(
                 event,
-                PlayerEvent::Started | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
+                PlayerEvent::Started { token: 0 } | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
             )
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
         conn.send_end_file_for("eof", Some(4), None).await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::TrackEnded | PlayerEvent::Error(_))
@@ -4264,6 +4375,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: multipart_source("a"),
             })
@@ -4275,6 +4387,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 2,
                 source: multipart_source("b"),
             })
@@ -4308,11 +4421,11 @@ mod tests {
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(
                 event,
-                PlayerEvent::Started | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
+                PlayerEvent::Started { token: 0 } | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
             )
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
         assert_eq!(manifest_status(&uri_b).await, reqwest::StatusCode::OK);
 
         // Otro EOF tardío de A (entry 1) se ignora; el de B (entry 2) termina.
@@ -4335,6 +4448,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 3,
                 source: multipart_source("c"),
             })
@@ -4343,6 +4457,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 4,
                 source: multipart_source("d"),
             })
@@ -4362,11 +4477,11 @@ mod tests {
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(
                 event,
-                PlayerEvent::Started | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
+                PlayerEvent::Started { token: 0 } | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
             )
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
         conn.send_end_file_for("eof", Some(5), None).await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(event, PlayerEvent::TrackEnded | PlayerEvent::Error(_))
@@ -4397,6 +4512,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
             })
@@ -4411,6 +4527,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 2,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
             })
@@ -4432,10 +4549,13 @@ mod tests {
         conn.send_start_file(2).await;
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started | PlayerEvent::Error(_))
+            matches!(
+                event,
+                PlayerEvent::Started { token: 0 } | PlayerEvent::Error(_)
+            )
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(events.try_recv().is_err(), "un solo Started para B");
 
@@ -4468,6 +4588,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
             })
@@ -4480,6 +4601,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 2,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
             })
@@ -4502,10 +4624,13 @@ mod tests {
         conn.send_start_file(2).await;
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started | PlayerEvent::Error(_))
+            matches!(
+                event,
+                PlayerEvent::Started { token: 0 } | PlayerEvent::Error(_)
+            )
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(events.try_recv().is_err(), "un solo Started para B");
 
@@ -4530,6 +4655,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
             })
@@ -4557,6 +4683,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 2,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
             })
@@ -4572,6 +4699,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 3,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\c.wav")),
             })
@@ -4599,10 +4727,13 @@ mod tests {
         conn.send_start_file(3).await;
         conn.send_event("file-loaded").await;
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
-            matches!(event, PlayerEvent::Started | PlayerEvent::Error(_))
+            matches!(
+                event,
+                PlayerEvent::Started { token: 0 } | PlayerEvent::Error(_)
+            )
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started);
+        assert_eq!(got, PlayerEvent::Started { token: 0 });
         // FIFO barrier: no second Started was queued before it.
         conn.send_property(3, serde_json::json!(true)).await;
         let next = tokio::time::timeout(Duration::from_secs(2), events.recv())
@@ -4632,6 +4763,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\lista.m3u")),
             })
@@ -4653,11 +4785,15 @@ mod tests {
         let got = wait_event(&mut events, Duration::from_secs(2), |event| {
             matches!(
                 event,
-                PlayerEvent::Started | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
+                PlayerEvent::Started { token: 0 } | PlayerEvent::Error(_) | PlayerEvent::TrackEnded
             )
         })
         .await;
-        assert_eq!(got, PlayerEvent::Started, "un redirect no emite TrackEnded");
+        assert_eq!(
+            got,
+            PlayerEvent::Started { token: 0 },
+            "un redirect no emite TrackEnded"
+        );
 
         // El EOF de la entry reemplazada (1) se ignora; el de la entry 2 cierra.
         conn.send_end_file_for("eof", Some(1), None).await;
@@ -4735,6 +4871,7 @@ mod tests {
         assert!(
             worker
                 .handle_cmd(PlayerCmd::Play {
+                    token: 0,
                     track_id: 1,
                     source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
                 })
@@ -4825,6 +4962,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
             })
@@ -4879,6 +5017,7 @@ mod tests {
         handle
             .cmds
             .send(PlayerCmd::Play {
+                token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
             })
@@ -4983,5 +5122,78 @@ mod tests {
         assert_eq!(worker.unconfirmed_children.len(), 1);
         assert_eq!(worker.cleanup().await, Ok(()));
         assert!(worker.unconfirmed_children.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn worker_echoes_originating_play_and_setnext_tokens_on_started() {
+        let cache = tempfile::tempdir().unwrap();
+        let fake = FakePipe::new("tokens");
+        let (handle, mut events) = spawn_player_with_options(
+            fake_child_exe(),
+            fake.pipe.clone(),
+            Duration::from_secs(2),
+            cache.path().to_path_buf(),
+            egui::Context::default(),
+        );
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                token: 41,
+                track_id: 1,
+                source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
+            })
+            .unwrap();
+        let mut conn = fake.accept().await;
+        let (rid_a, uri_a) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(uri_a, r"C:\music\a.wav");
+        conn.send_load_accepted(rid_a, Some(1)).await;
+        conn.send_start_file(1).await;
+        conn.send_event("file-loaded").await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::Started { .. } | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(
+            got,
+            PlayerEvent::Started { token: 41 },
+            "Started must echo the token of the Play that originated it"
+        );
+
+        // Queue the next entry with a different token.
+        handle
+            .cmds
+            .send(PlayerCmd::SetNext {
+                token: 42,
+                track_id: 2,
+                source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
+            })
+            .unwrap();
+        let (rid_b, uri_b) = read_set_next_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(uri_b, r"C:\music\b.wav");
+        conn.send_load_accepted(rid_b, Some(2)).await;
+
+        // Gapless advance: A ends, B is promoted and its Started carries B's
+        // SetNext token (42), never A's Play token (41).
+        conn.send_end_file_for("eof", Some(1), None).await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::TrackEnded | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::TrackEnded);
+        conn.send_start_file(2).await;
+        conn.send_event("file-loaded").await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::Started { .. } | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(
+            got,
+            PlayerEvent::Started { token: 42 },
+            "Started for the promoted SetNext entry must echo its own token"
+        );
+
+        let outcome = handle.shutdown_blocking(Duration::from_secs(3));
+        assert_eq!(outcome, Ok(()));
     }
 }

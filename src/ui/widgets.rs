@@ -168,6 +168,23 @@ pub struct TrackRowActions {
     /// or Enter. When false the returned bool reports the activation so the
     /// caller can call `play_now` with its own ordering (Library tab).
     pub play_on_double_click: bool,
+    /// Zero-based occurrence ordinal among rows sharing this track id (see
+    /// [`track_duplicate_ordinal`]). Keeps popup/anchor state distinct for
+    /// repeated track ids without tying identity to the positional row index.
+    pub duplicate_ordinal: u32,
+}
+
+/// Occurrence ordinal of `tracks[index]` among rows with the same track id.
+/// Unique ids always yield `0` (so removing/reordering other rows preserves
+/// entity binding); only repeated ids get `1`, `2`, ... for their later copies.
+pub fn track_duplicate_ordinal(tracks: &[Track], index: usize) -> u32 {
+    let Some(track) = tracks.get(index) else {
+        return 0;
+    };
+    tracks[..index]
+        .iter()
+        .filter(|other| other.id == track.id)
+        .count() as u32
 }
 
 fn allocate_row(ui: &mut egui::Ui, height: f32) -> (Rect, egui::Response) {
@@ -211,8 +228,14 @@ fn row_activated(ui: &egui::Ui, response: &egui::Response) -> bool {
 /// Entity-specific popup id: an open row menu stays bound to the entity it was
 /// opened for and never follows positional row allocation when items are
 /// removed or reordered.
-fn row_menu_id(kind: &'static str, id: impl std::hash::Hash + std::fmt::Debug) -> egui::Id {
-    egui::Id::unique(("row_menu", kind, id))
+fn row_menu_id(
+    kind: &'static str,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    occurrence: u32,
+) -> egui::Id {
+    // `occurrence` distinguishes repeated ids (e.g. a track listed twice in an
+    // album) while unique entities always use 0, independent of row position.
+    egui::Id::unique(("row_menu", kind, id, occurrence))
 }
 
 /// How the row's `⋯` trigger was activated this frame.
@@ -406,9 +429,15 @@ pub fn show_track_row(
         );
     });
     let requested = row_activated(ui, &row);
-    row_context_menu(ui.ctx(), &row, row_menu_id("track", track.id), more, |ui| {
-        menus::track_context_menu(ui, app, track);
-    });
+    row_context_menu(
+        ui.ctx(),
+        &row,
+        row_menu_id("track", track.id, actions.duplicate_ordinal),
+        more,
+        |ui| {
+            menus::track_context_menu(ui, app, track);
+        },
+    );
     if requested && actions.play_on_double_click {
         app.play_now(std::slice::from_ref(track), 0, false);
     }
@@ -470,9 +499,15 @@ pub fn show_album_row(ui: &mut egui::Ui, app: &mut App, album: &Album) -> bool {
         quality_badge(ui, album.quality_badge());
     });
     let requested = row_activated(ui, &row);
-    row_context_menu(ui.ctx(), &row, row_menu_id("album", album.id), more, |ui| {
-        menus::album_context_menu(ui, app, album);
-    });
+    row_context_menu(
+        ui.ctx(),
+        &row,
+        row_menu_id("album", album.id, 0),
+        more,
+        |ui| {
+            menus::album_context_menu(ui, app, album);
+        },
+    );
     requested
 }
 
@@ -558,7 +593,7 @@ pub fn show_playlist_row(ui: &mut egui::Ui, app: &mut App, playlist: &Playlist) 
     row_context_menu(
         ui.ctx(),
         &row,
-        row_menu_id("playlist", playlist.uuid.as_str()),
+        row_menu_id("playlist", playlist.uuid.as_str(), 0),
         more,
         |ui| {
             menus::playlist_context_menu(ui, app, playlist, kind);
@@ -1322,6 +1357,7 @@ mod tests {
                     Some(3),
                     TrackRowActions {
                         play_on_double_click: false,
+                        duplicate_ordinal: 0,
                     },
                 );
             });
@@ -1489,6 +1525,7 @@ mod tests {
                 Some(1),
                 TrackRowActions {
                     play_on_double_click: false,
+                    duplicate_ordinal: 0,
                 },
             );
         };
@@ -1721,6 +1758,7 @@ mod tests {
                     None,
                     TrackRowActions {
                         play_on_double_click: false,
+                        duplicate_ordinal: 0,
                     },
                 );
             }
@@ -1762,6 +1800,7 @@ mod tests {
                     None,
                     TrackRowActions {
                         play_on_double_click: false,
+                        duplicate_ordinal: 0,
                     },
                 );
             }
@@ -1906,6 +1945,7 @@ mod tests {
                     Some(1),
                     TrackRowActions {
                         play_on_double_click: false,
+                        duplicate_ordinal: 0,
                     },
                 );
             };
@@ -1936,5 +1976,62 @@ mod tests {
             opened_at.is_some(),
             "Enter on the keyboard-focused `⋯` trigger must render the menu without a pointer position"
         );
+    }
+
+    #[test]
+    fn duplicate_track_rows_get_distinct_occurrence_scoped_popup_ids() {
+        let first = menu_test_track(); // id 7
+        let mut second = menu_test_track(); // duplicate id 7
+        second.title = "Reprise".to_owned();
+        let mut other = menu_test_track();
+        other.id = 9;
+        other.title = "Other".to_owned();
+        let tracks = vec![first, second, other];
+
+        assert_eq!(track_duplicate_ordinal(&tracks, 0), 0);
+        assert_eq!(track_duplicate_ordinal(&tracks, 1), 1);
+        assert_eq!(track_duplicate_ordinal(&tracks, 2), 0);
+
+        let first_menu = row_menu_id("track", 7, track_duplicate_ordinal(&tracks, 0));
+        let second_menu = row_menu_id("track", 7, track_duplicate_ordinal(&tracks, 1));
+        let other_menu = row_menu_id("track", 9, track_duplicate_ordinal(&tracks, 2));
+        assert_ne!(
+            first_menu, second_menu,
+            "duplicate track ids need distinct popup/anchor identities per occurrence"
+        );
+        assert_ne!(first_menu, other_menu);
+        assert_ne!(second_menu, other_menu);
+
+        // Reordering/removing unrelated rows keeps each occurrence's entity id:
+        // moving another entity to the front does not change the duplicates'
+        // ordinals; unique entities always stay at ordinal 0.
+        let reordered = vec![tracks[2].clone(), tracks[0].clone(), tracks[1].clone()];
+        assert_eq!(
+            row_menu_id("track", 7, track_duplicate_ordinal(&reordered, 1)),
+            row_menu_id("track", 7, 0)
+        );
+        assert_eq!(
+            row_menu_id("track", 7, track_duplicate_ordinal(&reordered, 2)),
+            row_menu_id("track", 7, 1)
+        );
+        assert_eq!(
+            row_menu_id("track", 9, track_duplicate_ordinal(&reordered, 0)),
+            other_menu
+        );
+        let shrunk = vec![tracks[2].clone(), tracks[1].clone()];
+        assert_eq!(
+            row_menu_id("track", 7, track_duplicate_ordinal(&shrunk, 1)),
+            first_menu,
+            "the remaining occurrence keeps a stable entity popup id"
+        );
+        // Unique-id rows always use ordinal 0 regardless of position, so the
+        // existing remove/reorder entity-binding behavior is preserved.
+        assert_eq!(track_duplicate_ordinal(&reordered, 0), 0);
+        assert_eq!(
+            row_menu_id("album", 7, 0),
+            row_menu_id("album", 7, 0),
+            "album rows share the helper with a fixed zero ordinal"
+        );
+        assert_ne!(row_menu_id("album", 7, 0), row_menu_id("track", 7, 0));
     }
 }

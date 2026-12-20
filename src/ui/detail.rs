@@ -327,6 +327,7 @@ fn album_tracks_section(
             Some(number),
             TrackRowActions {
                 play_on_double_click: false,
+                duplicate_ordinal: widgets::track_duplicate_ordinal(&tracks, index),
             },
         );
         if activated {
@@ -573,6 +574,7 @@ fn artist_popular_tab(
             Some(index as u32 + 1),
             TrackRowActions {
                 play_on_double_click: false,
+                duplicate_ordinal: widgets::track_duplicate_ordinal(&tracks, index),
             },
         );
         if activated {

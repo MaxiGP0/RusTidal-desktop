@@ -275,6 +275,7 @@ fn tracks_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             Some(index as u32 + 1),
             TrackRowActions {
                 play_on_double_click: false,
+                duplicate_ordinal: widgets::track_duplicate_ordinal(&tracks, index),
             },
         );
         if activated {
