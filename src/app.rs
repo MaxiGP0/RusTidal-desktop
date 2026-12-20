@@ -14,6 +14,7 @@ use crate::api::{
 use crate::config::{
     self, Config, ConfigWriter, CredentialBinding, Paths, RepeatMode, RightPanelTab, WriteOutcome,
 };
+use crate::covers::CoverCache;
 use crate::i18n::{self, Language, LanguagePref};
 use crate::player::{self, PlaySource, PlayerCmd, PlayerEvent, PlayerHandle};
 use crate::queue::{NextAction, PeekNext, Queue, QueueTrack};
@@ -251,6 +252,8 @@ enum SessionOpKind {
 
 pub struct App {
     pub paths: Paths,
+    /// Disk cache of cover art with a background download worker.
+    pub covers: CoverCache,
     pub config: Config,
     pub lang: Language,
     pub offline: bool,
@@ -465,8 +468,11 @@ fn initial_session_state(config: &Config, now: DateTime<Utc>) -> (bool, bool) {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         ui::theme::apply(&cc.egui_ctx);
+        // Decodes `bytes://` covers (and any other image URIs) for egui.
+        egui_extras::install_image_loaders(&cc.egui_ctx);
 
         let paths = Paths::detect();
+        let covers = CoverCache::new(paths.covers_dir(), cc.egui_ctx.clone());
         let mut config = config::load_config(&paths);
         let system_locale = sys_locale::get_locale();
         let lang = i18n::resolve_language(config.prefs.language, system_locale.as_deref());
@@ -490,6 +496,7 @@ impl App {
 
         Self {
             paths,
+            covers,
             config,
             lang,
             offline: false,
@@ -556,9 +563,11 @@ impl App {
         } else {
             80
         };
+        let covers = CoverCache::new(paths.covers_dir(), egui::Context::default());
         let (player, _player_cmds, _player_tx, player_rx) = PlayerHandle::test_pair();
         Self {
             paths,
+            covers,
             config,
             lang,
             offline: false,
@@ -2825,8 +2834,10 @@ mod tests {
         } else {
             80
         };
+        let covers = CoverCache::new(paths.covers_dir(), egui::Context::default());
         let app = App {
             paths,
+            covers,
             config,
             lang: Language::En,
             offline: false,
