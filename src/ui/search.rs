@@ -1,0 +1,801 @@
+//! Search view: debounced query field, result tabs with counts, paginated
+//! rows and lazy loading of the non-active tabs.
+//!
+//! Every visible label comes from [`crate::i18n::strings`]; this module never
+//! hardcodes user-facing copy.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke};
+
+use crate::api::SearchKind;
+use crate::app::{App, View};
+use crate::i18n::{self, Strings};
+use crate::search::{SEARCH_MIN_CHARS, SEARCH_TABS, TabState};
+use crate::ui::theme;
+use crate::ui::widgets::{self, TrackRowActions};
+
+/// Stable egui id of the search text field (used for focus requests/consume).
+pub(crate) fn search_input_id() -> egui::Id {
+    egui::Id::unique("search_input")
+}
+
+/// Paints the Search view and drives debounce timing, lazy tab loads and
+/// focus consumption for the current frame.
+pub fn show(ui: &mut egui::Ui, app: &mut App) {
+    let s = i18n::strings(app.lang);
+    let now = Instant::now();
+    if let Some(query) = app.search.pending_debounce(now) {
+        app.start_search(query);
+    } else if let Some(remaining) = app.search.debounce_remaining(now) {
+        // Wake the UI at the debounce deadline so an idle window still fires
+        // the pending search without further input.
+        ui.ctx()
+            .request_repaint_after(remaining.max(Duration::from_millis(1)));
+    }
+
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(s.nav_search)
+                    .font(theme::semibold(26.0))
+                    .color(theme::TEXT),
+            );
+            let (underline, _) =
+                ui.allocate_exact_size(egui::vec2(44.0, 3.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(underline, CornerRadius::same(2), theme::ACCENT);
+        });
+    });
+    ui.add_space(14.0);
+
+    let input_id = search_input_id();
+    // Consume the focus request exactly once so the field is focused on entry
+    // (nav click, Ctrl+F, Back) without stealing focus on later frames.
+    if app.search.focused {
+        ui.memory_mut(|memory| memory.request_focus(input_id));
+        app.search.focused = false;
+    }
+
+    let mut submit = false;
+    let mut clear_and_focus = false;
+    let mut clear_and_unfocus = false;
+
+    ui.horizontal(|ui| {
+        let field_width = (ui.available_width() - 46.0).max(120.0);
+        let field = egui::TextEdit::singleline(&mut app.search.query)
+            .id(input_id)
+            .hint_text(s.search_placeholder)
+            .desired_width(field_width)
+            .font(theme::regular(14.5));
+        let response = ui.add(field);
+        if response.changed() {
+            let now = Instant::now();
+            let query = app.search.query.clone();
+            app.search.on_text_changed(query, now);
+            if app.search.query.trim().chars().count() < SEARCH_MIN_CHARS {
+                app.clear_search_results();
+            }
+        }
+        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if enter && (response.has_focus() || response.lost_focus()) {
+            submit = true;
+        }
+        if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            clear_and_unfocus = true;
+        }
+        if !app.search.query.is_empty() {
+            let clear = egui::Button::new(
+                RichText::new("✕")
+                    .font(theme::regular(13.0))
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .fill(theme::SURFACE)
+            .corner_radius(CornerRadius::same(theme::RADIUS_SM));
+            if ui.add(clear).on_hover_text(s.search_clear).clicked() {
+                clear_and_focus = true;
+            }
+        }
+    });
+
+    if clear_and_focus || clear_and_unfocus {
+        app.search.query.clear();
+        app.search.on_text_changed(String::new(), Instant::now());
+        app.clear_search_results();
+        if clear_and_focus {
+            app.search.focused = true;
+        } else {
+            app.search.focused = false;
+            ui.memory_mut(|memory| memory.surrender_focus(input_id));
+        }
+    } else if submit {
+        if let Some(query) = app.search.submit_now() {
+            app.start_search(query);
+        }
+    }
+
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for kind in SEARCH_TABS {
+            let selected = app.search.tab == kind;
+            let label = tab_label(app, kind, s);
+            if tab_button(ui, &label, selected).clicked() {
+                app.select_search_tab(kind);
+            }
+        }
+    });
+    ui.add_space(14.0);
+
+    if app.search.last_searched.is_none() {
+        centered_message(ui, s.search_hint, theme::TEXT_SECONDARY);
+        return;
+    }
+
+    // Keep rendering in sync with a tab switch triggered above.
+    match app.search.tab {
+        SearchKind::Tracks => tracks_tab(ui, app, s),
+        SearchKind::Albums => albums_tab(ui, app, s),
+        SearchKind::Artists => artists_tab(ui, app, s),
+        SearchKind::Playlists => playlists_tab(ui, app, s),
+    }
+}
+
+fn tab_base_label(kind: SearchKind, s: &'static Strings) -> &'static str {
+    match kind {
+        SearchKind::Tracks => s.library_tracks,
+        SearchKind::Albums => s.library_albums,
+        SearchKind::Artists => s.library_artists,
+        SearchKind::Playlists => s.library_playlists,
+    }
+}
+
+/// Known result count for a tab: the server total when present, otherwise the
+/// number of loaded rows once the tab has loaded.
+fn known_count<T>(tab: &TabState<T>) -> Option<u32> {
+    tab.total
+        .or_else(|| tab.loaded.then_some(tab.items.len() as u32))
+}
+
+fn tab_count(app: &App, kind: SearchKind) -> Option<u32> {
+    match kind {
+        SearchKind::Tracks => known_count(&app.search.tracks),
+        SearchKind::Albums => known_count(&app.search.albums),
+        SearchKind::Artists => known_count(&app.search.artists),
+        SearchKind::Playlists => known_count(&app.search.playlists),
+    }
+}
+
+fn tab_label(app: &App, kind: SearchKind, s: &'static Strings) -> String {
+    let base = tab_base_label(kind, s);
+    match tab_count(app, kind) {
+        Some(count) => s
+            .search_tab_with_count
+            .replace("{tab}", base)
+            .replace("{count}", &count.to_string()),
+        None => base.to_owned(),
+    }
+}
+
+fn tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let text = RichText::new(label)
+        .font(if selected {
+            theme::semibold(13.5)
+        } else {
+            theme::regular(13.5)
+        })
+        .color(if selected {
+            theme::BG
+        } else {
+            theme::TEXT_SECONDARY
+        });
+    let button = egui::Button::new(text)
+        .fill(if selected {
+            theme::ACCENT
+        } else {
+            theme::SURFACE
+        })
+        .stroke(if selected {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0, theme::SURFACE_ELEVATED)
+        })
+        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
+    ui.add(button)
+}
+
+fn centered_message(ui: &mut egui::Ui, message: &str, color: eframe::egui::Color32) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(48.0);
+        ui.label(
+            RichText::new(message)
+                .font(theme::regular(14.0))
+                .color(color),
+        );
+    });
+}
+
+fn loading_state(ui: &mut egui::Ui, s: &'static Strings) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(48.0);
+        ui.spinner();
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(s.common_loading)
+                .font(theme::regular(13.5))
+                .color(theme::TEXT_SECONDARY),
+        );
+    });
+}
+
+fn error_state(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    message: &str,
+    tab: SearchKind,
+    s: &'static Strings,
+) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(48.0);
+        ui.label(
+            RichText::new(message)
+                .font(theme::regular(14.0))
+                .color(theme::ERROR),
+        );
+        ui.add_space(10.0);
+        let button = egui::Button::new(
+            RichText::new(s.common_retry)
+                .font(theme::semibold(13.5))
+                .color(theme::TEXT),
+        )
+        .fill(theme::SURFACE_ELEVATED)
+        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
+        if ui.add(button).clicked() {
+            app.retry_search_tab(tab);
+        }
+    });
+}
+
+fn inline_error(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    message: &str,
+    tab: SearchKind,
+    s: &'static Strings,
+) {
+    egui::Frame::new()
+        .fill(theme::SURFACE_ELEVATED)
+        .stroke(Stroke::new(1.0, theme::ERROR))
+        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(message)
+                        .font(theme::regular(13.0))
+                        .color(theme::ERROR),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let button = egui::Button::new(
+                        RichText::new(s.common_retry)
+                            .font(theme::regular(13.0))
+                            .color(theme::TEXT),
+                    )
+                    .fill(theme::SURFACE);
+                    if ui.add(button).clicked() {
+                        app.retry_search_tab(tab);
+                    }
+                });
+            });
+        });
+    ui.add_space(10.0);
+}
+
+fn load_more_footer(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    kind: SearchKind,
+    next: Option<&str>,
+    loading: bool,
+    s: &'static Strings,
+) {
+    if next.is_none() {
+        return;
+    }
+    ui.add_space(10.0);
+    ui.vertical_centered(|ui| {
+        let button = egui::Button::new(
+            RichText::new(s.load_more)
+                .font(theme::semibold(13.5))
+                .color(theme::TEXT),
+        )
+        .fill(theme::SURFACE_ELEVATED)
+        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
+        if ui.add_enabled(!loading, button).clicked() {
+            app.load_more_search(kind);
+        }
+        if loading {
+            ui.add_space(6.0);
+            ui.spinner();
+        }
+    });
+    ui.add_space(8.0);
+}
+
+fn tracks_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    let TabState {
+        items,
+        next,
+        loading,
+        error,
+        loaded,
+        ..
+    } = app.search.tracks.clone();
+    if loading && !loaded {
+        loading_state(ui, s);
+        return;
+    }
+    if !loaded {
+        match error {
+            Some(message) => error_state(ui, app, &message, SearchKind::Tracks, s),
+            None => loading_state(ui, s),
+        }
+        return;
+    }
+    if let Some(message) = error.as_deref() {
+        inline_error(ui, app, message, SearchKind::Tracks, s);
+    }
+    let next_ref = next.as_deref();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if items.is_empty() {
+                centered_message(ui, s.search_no_results, theme::TEXT_SECONDARY);
+            } else {
+                for (index, track) in items.iter().enumerate() {
+                    let activated = widgets::show_track_row(
+                        ui,
+                        app,
+                        track,
+                        Some(index as u32 + 1),
+                        TrackRowActions {
+                            play_on_double_click: false,
+                        },
+                    );
+                    if activated {
+                        app.play_now(&items, index, false);
+                    }
+                }
+            }
+            load_more_footer(ui, app, SearchKind::Tracks, next_ref, loading, s);
+        });
+}
+
+fn albums_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    let TabState {
+        items,
+        next,
+        loading,
+        error,
+        loaded,
+        ..
+    } = app.search.albums.clone();
+    if loading && !loaded {
+        loading_state(ui, s);
+        return;
+    }
+    if !loaded {
+        match error {
+            Some(message) => error_state(ui, app, &message, SearchKind::Albums, s),
+            None => loading_state(ui, s),
+        }
+        return;
+    }
+    if let Some(message) = error.as_deref() {
+        inline_error(ui, app, message, SearchKind::Albums, s);
+    }
+    let next_ref = next.as_deref();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if items.is_empty() {
+                centered_message(ui, s.search_no_results, theme::TEXT_SECONDARY);
+            } else {
+                for album in &items {
+                    if widgets::show_album_row(ui, app, album) {
+                        app.open_view(View::Album(album.id));
+                    }
+                }
+            }
+            load_more_footer(ui, app, SearchKind::Albums, next_ref, loading, s);
+        });
+}
+
+fn artists_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    let TabState {
+        items,
+        next,
+        loading,
+        error,
+        loaded,
+        ..
+    } = app.search.artists.clone();
+    if loading && !loaded {
+        loading_state(ui, s);
+        return;
+    }
+    if !loaded {
+        match error {
+            Some(message) => error_state(ui, app, &message, SearchKind::Artists, s),
+            None => loading_state(ui, s),
+        }
+        return;
+    }
+    if let Some(message) = error.as_deref() {
+        inline_error(ui, app, message, SearchKind::Artists, s);
+    }
+    let next_ref = next.as_deref();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if items.is_empty() {
+                centered_message(ui, s.search_no_results, theme::TEXT_SECONDARY);
+            } else {
+                for artist in &items {
+                    if widgets::show_artist_row(ui, app, artist) {
+                        app.open_view(View::Artist {
+                            id: artist.id,
+                            name: artist.name.clone(),
+                        });
+                    }
+                }
+            }
+            load_more_footer(ui, app, SearchKind::Artists, next_ref, loading, s);
+        });
+}
+
+fn playlists_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    let TabState {
+        items,
+        next,
+        loading,
+        error,
+        loaded,
+        ..
+    } = app.search.playlists.clone();
+    if loading && !loaded {
+        loading_state(ui, s);
+        return;
+    }
+    if !loaded {
+        match error {
+            Some(message) => error_state(ui, app, &message, SearchKind::Playlists, s),
+            None => loading_state(ui, s),
+        }
+        return;
+    }
+    if let Some(message) = error.as_deref() {
+        inline_error(ui, app, message, SearchKind::Playlists, s);
+    }
+    let next_ref = next.as_deref();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if items.is_empty() {
+                centered_message(ui, s.search_no_results, theme::TEXT_SECONDARY);
+            } else {
+                for playlist in &items {
+                    if widgets::show_playlist_row(ui, app, playlist) {
+                        let kind = playlist.kind(&app.library.owned_ids);
+                        let uuid = playlist.uuid.clone();
+                        let title = playlist.title.clone();
+                        app.open_view(View::Playlist { uuid, kind, title });
+                    }
+                }
+            }
+            load_more_footer(ui, app, SearchKind::Playlists, next_ref, loading, s);
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Pos2, Rect, Shape};
+
+    use crate::api::{Album, Artist, ArtistRef, Playlist, Track};
+    use crate::app::LoginUiState;
+    use crate::config::{APP_DIR, Config, ConfigWriter, Paths};
+    use crate::i18n::Language;
+
+    fn test_app(
+        dir: &tempfile::TempDir,
+    ) -> (
+        App,
+        tokio::sync::mpsc::UnboundedReceiver<crate::api::worker::WorkerCmd>,
+    ) {
+        let paths = Paths::at(
+            dir.path().join("roaming").join(APP_DIR),
+            dir.path().join("local").join(APP_DIR),
+        );
+        let (cmds, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_event_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = ConfigWriter::spawn(paths.clone());
+        let config = Config {
+            access_token: Some("access".to_owned()),
+            refresh_token: Some("refresh".to_owned()),
+            expires_at: Some("2030-01-01T00:00:00Z".to_owned()),
+            ..Config::default()
+        };
+        let app = App::new_for_tests(
+            paths,
+            config,
+            Language::En,
+            crate::api::ApiHandle { cmds },
+            api_rx,
+            writer,
+            LoginUiState::Idle,
+        );
+        (app, cmd_rx)
+    }
+
+    fn rendered_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &Shape, out: &mut Vec<String>) {
+            match shape {
+                Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn run_frame(app: &mut App) -> (Vec<String>, egui::Context) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 800.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| show(ui, app));
+        });
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        (texts, ctx)
+    }
+
+    fn has(texts: &[String], needle: &str) -> bool {
+        texts.iter().any(|text| text == needle)
+    }
+
+    fn track(id: u64, title: &str) -> Track {
+        Track {
+            id,
+            title: title.to_owned(),
+            duration: 125,
+            artists: vec![ArtistRef {
+                name: "Artist".to_owned(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn search_renders_hint_then_tabs_with_counts_and_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app(&dir);
+        app.view = View::Search;
+        app.search.tab = SearchKind::Tracks;
+        app.search.query = "da".to_owned();
+
+        let (texts, _ctx) = run_frame(&mut app);
+        for expected in [
+            "Search",
+            "Tracks",
+            "Albums",
+            "Artists",
+            "Playlists",
+            "Type at least 2 characters to search.",
+        ] {
+            assert!(has(&texts, expected), "missing {expected:?} in {texts:?}");
+        }
+        assert!(app.search.last_searched.is_none());
+
+        // Loaded tracks tab shows the count (from total), rows and Load more.
+        app.search.last_searched = Some("da".to_owned());
+        app.search.tracks = TabState {
+            items: vec![track(1, "One More Time"), track(2, "Aerodynamic")],
+            next: Some("/next".to_owned()),
+            total: Some(12),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        app.search.albums = TabState {
+            items: vec![Album {
+                id: 5,
+                title: "Discovery".to_owned(),
+                ..Default::default()
+            }],
+            next: None,
+            total: Some(3),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        let (texts, _ctx) = run_frame(&mut app);
+        for expected in [
+            "Tracks (12)",
+            "Albums (3)",
+            "Artists",
+            "Playlists",
+            "One More Time",
+            "Aerodynamic",
+            "Load more",
+        ] {
+            assert!(has(&texts, expected), "missing {expected:?} in {texts:?}");
+        }
+    }
+
+    #[test]
+    fn search_renders_empty_loading_error_and_load_more_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app(&dir);
+        app.view = View::Search;
+        app.search.query = "zzzz".to_owned();
+        app.search.last_searched = Some("zzzz".to_owned());
+
+        // Loading first page.
+        app.search.tracks.loading = true;
+        let (texts, _ctx) = run_frame(&mut app);
+        assert!(has(&texts, "Loading…"), "{texts:?}");
+
+        // Initial error + Retry.
+        app.search.tracks.loading = false;
+        app.search.tracks.error = Some("Could not load search results.".to_owned());
+        let (texts, _ctx) = run_frame(&mut app);
+        assert!(has(&texts, "Could not load search results."), "{texts:?}");
+        assert!(has(&texts, "Retry"), "{texts:?}");
+
+        // Loaded empty list -> no results message, no count yet? total None
+        // falls back to items len.
+        app.search.tracks = TabState {
+            items: Vec::new(),
+            next: None,
+            total: None,
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        let (texts, _ctx) = run_frame(&mut app);
+        assert!(has(&texts, "No results found."), "{texts:?}");
+
+        // Load-more error keeps rows visible with inline Retry and Load more.
+        app.search.tracks = TabState {
+            items: vec![track(1, "Still Visible")],
+            next: Some("/next".to_owned()),
+            total: Some(5),
+            loading: false,
+            error: Some("Could not load search results.".to_owned()),
+            loaded: true,
+        };
+        let (texts, _ctx) = run_frame(&mut app);
+        assert!(has(&texts, "Still Visible"), "{texts:?}");
+        assert!(has(&texts, "Tracks (5)"), "{texts:?}");
+        assert!(has(&texts, "Could not load search results."), "{texts:?}");
+        assert!(has(&texts, "Retry"), "{texts:?}");
+        assert!(has(&texts, "Load more"), "{texts:?}");
+    }
+
+    #[test]
+    fn search_renders_albums_artists_and_playlists_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app(&dir);
+        app.view = View::Search;
+        app.search.query = "daft".to_owned();
+        app.search.last_searched = Some("daft".to_owned());
+
+        app.search.tab = SearchKind::Albums;
+        app.search.albums = TabState {
+            items: vec![Album {
+                id: 5,
+                title: "Discovery".to_owned(),
+                artist: Some(ArtistRef {
+                    name: "Daft Punk".to_owned(),
+                }),
+                ..Default::default()
+            }],
+            next: None,
+            total: Some(1),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        let (texts, _ctx) = run_frame(&mut app);
+        assert!(
+            has(&texts, "Discovery") && has(&texts, "Daft Punk"),
+            "{texts:?}"
+        );
+
+        app.search.tab = SearchKind::Artists;
+        app.search.artists = TabState {
+            items: vec![Artist {
+                id: 7,
+                name: "Justice".to_owned(),
+                ..Default::default()
+            }],
+            next: None,
+            total: Some(2),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        let (texts, _ctx) = run_frame(&mut app);
+        assert!(
+            has(&texts, "Justice") && has(&texts, "Artists (2)"),
+            "{texts:?}"
+        );
+
+        app.search.tab = SearchKind::Playlists;
+        app.search.playlists = TabState {
+            items: vec![Playlist {
+                uuid: "pl-1".to_owned(),
+                title: "Fresh Mix".to_owned(),
+                number_of_tracks: Some(20),
+                ..Default::default()
+            }],
+            next: None,
+            total: None,
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        let (texts, _ctx) = run_frame(&mut app);
+        assert!(
+            has(&texts, "Fresh Mix") && has(&texts, "Playlists (1)"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn search_focus_flag_requests_focus_once_and_debounce_starts_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        app.view = View::Search;
+        app.search.focused = true;
+
+        let (_texts, ctx) = run_frame(&mut app);
+        assert!(!app.search.focused, "focus flag is consumed once requested");
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            Some(search_input_id()),
+            "the search field receives focus"
+        );
+
+        // A due edit fires the search in the same frame and dispatches it.
+        let now = Instant::now();
+        app.search
+            .on_text_changed("daft punk".to_owned(), now - Duration::from_millis(400));
+        let (_texts, _ctx) = run_frame(&mut app);
+        assert_eq!(app.search.last_searched.as_deref(), Some("daft punk"));
+        assert!(app.search.tracks.loading);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(crate::api::worker::WorkerCmd::Request {
+                req: crate::api::ApiRequest::Search {
+                    kind: SearchKind::Tracks,
+                    query,
+                    next: None,
+                },
+                ..
+            }) if query == "daft punk"
+        ));
+    }
+}

@@ -9,7 +9,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::api::{
     Album, ApiError, ApiEvent, ApiHandle, ApiPayload, ApiRequest, Artist, ClockFn, FavoriteAlbums,
     FavoriteArtists, FavoriteTracks, INITIAL_SESSION_GENERATION, LOGIN_CANCELLED_CODE, Playlist,
-    PlaylistKind, RequestId, StreamInfo, TokenUpdate, Track, spawn_api_worker, system_clock,
+    PlaylistKind, RequestId, SearchKind, StreamInfo, TokenUpdate, Track, spawn_api_worker,
+    system_clock,
 };
 use crate::config::{
     self, Config, ConfigWriter, CredentialBinding, Paths, RepeatMode, RightPanelTab, SortKey,
@@ -19,6 +20,7 @@ use crate::covers::CoverCache;
 use crate::i18n::{self, Language, LanguagePref};
 use crate::player::{self, PlaySource, PlayerCmd, PlayerEvent, PlayerHandle};
 use crate::queue::{NextAction, PeekNext, Queue, QueueTrack};
+use crate::search::{SEARCH_MIN_CHARS, SearchState, TabState};
 use crate::session::{self, SessionFile};
 use crate::ui;
 
@@ -143,6 +145,13 @@ pub enum PendingKind {
     SetFollowArtist {
         artist_id: u64,
         follow: bool,
+    },
+    /// `Search` for `kind` on `query`; `append` is true for `Cargar más`
+    /// continuation pages and false for a fresh first page.
+    Search {
+        kind: SearchKind,
+        query: String,
+        append: bool,
     },
 }
 
@@ -507,6 +516,8 @@ pub struct App {
     pub toast: Option<Toast>,
     /// Library (favorites/follows) state.
     pub library: LibraryState,
+    /// Search view state: query text, active tab and per-tab paginated results.
+    pub search: SearchState,
     /// Per-entity favorite/follow mutation coordinator (serializes requests).
     favorite_mutations: HashMap<FavoriteEntity, FavoriteMutation>,
     /// Set when a forced library reload is requested while one is in flight;
@@ -734,6 +745,7 @@ impl App {
             volume_before_mute,
             toast: None,
             library: LibraryState::default(),
+            search: SearchState::default(),
             favorite_mutations: HashMap::new(),
             library_reload_after: [false; 4],
             library_mutation_rev: [0; 4],
@@ -810,6 +822,7 @@ impl App {
             volume_before_mute,
             toast: None,
             library: LibraryState::default(),
+            search: SearchState::default(),
             favorite_mutations: HashMap::new(),
             library_reload_after: [false; 4],
             library_mutation_rev: [0; 4],
@@ -888,6 +901,7 @@ impl App {
         // Library work can never be answered once the worker is gone, even
         // when no login reconnect is pending: settle spinners and mutations.
         self.settle_library_on_worker_disconnect();
+        self.settle_search_on_worker_disconnect();
         if !self.session_reconnecting {
             return;
         }
@@ -1079,11 +1093,22 @@ impl App {
         self.on_view_entered();
     }
 
-    /// Hook where later tasks trigger the view-specific loads.
+    /// Hook where view-specific loads and focus flags are updated on entry.
     fn on_view_entered(&mut self) {
-        if let View::Library(tab) = self.view {
-            self.library.tab = tab;
-            self.load_library_tab(tab);
+        match self.view {
+            View::Library(tab) => {
+                self.library.tab = tab;
+                self.load_library_tab(tab);
+            }
+            View::Search => {
+                // Entering Search (nav click, Ctrl+F or Back) requests input
+                // focus; the Search view consumes the flag once requested.
+                self.search.focused = true;
+            }
+            _ => {}
+        }
+        if !matches!(self.view, View::Search) {
+            self.search.focused = false;
         }
     }
 
@@ -1786,6 +1811,332 @@ impl App {
         self.maybe_start_deferred_reload(tab);
     }
 
+    // -----------------------------------------------------------------
+    // Search
+    // -----------------------------------------------------------------
+
+    /// Resets all search state and releases search pending entries (sign-out,
+    /// session expiry, fresh login adoption, failed login).
+    fn clear_search_state(&mut self) {
+        self.search = SearchState::default();
+        self.pending
+            .retain(|_, kind| !matches!(kind, PendingKind::Search { .. }));
+    }
+
+    /// Clears results for the current query while keeping the typed text,
+    /// active tab and focus flag.
+    pub fn clear_search_results(&mut self) {
+        self.search.clear_results();
+    }
+
+    /// Handles Ctrl+F: only a usable signed-in session can open Search; opens
+    /// the view when needed and requests focus on the search field.
+    pub fn handle_search_shortcut(&mut self, pressed: bool) -> bool {
+        if !pressed || !self.session_usable() {
+            return false;
+        }
+        if self.view != View::Search {
+            self.open_view(View::Search);
+        }
+        self.search.focused = true;
+        true
+    }
+
+    /// Starts a fresh search for `query`: resets the four tab states, records
+    /// `last_searched`, clears any pending debounce clock and requests the
+    /// first page of the active tab. Other tabs load lazily when selected.
+    pub fn start_search(&mut self, query: String) {
+        let query = query.trim().to_owned();
+        if query.chars().count() < SEARCH_MIN_CHARS {
+            return;
+        }
+        self.search.tracks = TabState::default();
+        self.search.albums = TabState::default();
+        self.search.artists = TabState::default();
+        self.search.playlists = TabState::default();
+        self.search.last_searched = Some(query.clone());
+        self.search.last_edit = None;
+        let kind = self.search.tab;
+        self.dispatch_search(kind, query, None, false);
+    }
+
+    /// Switches the active search tab. Leaving a tab with a request in flight
+    /// abandons that request (its response is dropped because it no longer
+    /// matches the active tab); entering an unloaded tab of the current
+    /// searched query requests its first page lazily.
+    pub fn select_search_tab(&mut self, kind: SearchKind) {
+        if self.search.tab == kind {
+            return;
+        }
+        let previous = self.search.tab;
+        if self.search_tab_loading(previous) {
+            self.reset_search_tab(previous);
+        }
+        self.search.tab = kind;
+        let Some(query) = self.search.last_searched.clone() else {
+            return;
+        };
+        if self.search_tab_needs_initial(kind) {
+            self.dispatch_search(kind, query, None, false);
+        }
+    }
+
+    /// Requests the next page of the active tab's current results.
+    pub fn load_more_search(&mut self, kind: SearchKind) {
+        if kind != self.search.tab {
+            return;
+        }
+        let Some(query) = self.search.last_searched.clone() else {
+            return;
+        };
+        let (loading, loaded, next) = self.search_tab_progress(kind);
+        if loading || !loaded {
+            return;
+        }
+        let Some(next) = next else {
+            return;
+        };
+        self.dispatch_search(kind, query, Some(next), true);
+    }
+
+    /// Explicit Retry for the active tab: a failed first page is requested
+    /// again from scratch; a failed continuation keeps the loaded rows and
+    /// retries the saved `next` link.
+    pub fn retry_search_tab(&mut self, kind: SearchKind) {
+        if kind != self.search.tab {
+            return;
+        }
+        let Some(query) = self.search.last_searched.clone() else {
+            return;
+        };
+        let (loading, loaded, next) = self.search_tab_progress(kind);
+        if loading {
+            return;
+        }
+        if loaded {
+            if let Some(next) = next {
+                self.dispatch_search(kind, query, Some(next), true);
+            }
+        } else {
+            self.reset_search_tab(kind);
+            self.dispatch_search(kind, query, None, false);
+        }
+    }
+
+    fn dispatch_search(
+        &mut self,
+        kind: SearchKind,
+        query: String,
+        next: Option<String>,
+        append: bool,
+    ) {
+        self.set_search_tab_loading(kind, true);
+        let request = ApiRequest::Search {
+            kind,
+            query: query.clone(),
+            next,
+        };
+        let pending = PendingKind::Search {
+            kind,
+            query,
+            append,
+        };
+        if self.try_send(request, pending).is_none() {
+            self.fail_search_tab(kind);
+        }
+    }
+
+    fn fail_search_tab(&mut self, kind: SearchKind) {
+        let message = i18n::strings(self.lang).search_load_failed.to_owned();
+        self.set_search_tab_error(kind, message);
+    }
+
+    fn set_search_tab_loading(&mut self, kind: SearchKind, loading: bool) {
+        match kind {
+            SearchKind::Tracks => {
+                self.search.tracks.loading = loading;
+                if loading {
+                    self.search.tracks.error = None;
+                }
+            }
+            SearchKind::Albums => {
+                self.search.albums.loading = loading;
+                if loading {
+                    self.search.albums.error = None;
+                }
+            }
+            SearchKind::Artists => {
+                self.search.artists.loading = loading;
+                if loading {
+                    self.search.artists.error = None;
+                }
+            }
+            SearchKind::Playlists => {
+                self.search.playlists.loading = loading;
+                if loading {
+                    self.search.playlists.error = None;
+                }
+            }
+        }
+    }
+
+    fn set_search_tab_error(&mut self, kind: SearchKind, message: String) {
+        match kind {
+            SearchKind::Tracks => {
+                self.search.tracks.loading = false;
+                self.search.tracks.error = Some(message);
+            }
+            SearchKind::Albums => {
+                self.search.albums.loading = false;
+                self.search.albums.error = Some(message);
+            }
+            SearchKind::Artists => {
+                self.search.artists.loading = false;
+                self.search.artists.error = Some(message);
+            }
+            SearchKind::Playlists => {
+                self.search.playlists.loading = false;
+                self.search.playlists.error = Some(message);
+            }
+        }
+    }
+
+    fn reset_search_tab(&mut self, kind: SearchKind) {
+        match kind {
+            SearchKind::Tracks => self.search.tracks = TabState::default(),
+            SearchKind::Albums => self.search.albums = TabState::default(),
+            SearchKind::Artists => self.search.artists = TabState::default(),
+            SearchKind::Playlists => self.search.playlists = TabState::default(),
+        }
+    }
+
+    fn search_tab_loading(&self, kind: SearchKind) -> bool {
+        match kind {
+            SearchKind::Tracks => self.search.tracks.loading,
+            SearchKind::Albums => self.search.albums.loading,
+            SearchKind::Artists => self.search.artists.loading,
+            SearchKind::Playlists => self.search.playlists.loading,
+        }
+    }
+
+    /// True when the tab has no results, no request in flight and no error:
+    /// selecting it should lazily request its first page for `last_searched`.
+    fn search_tab_needs_initial(&self, kind: SearchKind) -> bool {
+        match kind {
+            SearchKind::Tracks => {
+                let tab = &self.search.tracks;
+                !tab.loaded && !tab.loading && tab.error.is_none()
+            }
+            SearchKind::Albums => {
+                let tab = &self.search.albums;
+                !tab.loaded && !tab.loading && tab.error.is_none()
+            }
+            SearchKind::Artists => {
+                let tab = &self.search.artists;
+                !tab.loaded && !tab.loading && tab.error.is_none()
+            }
+            SearchKind::Playlists => {
+                let tab = &self.search.playlists;
+                !tab.loaded && !tab.loading && tab.error.is_none()
+            }
+        }
+    }
+
+    /// Returns `(loading, loaded, next)` for the tab's pagination bookkeeping.
+    fn search_tab_progress(&self, kind: SearchKind) -> (bool, bool, Option<String>) {
+        match kind {
+            SearchKind::Tracks => (
+                self.search.tracks.loading,
+                self.search.tracks.loaded,
+                self.search.tracks.next.clone(),
+            ),
+            SearchKind::Albums => (
+                self.search.albums.loading,
+                self.search.albums.loaded,
+                self.search.albums.next.clone(),
+            ),
+            SearchKind::Artists => (
+                self.search.artists.loading,
+                self.search.artists.loaded,
+                self.search.artists.next.clone(),
+            ),
+            SearchKind::Playlists => (
+                self.search.playlists.loading,
+                self.search.playlists.loaded,
+                self.search.playlists.next.clone(),
+            ),
+        }
+    }
+
+    /// Applies a search response only when it belongs to the latest searched
+    /// query and the active tab, and only while that tab is awaiting it.
+    fn handle_search_response(
+        &mut self,
+        kind: SearchKind,
+        query: String,
+        append: bool,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        if self.search.last_searched.as_deref() != Some(query.as_str()) || kind != self.search.tab {
+            return;
+        }
+        let (loading, loaded, _) = self.search_tab_progress(kind);
+        if !loading || (append && !loaded) {
+            return;
+        }
+        let message = i18n::strings(self.lang).search_load_failed.to_owned();
+        let Ok(payload) = result else {
+            self.set_search_tab_error(kind, message);
+            return;
+        };
+        let applied = match kind {
+            SearchKind::Tracks => match payload {
+                ApiPayload::SearchTracks(page) => {
+                    self.search.tracks.apply_page(page, append);
+                    true
+                }
+                _ => false,
+            },
+            SearchKind::Albums => match payload {
+                ApiPayload::SearchAlbums(page) => {
+                    self.search.albums.apply_page(page, append);
+                    true
+                }
+                _ => false,
+            },
+            SearchKind::Artists => match payload {
+                ApiPayload::SearchArtists(page) => {
+                    self.search.artists.apply_page(page, append);
+                    true
+                }
+                _ => false,
+            },
+            SearchKind::Playlists => match payload {
+                ApiPayload::SearchPlaylists(page) => {
+                    self.search.playlists.apply_page(page, append);
+                    true
+                }
+                _ => false,
+            },
+        };
+        if !applied {
+            self.set_search_tab_error(kind, message);
+        }
+    }
+
+    /// Settles in-flight search tabs when the API worker disappears: loading
+    /// tabs become retryable errors (preserving already loaded rows) and
+    /// search pending entries are released.
+    fn settle_search_on_worker_disconnect(&mut self) {
+        let message = i18n::strings(self.lang).search_load_failed.to_owned();
+        settle_tab_on_failure(&mut self.search.tracks, &message);
+        settle_tab_on_failure(&mut self.search.albums, &message);
+        settle_tab_on_failure(&mut self.search.artists, &message);
+        settle_tab_on_failure(&mut self.search.playlists, &message);
+        self.pending
+            .retain(|_, kind| !matches!(kind, PendingKind::Search { .. }));
+    }
+
     /// Persists the current configuration synchronously under the per-profile
     /// lock, logging (never panicking) on error. Background flows use the
     /// ordered [`ConfigWriter`].
@@ -1898,6 +2249,7 @@ impl App {
         self.pending_login_save = None;
         self.pending.clear();
         self.clear_library_state();
+        self.clear_search_state();
         self.withdraw_playback_for_session_end();
         self.offline = false;
         self.sign_out_result = None;
@@ -3245,6 +3597,7 @@ impl App {
                     self.session_reconnecting = false;
                     self.pending.clear();
                     self.clear_library_state();
+                    self.clear_search_state();
                     self.withdraw_playback_for_session_end();
                     self.offline = false;
                     self.renewal_desired = false;
@@ -3326,6 +3679,13 @@ impl App {
                             follow,
                             result,
                         );
+                    }
+                    Some(PendingKind::Search {
+                        kind,
+                        query,
+                        append,
+                    }) => {
+                        self.handle_search_response(kind, query, append, result);
                     }
                     None => self.abandon_playback_request(id),
                 }
@@ -3651,6 +4011,7 @@ impl App {
         self.login = LoginUiState::Idle;
         self.login_attempt = None;
         self.clear_library_state();
+        self.clear_search_state();
         self.replace_view(View::Home);
         self.rescope_session_after_login();
         if follow_up_needed {
@@ -3687,6 +4048,7 @@ impl App {
         self.session_reconnecting = false;
         self.pending.clear();
         self.clear_library_state();
+        self.clear_search_state();
         self.withdraw_playback_for_session_end();
         self.offline = false;
         self.renewal_desired = false;
@@ -3715,6 +4077,7 @@ impl App {
         self.session_reconnecting = false;
         self.pending.clear();
         self.clear_library_state();
+        self.clear_search_state();
         self.withdraw_playback_for_session_end();
         self.renewal_desired = false;
         if let Err(signout_err) = self.api.sign_out() {
@@ -3791,6 +4154,17 @@ impl App {
     }
 }
 
+/// Settles an in-flight tab load after the API worker disappeared: a loading
+/// tab becomes a retryable error while preserving any loaded rows/next link.
+fn settle_tab_on_failure<T>(tab: &mut TabState<T>, message: &str) {
+    if tab.loading {
+        tab.loading = false;
+        if tab.error.is_none() {
+            tab.error = Some(message.to_owned());
+        }
+    }
+}
+
 fn merge_token_update_into(cfg: &mut Config, update: TokenUpdate) {
     cfg.access_token = Some(update.access_token);
     if let Some(refresh_token) = update.refresh_token {
@@ -3834,6 +4208,11 @@ impl eframe::App for App {
         if let Some(delay) = self.session_autosave_delay(self.last_session_save.elapsed()) {
             ui.ctx().request_repaint_after(delay);
         }
+        // Ctrl+F opens Search and requests input focus for a usable session.
+        let search_shortcut = ui
+            .ctx()
+            .input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
+        self.handle_search_shortcut(search_shortcut);
         // Pending-start watchdog wakeup (also covers the exhausted-retry
         // timeout that transitions to the terminal manual-retryable Error).
         if self.playback.awaiting_start
@@ -3941,6 +4320,7 @@ mod tests {
             volume_before_mute,
             toast: None,
             library: LibraryState::default(),
+            search: SearchState::default(),
             favorite_mutations: HashMap::new(),
             library_reload_after: [false; 4],
             library_mutation_rev: [0; 4],
@@ -10912,5 +11292,663 @@ mod tests {
             .get(&FavoriteEntity::Track(1))
             .expect("fresh mutation in flight");
         assert!(state.in_flight.is_some());
+    }
+
+    // ---------------------------------------------------------------------
+    // Search tests (fake API channels, no network)
+    // ---------------------------------------------------------------------
+
+    use crate::api::SearchPage;
+
+    fn search_tracks_page(
+        tracks: Vec<Track>,
+        next: Option<&str>,
+        total: Option<u32>,
+    ) -> ApiPayload {
+        ApiPayload::SearchTracks(SearchPage {
+            items: tracks,
+            next: next.map(str::to_owned),
+            total,
+        })
+    }
+
+    fn search_albums_page(
+        albums: Vec<Album>,
+        next: Option<&str>,
+        total: Option<u32>,
+    ) -> ApiPayload {
+        ApiPayload::SearchAlbums(SearchPage {
+            items: albums,
+            next: next.map(str::to_owned),
+            total,
+        })
+    }
+
+    fn sample_artist(id: u64, name: &str) -> Artist {
+        Artist {
+            id,
+            name: name.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn fill_search(app: &mut App) {
+        let now = Instant::now();
+        app.search.on_text_changed("daft".into(), now);
+        app.search.last_searched = Some("daft".into());
+        app.search.tab = SearchKind::Albums;
+        app.search.tracks = TabState {
+            items: vec![sample_track(1, 100)],
+            next: Some("tracks-next".into()),
+            total: Some(1),
+            loading: true,
+            error: None,
+            loaded: true,
+        };
+        app.search.albums = TabState {
+            items: vec![sample_album(2, "Discovery")],
+            next: None,
+            total: Some(1),
+            loading: false,
+            error: Some("boom".into()),
+            loaded: true,
+        };
+        app.search.artists = TabState {
+            items: vec![sample_artist(3, "Band")],
+            next: Some("artists-next".into()),
+            total: None,
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        app.search.playlists = TabState {
+            items: vec![Playlist {
+                uuid: "pl".into(),
+                title: "List".into(),
+                ..Default::default()
+            }],
+            next: None,
+            total: Some(2),
+            loading: true,
+            error: None,
+            loaded: true,
+        };
+    }
+
+    fn assert_tab_default<T>(tab: &TabState<T>) {
+        assert!(tab.items.is_empty());
+        assert_eq!(tab.next, None);
+        assert_eq!(tab.total, None);
+        assert!(!tab.loading);
+        assert_eq!(tab.error, None);
+        assert!(!tab.loaded);
+    }
+
+    fn assert_search_cleared(app: &App) {
+        assert_eq!(app.search.query, "");
+        assert_eq!(app.search.tab, SearchKind::Tracks);
+        assert!(!app.search.focused);
+        assert_eq!(app.search.last_edit, None);
+        assert_eq!(app.search.last_searched, None);
+        assert_tab_default(&app.search.tracks);
+        assert_tab_default(&app.search.albums);
+        assert_tab_default(&app.search.artists);
+        assert_tab_default(&app.search.playlists);
+        assert!(
+            app.pending
+                .values()
+                .all(|kind| !matches!(kind, PendingKind::Search { .. })),
+            "search pending entries must be released"
+        );
+    }
+
+    #[test]
+    fn search_submit_and_debounce_dispatch_reset_tabs_and_apply_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+
+        app.open_view(View::Search);
+        assert_eq!(app.view, View::Search);
+        assert!(app.search.focused, "entering Search requests focus");
+
+        // Too-short queries and debounce boundaries never dispatch.
+        app.start_search(" a ".into());
+        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(app.search.last_searched, None);
+
+        let t0 = Instant::now();
+        app.search.on_text_changed("da".into(), t0);
+        assert_eq!(
+            app.search.pending_debounce(t0 + Duration::from_millis(349)),
+            None
+        );
+        let due = app
+            .search
+            .pending_debounce(t0 + Duration::from_millis(350))
+            .expect("due at 350ms");
+        assert_eq!(due, "da");
+        app.start_search(due);
+        assert_eq!(app.search.last_searched.as_deref(), Some("da"));
+        assert_eq!(app.search.last_edit, None);
+        assert!(app.search.tracks.loading);
+        let (req_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search { kind: SearchKind::Tracks, ref query, next: None } if query == "da"
+        ));
+        assert!(matches!(
+            app.pending.get(&req_id),
+            Some(PendingKind::Search { kind: SearchKind::Tracks, query, append: false }) if query == "da"
+        ));
+
+        respond_ok(
+            &mut app,
+            req_id,
+            search_tracks_page(
+                vec![sample_track(11, 180), sample_track(22, 200)],
+                Some("cursor-2"),
+                Some(12),
+            ),
+        );
+        assert!(app.search.tracks.loaded);
+        assert!(!app.search.tracks.loading);
+        assert_eq!(app.search.tracks.error, None);
+        assert_eq!(app.search.tracks.items.len(), 2);
+        assert_eq!(app.search.tracks.next.as_deref(), Some("cursor-2"));
+        assert_eq!(app.search.tracks.total, Some(12));
+        assert!(app.pending.is_empty(), "pending id removed on response");
+
+        // Immediate submit trims and starts a fresh search, resetting tabs.
+        app.search.query = "  daft punk  ".into();
+        let submitted = app.search.submit_now().expect("valid submit");
+        assert_eq!(submitted, "daft punk");
+        app.start_search(submitted);
+        assert_eq!(app.search.last_searched.as_deref(), Some("daft punk"));
+        assert!(app.search.tracks.loading);
+        assert!(!app.search.tracks.loaded);
+        assert!(app.search.tracks.items.is_empty());
+        assert_eq!(app.search.tracks.total, None);
+        let (_submit_req, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search { kind: SearchKind::Tracks, ref query, next: None } if query == "daft punk"
+        ));
+    }
+
+    #[test]
+    fn search_lazy_tabs_abandon_inactive_loads_and_load_on_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.open_view(View::Search);
+        app.start_search("daft".into());
+        let (tracks_req, _) = expect_api_request(&mut cmd_rx);
+        assert!(app.search.tracks.loading);
+
+        // Switching tabs while Tracks is loading abandons that request and
+        // lazily requests the newly selected tab.
+        app.select_search_tab(SearchKind::Albums);
+        assert_eq!(app.search.tab, SearchKind::Albums);
+        assert!(!app.search.tracks.loading && !app.search.tracks.loaded);
+        let (albums_req, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search { kind: SearchKind::Albums, ref query, next: None } if query == "daft"
+        ));
+        assert!(app.search.albums.loading);
+
+        // A late response for a tab that is no longer active is ignored and
+        // does not disturb the active tab's loading state.
+        respond_ok(
+            &mut app,
+            tracks_req,
+            search_tracks_page(vec![sample_track(1, 100)], Some("t2"), Some(1)),
+        );
+        assert!(
+            !app.search.tracks.loaded && app.search.tracks.items.is_empty(),
+            "response for an inactive tab must be ignored"
+        );
+        assert!(app.search.albums.loading);
+
+        respond_ok(
+            &mut app,
+            albums_req,
+            search_albums_page(vec![sample_album(5, "Discovery")], None, Some(1)),
+        );
+        assert!(app.search.albums.loaded && !app.search.albums.loading);
+        assert_eq!(app.search.albums.items.len(), 1);
+        assert_eq!(app.search.albums.total, Some(1));
+
+        // Switching back lazily loads Tracks now that it is active again.
+        app.select_search_tab(SearchKind::Tracks);
+        assert!(app.search.tracks.loading);
+        let (tracks_req2, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search {
+                kind: SearchKind::Tracks,
+                ..
+            }
+        ));
+        respond_ok(
+            &mut app,
+            tracks_req2,
+            search_tracks_page(vec![sample_track(2, 180)], None, Some(1)),
+        );
+        assert!(app.search.tracks.loaded && app.search.tracks.items.len() == 1);
+
+        // Already loaded tabs are not requested again.
+        app.select_search_tab(SearchKind::Albums);
+        assert!(cmd_rx.try_recv().is_err());
+        app.select_search_tab(SearchKind::Tracks);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // A failed lazy tab shows its error and waits for explicit Retry.
+        app.select_search_tab(SearchKind::Artists);
+        let (artists_req, _) = expect_api_request(&mut cmd_rx);
+        respond_err(
+            &mut app,
+            artists_req,
+            ApiError::Api {
+                status: 500,
+                message: "boom".into(),
+            },
+        );
+        assert!(!app.search.artists.loading && !app.search.artists.loaded);
+        assert_eq!(
+            app.search.artists.error.as_deref(),
+            Some(i18n::strings(app.lang).search_load_failed)
+        );
+        app.select_search_tab(SearchKind::Playlists);
+        let (_playlists_req, _) = expect_api_request(&mut cmd_rx);
+        app.select_search_tab(SearchKind::Artists);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "errored tab must not auto-request again on select"
+        );
+
+        app.retry_search_tab(SearchKind::Artists);
+        assert!(app.search.artists.loading && app.search.artists.error.is_none());
+        let (artists_retry, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search { kind: SearchKind::Artists, ref query, next: None } if query == "daft"
+        ));
+        respond_ok(
+            &mut app,
+            artists_retry,
+            ApiPayload::SearchArtists(SearchPage {
+                items: vec![sample_artist(8, "Justice")],
+                next: None,
+                total: Some(1),
+            }),
+        );
+        assert!(app.search.artists.loaded && app.search.artists.items.len() == 1);
+    }
+
+    #[test]
+    fn search_stale_query_responses_are_ignored_without_clearing_newer_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.open_view(View::Search);
+
+        app.start_search("daft".into());
+        let (req1, _) = expect_api_request(&mut cmd_rx);
+        app.start_search("justice".into());
+        let (req2, _) = expect_api_request(&mut cmd_rx);
+        app.start_search("muse".into());
+        let (req3, _) = expect_api_request(&mut cmd_rx);
+        assert!(app.search.tracks.loading);
+        assert_eq!(app.search.last_searched.as_deref(), Some("muse"));
+
+        // Stale error for the first query must not touch the newest request.
+        respond_err(&mut app, req1, ApiError::Transport("timeout".into()));
+        assert!(app.search.tracks.loading);
+        assert_eq!(app.search.tracks.error, None);
+
+        // Stale success for the second query is dropped entirely.
+        respond_ok(
+            &mut app,
+            req2,
+            search_tracks_page(vec![sample_track(9, 100)], None, Some(1)),
+        );
+        assert!(
+            app.search.tracks.loading,
+            "stale query response must not clear newer loading"
+        );
+        assert!(!app.search.tracks.loaded && app.search.tracks.items.is_empty());
+        assert_eq!(app.search.tracks.total, None);
+
+        // The current query's response applies.
+        respond_ok(
+            &mut app,
+            req3,
+            search_tracks_page(vec![sample_track(3, 200)], None, Some(1)),
+        );
+        assert!(app.search.tracks.loaded && !app.search.tracks.loading);
+        assert_eq!(app.search.tracks.items.len(), 1);
+        assert_eq!(app.search.tracks.items[0].id, 3);
+        assert!(app.pending.is_empty());
+    }
+
+    #[test]
+    fn search_pagination_appends_keeps_total_and_guards_duplicate_load_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.open_view(View::Search);
+        app.start_search("daft".into());
+        let (first_req, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(
+            &mut app,
+            first_req,
+            search_tracks_page(
+                vec![sample_track(1, 100), sample_track(2, 120)],
+                Some("/cursor/2"),
+                Some(5),
+            ),
+        );
+
+        app.load_more_search(SearchKind::Tracks);
+        let (more_req, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search {
+                kind: SearchKind::Tracks,
+                ref query,
+                next: Some(ref next),
+            } if query == "daft" && next == "/cursor/2"
+        ));
+        assert!(matches!(
+            app.pending.get(&more_req),
+            Some(PendingKind::Search { kind: SearchKind::Tracks, query, append: true }) if query == "daft"
+        ));
+        assert!(app.search.tracks.loading && app.search.tracks.loaded);
+        assert_eq!(app.search.tracks.items.len(), 2);
+        assert_eq!(app.search.tracks.next.as_deref(), Some("/cursor/2"));
+
+        // Duplicate clicks while the continuation is in flight are ignored.
+        app.load_more_search(SearchKind::Tracks);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Continuation pages omit `total`: the first-page total is preserved.
+        respond_ok(
+            &mut app,
+            more_req,
+            search_tracks_page(vec![sample_track(3, 140), sample_track(4, 160)], None, None),
+        );
+        let ids: Vec<u64> = app.search.tracks.items.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        assert_eq!(app.search.tracks.total, Some(5));
+        assert_eq!(app.search.tracks.next, None);
+        assert!(app.search.tracks.loaded && !app.search.tracks.loading);
+        assert_eq!(app.search.tracks.error, None);
+
+        // No further page: load_more is a no-op.
+        app.load_more_search(SearchKind::Tracks);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Only the active tab can paginate.
+        app.select_search_tab(SearchKind::Albums);
+        let (_albums_req, _) = expect_api_request(&mut cmd_rx);
+        app.load_more_search(SearchKind::Tracks);
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn search_errors_retry_and_dispatch_failure_settle_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang).search_load_failed.to_owned();
+        app.open_view(View::Search);
+        app.start_search("daft".into());
+        let (req1, _) = expect_api_request(&mut cmd_rx);
+
+        // Initial failure: error state, Retry reissues from scratch.
+        respond_err(&mut app, req1, ApiError::Transport("offline".into()));
+        assert!(!app.search.tracks.loading && !app.search.tracks.loaded);
+        assert_eq!(app.search.tracks.error.as_deref(), Some(strings.as_str()));
+
+        app.retry_search_tab(SearchKind::Tracks);
+        assert!(app.search.tracks.loading && app.search.tracks.error.is_none());
+        let (req2, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(
+            &mut app,
+            req2,
+            search_tracks_page(vec![sample_track(1, 100)], Some("next-2"), Some(3)),
+        );
+        assert!(app.search.tracks.loaded);
+
+        // Payload variant mismatch on a continuation surfaces the error and
+        // keeps the loaded rows and saved cursor.
+        app.load_more_search(SearchKind::Tracks);
+        let (req3, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(
+            &mut app,
+            req3,
+            search_albums_page(vec![sample_album(9, "Wrong")], None, Some(1)),
+        );
+        assert!(!app.search.tracks.loading);
+        assert_eq!(app.search.tracks.error.as_deref(), Some(strings.as_str()));
+        assert!(app.search.tracks.loaded && app.search.tracks.items.len() == 1);
+        assert_eq!(app.search.tracks.next.as_deref(), Some("next-2"));
+
+        // Retry resumes the continuation with the saved cursor (append).
+        app.retry_search_tab(SearchKind::Tracks);
+        assert!(app.search.tracks.loading && app.search.tracks.error.is_none());
+        let (req4, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::Search {
+                kind: SearchKind::Tracks,
+                next: Some(ref next),
+                ..
+            } if next == "next-2"
+        ));
+        assert!(matches!(
+            app.pending.get(&req4),
+            Some(PendingKind::Search {
+                kind: SearchKind::Tracks,
+                append: true,
+                ..
+            })
+        ));
+        respond_ok(
+            &mut app,
+            req4,
+            search_tracks_page(vec![sample_track(2, 120), sample_track(3, 140)], None, None),
+        );
+        assert_eq!(app.search.tracks.items.len(), 3);
+        assert_eq!(app.search.tracks.total, Some(3));
+        assert_eq!(app.search.tracks.next, None);
+        assert_eq!(app.search.tracks.error, None);
+        assert!(!app.search.tracks.loading && app.search.tracks.loaded);
+
+        // Dispatch failure when the worker channel is closed must not leave a
+        // spinner or a stale pending entry, for initial loads and load-more.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        drop(cmd_rx2);
+        app2.open_view(View::Search);
+        app2.start_search("daft".into());
+        assert!(!app2.search.tracks.loading && !app2.search.tracks.loaded);
+        assert_eq!(app2.search.tracks.error.as_deref(), Some(strings.as_str()));
+        assert!(app2.pending.is_empty());
+        app2.retry_search_tab(SearchKind::Tracks);
+        assert!(!app2.search.tracks.loading);
+        assert_eq!(app2.search.tracks.error.as_deref(), Some(strings.as_str()));
+        assert!(app2.pending.is_empty());
+
+        app2.search.tracks = TabState {
+            items: vec![sample_track(1, 100)],
+            next: Some("next-2".into()),
+            total: Some(2),
+            loading: false,
+            error: None,
+            loaded: true,
+        };
+        app2.load_more_search(SearchKind::Tracks);
+        assert!(!app2.search.tracks.loading);
+        assert_eq!(app2.search.tracks.error.as_deref(), Some(strings.as_str()));
+        assert!(app2.search.tracks.loaded);
+        assert_eq!(app2.search.tracks.items.len(), 1);
+        assert_eq!(app2.search.tracks.next.as_deref(), Some("next-2"));
+        assert!(app2.pending.is_empty());
+    }
+
+    #[test]
+    fn search_clear_results_and_session_end_clear_search_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app_with_config(&dir, signed_in_config());
+
+        // clear_search_results resets tabs and last_searched, keeps the typed
+        // query, active tab and focus flag.
+        fill_search(&mut app);
+        app.clear_search_results();
+        assert_tab_default(&app.search.tracks);
+        assert_tab_default(&app.search.albums);
+        assert_tab_default(&app.search.artists);
+        assert_tab_default(&app.search.playlists);
+        assert_eq!(app.search.last_searched, None);
+        assert_eq!(app.search.query, "daft");
+        assert_eq!(app.search.tab, SearchKind::Albums);
+        assert!(app.search.focused);
+
+        // Sign-out clears the whole search state.
+        fill_search(&mut app);
+        app.sign_out();
+        assert_search_cleared(&app);
+
+        // Session expiry clears it as well (including pending search ids).
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        fill_search(&mut app2);
+        app2.pending.insert(
+            999,
+            PendingKind::Search {
+                kind: SearchKind::Tracks,
+                query: "daft".into(),
+                append: false,
+            },
+        );
+        app2.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 1,
+            detail: "invalid_grant".into(),
+        });
+        assert_search_cleared(&app2);
+
+        // A fresh login must not expose the previous account's search state.
+        fill_search(&mut app2);
+        app2.pending.insert(
+            1000,
+            PendingKind::Search {
+                kind: SearchKind::Albums,
+                query: "daft".into(),
+                append: true,
+            },
+        );
+        app2.begin_login();
+        let attempt = app2.login_attempt.expect("login attempt");
+        app2.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 2,
+            login_attempt: Some(attempt),
+            update: login_token_update("new-access", "new-refresh"),
+        });
+        app2.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: attempt,
+            result: Ok(()),
+        });
+        wait_for_login_result(&mut app2);
+        assert!(app2.signed_in());
+        assert_search_cleared(&app2);
+    }
+
+    #[test]
+    fn search_shortcut_opens_and_focuses_only_for_usable_session() {
+        // Signed out: Ctrl+F is ignored and never hijacks the Login screen.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(&dir);
+        assert!(!app.handle_search_shortcut(true));
+        assert_eq!(app.view, View::Home);
+        assert!(!app.search.focused);
+        assert!(app.nav_stack.is_empty());
+
+        // Signed in with a usable session: Ctrl+F opens Search with focus.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _rx2) = test_app_with_config(&dir2, signed_in_config());
+        assert!(!app2.handle_search_shortcut(false));
+        assert_eq!(app2.view, View::Home);
+        assert!(!app2.search.focused);
+
+        assert!(app2.handle_search_shortcut(true));
+        assert_eq!(app2.view, View::Search);
+        assert_eq!(app2.nav_stack, vec![View::Home]);
+        assert!(app2.search.focused);
+
+        // Pressing Ctrl+F again on Search does not grow history.
+        assert!(app2.handle_search_shortcut(true));
+        assert_eq!(app2.nav_stack, vec![View::Home]);
+        assert!(app2.search.focused);
+
+        // Leaving Search clears the focus flag; returning requests focus again.
+        app2.open_view(View::Home);
+        assert!(!app2.search.focused);
+        app2.open_view(View::Search);
+        assert!(app2.search.focused);
+        app2.back();
+        assert_eq!(app2.view, View::Home);
+        assert!(!app2.search.focused);
+    }
+
+    #[test]
+    fn worker_disconnect_and_session_gate_settle_or_ignore_search_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.open_view(View::Search);
+        env.app.start_search("daft".into());
+        let _ = expect_api_request(&mut env.api_cmds);
+        assert!(env.app.search.tracks.loading);
+
+        drop(env.api_tx);
+        env.app.drain_api_events();
+        let strings = i18n::strings(env.app.lang);
+        assert!(!env.app.search.tracks.loading, "loading must not hang");
+        assert!(!env.app.search.tracks.loaded);
+        assert_eq!(
+            env.app.search.tracks.error.as_deref(),
+            Some(strings.search_load_failed)
+        );
+        assert!(env.app.pending.is_empty());
+
+        // Retry still works through the live command channel.
+        env.app.retry_search_tab(SearchKind::Tracks);
+        assert!(env.app.search.tracks.loading && env.app.search.tracks.error.is_none());
+        let (req_id, _) = expect_api_request(&mut env.api_cmds);
+        respond_ok(
+            &mut env.app,
+            req_id,
+            search_tracks_page(vec![sample_track(1, 100)], None, Some(1)),
+        );
+        assert!(env.app.search.tracks.loaded && env.app.search.tracks.items.len() == 1);
+
+        // A response carrying a discarded session generation is ignored.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        app2.open_view(View::Search);
+        app2.start_search("daft".into());
+        let (stale_id, _) = expect_api_request(&mut cmd_rx2);
+        app2.handle_api_event(ApiEvent::Response {
+            id: stale_id,
+            session_generation: 99,
+            result: Ok(search_tracks_page(
+                vec![sample_track(1, 100)],
+                None,
+                Some(1),
+            )),
+        });
+        assert!(
+            app2.search.tracks.loading,
+            "stale generation must not apply"
+        );
+        assert!(!app2.search.tracks.loaded);
+        assert!(app2.pending.is_empty(), "pending id is still released");
     }
 }

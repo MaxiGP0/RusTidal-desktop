@@ -524,6 +524,10 @@ fn content(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         crate::ui::library::show(ui, app);
         return;
     }
+    if matches!(app.view, View::Search) {
+        crate::ui::search::show(ui, app);
+        return;
+    }
     let title = view_title(&app.view, s);
     placeholder_content(ui, &title);
 }
@@ -966,6 +970,46 @@ mod tests {
                 .iter()
                 .any(|text| text == "Sign in with your Tidal account"),
             "signed-in Library must not show the login title"
+        );
+    }
+
+    #[test]
+    fn signed_in_search_view_routes_to_search_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app(&dir, LoginUiState::Idle);
+        app.config.access_token = Some("access".into());
+        app.config.refresh_token = Some("refresh".into());
+        app.config.expires_at = Some("2030-01-01T00:00:00Z".into());
+        app.session_generation = Some(1);
+        app.session_active = true;
+
+        assert!(app.handle_search_shortcut(true));
+        assert_eq!(app.view, View::Search);
+        assert!(app.search.focused);
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| show(ui, &mut app));
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Type at least 2 characters to search."),
+            "shell must render the Search view content: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Sign in with your Tidal account"),
+            "signed-in Search must not show the login title"
+        );
+        assert!(
+            !app.search.focused,
+            "the Search view consumes the focus request"
         );
     }
 }

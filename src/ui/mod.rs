@@ -6,6 +6,7 @@
 pub mod library;
 pub mod login;
 pub mod now_playing;
+pub mod search;
 pub mod shell;
 pub mod theme;
 pub mod widgets;
