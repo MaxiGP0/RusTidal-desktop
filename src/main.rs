@@ -5,6 +5,7 @@ mod api;
 mod app;
 mod auth;
 mod config;
+mod covers;
 mod i18n;
 mod player;
 mod queue;

@@ -14,6 +14,7 @@ use crate::api::{
 use crate::config::{
     self, Config, ConfigWriter, CredentialBinding, Paths, RepeatMode, RightPanelTab, WriteOutcome,
 };
+use crate::covers::CoverCache;
 use crate::i18n::{self, Language, LanguagePref};
 use crate::player::{self, PlaySource, PlayerCmd, PlayerEvent, PlayerHandle};
 use crate::queue::{NextAction, PeekNext, Queue, QueueTrack};
@@ -251,6 +252,8 @@ enum SessionOpKind {
 
 pub struct App {
     pub paths: Paths,
+    /// Disk cache of cover art with a background download worker.
+    pub covers: CoverCache,
     pub config: Config,
     pub lang: Language,
     pub offline: bool,
@@ -465,8 +468,11 @@ fn initial_session_state(config: &Config, now: DateTime<Utc>) -> (bool, bool) {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         ui::theme::apply(&cc.egui_ctx);
+        // Decodes `bytes://` covers (and any other image URIs) for egui.
+        egui_extras::install_image_loaders(&cc.egui_ctx);
 
         let paths = Paths::detect();
+        let covers = CoverCache::new(paths.covers_dir(), cc.egui_ctx.clone());
         let mut config = config::load_config(&paths);
         let system_locale = sys_locale::get_locale();
         let lang = i18n::resolve_language(config.prefs.language, system_locale.as_deref());
@@ -490,6 +496,7 @@ impl App {
 
         Self {
             paths,
+            covers,
             config,
             lang,
             offline: false,
@@ -556,9 +563,11 @@ impl App {
         } else {
             80
         };
+        let covers = CoverCache::new_for_tests(paths.covers_dir(), egui::Context::default());
         let (player, _player_cmds, _player_tx, player_rx) = PlayerHandle::test_pair();
         Self {
             paths,
+            covers,
             config,
             lang,
             offline: false,
@@ -971,9 +980,12 @@ impl App {
 
     /// Revokes playback authority when the session ends (sign-out / expiry):
     /// stops mpv, drops any queued next entry, clears the queue and now-playing
-    /// state, and discards cached sources so nothing can be replayed. The old
-    /// owner's `session.json` is left untouched (signed out again).
+    /// state, revokes accepted cover downloads (queued/in-flight old-generation
+    /// work can neither contact its origin nor publish) and discards cached
+    /// sources so nothing can be replayed. The old owner's `session.json` is
+    /// left untouched (signed out again).
     fn withdraw_playback_for_session_end(&mut self) {
+        self.covers.cancel_pending();
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         let volume = self.playback.volume;
@@ -2825,8 +2837,10 @@ mod tests {
         } else {
             80
         };
+        let covers = CoverCache::new_for_tests(paths.covers_dir(), egui::Context::default());
         let app = App {
             paths,
+            covers,
             config,
             lang: Language::En,
             offline: false,
@@ -7313,5 +7327,52 @@ mod tests {
         assert!(env2.app.session_dirty, "locked session stays unsaved");
         assert!(!env2.app.paths.session_file().exists());
         drop(lock2);
+    }
+
+    #[test]
+    fn sign_out_cancels_pending_cover_downloads() {
+        use crate::covers::CoverSize;
+        use crate::covers::test_support::{Gate, Reply, TestServer, encode_jpeg, wait_until};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app(&dir);
+        let good = encode_jpeg(8, 8, 12);
+        let gate = std::sync::Arc::new(Gate::new());
+        let server = TestServer::start({
+            let gate = gate.clone();
+            let good = good.clone();
+            move |_| {
+                gate.wait();
+                Reply::normal(200, good.clone())
+            }
+        });
+        let url = server.url("/signout-cover.jpg");
+        let path = app.covers.cover_path(&url, CoverSize::Thumb);
+        assert_eq!(app.covers.get(&url, CoverSize::Thumb), None);
+        assert!(
+            wait_until(std::time::Duration::from_secs(3), || server.active() == 1),
+            "cover request should be in flight before sign-out"
+        );
+
+        app.sign_out();
+        gate.release();
+
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(server.request_count(), 1);
+        assert!(
+            !path.exists(),
+            "sign-out must revoke accepted cover work so the old request never publishes"
+        );
+
+        // New work after sign-out uses the new generation and works normally.
+        assert_eq!(app.covers.get(&url, CoverSize::Thumb), None);
+        assert!(
+            wait_until(std::time::Duration::from_secs(3), || {
+                app.covers.get(&url, CoverSize::Thumb).is_some()
+            }),
+            "cover fetch after sign-out should work"
+        );
+        assert!(path.is_file());
+        assert_eq!(server.request_count(), 2);
     }
 }

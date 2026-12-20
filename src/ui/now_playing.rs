@@ -13,6 +13,7 @@ use eframe::egui::{
 use crate::api::{StreamCodec, StreamInfo};
 use crate::app::{App, PlaybackStatus, View};
 use crate::config::{RepeatMode, RightPanelTab};
+use crate::covers::CoverSize;
 use crate::i18n::{self, Strings};
 use crate::ui::theme;
 
@@ -156,41 +157,20 @@ fn text_slot(
 }
 
 // ---------------------------------------------------------------------------
-// Left: cover placeholder + track metadata
+// Left: cover art + track metadata
 // ---------------------------------------------------------------------------
 
 fn left_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     let track = app.playback.track.clone();
-    let (cover_rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(
-        cover_rect,
-        CornerRadius::same(theme::RADIUS_MD),
-        theme::SURFACE,
+    let cover = track.as_ref().and_then(|t| t.cover.as_deref());
+    crate::ui::widgets::show_cover(
+        ui,
+        app,
+        cover,
+        CoverSize::Thumb,
+        64.0,
+        f32::from(theme::RADIUS_MD),
     );
-    match &track {
-        Some(t) => {
-            // Placeholder artwork until Task 11 renders cached covers.
-            let letter = t
-                .title
-                .trim()
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().collect::<String>())
-                .unwrap_or_else(|| "♪".to_owned());
-            painter.text(
-                cover_rect.center(),
-                Align2::CENTER_CENTER,
-                letter,
-                theme::semibold(24.0),
-                theme::ACCENT,
-            );
-        }
-        None => {
-            painter.circle_filled(cover_rect.center(), 12.0, theme::skeleton());
-            painter.circle_filled(cover_rect.center(), 3.0, theme::BG);
-        }
-    }
     ui.add_space(12.0);
     let text_w = (ui.available_width() - 2.0).max(60.0);
     ui.vertical(|ui| {
@@ -953,5 +933,119 @@ mod tests {
             output.drop_without_applying_deltas();
             assert_eq!(app.playback.status, PlaybackStatus::Paused);
         }
+    }
+
+    #[test]
+    fn bar_renders_cached_cover_for_restored_track() {
+        use crate::app::{App, LoginUiState};
+        use crate::config::{APP_DIR, Config, ConfigWriter, Paths};
+        use crate::i18n::Language;
+        use crate::queue::{Queue, QueueTrack};
+        use crate::session::{self, SessionFile};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(
+            dir.path().join("roaming").join(APP_DIR),
+            dir.path().join("local").join(APP_DIR),
+        );
+        // Loopback URL (served from the pre-populated cache below) so even a
+        // regression that requeues could not reach a real network host.
+        let cover = "http://127.0.0.1:9/now-playing-cover.jpg";
+        let mut queue = Queue::new(false, RepeatMode::Off);
+        queue.play_now(
+            &[QueueTrack {
+                id: 7,
+                title: "Blue Monday".into(),
+                artists: "New Order".into(),
+                album: "Power, Corruption & Lies".into(),
+                album_id: Some(3),
+                cover: Some(cover.into()),
+                duration: 450,
+                ..QueueTrack::default()
+            }],
+            0,
+        );
+        let config = Config {
+            access_token: Some("access".into()),
+            refresh_token: Some("refresh".into()),
+            expires_at: Some("2030-01-01T00:00:00Z".into()),
+            user_id: Some(1),
+            ..Config::default()
+        };
+        crate::config::save_config(&paths, &config).unwrap();
+        session::save_session(
+            &paths,
+            &SessionFile {
+                queue: queue.snapshot(),
+                position_secs: 12.0,
+                owner_user_id: Some(1),
+            },
+        )
+        .unwrap();
+        let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_event_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = ConfigWriter::spawn(paths.clone());
+        let mut app = App::new_for_tests(
+            paths,
+            config,
+            Language::En,
+            crate::api::ApiHandle { cmds },
+            api_rx,
+            writer,
+            LoginUiState::Idle,
+        );
+        assert_eq!(
+            app.playback.track.as_ref().and_then(|t| t.cover.as_deref()),
+            Some(cover)
+        );
+        assert_eq!(app.playback.status, PlaybackStatus::Paused);
+
+        // Pre-populate the disk cache with a real tiny JPEG so the bar renders
+        // the cached image instead of the placeholder (no network involved).
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([0x3D, 0xD6, 0xF5, 0xFF]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        let cover_path = app.covers.cover_path(cover, CoverSize::Thumb);
+        std::fs::write(&cover_path, jpeg).unwrap();
+
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut decoded = false;
+        loop {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| crate::ui::shell::show(ui, &mut app));
+            if output
+                .textures_delta
+                .set
+                .values()
+                .flatten()
+                .any(|delta| delta.image.resolution() == [8, 8])
+            {
+                decoded = true;
+            }
+            output.drop_without_applying_deltas();
+            if decoded {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cached cover was never decoded into a texture"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(decoded);
+        assert_eq!(app.playback.status, PlaybackStatus::Paused);
     }
 }

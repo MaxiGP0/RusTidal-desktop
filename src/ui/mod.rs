@@ -7,6 +7,7 @@ pub mod login;
 pub mod now_playing;
 pub mod shell;
 pub mod theme;
+pub mod widgets;
 
 use crate::app::App;
 
