@@ -62,6 +62,23 @@ pub struct Strings {
     pub mpv_missing_body: &'static str,
     pub toast_added_to_queue: &'static str,
     pub toast_error: &'static str,
+    pub play: &'static str,
+    pub pause: &'static str,
+    pub previous: &'static str,
+    pub next: &'static str,
+    pub shuffle: &'static str,
+    pub repeat: &'static str,
+    pub repeat_off: &'static str,
+    pub repeat_queue: &'static str,
+    pub repeat_track: &'static str,
+    pub mute: &'static str,
+    pub queue: &'static str,
+    pub lyrics: &'static str,
+    pub now_playing_empty: &'static str,
+    pub quality_flac: &'static str,
+    pub quality_aac: &'static str,
+    pub playback_error: &'static str,
+    pub stream_error: &'static str,
 }
 
 /// Resolves the UI language: an explicit preference always wins; `System`
@@ -126,6 +143,23 @@ pub static STRINGS_ES: Strings = Strings {
     mpv_missing_body: "Tidal Desktop necesita mpv para reproducir audio. Ejecuta scripts\\fetch-mpv.ps1 o instala mpv y vuelve a intentarlo.",
     toast_added_to_queue: "Añadido a la cola",
     toast_error: "Algo salió mal",
+    play: "Reproducir",
+    pause: "Pausar",
+    previous: "Anterior",
+    next: "Siguiente",
+    shuffle: "Aleatorio",
+    repeat: "Repetir",
+    repeat_off: "Repetición desactivada",
+    repeat_queue: "Repetir cola",
+    repeat_track: "Repetir pista",
+    mute: "Silenciar",
+    queue: "Cola",
+    lyrics: "Letras",
+    now_playing_empty: "Nada en reproducción",
+    quality_flac: "FLAC {bit_depth}-bit · {khz} kHz",
+    quality_aac: "AAC {kbps}",
+    playback_error: "Error de reproducción",
+    stream_error: "No se pudo obtener el audio de esta pista",
 };
 
 pub static STRINGS_EN: Strings = Strings {
@@ -168,6 +202,23 @@ pub static STRINGS_EN: Strings = Strings {
     mpv_missing_body: "Tidal Desktop needs mpv to play audio. Run scripts\\fetch-mpv.ps1 or install mpv and try again.",
     toast_added_to_queue: "Added to queue",
     toast_error: "Something went wrong",
+    play: "Play",
+    pause: "Pause",
+    previous: "Previous",
+    next: "Next",
+    shuffle: "Shuffle",
+    repeat: "Repeat",
+    repeat_off: "Repeat off",
+    repeat_queue: "Repeat queue",
+    repeat_track: "Repeat track",
+    mute: "Mute",
+    queue: "Queue",
+    lyrics: "Lyrics",
+    now_playing_empty: "Nothing playing",
+    quality_flac: "FLAC {bit_depth}-bit · {khz} kHz",
+    quality_aac: "AAC {kbps}",
+    playback_error: "Playback error",
+    stream_error: "Could not get the audio stream for this track",
 };
 
 #[cfg(test)]
@@ -243,6 +294,23 @@ mod tests {
             mpv_missing_body,
             toast_added_to_queue,
             toast_error,
+            play,
+            pause,
+            previous,
+            next,
+            shuffle,
+            repeat,
+            repeat_off,
+            repeat_queue,
+            repeat_track,
+            mute,
+            queue,
+            lyrics,
+            now_playing_empty,
+            quality_flac,
+            quality_aac,
+            playback_error,
+            stream_error,
         } = *s;
         BTreeMap::from([
             ("app_name", app_name),
@@ -284,6 +352,23 @@ mod tests {
             ("mpv_missing_body", mpv_missing_body),
             ("toast_added_to_queue", toast_added_to_queue),
             ("toast_error", toast_error),
+            ("play", play),
+            ("pause", pause),
+            ("previous", previous),
+            ("next", next),
+            ("shuffle", shuffle),
+            ("repeat", repeat),
+            ("repeat_off", repeat_off),
+            ("repeat_queue", repeat_queue),
+            ("repeat_track", repeat_track),
+            ("mute", mute),
+            ("queue", queue),
+            ("lyrics", lyrics),
+            ("now_playing_empty", now_playing_empty),
+            ("quality_flac", quality_flac),
+            ("quality_aac", quality_aac),
+            ("playback_error", playback_error),
+            ("stream_error", stream_error),
         ])
     }
 
@@ -291,7 +376,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 39, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 56, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
@@ -306,8 +391,9 @@ mod tests {
         assert_eq!(strings(Language::Es).app_name, "Tidal Desktop");
         assert_eq!(strings(Language::En).app_name, "Tidal Desktop");
 
-        // Proper nouns / loanwords shared verbatim by both locales.
-        let shared = ["app_name", "nav_playlists"];
+        // Proper nouns / loanwords and technical unit formats shared verbatim
+        // by both locales.
+        let shared = ["app_name", "nav_playlists", "quality_flac", "quality_aac"];
         for (field, es_value) in &es {
             if shared.contains(field) {
                 assert_eq!(

@@ -4,6 +4,7 @@
 //! hardcode user-facing copy.
 
 pub mod login;
+pub mod now_playing;
 pub mod shell;
 pub mod theme;
 

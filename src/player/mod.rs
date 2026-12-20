@@ -241,6 +241,29 @@ impl PlayerHandle {
     }
 }
 
+#[cfg(test)]
+impl PlayerHandle {
+    /// Test-only handle backed by plain channels (no worker thread, no mpv).
+    /// Returns `(handle, command_rx, event_tx, event_rx)`: tests keep
+    /// `command_rx` alive to inspect controller commands and `event_tx` to
+    /// simulate player events.
+    pub(crate) fn test_pair() -> (
+        Self,
+        UnboundedReceiver<PlayerCmd>,
+        UnboundedSender<PlayerEvent>,
+        UnboundedReceiver<PlayerEvent>,
+    ) {
+        let (cmds, cmd_rx) = unbounded_channel();
+        let (event_tx, event_rx) = unbounded_channel();
+        let handle = Self {
+            cmds,
+            shutdown: Arc::new(ShutdownAck::default()),
+            shutdown_control: Arc::new(ShutdownControl::default()),
+        };
+        (handle, cmd_rx, event_tx, event_rx)
+    }
+}
+
 /// Punto de entrada de producción: busca mpv y delega. Si no aparece, el
 /// primer `Play` emite `Unavailable` (no se intenta lanzar nada).
 #[allow(dead_code)] // Punto de entrada para la app (Task 10).
@@ -666,6 +689,10 @@ struct Worker {
     /// `playlist_entry_id` del último `start-file`: identifica al próximo
     /// `file-loaded` (que en mpv 0.41/0.42 no trae id).
     start_hint: Option<u64>,
+    /// Un `start-file` de una entrada ya superada llegó después de su reemplazo:
+    /// el próximo `file-loaded` sin id ni `start-file` es de esa entrada vieja
+    /// y debe ignorarse (en vez de emitirse como `Started` de la nueva).
+    stale_start_hint: bool,
     /// Entradas retiradas de la cola que se conservan servidas/identificadas.
     lingering_entries: Vec<LingeringEntry>,
     /// `playlist_entry_id` de entradas reemplazadas/terminadas: sus eventos
@@ -722,6 +749,7 @@ impl Worker {
             request_seq: mpv::CMD_LOAD_BASE,
             play_pending: None,
             start_hint: None,
+            stale_start_hint: false,
             lingering_entries: Vec::new(),
             stale_entries: HashSet::new(),
             unconfirmed_children: Vec::new(),
@@ -838,10 +866,14 @@ impl Worker {
         }
         let Some(id) = playlist_entry_id else {
             self.start_hint = None;
+            self.stale_start_hint = false;
             return;
         };
         if self.stale_entries.contains(&id) {
             self.start_hint = None;
+            // El `file-loaded` sin id que sigue a este `start-file` también
+            // pertenece a la entrada superada.
+            self.stale_start_hint = true;
             return;
         }
         if self
@@ -867,6 +899,7 @@ impl Worker {
             self.promote_next(Some(id));
         }
         self.start_hint = Some(id);
+        self.stale_start_hint = false;
     }
 
     /// `end-file` con `reason == "redirect"`: mpv expandió una playlist (p. ej.
@@ -957,6 +990,11 @@ impl Worker {
                 }
             }
             None => {
+                // El `start-file` de una entrada reemplazada ya se descartó:
+                // este `file-loaded` sin identidad es suyo, no de la actual.
+                if std::mem::take(&mut self.stale_start_hint) {
+                    return;
+                }
                 // Sin playlist_entry_id ni start-file: semántica de generación actual.
                 if !self.current_live {
                     if self.next.is_some() {
@@ -1229,6 +1267,7 @@ impl Worker {
                 self.stop_requested = false;
                 // Cualquier Play anterior pendiente queda superado: su reply se ignora.
                 self.play_pending = None;
+                self.stale_start_hint = false;
                 // Un `start-file` cuyo `file-loaded` todavía no llegó pertenece
                 // a una carga que este Play reemplaza: su id queda superado,
                 // pero se conserva el hint para reconocer ese `file-loaded`
@@ -1363,6 +1402,7 @@ impl Worker {
                 self.current_pending_load = None;
                 self.play_pending = None;
                 self.start_hint = None;
+                self.stale_start_hint = false;
                 self.retire_all_manifests();
                 if self.session.is_some() {
                     let _ = self.send_lines(&[mpv::stop_line()]).await;
@@ -4405,6 +4445,68 @@ mod tests {
         })
         .await;
         assert_eq!(got, PlayerEvent::TrackEnded);
+
+        let outcome = handle.shutdown_blocking(Duration::from_secs(3));
+        assert_eq!(outcome, Ok(()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn worker_ignores_stale_start_file_arriving_after_play_replacement() {
+        let cache = tempfile::tempdir().unwrap();
+        let fake = FakePipe::new("stale-start");
+        let (handle, mut events) = spawn_player_with_options(
+            fake_child_exe(),
+            fake.pipe.clone(),
+            Duration::from_secs(2),
+            cache.path().to_path_buf(),
+            egui::Context::default(),
+        );
+
+        // Play A: reply con entry 1, pero su `start-file` todavía no llegó.
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 1,
+                source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
+            })
+            .unwrap();
+        let mut conn = fake.accept().await;
+        let (rid_a, _) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_a, Some(1)).await;
+
+        // Play B reemplaza a A antes de que el worker lea el `start-file` de A.
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 2,
+                source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
+            })
+            .unwrap();
+        let (rid_b, uri_b) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(uri_b, r"C:\music\b.wav");
+
+        // El `start-file` viejo de A llega tarde (entry 1 ya superada) y luego
+        // su `file-loaded` sin id: ninguno debe emitir Started.
+        conn.send_start_file(1).await;
+        conn.send_event("file-loaded").await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            events.try_recv().is_err(),
+            "eventos tardíos de A no deben emitirse como Started de B"
+        );
+
+        // B sigue arrancando normalmente.
+        conn.send_load_accepted(rid_b, Some(2)).await;
+        conn.send_start_file(2).await;
+        conn.send_event("file-loaded").await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::Started | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::Started);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(events.try_recv().is_err(), "un solo Started para B");
 
         let outcome = handle.shutdown_blocking(Duration::from_secs(3));
         assert_eq!(outcome, Ok(()));

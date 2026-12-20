@@ -1,5 +1,5 @@
 //! Application shell: sidebar navigation, top bar, content routing, right
-//! placeholder panel and bottom now-playing placeholder.
+//! placeholder panel and the bottom now-playing bar (full window width).
 //!
 //! Every visible label comes from [`crate::i18n::strings`]; this module never
 //! hardcodes user-facing copy.
@@ -14,7 +14,6 @@ use crate::i18n::{self, Strings};
 use crate::ui::theme;
 
 pub const SIDEBAR_WIDTH: f32 = 232.0;
-pub const NOW_PLAYING_HEIGHT: f32 = 92.0;
 pub const RIGHT_PANEL_WIDTH: f32 = 280.0;
 pub const TOP_BAR_HEIGHT: f32 = 56.0;
 
@@ -132,11 +131,17 @@ pub(crate) fn view_title(view: &View, s: &'static Strings) -> String {
 /// Paints the whole application shell into the root `ui` provided by eframe.
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     app.drain_api_events();
+    app.drain_player_events();
     if let Some(remaining) = app.poll_session_expiry() {
         ui.ctx()
             .request_repaint_after(remaining.max(std::time::Duration::from_millis(1)));
     }
+    expire_toast(ui, app);
     let s = i18n::strings(app.lang);
+
+    // Full-width now-playing bar first so it spans the whole window bottom
+    // (side panels sit above it).
+    crate::ui::now_playing::show(ui, app);
 
     egui::Panel::left("sidebar")
         .exact_size(SIDEBAR_WIDTH)
@@ -160,17 +165,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         )
         .show(ui, |ui| right_placeholder(ui));
 
-    egui::Panel::bottom("now_playing")
-        .exact_size(NOW_PLAYING_HEIGHT)
-        .resizable(false)
-        .show_separator_line(false)
-        .frame(
-            egui::Frame::new()
-                .fill(theme::SURFACE_ELEVATED)
-                .inner_margin(Margin::symmetric(24, 16)),
-        )
-        .show(ui, |ui| now_playing(ui, s));
-
     egui::Panel::top("top_bar")
         .exact_size(TOP_BAR_HEIGHT)
         .resizable(false)
@@ -191,6 +185,47 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         .show(ui, |ui| {
             persistence_banner(ui, app, s);
             content(ui, app, s);
+        });
+
+    show_toast(ui, app);
+}
+
+/// Drops an expired toast and schedules a repaint for its remaining lifetime.
+fn expire_toast(ui: &egui::Ui, app: &mut App) {
+    app.expire_toast();
+    if let Some(toast) = &app.toast {
+        let remaining = toast
+            .expires_at
+            .saturating_duration_since(std::time::Instant::now());
+        ui.ctx().request_repaint_after(remaining);
+    }
+}
+
+/// Floating toast anchored above the now-playing bar.
+fn show_toast(ui: &egui::Ui, app: &App) {
+    let Some(toast) = app.toast.as_ref() else {
+        return;
+    };
+    egui::Area::new(egui::Id::unique("app_toast"))
+        .anchor(
+            Align2::RIGHT_BOTTOM,
+            [-24.0, -(crate::ui::now_playing::NOW_PLAYING_HEIGHT + 16.0)],
+        )
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(theme::SURFACE_ELEVATED)
+                .stroke(Stroke::new(1.0, theme::ERROR))
+                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_max_width(360.0);
+                    ui.label(
+                        RichText::new(&toast.message)
+                            .font(theme::regular(13.0))
+                            .color(theme::TEXT),
+                    );
+                });
         });
 }
 
@@ -598,72 +633,6 @@ fn right_placeholder(ui: &mut egui::Ui) {
 }
 
 // ---------------------------------------------------------------------------
-// Now-playing bar (placeholder until the player worker lands)
-// ---------------------------------------------------------------------------
-
-fn now_playing(ui: &mut egui::Ui, _s: &'static Strings) {
-    let rect = ui.max_rect();
-    let p = ui.painter();
-    let cy = rect.center().y;
-
-    // Left: cover, title and artist placeholders.
-    let cover = Rect::from_center_size(Pos2::new(rect.left() + 28.0, cy), Vec2::splat(56.0));
-    p.rect_filled(cover, CornerRadius::same(theme::RADIUS_MD), theme::SURFACE);
-    p.circle_filled(cover.center(), 11.0, theme::skeleton());
-    p.circle_filled(cover.center(), 3.0, theme::BG);
-    let tx = cover.right() + 14.0;
-    skeleton(p, tx, cy - 13.0, 132.0, 11.0, 5);
-    skeleton(p, tx, cy + 5.0, 88.0, 8.0, 4);
-
-    // Center: transport controls + seek bar.
-    let cx = rect.center().x;
-    let transport_y = cy - 9.0;
-    paint_icon_prev(p, Pos2::new(cx - 54.0, transport_y), theme::TEXT_SECONDARY);
-    paint_icon_next(p, Pos2::new(cx + 54.0, transport_y), theme::TEXT_SECONDARY);
-    p.circle_filled(Pos2::new(cx, transport_y), 18.0, theme::ACCENT);
-    paint_icon_play(p, Pos2::new(cx + 1.5, transport_y), theme::BG);
-
-    let seek_half = (rect.width() * 0.17).clamp(96.0, 150.0);
-    let seek_y = cy + 20.0;
-    let track = Rect::from_center_size(Pos2::new(cx, seek_y), Vec2::new(seek_half * 2.0, 4.0));
-    p.rect_filled(track, CornerRadius::same(2), theme::groove());
-    let progress = 0.32_f32;
-    let fill_w = track.width() * progress;
-    let fill = Rect::from_min_size(track.min, Vec2::new(fill_w, track.height()));
-    p.rect_filled(fill, CornerRadius::same(2), theme::ACCENT);
-    p.circle_filled(
-        Pos2::new(track.left() + fill_w, track.center().y),
-        5.5,
-        theme::TEXT,
-    );
-    skeleton(p, track.left() - 34.0, seek_y - 3.0, 24.0, 6.0, 3);
-    skeleton(p, track.right() + 10.0, seek_y - 3.0, 24.0, 6.0, 3);
-
-    // Right: volume.
-    let vol_track = Rect::from_min_size(
-        Pos2::new(rect.right() - 88.0, cy - 2.0),
-        Vec2::new(84.0, 4.0),
-    );
-    paint_icon_volume(
-        p,
-        Pos2::new(vol_track.left() - 18.0, cy),
-        theme::TEXT_SECONDARY,
-    );
-    p.rect_filled(vol_track, CornerRadius::same(2), theme::groove());
-    let vol = 0.7_f32;
-    let vol_fill = Rect::from_min_size(
-        vol_track.min,
-        Vec2::new(vol_track.width() * vol, vol_track.height()),
-    );
-    p.rect_filled(vol_fill, CornerRadius::same(2), theme::ACCENT);
-    p.circle_filled(
-        Pos2::new(vol_track.left() + vol_track.width() * vol, cy),
-        4.5,
-        theme::TEXT,
-    );
-}
-
-// ---------------------------------------------------------------------------
 // Painting helpers
 // ---------------------------------------------------------------------------
 
@@ -672,110 +641,6 @@ fn skeleton(p: &egui::Painter, x: f32, y: f32, w: f32, h: f32, radius: u8) {
         Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h)),
         CornerRadius::same(radius),
         theme::skeleton(),
-    );
-}
-
-fn fill_triangle(p: &egui::Painter, points: [Pos2; 3], color: Color32) {
-    p.add(egui::Shape::convex_polygon(
-        points.to_vec(),
-        color,
-        Stroke::NONE,
-    ));
-}
-
-fn paint_icon_play(p: &egui::Painter, center: Pos2, color: Color32) {
-    let s = 11.0;
-    fill_triangle(
-        p,
-        [
-            Pos2::new(center.x - s * 0.42, center.y - s * 0.60),
-            Pos2::new(center.x + s * 0.62, center.y),
-            Pos2::new(center.x - s * 0.42, center.y + s * 0.60),
-        ],
-        color,
-    );
-}
-
-fn paint_icon_prev(p: &egui::Painter, center: Pos2, color: Color32) {
-    let s = 9.0;
-    fill_triangle(
-        p,
-        [
-            Pos2::new(center.x + s * 0.55, center.y - s * 0.60),
-            Pos2::new(center.x - s * 0.45, center.y),
-            Pos2::new(center.x + s * 0.55, center.y + s * 0.60),
-        ],
-        color,
-    );
-    p.rect_filled(
-        Rect::from_center_size(
-            Pos2::new(center.x - s * 0.65, center.y),
-            Vec2::new(2.0, s * 1.2),
-        ),
-        CornerRadius::same(1),
-        color,
-    );
-}
-
-fn paint_icon_next(p: &egui::Painter, center: Pos2, color: Color32) {
-    let s = 9.0;
-    fill_triangle(
-        p,
-        [
-            Pos2::new(center.x - s * 0.55, center.y - s * 0.60),
-            Pos2::new(center.x + s * 0.45, center.y),
-            Pos2::new(center.x - s * 0.55, center.y + s * 0.60),
-        ],
-        color,
-    );
-    p.rect_filled(
-        Rect::from_center_size(
-            Pos2::new(center.x + s * 0.65, center.y),
-            Vec2::new(2.0, s * 1.2),
-        ),
-        CornerRadius::same(1),
-        color,
-    );
-}
-
-fn paint_icon_volume(p: &egui::Painter, center: Pos2, color: Color32) {
-    p.rect_filled(
-        Rect::from_center_size(Pos2::new(center.x - 4.5, center.y), Vec2::new(4.0, 5.0)),
-        CornerRadius::same(1),
-        color,
-    );
-    fill_triangle(
-        p,
-        [
-            Pos2::new(center.x + 2.0, center.y - 6.0),
-            Pos2::new(center.x + 2.0, center.y + 6.0),
-            Pos2::new(center.x - 2.5, center.y + 2.5),
-        ],
-        color,
-    );
-    fill_triangle(
-        p,
-        [
-            Pos2::new(center.x - 2.5, center.y - 2.5),
-            Pos2::new(center.x + 2.0, center.y - 6.0),
-            Pos2::new(center.x - 2.5, center.y + 2.5),
-        ],
-        color,
-    );
-    let stroke = Stroke::new(1.5, color);
-    p.line_segment(
-        [
-            Pos2::new(center.x + 5.0, center.y - 3.5),
-            Pos2::new(center.x + 7.5, center.y),
-        ],
-        stroke,
-    );
-    p.line_segment(
-        [
-            Pos2::new(center.x + 7.5, center.y),
-            Pos2::new(center.x + 5.0, center.y + 3.5),
-        ],
-        stroke,
     );
 }
 
