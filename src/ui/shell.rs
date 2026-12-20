@@ -138,7 +138,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         ui.ctx()
             .request_repaint_after(remaining.max(std::time::Duration::from_millis(1)));
     }
-    expire_toast(ui, app);
     let s = i18n::strings(app.lang);
     // Widgets without `&App` (quality badge/heart tooltips) read the active
     // language from egui temp data.
@@ -195,47 +194,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         .show(ui, |ui| {
             persistence_banner(ui, app, s);
             content(ui, app, s);
-        });
-
-    show_toast(ui, app);
-}
-
-/// Drops an expired toast and schedules a repaint for its remaining lifetime.
-fn expire_toast(ui: &egui::Ui, app: &mut App) {
-    app.expire_toast();
-    if let Some(toast) = &app.toast {
-        let remaining = toast
-            .expires_at
-            .saturating_duration_since(std::time::Instant::now());
-        ui.ctx().request_repaint_after(remaining);
-    }
-}
-
-/// Floating toast anchored above the now-playing bar.
-fn show_toast(ui: &egui::Ui, app: &App) {
-    let Some(toast) = app.toast.as_ref() else {
-        return;
-    };
-    egui::Area::new(egui::Id::unique("app_toast"))
-        .anchor(
-            Align2::RIGHT_BOTTOM,
-            [-24.0, -(crate::ui::now_playing::NOW_PLAYING_HEIGHT + 16.0)],
-        )
-        .interactable(false)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::new()
-                .fill(theme::SURFACE_ELEVATED)
-                .stroke(Stroke::new(1.0, theme::ERROR))
-                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_max_width(360.0);
-                    ui.label(
-                        RichText::new(&toast.message)
-                            .font(theme::regular(13.0))
-                            .color(theme::TEXT),
-                    );
-                });
         });
 }
 
@@ -526,6 +484,14 @@ fn content(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     }
     if matches!(app.view, View::Search) {
         crate::ui::search::show(ui, app);
+        return;
+    }
+    if let View::Album(id) = app.view {
+        crate::ui::detail::show_album(ui, app, id);
+        return;
+    }
+    if let View::Artist { id, name } = app.view.clone() {
+        crate::ui::detail::show_artist(ui, app, id, &name);
         return;
     }
     let title = view_title(&app.view, s);
@@ -1011,5 +977,76 @@ mod tests {
             !app.search.focused,
             "the Search view consumes the focus request"
         );
+    }
+
+    #[test]
+    fn signed_in_album_artist_routes_and_toast_overlay_render() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::at(
+            dir.path().join("roaming").join(crate::config::APP_DIR),
+            dir.path().join("local").join(crate::config::APP_DIR),
+        );
+        let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_event_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = crate::config::ConfigWriter::spawn(paths.clone());
+        let config = crate::config::Config {
+            access_token: Some("access".into()),
+            refresh_token: Some("refresh".into()),
+            expires_at: Some("2030-01-01T00:00:00Z".into()),
+            user_id: Some(1),
+            ..Default::default()
+        };
+        let mut app = App::new_for_tests(
+            paths,
+            config,
+            Language::En,
+            crate::api::ApiHandle { cmds },
+            api_rx,
+            writer,
+            LoginUiState::Idle,
+        );
+        let ctx = egui::Context::default();
+        let render = |app: &mut App| -> Vec<String> {
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+                ..Default::default()
+            };
+            // First frame is the new toast area's sizing pass; the second one
+            // shows the overlay above the now-playing bar.
+            let sizing = ctx.run_ui(input(), |ui| crate::ui::show(ui, app));
+            sizing.drop_without_applying_deltas();
+            let output = ctx.run_ui(input(), |ui| crate::ui::show(ui, app));
+            let texts = rendered_texts(&output);
+            output.drop_without_applying_deltas();
+            texts
+        };
+
+        // Album detail route + toast overlay after content.
+        app.open_album(5);
+        app.toast(crate::ui::toast::ToastLevel::Info, "Link copied");
+        let texts = render(&mut app);
+        assert!(
+            texts.iter().any(|text| text == "Loading…"),
+            "album route must render the detail view: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Link copied"),
+            "toast overlay must render after the shell content: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Sign in with your Tidal account")
+        );
+
+        // Artist detail route renders its header and loading tab content.
+        app.open_artist(9, "Justice".to_owned());
+        let texts = render(&mut app);
+        for expected in ["Justice", "Artist radio", "Follow", "Loading…"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "artist route missing {expected:?}: {texts:?}"
+            );
+        }
     }
 }

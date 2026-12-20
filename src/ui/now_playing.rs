@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 
 use crate::api::{StreamCodec, StreamInfo};
-use crate::app::{App, PlaybackStatus, View};
+use crate::app::{App, PlaybackStatus};
 use crate::config::{RepeatMode, RightPanelTab};
 use crate::covers::CoverSize;
 use crate::i18n::{self, Strings};
@@ -249,7 +249,7 @@ fn left_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             }
         }
         if open_album && let Some(id) = album_id {
-            app.open_view(View::Album(id));
+            app.open_album(id);
         }
     });
 }

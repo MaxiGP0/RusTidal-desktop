@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke};
 
 use crate::api::SearchKind;
-use crate::app::{App, LibraryTab, View};
+use crate::app::{App, LibraryTab};
 use crate::i18n::{self, Strings};
 use crate::search::{SEARCH_MIN_CHARS, SEARCH_TABS, TabState};
 use crate::ui::theme;
@@ -481,7 +481,7 @@ fn albums_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             } else {
                 for album in &items {
                     if widgets::show_album_row(ui, app, album) {
-                        app.open_view(View::Album(album.id));
+                        app.open_album(album.id);
                     }
                 }
             }
@@ -521,10 +521,7 @@ fn artists_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             } else {
                 for artist in &items {
                     if widgets::show_artist_row(ui, app, artist) {
-                        app.open_view(View::Artist {
-                            id: artist.id,
-                            name: artist.name.clone(),
-                        });
+                        app.open_artist(artist.id, artist.name.clone());
                     }
                 }
             }
@@ -626,7 +623,7 @@ mod tests {
     use eframe::egui::{Pos2, Rect, Shape};
 
     use crate::api::{Album, Artist, ArtistRef, Playlist, Track};
-    use crate::app::LoginUiState;
+    use crate::app::{LoginUiState, View};
     use crate::config::{APP_DIR, Config, ConfigWriter, Paths};
     use crate::i18n::Language;
 

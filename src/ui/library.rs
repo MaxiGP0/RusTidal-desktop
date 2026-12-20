@@ -292,7 +292,7 @@ fn albums_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     library::sort_albums(&mut albums, app.library_sort(LibraryTab::Albums));
     for album in &albums {
         if widgets::show_album_row(ui, app, album) {
-            app.open_view(View::Album(album.id));
+            app.open_album(album.id);
         }
     }
 }
@@ -306,10 +306,7 @@ fn artists_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     library::sort_artists(&mut artists, app.library_sort(LibraryTab::Artists));
     for artist in &artists {
         if widgets::show_artist_row(ui, app, artist) {
-            app.open_view(View::Artist {
-                id: artist.id,
-                name: artist.name.clone(),
-            });
+            app.open_artist(artist.id, artist.name.clone());
         }
     }
 }

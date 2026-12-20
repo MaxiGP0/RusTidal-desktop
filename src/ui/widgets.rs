@@ -10,6 +10,7 @@ use crate::covers::{
     CoverSize, cache_file_name, cover_bytes_uri_for_name, cover_header_valid, read_cached_cover,
 };
 use crate::i18n::{self, Language};
+use crate::ui::menus;
 use crate::ui::theme;
 
 /// egui temp-data key holding the active [`Language`] for widgets that do not
@@ -207,6 +208,28 @@ fn row_activated(ui: &egui::Ui, response: &egui::Response) -> bool {
         || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
 }
 
+/// Opens the shared row context menu anchored at the pointer. Both a secondary
+/// click anywhere over the row and a primary click on its `⋯` trigger open the
+/// same popup; a normal primary click on the row closes it again.
+fn row_context_menu(
+    row: &egui::Response,
+    open_from_more: bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let open = open_from_more || row.secondary_clicked() || row.container_secondary_clicked();
+    let set = if open {
+        Some(egui::SetOpenCommand::Bool(true))
+    } else if row.clicked() || row.double_clicked() {
+        Some(egui::SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+    egui::Popup::menu(row)
+        .open_memory(set)
+        .at_pointer_fixed()
+        .show(add_contents);
+}
+
 fn two_line_text(
     ui: &mut egui::Ui,
     width: f32,
@@ -295,6 +318,7 @@ pub fn show_track_row(
     );
     let subtitle = track_subtitle(track);
     two_line_text(&mut child, text_w, &track.title, &subtitle, 13.5, 12.0);
+    let mut more_clicked = false;
     child.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let more = ui
@@ -308,7 +332,7 @@ pub fn show_track_row(
                 .min_size(Vec2::splat(28.0)),
             )
             .on_hover_text(strings.more_actions);
-        let _more_clicked = more.clicked(); // Task 14 opens the shared menu here.
+        more_clicked = more.clicked();
         let toggle_enabled = membership_known(app, LibraryTab::Tracks);
         let active = app.is_track_favorite(track.id);
         let toggled = std::cell::Cell::new(false);
@@ -323,22 +347,25 @@ pub fn show_track_row(
                 .color(theme::TEXT_SECONDARY),
         );
     });
-    // Task 14 hooks the right-click context menu onto `row`.
     let requested = row_activated(ui, &row);
+    row_context_menu(&row, more_clicked, |ui| {
+        menus::track_context_menu(ui, app, track);
+    });
     if requested && actions.play_on_double_click {
         app.play_now(std::slice::from_ref(track), 0, false);
     }
     requested
 }
 
-/// Album row: 48 px cover, title, artist, quality badge and inline heart
-/// (`set_album_favorite`). Returns true when double-clicked or activated with
-/// Enter.
+/// Album row: 48 px cover, title, artist, quality badge, inline heart
+/// (`set_album_favorite`) and the `⋯` / right-click shared album menu. Returns
+/// true when double-clicked or activated with Enter.
 pub fn show_album_row(ui: &mut egui::Ui, app: &mut App, album: &Album) -> bool {
+    let strings = i18n::strings(app.lang);
     let (rect, row) = allocate_row(ui, MEDIA_ROW_HEIGHT);
     let mut child = row_contents(ui, rect, ("album", album.id));
     let total = child.available_width();
-    let fixed = MEDIA_COVER_PX + 50.0 + 28.0 + 3.0 * 10.0;
+    let fixed = MEDIA_COVER_PX + 50.0 + 28.0 + 28.0 + 4.0 * 10.0;
     let text_w = (total - fixed).max(80.0);
     show_cover(
         &mut child,
@@ -356,8 +383,21 @@ pub fn show_album_row(ui: &mut egui::Ui, app: &mut App, album: &Album) -> bool {
         14.0,
         12.5,
     );
+    let mut more_clicked = false;
     child.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        let more = ui
+            .add(
+                egui::Button::new(
+                    RichText::new("⋯")
+                        .font(theme::regular(16.0))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .frame(false)
+                .min_size(Vec2::splat(28.0)),
+            )
+            .on_hover_text(strings.more_actions);
+        more_clicked = more.clicked();
         let toggle_enabled = membership_known(app, LibraryTab::Albums);
         let active = app.is_album_favorite(album.id);
         let toggled = std::cell::Cell::new(false);
@@ -367,7 +407,11 @@ pub fn show_album_row(ui: &mut egui::Ui, app: &mut App, album: &Album) -> bool {
         }
         quality_badge(ui, album.quality_badge());
     });
-    row_activated(ui, &row)
+    let requested = row_activated(ui, &row);
+    row_context_menu(&row, more_clicked, |ui| {
+        menus::album_context_menu(ui, app, album);
+    });
+    requested
 }
 
 /// Artist row: circular picture (when present), name and inline follow heart
@@ -401,14 +445,16 @@ pub fn show_artist_row(ui: &mut egui::Ui, app: &mut App, artist: &Artist) -> boo
     row_activated(ui, &row)
 }
 
-/// Playlist row: 48 px cover, title, optional track count. Returns true when
-/// double-clicked or activated with Enter.
+/// Playlist row: 48 px cover, title, optional track count and the `⋯` /
+/// right-click shared playlist menu. Returns true when double-clicked or
+/// activated with Enter.
 pub fn show_playlist_row(ui: &mut egui::Ui, app: &mut App, playlist: &Playlist) -> bool {
     let strings = i18n::strings(app.lang);
     let (rect, row) = allocate_row(ui, MEDIA_ROW_HEIGHT);
     let mut child = row_contents(ui, rect, ("playlist", playlist.uuid.as_str()));
     let total = child.available_width();
-    let text_w = (total - MEDIA_COVER_PX - 10.0).max(80.0);
+    let fixed = MEDIA_COVER_PX + 28.0 + 30.0 + 2.0 * 10.0;
+    let text_w = (total - fixed).max(80.0);
     show_cover(
         &mut child,
         app,
@@ -426,7 +472,27 @@ pub fn show_playlist_row(ui: &mut egui::Ui, app: &mut App, playlist: &Playlist) 
         })
         .unwrap_or_default();
     two_line_text(&mut child, text_w, &playlist.title, &subtitle, 14.0, 12.5);
-    row_activated(ui, &row)
+    let mut more_clicked = false;
+    child.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+        let more = ui
+            .add(
+                egui::Button::new(
+                    RichText::new("⋯")
+                        .font(theme::regular(16.0))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .frame(false)
+                .min_size(Vec2::splat(28.0)),
+            )
+            .on_hover_text(strings.more_actions);
+        more_clicked = more.clicked();
+    });
+    let requested = row_activated(ui, &row);
+    let kind = playlist.kind(&app.library.owned_ids);
+    row_context_menu(&row, more_clicked, |ui| {
+        menus::playlist_context_menu(ui, app, playlist, kind);
+    });
+    requested
 }
 
 /// `bytes://` URI under which a cached cover is registered with egui, so
@@ -1251,6 +1317,283 @@ mod tests {
             );
         }
         assert_eq!(activations, (false, false, false));
+        output.drop_without_applying_deltas();
+    }
+
+    fn text_center(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+        fn walk(shape: &Shape, needle: &str, out: &mut Option<Pos2>) {
+            match shape {
+                Shape::Text(text) => {
+                    if out.is_none() && text.galley.text() == needle {
+                        *out = Some(text.pos + text.galley.size() / 2.0);
+                    }
+                }
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn menu_test_track() -> Track {
+        Track {
+            id: 7,
+            title: "Lanterns".to_owned(),
+            duration: 238,
+            artists: vec![crate::api::ArtistRef {
+                name: "Band".to_owned(),
+            }],
+            album: Some(Album {
+                id: 9,
+                title: "Record".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn plain_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 400.0))),
+            ..Default::default()
+        }
+    }
+
+    fn pointer_input(
+        pos: Pos2,
+        button: egui::PointerButton,
+        pressed: bool,
+        move_first: bool,
+    ) -> egui::RawInput {
+        let mut events = Vec::new();
+        if move_first {
+            events.push(egui::Event::PointerMoved(pos));
+        }
+        events.push(egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        });
+        egui::RawInput {
+            events,
+            ..plain_input()
+        }
+    }
+
+    fn run_row_frame(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        app: &mut App,
+        draw: impl Fn(&mut egui::Ui, &mut App),
+    ) -> egui::FullOutput {
+        ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| draw(ui, app));
+        })
+    }
+
+    #[test]
+    fn track_row_overflow_and_right_click_open_shared_menu_and_act() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let track = menu_test_track();
+        let ctx = egui::Context::default();
+        let draw = |ui: &mut egui::Ui, app: &mut App| {
+            show_track_row(
+                ui,
+                app,
+                &track,
+                Some(1),
+                TrackRowActions {
+                    play_on_double_click: false,
+                },
+            );
+        };
+
+        // Static frame: the `⋯` trigger is present.
+        let output = run_row_frame(&ctx, plain_input(), &mut app, draw);
+        let more_pos = text_center(&output, "⋯").expect("overflow trigger rendered");
+        output.drop_without_applying_deltas();
+
+        // Press + release on `⋯` opens the popup (first frame is egui's
+        // sizing pass; the next frame paints the shared menu items).
+        let output = run_row_frame(
+            &ctx,
+            pointer_input(more_pos, egui::PointerButton::Primary, true, true),
+            &mut app,
+            draw,
+        );
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(
+            &ctx,
+            pointer_input(more_pos, egui::PointerButton::Primary, false, false),
+            &mut app,
+            draw,
+        );
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(&ctx, plain_input(), &mut app, draw);
+        let texts = rendered_texts(&output);
+        for expected in [
+            "Play",
+            "Play next",
+            "Add to queue",
+            "Add to playlist…",
+            "Copy Tidal link",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "overflow menu missing {expected:?}: {texts:?}"
+            );
+        }
+
+        // Clicking a menu item performs the action and closes the popup.
+        let item_pos = text_center(&output, "Add to playlist…").expect("menu item position");
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(
+            &ctx,
+            pointer_input(item_pos, egui::PointerButton::Primary, true, true),
+            &mut app,
+            draw,
+        );
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(
+            &ctx,
+            pointer_input(item_pos, egui::PointerButton::Primary, false, false),
+            &mut app,
+            draw,
+        );
+        output.drop_without_applying_deltas();
+        assert_eq!(app.pending_add_to_playlist, Some(7));
+        let output = run_row_frame(&ctx, plain_input(), &mut app, draw);
+        assert!(
+            !rendered_texts(&output)
+                .iter()
+                .any(|text| text == "Add to playlist…"),
+            "the menu must close after clicking an item"
+        );
+        output.drop_without_applying_deltas();
+
+        // Right-clicking the row opens the same shared menu.
+        let ctx2 = egui::Context::default();
+        let mut app2 = test_app(&dir);
+        let output = run_row_frame(&ctx2, plain_input(), &mut app2, draw);
+        let row_pos = text_center(&output, "Lanterns").expect("row title rendered");
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(
+            &ctx2,
+            pointer_input(row_pos, egui::PointerButton::Secondary, true, true),
+            &mut app2,
+            draw,
+        );
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(
+            &ctx2,
+            pointer_input(row_pos, egui::PointerButton::Secondary, false, false),
+            &mut app2,
+            draw,
+        );
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(&ctx2, plain_input(), &mut app2, draw);
+        let texts = rendered_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "Play next")
+                && texts.iter().any(|text| text == "Copy Tidal link"),
+            "right-click must open the shared track menu: {texts:?}"
+        );
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn album_and_playlist_rows_expose_overflow_shared_menus() {
+        let dir = tempfile::tempdir().unwrap();
+        let album = Album {
+            id: 9,
+            title: "Discovery".to_owned(),
+            artist: Some(crate::api::ArtistRef {
+                name: "Daft Punk".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let playlist = Playlist {
+            uuid: "p-1".to_owned(),
+            title: "Roadtrip".to_owned(),
+            playlist_type: Some("TIDAL".to_owned()),
+            number_of_tracks: Some(4),
+            ..Default::default()
+        };
+
+        // Album row `⋯` opens the shared album menu.
+        let mut app = test_app(&dir);
+        let ctx = egui::Context::default();
+        let album_draw = |ui: &mut egui::Ui, app: &mut App| {
+            show_album_row(ui, app, &album);
+        };
+        let output = run_row_frame(&ctx, plain_input(), &mut app, album_draw);
+        let pos = text_center(&output, "⋯").expect("album overflow trigger");
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(
+            &ctx,
+            pointer_input(pos, egui::PointerButton::Primary, true, true),
+            &mut app,
+            album_draw,
+        );
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(
+            &ctx,
+            pointer_input(pos, egui::PointerButton::Primary, false, false),
+            &mut app,
+            album_draw,
+        );
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(&ctx, plain_input(), &mut app, album_draw);
+        let texts = rendered_texts(&output);
+        for expected in ["Play", "Add to queue", "Copy Tidal link"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "album overflow menu missing {expected:?}: {texts:?}"
+            );
+        }
+        output.drop_without_applying_deltas();
+
+        // Playlist row `⋯` opens the shared playlist menu.
+        let ctx2 = egui::Context::default();
+        let mut app2 = test_app(&dir);
+        let playlist_draw = |ui: &mut egui::Ui, app: &mut App| {
+            show_playlist_row(ui, app, &playlist);
+        };
+        let output = run_row_frame(&ctx2, plain_input(), &mut app2, playlist_draw);
+        let pos = text_center(&output, "⋯").expect("playlist overflow trigger");
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(
+            &ctx2,
+            pointer_input(pos, egui::PointerButton::Primary, true, true),
+            &mut app2,
+            playlist_draw,
+        );
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(
+            &ctx2,
+            pointer_input(pos, egui::PointerButton::Primary, false, false),
+            &mut app2,
+            playlist_draw,
+        );
+        output.drop_without_applying_deltas();
+        let output = run_row_frame(&ctx2, plain_input(), &mut app2, playlist_draw);
+        let texts = rendered_texts(&output);
+        for expected in ["Open", "Play", "Shuffle"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "playlist overflow menu missing {expected:?}: {texts:?}"
+            );
+        }
         output.drop_without_applying_deltas();
     }
 }
