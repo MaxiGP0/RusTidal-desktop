@@ -7,12 +7,12 @@
 //! worker writes the image atomically and calls `request_repaint()` so the next
 //! frame picks up the cached file.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use tokio::sync::{Semaphore, mpsc};
@@ -35,6 +35,103 @@ pub const MAX_COVER_BYTES: u64 = 4 * 1024 * 1024;
 /// After every successful download the oldest files (by modification time)
 /// are evicted until the cache fits this budget again.
 pub const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// How long a cover whose fetch failed is skipped before another attempt is
+/// allowed. Prevents a repainting UI (the playing bar repaints every 250 ms)
+/// from re-requesting a failing origin several times per second.
+pub const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Age beyond which a `.tmp` staging file is considered abandoned by a crashed
+/// writer and reclaimed by pruning/startup sweeps. One hour is far above any
+/// legitimate cover write (bounded ≤ 4 MiB local write + fsync), so fresh
+/// staging files of concurrently running instances are never touched.
+pub const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Trusted TIDAL artwork host suffix: `tidal.com` and any subdomain (the fixed
+/// CDN mapping points at `resources.tidal.com`).
+const TRUSTED_COVER_HOST: &str = "tidal.com";
+
+/// True when `url` is an HTTPS URL on a TIDAL-operated host (`tidal.com` or a
+/// `*.tidal.com` subdomain such as `resources.tidal.com`), with no userinfo
+/// and no non-default port.
+///
+/// Artwork destinations come from TIDAL metadata: either a dashed image id
+/// mapped to the fixed `https://resources.tidal.com/images/...` CDN or a full
+/// `https` URL. Restricting downloads to TIDAL hosts stops metadata from
+/// steering the cover worker at arbitrary endpoints (SSRF). The host rule is a
+/// label-boundary suffix match (`tidal.com` or `*.tidal.com`) after
+/// lowercasing and trimming a trailing root dot, so lookalikes such as
+/// `tidal.com.evil.example` or `evil-tidal.com` are rejected, as are userinfo
+/// tricks (`https://resources.tidal.com@evil.example/x.jpg`).
+pub fn is_trusted_cover_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == TRUSTED_COVER_HOST || host.ends_with(&format!(".{TRUSTED_COVER_HOST}"))
+}
+
+/// Test-only destination: plain HTTP on the IPv4 loopback with no userinfo
+/// (mock servers in unit tests). Never accepted by production
+/// [`CoverCache::new`], whose config keeps loopback disabled.
+fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.host_str() == Some("127.0.0.1")
+}
+
+/// Internal cache configuration. Production uses [`CacheConfig::default`]
+/// through [`CoverCache::new`]; tests may relax loopback destinations, shorten
+/// the failure backoff or lower the disk budget.
+#[derive(Clone, Debug)]
+struct CacheConfig {
+    max_cache_bytes: u64,
+    failure_backoff: Duration,
+    /// Test/internal switch that additionally allows `http://127.0.0.1` URLs
+    /// (loopback mock servers). Always `false` for production [`CoverCache::new`].
+    allow_loopback_http: bool,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            max_cache_bytes: MAX_CACHE_BYTES,
+            failure_backoff: FAILURE_BACKOFF,
+            allow_loopback_http: false,
+        }
+    }
+}
+
+impl CacheConfig {
+    fn destination_allowed(&self, url: &str) -> bool {
+        is_trusted_cover_url(url) || (self.allow_loopback_http && is_loopback_http_url(url))
+    }
+}
+
+#[cfg(test)]
+impl CacheConfig {
+    fn for_loopback_tests() -> Self {
+        Self {
+            allow_loopback_http: true,
+            failure_backoff: Duration::from_millis(60),
+            ..Self::default()
+        }
+    }
+}
 
 /// Network timeouts for a single cover download so a stuck connection never
 /// pins a worker slot forever.
@@ -240,15 +337,57 @@ pub(crate) fn read_cached_cover(path: &Path) -> std::io::Result<Vec<u8>> {
     read_bounded_file(path, MAX_COVER_BYTES)
 }
 
+/// `bytes://` URI under which egui caches the cover stored as `file_name`.
+/// Shared by the widget (include/render) and the cache worker (`forget_image`
+/// when pruning/clearing) so both always agree on the identifier.
+pub(crate) fn cover_bytes_uri_for_name(file_name: &str) -> String {
+    format!("bytes://{file_name}")
+}
+
 struct FetchJob {
     cover: String,
     size: CoverSize,
     path: PathBuf,
     /// Cache file name: pending-set key and safe log label.
     name: String,
+    /// Work generation captured by `get`; jobs from an older generation are
+    /// dropped before any network contact and never publish.
+    generation: u64,
 }
 
-type SharedPending = Arc<Mutex<HashSet<String>>>;
+/// Shared state between the [`CoverCache`] handle and the worker tasks.
+struct CacheShared {
+    /// Cache file names queued or in flight for the current generation.
+    pending: HashSet<String>,
+    /// Per-cover failure cooldown: another fetch for the key is not queued
+    /// until after the stored instant.
+    cooldowns: HashMap<String, Instant>,
+    /// Bumped by [`CoverCache::cancel_pending`]; jobs carry the generation
+    /// that queued them.
+    generation: u64,
+}
+
+impl CacheShared {
+    fn new() -> Self {
+        Self {
+            pending: HashSet::new(),
+            cooldowns: HashMap::new(),
+            generation: 0,
+        }
+    }
+}
+
+type Shared = Arc<Mutex<CacheShared>>;
+
+fn shared_guard(shared: &Shared) -> MutexGuard<'_, CacheShared> {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn gate_guard(gate: &Mutex<()>) -> MutexGuard<'_, ()> {
+    gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Disk-backed cover cache with a background download worker.
 ///
@@ -257,35 +396,51 @@ type SharedPending = Arc<Mutex<HashSet<String>>>;
 /// shutdown never blocks on a stalled resolver or in-flight request.
 pub struct CoverCache {
     dir: PathBuf,
-    pending: SharedPending,
+    /// egui context used to forget image state when entries are invalidated,
+    /// cleared or pruned, and to request a repaint after a download lands.
+    ctx: egui::Context,
+    shared: Shared,
+    /// Serializes publication with [`CoverCache::cancel_pending`] so a revoked
+    /// generation can never publish after cancellation returns.
+    publish_gate: Arc<Mutex<()>>,
     tx: Option<mpsc::UnboundedSender<FetchJob>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CoverCache {
     /// Creates `cache_dir` (best effort) and spawns the background fetch
-    /// worker. `ctx` is only used to request a repaint after a download lands.
+    /// worker. Production downloads are restricted to trusted HTTPS TIDAL
+    /// hosts, failed covers back off for [`FAILURE_BACKOFF`], and disk usage is
+    /// kept under [`MAX_CACHE_BYTES`].
     pub fn new(cache_dir: PathBuf, ctx: egui::Context) -> Self {
-        Self::new_with_max_bytes(cache_dir, ctx, MAX_CACHE_BYTES)
+        Self::with_config(cache_dir, ctx, CacheConfig::default())
     }
 
-    /// Test hook: same as [`new`](Self::new) with a custom disk budget so cache
-    /// pruning can be exercised without writing [`MAX_CACHE_BYTES`] of data.
-    fn new_with_max_bytes(cache_dir: PathBuf, ctx: egui::Context, max_cache_bytes: u64) -> Self {
+    /// Test-only constructor used by `App::new_for_tests`: allows loopback
+    /// HTTP destinations (local mock servers) and shortens failure backoff.
+    #[cfg(test)]
+    pub(crate) fn new_for_tests(cache_dir: PathBuf, ctx: egui::Context) -> Self {
+        Self::with_config(cache_dir, ctx, CacheConfig::for_loopback_tests())
+    }
+
+    fn with_config(cache_dir: PathBuf, ctx: egui::Context, config: CacheConfig) -> Self {
         if let Err(err) = std::fs::create_dir_all(&cache_dir) {
             tracing::warn!(
                 "no se pudo crear la carpeta de portadas {}: {err}",
                 cache_dir.display()
             );
         }
-        let pending: SharedPending = Arc::new(Mutex::new(HashSet::new()));
+        let shared: Shared = Arc::new(Mutex::new(CacheShared::new()));
+        let publish_gate = Arc::new(Mutex::new(()));
         let (tx, rx) = mpsc::unbounded_channel();
         let dir = Arc::new(cache_dir.clone());
         let spawned = {
-            let pending = pending.clone();
+            let shared = shared.clone();
+            let publish_gate = publish_gate.clone();
+            let ctx = ctx.clone();
             std::thread::Builder::new()
                 .name("cover-cache".to_owned())
-                .spawn(move || run_worker(rx, ctx, pending, dir, max_cache_bytes))
+                .spawn(move || run_worker(rx, ctx, shared, publish_gate, dir, config))
         };
         let (tx, worker) = match spawned {
             Ok(handle) => (Some(tx), Some(handle)),
@@ -296,7 +451,9 @@ impl CoverCache {
         };
         Self {
             dir: cache_dir,
-            pending,
+            ctx,
+            shared,
+            publish_gate,
             tx,
             worker,
         }
@@ -306,7 +463,9 @@ impl CoverCache {
     ///
     /// On a miss the download is queued once (deduplicated across concurrent
     /// callers and frames) and `None` is returned; the worker repaints when the
-    /// file is ready. Blank identifiers never queue anything.
+    /// file is ready. Blank identifiers never queue anything. While a failed
+    /// cover is inside its failure cooldown, `get` returns `None` without
+    /// contacting the origin or queueing a retry.
     pub fn get(&self, cover: &str, size: CoverSize) -> Option<PathBuf> {
         let cover = cover.trim();
         if cover.is_empty() {
@@ -317,51 +476,86 @@ impl CoverCache {
             return Some(path);
         }
         let name = cache_file_name(cover, size);
-        {
-            let mut pending = pending_guard(&self.pending);
-            if !pending.insert(name.clone()) {
+        let generation = {
+            let mut state = shared_guard(&self.shared);
+            if state.pending.contains(&name) {
                 return None;
             }
+            if let Some(retry_at) = state.cooldowns.get(&name).copied() {
+                if retry_at > Instant::now() {
+                    return None;
+                }
+                state.cooldowns.remove(&name);
+            }
+            state.pending.insert(name.clone());
             // The worker writes the file before removing the pending key. If a
             // download finished between our stat above and this insert, the
             // file already exists: serve it instead of queueing a redundant
             // fetch.
             if path.is_file() {
-                pending.remove(&name);
+                state.pending.remove(&name);
                 return Some(path);
             }
-        }
+            state.generation
+        };
         let job = FetchJob {
             cover: cover.to_owned(),
             size,
             path,
             name: name.clone(),
+            generation,
         };
         let sent = self.tx.as_ref().is_some_and(|tx| tx.send(job).is_ok());
         if !sent {
-            pending_guard(&self.pending).remove(&name);
+            let mut state = shared_guard(&self.shared);
+            if state.generation == generation {
+                state.pending.remove(&name);
+            }
             tracing::debug!("el worker de portadas no está disponible");
         }
         None
     }
 
-    /// Removes the cached file for `cover` at `size` (if present) so the next
-    /// [`get`](Self::get) queues a fresh download. Pending/in-flight downloads
-    /// are left untouched, so deduplication still holds. Used by the UI when a
-    /// cached entry is unreadable, oversized, or fails image validation or
-    /// decoding.
+    /// Removes the cached file for `cover` at `size` (if present), clears its
+    /// failure cooldown and forgets its egui image state so the next
+    /// [`get`](Self::get) queues a fresh download and decodes it afresh.
+    /// Pending/in-flight downloads are left untouched, so deduplication still
+    /// holds. Used by the UI when a cached entry is unreadable, oversized, or
+    /// fails image validation or decoding.
     pub fn invalidate(&self, cover: &str, size: CoverSize) {
         let cover = cover.trim();
         if cover.is_empty() {
             return;
         }
         let name = cache_file_name(cover, size);
+        // Explicit invalidation lifts any failure backoff so recovery can start
+        // immediately.
+        shared_guard(&self.shared).cooldowns.remove(&name);
         let path = self.dir.join(&name);
         match std::fs::remove_file(&path) {
             Ok(()) => tracing::debug!("portada inválida descartada: {name}"),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => tracing::debug!("no se pudo descartar la portada {name}: {err}"),
         }
+        self.ctx.forget_image(&cover_bytes_uri_for_name(&name));
+    }
+
+    /// Revokes all accepted cover work and starts a new work generation:
+    /// queued jobs abort before any network contact, in-flight jobs never
+    /// publish, and pending/cooldown bookkeeping is cleared. New `get` calls
+    /// afterwards queue fresh work under the new generation and behave
+    /// normally. Called when the playback session ends (sign-out, session
+    /// expiry, fresh login) so artwork interest from the old session cannot
+    /// outlive it.
+    pub fn cancel_pending(&self) {
+        // Taking the publication gate waits for any publish already in
+        // progress; after the generation bump no old-generation job can enter
+        // the publish section again.
+        let _gate = gate_guard(&self.publish_gate);
+        let mut state = shared_guard(&self.shared);
+        state.generation = state.generation.wrapping_add(1);
+        state.pending.clear();
+        state.cooldowns.clear();
     }
 
     #[allow(dead_code)] // Used by the Settings view cache summary (Task 20).
@@ -396,8 +590,10 @@ impl CoverCache {
     }
 
     /// Deletes every cached file under the cache directory (including stray
-    /// subdirectories) while keeping the directory itself. In-flight downloads
-    /// are not cancelled and may repopulate their file when they finish.
+    /// subdirectories) while keeping the directory itself, forgets the egui
+    /// image state for removed cover files and clears failure cooldowns.
+    /// In-flight downloads are not cancelled and may repopulate their file
+    /// when they finish.
     #[allow(dead_code)] // "Clear cache" action in Settings (Task 20).
     pub fn clear(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.dir)
@@ -412,6 +608,13 @@ impl CoverCache {
             let file_type = entry
                 .file_type()
                 .with_context(|| format!("no se pudo inspeccionar {}", path.display()))?;
+            let forget_name = if file_type.is_file() {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
             let result = if file_type.is_dir() {
                 std::fs::remove_dir_all(&path)
             } else {
@@ -425,7 +628,12 @@ impl CoverCache {
                         .with_context(|| format!("no se pudo borrar {}", path.display()));
                 }
             }
+            if let Some(name) = forget_name {
+                self.ctx.forget_image(&cover_bytes_uri_for_name(&name));
+            }
         }
+        // A cleared cache holds no failed-cover cooldowns any more.
+        shared_guard(&self.shared).cooldowns.clear();
         Ok(())
     }
 
@@ -444,12 +652,6 @@ impl Drop for CoverCache {
             let _ = worker.join();
         }
     }
-}
-
-fn pending_guard(pending: &SharedPending) -> MutexGuard<'_, HashSet<String>> {
-    pending
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Tears down a finished worker runtime without waiting for blocking pool work.
@@ -560,16 +762,25 @@ fn target_is_usable_cover(target: &Path) -> bool {
 }
 
 /// Evicts cached cover files (oldest modification time first) until the total
-/// size of the regular files directly inside `dir` is at most `max_bytes`.
+/// size of the regular files directly inside `dir` is at most `max_bytes`, and
+/// reclaims abandoned `.tmp` staging files older than [`STALE_TEMP_AGE`].
 ///
-/// `keep` (the cover just published) is never evicted. `.tmp` staging files
-/// belong to in-flight publications (possibly in other instances) and are
-/// skipped. Races with other instances (already removed files, files that
-/// cannot be deleted right now) are ignored so the loop always terminates.
-fn prune_cache(dir: &Path, max_bytes: u64, keep: Option<&Path>) {
+/// Returns every file path removed (pruned covers and reclaimed staging
+/// files), so the worker can forget the corresponding egui image state with
+/// `ctx.forget_image`.
+///
+/// `keep` (the cover just published) is never evicted. Fresh `.tmp` staging
+/// files belong to in-flight publications (possibly in other instances) and
+/// are skipped; stale ones are removed before the budget is evaluated so they
+/// never count against it. Races with other instances (already removed files,
+/// files that cannot be deleted right now) are ignored so the loop always
+/// terminates.
+fn prune_cache(dir: &Path, max_bytes: u64, keep: Option<&Path>) -> Vec<PathBuf> {
+    let mut removed: Vec<PathBuf> = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return removed;
     };
+    let now = std::time::SystemTime::now();
     let mut total: u64 = 0;
     let mut candidates: Vec<(std::time::SystemTime, PathBuf, u64)> = Vec::new();
     for entry in entries.flatten() {
@@ -584,34 +795,58 @@ fn prune_cache(dir: &Path, max_bytes: u64, keep: Option<&Path>) {
         };
         let path = entry.path();
         let len = meta.len();
-        total = total.saturating_add(len);
+        let modified = meta.modified().ok();
         let is_staging = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"));
-        if is_staging || keep == Some(path.as_path()) {
+        if is_staging {
+            // Reclaim abandoned staging files from crashed writers once they
+            // are safely older than STALE_TEMP_AGE. Fresh staging files belong
+            // to active writers (possibly other instances) and are left alone.
+            let stale = modified.is_some_and(|modified| {
+                now.duration_since(modified)
+                    .is_ok_and(|age| age >= STALE_TEMP_AGE)
+            });
+            if stale {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => removed.push(path),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => removed.push(path),
+                    Err(_) => total = total.saturating_add(len),
+                }
+            } else {
+                total = total.saturating_add(len);
+            }
             continue;
         }
-        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        total = total.saturating_add(len);
+        if keep == Some(path.as_path()) {
+            continue;
+        }
+        let modified = modified.unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         candidates.push((modified, path, len));
     }
-    if total <= max_bytes {
-        return;
-    }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    for (_modified, path, len) in candidates {
-        if total <= max_bytes {
-            break;
-        }
-        match std::fs::remove_file(&path) {
-            Ok(()) => total = total.saturating_sub(len),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                total = total.saturating_sub(len);
+    if total > max_bytes {
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_modified, path, len) in candidates {
+            if total <= max_bytes {
+                break;
             }
-            Err(_) => {
-                // Locked/transient failure: leave it and try the next oldest.
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    total = total.saturating_sub(len);
+                    removed.push(path);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    total = total.saturating_sub(len);
+                    removed.push(path);
+                }
+                Err(_) => {
+                    // Locked/transient failure: leave it and try the next oldest.
+                }
             }
         }
     }
+    removed
 }
 
 /// Worker thread entry point: builds the current-thread Tokio runtime and HTTP
@@ -619,10 +854,19 @@ fn prune_cache(dir: &Path, max_bytes: u64, keep: Option<&Path>) {
 fn run_worker(
     mut rx: mpsc::UnboundedReceiver<FetchJob>,
     ctx: egui::Context,
-    pending: SharedPending,
+    shared: Shared,
+    publish_gate: Arc<Mutex<()>>,
     dir: Arc<PathBuf>,
-    max_cache_bytes: u64,
+    config: CacheConfig,
 ) {
+    // Startup sweep: reclaim abandoned staging files and enforce the disk
+    // budget before accepting jobs; release any egui image state for removed
+    // covers (the context is normally empty at startup, but tests may reuse it).
+    for path in prune_cache(&dir, config.max_cache_bytes, None) {
+        if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            ctx.forget_image(&cover_bytes_uri_for_name(name));
+        }
+    }
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -630,7 +874,9 @@ fn run_worker(
         Ok(runtime) => runtime,
         Err(err) => {
             tracing::warn!("no se pudo crear el runtime de portadas: {err}");
-            pending_guard(&pending).clear();
+            let mut state = shared_guard(&shared);
+            state.pending.clear();
+            state.cooldowns.clear();
             return;
         }
     };
@@ -638,6 +884,18 @@ fn run_worker(
         let client = match reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
+            .redirect({
+                let route_config = config.clone();
+                reqwest::redirect::Policy::custom(move |attempt| {
+                    if attempt.previous().len() >= 4 {
+                        attempt.error("too many cover redirects")
+                    } else if route_config.destination_allowed(attempt.url().as_str()) {
+                        attempt.follow()
+                    } else {
+                        attempt.error("untrusted cover redirect destination")
+                    }
+                })
+            })
             .build()
         {
             Ok(client) => client,
@@ -646,7 +904,9 @@ fn run_worker(
                     "no se pudo crear el cliente HTTP de portadas: {}",
                     err.without_url()
                 );
-                pending_guard(&pending).clear();
+                let mut state = shared_guard(&shared);
+                state.pending.clear();
+                state.cooldowns.clear();
                 return;
             }
         };
@@ -655,23 +915,71 @@ fn run_worker(
             let semaphore = semaphore.clone();
             let client = client.clone();
             let ctx = ctx.clone();
-            let pending = pending.clone();
+            let shared = shared.clone();
+            let publish_gate = publish_gate.clone();
             let dir = dir.clone();
+            let config = config.clone();
             tokio::spawn(async move {
                 let Ok(_permit) = semaphore.acquire_owned().await else {
-                    pending_guard(&pending).remove(&job.name);
+                    let mut state = shared_guard(&shared);
+                    if state.generation == job.generation {
+                        state.pending.remove(&job.name);
+                    }
                     return;
                 };
-                let stored = fetch_and_store(&client, &job).await;
-                // Clear pending on every outcome so a failed fetch is retried
-                // by a later `get`; only success changes the rendered UI.
-                pending_guard(&pending).remove(&job.name);
-                if stored {
-                    // Keep disk usage bounded: evict the oldest covers beyond
-                    // the budget, never the file just published.
-                    prune_cache(&dir, max_cache_bytes, Some(&job.path));
-                    ctx.request_repaint();
+                // Queued old-generation work aborts before any network contact.
+                if shared_guard(&shared).generation != job.generation {
+                    return;
                 }
+                let Some(bytes) = download_cover(&client, &job, &config).await else {
+                    record_failure(&shared, &job, config.failure_backoff);
+                    return;
+                };
+                // Publication is serialized with `cancel_pending` through the
+                // gate: a job revoked while on the wire never writes its file,
+                // and once `cancel_pending` returns no old job can publish.
+                let published = {
+                    let _gate = gate_guard(&publish_gate);
+                    if shared_guard(&shared).generation != job.generation {
+                        None
+                    } else {
+                        let result = publish_cover_file(&job.path, &bytes);
+                        let mut state = shared_guard(&shared);
+                        // `cancel_pending` needs the gate we hold, so the
+                        // generation cannot change while this cleanup runs.
+                        match &result {
+                            Ok(()) => {
+                                tracing::debug!(
+                                    "portada {} guardada ({} bytes)",
+                                    job.name,
+                                    bytes.len()
+                                );
+                                state.pending.remove(&job.name);
+                                state.cooldowns.remove(&job.name);
+                            }
+                            Err(err) => {
+                                tracing::warn!("no se pudo guardar la portada {}: {err}", job.name);
+                                state.cooldowns.insert(
+                                    job.name.clone(),
+                                    Instant::now() + config.failure_backoff,
+                                );
+                                state.pending.remove(&job.name);
+                            }
+                        }
+                        Some(result)
+                    }
+                };
+                if !matches!(&published, Some(Ok(()))) {
+                    return;
+                }
+                // Keep disk usage bounded, releasing egui image state for every
+                // cover or abandoned staging file that was removed.
+                for path in prune_cache(&dir, config.max_cache_bytes, Some(&job.path)) {
+                    if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                        ctx.forget_image(&cover_bytes_uri_for_name(name));
+                    }
+                }
+                ctx.request_repaint();
             });
         }
     });
@@ -680,11 +988,38 @@ fn run_worker(
     shutdown_worker_runtime(runtime);
 }
 
-/// Downloads `job.cover` via its CDN/full URL and atomically stores a
-/// bounded, decodable 2xx image at `job.path`. Logs only the sanitized cache
-/// file name and URL-free error text (never query strings or credentials).
-async fn fetch_and_store(client: &reqwest::Client, job: &FetchJob) -> bool {
+/// Records a failed fetch for the job's generation: sets the retry cooldown
+/// before clearing the pending key so a concurrent or subsequent `get` always
+/// observes the cooldown and does not queue another attempt immediately.
+fn record_failure(shared: &Shared, job: &FetchJob, failure_backoff: Duration) {
+    let mut state = shared_guard(shared);
+    if state.generation != job.generation {
+        return;
+    }
+    state
+        .cooldowns
+        .insert(job.name.clone(), Instant::now() + failure_backoff);
+    state.pending.remove(&job.name);
+}
+
+/// Downloads and validates `job.cover` without touching the cache. Returns the
+/// decodable, in-bounds image bytes of a bounded 2xx response, or `None` on
+/// any failure. Untrusted destinations (see [`is_trusted_cover_url`]) are
+/// rejected before any request is sent. Logs only the sanitized cache file
+/// name, status codes, byte counts and URL-free error text.
+async fn download_cover(
+    client: &reqwest::Client,
+    job: &FetchJob,
+    config: &CacheConfig,
+) -> Option<Vec<u8>> {
     let url = cover_art_url(&job.cover, job.size.px());
+    if !config.destination_allowed(&url) {
+        tracing::debug!(
+            "la portada {} tiene un destino no permitido; no se descarga",
+            job.name
+        );
+        return None;
+    }
     let mut response = match client.get(&url).send().await {
         Ok(response) => response,
         Err(err) => {
@@ -693,7 +1028,7 @@ async fn fetch_and_store(client: &reqwest::Client, job: &FetchJob) -> bool {
                 job.name,
                 err.without_url()
             );
-            return false;
+            return None;
         }
     };
     let status = response.status();
@@ -703,7 +1038,7 @@ async fn fetch_and_store(client: &reqwest::Client, job: &FetchJob) -> bool {
             job.name,
             status.as_u16()
         );
-        return false;
+        return None;
     }
     // Reject oversized payloads up front when the server declares a length.
     if let Some(len) = response.content_length()
@@ -715,7 +1050,7 @@ async fn fetch_and_store(client: &reqwest::Client, job: &FetchJob) -> bool {
             len,
             MAX_COVER_BYTES
         );
-        return false;
+        return None;
     }
     // Stream the body with a hard byte cap instead of buffering unbounded.
     let mut bytes: Vec<u8> = Vec::new();
@@ -728,7 +1063,7 @@ async fn fetch_and_store(client: &reqwest::Client, job: &FetchJob) -> bool {
                         job.name,
                         MAX_COVER_BYTES
                     );
-                    return false;
+                    return None;
                 }
                 bytes.extend_from_slice(&chunk);
             }
@@ -739,33 +1074,24 @@ async fn fetch_and_store(client: &reqwest::Client, job: &FetchJob) -> bool {
                     job.name,
                     err.without_url()
                 );
-                return false;
+                return None;
             }
         }
     }
     if bytes.is_empty() {
         tracing::debug!("la portada {} llegó vacía", job.name);
-        return false;
+        return None;
     }
-    // Only commit real decodable artwork: a 200 with an HTML error page or a
-    // truncated body must behave like a failed fetch so a later get retries.
+    // Only accept real decodable artwork: a 200 with an HTML error page or a
+    // truncated body behaves like a failed fetch so a later get retries.
     if !cover_image_valid(&bytes) {
         tracing::debug!(
             "la portada {} no es una imagen válida; se descarta",
             job.name
         );
-        return false;
+        return None;
     }
-    match publish_cover_file(&job.path, &bytes) {
-        Ok(()) => {
-            tracing::debug!("portada {} guardada ({} bytes)", job.name, bytes.len());
-            true
-        }
-        Err(err) => {
-            tracing::warn!("no se pudo guardar la portada {}: {err}", job.name);
-            false
-        }
-    }
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -1087,10 +1413,20 @@ mod tests {
         }
     }
 
-    fn set_mtime(path: &Path, secs_since_epoch: u64) {
+    fn set_mtime(path: &Path, time: SystemTime) {
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs_since_epoch))
-            .unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    /// Test cache with the loopback destination allowance and short failure
+    /// backoff. Production [`CoverCache::new`] keeps loopback disabled and uses
+    /// [`FAILURE_BACKOFF`].
+    fn new_test_cache(cache_dir: &Path, ctx: egui::Context) -> CoverCache {
+        CoverCache::with_config(
+            cache_dir.to_path_buf(),
+            ctx,
+            CacheConfig::for_loopback_tests(),
+        )
     }
 
     #[test]
@@ -1168,7 +1504,7 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("covers");
-        let cache = CoverCache::new(cache_dir.clone(), egui::Context::default());
+        let cache = new_test_cache(&cache_dir, egui::Context::default());
         let url = server.url("/cover.jpg");
         let path = cache.cover_path(&url, CoverSize::Thumb);
         assert!(!path.exists());
@@ -1192,8 +1528,9 @@ mod tests {
         );
         assert!(!path.exists(), "the failed fetch must not create a file");
 
-        // Release the 500: the worker clears pending on failure, so later gets
-        // queue a fresh download that now succeeds.
+        // Release the 500: the worker records a failure cooldown (shortened in
+        // this test config) and clears pending. The polling loop waits out the
+        // cooldown, then a later get queues a fresh download that now succeeds.
         gate.release();
         let deadline = Instant::now() + Duration::from_secs(3);
         let found = loop {
@@ -1224,7 +1561,7 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("covers");
-        let cache = CoverCache::new(cache_dir.clone(), egui::Context::default());
+        let cache = new_test_cache(&cache_dir, egui::Context::default());
         let url = server.url("/art/x.jpg?size=320");
         let expected_name = cache_file_name(&url, CoverSize::Thumb);
         let expected_path = cache_dir.join(&expected_name);
@@ -1269,7 +1606,7 @@ mod tests {
     fn clear_removes_cached_files_and_cache_size_reports_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("covers");
-        let cache = CoverCache::new(cache_dir.clone(), egui::Context::default());
+        let cache = new_test_cache(&cache_dir, egui::Context::default());
         assert_eq!(cache.cache_dir(), cache_dir.as_path());
         assert!(cache_dir.is_dir(), "new() creates the cache directory");
         assert_eq!(cache.cache_size_bytes(), 0);
@@ -1317,7 +1654,7 @@ mod tests {
         assert_eq!(MAX_CONCURRENT_FETCHES, 6);
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("covers");
-        let cache = CoverCache::new(cache_dir.clone(), egui::Context::default());
+        let cache = new_test_cache(&cache_dir, egui::Context::default());
         let path = cache.cover_path("abc-def", CoverSize::Large);
         assert_eq!(
             path,
@@ -1331,7 +1668,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("nested").join("covers");
         assert!(!cache_dir.exists());
-        let cache = CoverCache::new(cache_dir.clone(), egui::Context::default());
+        let cache = new_test_cache(&cache_dir, egui::Context::default());
         assert!(cache_dir.is_dir(), "new() creates missing parents");
         assert_eq!(cache.get("", CoverSize::Thumb), None);
         assert_eq!(cache.get("   ", CoverSize::Large), None);
@@ -1353,7 +1690,7 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("covers");
-        let cache = Arc::new(CoverCache::new(cache_dir, egui::Context::default()));
+        let cache = Arc::new(new_test_cache(&cache_dir, egui::Context::default()));
         let url = server.url("/shared.jpg");
         assert_eq!(cache.get(&url, CoverSize::Large), None);
         assert!(wait_until(Duration::from_secs(2), || {
@@ -1404,7 +1741,7 @@ mod tests {
             }
         });
         let dir = tempfile::tempdir().unwrap();
-        let cache = CoverCache::new(dir.path().join("covers"), egui::Context::default());
+        let cache = new_test_cache(&dir.path().join("covers"), egui::Context::default());
         let urls: Vec<String> = (0..9).map(|i| server.url(&format!("/c{i}.jpg"))).collect();
         for url in &urls {
             assert_eq!(cache.get(url, CoverSize::Thumb), None);
@@ -1447,7 +1784,7 @@ mod tests {
         let cache_dir = dir.path().join("covers");
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
-            let cache = CoverCache::new(cache_dir, egui::Context::default());
+            let cache = new_test_cache(&cache_dir, egui::Context::default());
             drop(cache);
             let _ = tx.send(());
         });
@@ -1511,7 +1848,7 @@ mod tests {
         let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<Duration>();
         let worker_url = url.clone();
         let handle = std::thread::spawn(move || {
-            let cache = CoverCache::new(cache_dir, egui::Context::default());
+            let cache = new_test_cache(&cache_dir, egui::Context::default());
             assert_eq!(cache.get(&worker_url, CoverSize::Thumb), None);
             queued_tx.send(()).unwrap();
             drop_rx
@@ -1552,7 +1889,7 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("covers");
-        let cache = CoverCache::new(cache_dir.clone(), egui::Context::default());
+        let cache = new_test_cache(&cache_dir, egui::Context::default());
         let url = server.url("/portal.jpg");
         let path = cache.cover_path(&url, CoverSize::Thumb);
         assert_eq!(cache.get(&url, CoverSize::Thumb), None);
@@ -1588,7 +1925,7 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("covers");
-        let cache = CoverCache::new(cache_dir.clone(), egui::Context::default());
+        let cache = new_test_cache(&cache_dir, egui::Context::default());
         let url = server.url("/huge.jpg");
         let path = cache.cover_path(&url, CoverSize::Thumb);
         assert_eq!(cache.get(&url, CoverSize::Thumb), None);
@@ -1626,7 +1963,7 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("covers");
-        let cache = CoverCache::new(cache_dir.clone(), egui::Context::default());
+        let cache = new_test_cache(&cache_dir, egui::Context::default());
         let url = server.url("/streamed.jpg");
         let path = cache.cover_path(&url, CoverSize::Thumb);
         assert_eq!(cache.get(&url, CoverSize::Thumb), None);
@@ -1658,36 +1995,107 @@ mod tests {
         std::fs::write(&b, vec![2u8; 300]).unwrap();
         std::fs::write(&c, vec![3u8; 300]).unwrap();
         std::fs::write(&staging, vec![4u8; 50]).unwrap();
-        set_mtime(&a, 1_700_000_000);
-        set_mtime(&b, 1_700_000_010);
-        set_mtime(&c, 1_700_000_020);
-        set_mtime(&staging, 1_700_000_000);
+        set_mtime(
+            &a,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        );
+        set_mtime(
+            &b,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_010),
+        );
+        set_mtime(
+            &c,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_020),
+        );
+        // Fresh staging file: an active concurrent writer must be left alone.
+        set_mtime(&staging, SystemTime::now() - Duration::from_secs(10));
 
         // Total 950 > 650: only the oldest evictable cover (a) is removed.
-        prune_cache(root, 650, None);
+        let removed = prune_cache(root, 650, None);
+        assert_eq!(removed, vec![a.clone()]);
         assert!(!a.exists(), "oldest cover should be evicted first");
         assert!(b.exists() && c.exists());
         assert!(
             staging.exists(),
-            "another writer's .tmp staging file must never be pruned"
+            "another writer's fresh .tmp staging file must never be pruned"
         );
 
         // Budget already satisfied: nothing else is removed.
-        prune_cache(root, 650, None);
+        assert!(prune_cache(root, 650, None).is_empty());
         assert!(b.exists() && c.exists());
 
         // `keep` protects the freshly published file even under a tiny cap.
-        prune_cache(root, 100, Some(&c));
+        let removed = prune_cache(root, 100, Some(&c));
+        assert_eq!(removed, vec![b.clone()]);
         assert!(!b.exists());
         assert!(c.exists(), "the just-published target must be kept");
         assert!(staging.exists());
 
         // Without a protected file, the next prune removes the remaining cover.
-        prune_cache(root, 0, None);
+        let removed = prune_cache(root, 0, None);
+        assert_eq!(removed, vec![c.clone()]);
         assert!(!c.exists());
         assert!(staging.exists());
         // Missing directory is a no-op.
-        prune_cache(&root.join("missing"), 0, None);
+        assert!(prune_cache(&root.join("missing"), 0, None).is_empty());
+    }
+
+    #[test]
+    fn prune_cache_reclaims_stale_temps_but_keeps_fresh_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cover = root.join("cover.jpg");
+        let stale = root.join("old.jpg.123.0.tmp");
+        let fresh = root.join("new.jpg.123.1.tmp");
+        std::fs::write(&cover, vec![1u8; 300]).unwrap();
+        std::fs::write(&stale, vec![2u8; 100]).unwrap();
+        std::fs::write(&fresh, vec![3u8; 50]).unwrap();
+        let now = SystemTime::now();
+        set_mtime(&stale, now - STALE_TEMP_AGE - Duration::from_secs(60));
+        set_mtime(&fresh, now - Duration::from_secs(15));
+
+        // Cap 350 fits cover + fresh temp exactly. The stale temp (100 bytes)
+        // must be reclaimed instead of counting against the budget and forcing
+        // the healthy cover out.
+        let removed = prune_cache(root, 350, None);
+        assert_eq!(removed, vec![stale.clone()]);
+        assert!(
+            !stale.exists(),
+            "abandoned staging file should be reclaimed"
+        );
+        assert!(
+            fresh.exists(),
+            "fresh staging file from an active writer stays"
+        );
+        assert!(
+            cover.exists(),
+            "healthy cover must not be evicted once the stale temp is gone"
+        );
+        assert!(prune_cache(root, 350, None).is_empty());
+    }
+
+    #[test]
+    fn worker_startup_sweep_removes_stale_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("covers");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let stale = cache_dir.join("old.jpg.123.0.tmp");
+        let fresh = cache_dir.join("new.jpg.123.1.tmp");
+        std::fs::write(&stale, vec![1u8; 64]).unwrap();
+        std::fs::write(&fresh, vec![2u8; 64]).unwrap();
+        let now = SystemTime::now();
+        set_mtime(&stale, now - STALE_TEMP_AGE - Duration::from_secs(60));
+        set_mtime(&fresh, now - Duration::from_secs(15));
+
+        let _cache = new_test_cache(&cache_dir, egui::Context::default());
+        assert!(
+            wait_until(Duration::from_secs(2), || !stale.exists()),
+            "worker startup sweep should reclaim abandoned staging files"
+        );
+        assert!(
+            fresh.exists(),
+            "fresh staging file must survive startup sweep"
+        );
     }
 
     #[test]
@@ -1709,7 +2117,14 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("covers");
-        let cache = CoverCache::new_with_max_bytes(cache_dir, egui::Context::default(), cap);
+        let cache = CoverCache::with_config(
+            cache_dir,
+            egui::Context::default(),
+            CacheConfig {
+                max_cache_bytes: cap,
+                ..CacheConfig::for_loopback_tests()
+            },
+        );
         let url_a = server.url("/a.jpg");
         let url_b = server.url("/b.jpg");
         let path_a = cache.cover_path(&url_a, CoverSize::Thumb);
@@ -1720,7 +2135,10 @@ mod tests {
         }));
         assert_eq!(std::fs::read(&path_a).unwrap(), jpeg_a);
         // Make A unambiguously older than B before B is published.
-        set_mtime(&path_a, 1_600_000_000);
+        set_mtime(
+            &path_a,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000),
+        );
         assert_eq!(cache.get(&url_b, CoverSize::Thumb), None);
         assert!(wait_until(Duration::from_secs(3), || {
             cache.get(&url_b, CoverSize::Thumb).is_some()
@@ -1748,14 +2166,37 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("covers");
-        let cache = CoverCache::new(cache_dir, egui::Context::default());
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let cache = new_test_cache(&cache_dir, ctx.clone());
         let url = server.url("/recover.jpg");
         let path = cache.cover_path(&url, CoverSize::Thumb);
         std::fs::write(&path, b"corrupt bytes").unwrap();
         assert!(cache.get(&url, CoverSize::Thumb).is_some());
 
+        // Simulate egui holding image state for this cover URI.
+        let uri = cover_bytes_uri_for_name(&cache_file_name(&url, CoverSize::Thumb));
+        ctx.include_bytes(uri.clone(), good.clone());
+        assert!(
+            ctx.try_load_texture(
+                &uri,
+                egui::TextureOptions::LINEAR,
+                egui::load::SizeHint::default()
+            )
+            .is_ok()
+        );
+
         cache.invalidate(&url, CoverSize::Thumb);
         assert!(!path.exists(), "invalidate removes the cached file");
+        assert!(
+            ctx.try_load_texture(
+                &uri,
+                egui::TextureOptions::LINEAR,
+                egui::load::SizeHint::default()
+            )
+            .is_err(),
+            "invalidate must forget the egui image state for the URI"
+        );
         assert_eq!(cache.get(&url, CoverSize::Thumb), None);
         let found = wait_for_path(&cache, &url, CoverSize::Thumb, Duration::from_secs(3))
             .expect("get after invalidate should refetch");
@@ -1770,13 +2211,22 @@ mod tests {
     #[test]
     fn temp_siblings_are_unique_per_write_and_windows_safe() {
         let target = Path::new("covers").join("a1b2-320-0123456789abcdef.jpg");
+
+        // Fixed-sequence formatting is checked separately from the global
+        // allocator: other tests also advance NEXT_TEMP_SEQ.
         let first = temp_sibling(&target, 1);
         let second = temp_sibling(&target, 2);
-        let generated = next_temp_sibling(&target);
         assert_ne!(first, second);
-        assert_ne!(first, generated);
-        assert_eq!(first.parent(), target.parent());
-        for tmp in [&first, &second, &generated] {
+        assert!(first.to_string_lossy().contains(".1.tmp"));
+        assert!(second.to_string_lossy().contains(".2.tmp"));
+
+        // Generated names are unique per call without assuming a sequence value.
+        let generated_a = next_temp_sibling(&target);
+        let generated_b = next_temp_sibling(&target);
+        assert_ne!(generated_a, generated_b);
+
+        for tmp in [&first, &second, &generated_a, &generated_b] {
+            assert_eq!(tmp.parent(), target.parent());
             let name = tmp.file_name().unwrap().to_str().unwrap();
             assert!(name.starts_with("a1b2-320-0123456789abcdef.jpg."), "{name}");
             assert!(name.ends_with(".tmp"), "{name}");
@@ -1790,8 +2240,6 @@ mod tests {
             );
             assert_ne!(tmp, &target);
         }
-        assert!(first.to_string_lossy().contains(".1.tmp"));
-        assert!(second.to_string_lossy().contains(".2.tmp"));
     }
 
     #[test]
@@ -1838,5 +2286,398 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["shared-cover.jpg".to_owned()]);
+    }
+
+    // -----------------------------------------------------------------
+    // CodeRabbit PR #8 round 2 (bounded final) coverage
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn worker_prunes_cache_and_forgets_egui_image_state_for_evicted_cover() {
+        let jpeg_a = encode_jpeg(48, 48, 4);
+        let jpeg_b = encode_jpeg(48, 48, 5);
+        let cap = jpeg_a.len().max(jpeg_b.len()) as u64 + 16;
+        let server = TestServer::start({
+            let jpeg_a = jpeg_a.clone();
+            let jpeg_b = jpeg_b.clone();
+            move |ordinal| {
+                if ordinal == 1 {
+                    Reply::normal(200, jpeg_a.clone())
+                } else {
+                    Reply::normal(200, jpeg_b.clone())
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("covers");
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let cache = CoverCache::with_config(
+            cache_dir,
+            ctx.clone(),
+            CacheConfig {
+                max_cache_bytes: cap,
+                ..CacheConfig::for_loopback_tests()
+            },
+        );
+        let url_a = server.url("/a.jpg");
+        let url_b = server.url("/b.jpg");
+        let path_a = cache.cover_path(&url_a, CoverSize::Thumb);
+        let path_b = cache.cover_path(&url_b, CoverSize::Thumb);
+        assert_eq!(cache.get(&url_a, CoverSize::Thumb), None);
+        assert!(wait_until(Duration::from_secs(3), || {
+            cache.get(&url_a, CoverSize::Thumb).is_some()
+        }));
+        assert_eq!(std::fs::read(&path_a).unwrap(), jpeg_a);
+
+        // Give egui decoded state for A (as if show_cover had rendered it).
+        let uri_a = cover_bytes_uri_for_name(&cache_file_name(&url_a, CoverSize::Thumb));
+        ctx.include_bytes(uri_a.clone(), jpeg_a.clone());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let ready = ctx
+                .try_load_texture(
+                    &uri_a,
+                    egui::TextureOptions::LINEAR,
+                    egui::load::SizeHint::default(),
+                )
+                .is_ok_and(|poll| matches!(poll, egui::load::TexturePoll::Ready { .. }));
+            if ready {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "egui state for A was not populated"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Publishing B evicts the older A and must forget A's egui image state.
+        set_mtime(
+            &path_a,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000),
+        );
+        assert_eq!(cache.get(&url_b, CoverSize::Thumb), None);
+        assert!(wait_until(Duration::from_secs(3), || {
+            cache.get(&url_b, CoverSize::Thumb).is_some()
+        }));
+        assert!(
+            wait_until(Duration::from_secs(2), || !path_a.exists()),
+            "A should be pruned after B is published"
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                ctx.try_load_texture(
+                    &uri_a,
+                    egui::TextureOptions::LINEAR,
+                    egui::load::SizeHint::default(),
+                )
+                .is_err()
+            }),
+            "pruning a cover must forget its egui image state"
+        );
+        assert!(path_b.is_file());
+    }
+
+    #[test]
+    fn clear_forgets_egui_image_state_for_removed_covers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("covers");
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let cache = new_test_cache(&cache_dir, ctx.clone());
+        let id = "clear-egui-333";
+        let path = cache.cover_path(id, CoverSize::Thumb);
+        let jpeg = encode_jpeg(8, 8, 2);
+        std::fs::write(&path, &jpeg).unwrap();
+        let uri = cover_bytes_uri_for_name(&cache_file_name(id, CoverSize::Thumb));
+        ctx.include_bytes(uri.clone(), jpeg);
+        assert!(
+            ctx.try_load_texture(
+                &uri,
+                egui::TextureOptions::LINEAR,
+                egui::load::SizeHint::default()
+            )
+            .is_ok()
+        );
+
+        cache.clear().unwrap();
+        assert!(!path.exists());
+        assert!(
+            ctx.try_load_texture(
+                &uri,
+                egui::TextureOptions::LINEAR,
+                egui::load::SizeHint::default()
+            )
+            .is_err(),
+            "clear must forget egui image state for removed covers"
+        );
+    }
+
+    #[test]
+    fn cover_url_allowlist_accepts_only_https_tidal_hosts() {
+        for allowed in [
+            "https://resources.tidal.com/images/ab/cd/ef/320x320.jpg",
+            "https://resources.tidal.com/images/ab/cd/ef/640x640.jpg?token=secret",
+            "https://tidal.com/art.jpg",
+            "https://cdn.tidal.com/art.jpg",
+            "https://RESOURCES.TIDAL.COM./art.jpg",
+            "https://resources.tidal.com:443/art.jpg",
+        ] {
+            assert!(is_trusted_cover_url(allowed), "should allow {allowed}");
+        }
+        for rejected in [
+            "",
+            "not a url",
+            "resources.tidal.com/images/x.jpg",
+            "http://resources.tidal.com/images/x.jpg",
+            "ftp://resources.tidal.com/x.jpg",
+            "https://evil.example/x.jpg",
+            "http://evil.example/x.jpg",
+            "https://resources.tidal.com@evil.example/x.jpg",
+            "https://user:pass@resources.tidal.com/x.jpg",
+            "https://tidal.com.evil.example/x.jpg",
+            "https://evil-tidal.com/x.jpg",
+            "https://resources.tidal.com:8443/x.jpg",
+            "https://127.0.0.1/x.jpg",
+            "http://127.0.0.1:8080/x.jpg",
+        ] {
+            assert!(!is_trusted_cover_url(rejected), "should reject {rejected}");
+        }
+    }
+
+    #[test]
+    fn untrusted_cover_destinations_are_rejected_without_contacting_them() {
+        let good = encode_jpeg(8, 8, 6);
+        let server = TestServer::start({
+            let good = good.clone();
+            move |_| Reply::normal(200, good.clone())
+        });
+        let dir = tempfile::tempdir().unwrap();
+
+        // Production CoverCache::new must not contact a plain loopback HTTP URL.
+        let prod = CoverCache::new(dir.path().join("prod-covers"), egui::Context::default());
+        let loopback = server.url("/prod-loopback.jpg");
+        assert_eq!(prod.get(&loopback, CoverSize::Thumb), None);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            server.request_count(),
+            0,
+            "production CoverCache::new must reject loopback HTTP destinations before sending"
+        );
+        assert!(!prod.cover_path(&loopback, CoverSize::Thumb).exists());
+
+        // Even the loopback-enabled test cache rejects destinations with
+        // userinfo tricks (host is loopback, but credentials are present).
+        let test_cache = new_test_cache(&dir.path().join("test-covers"), egui::Context::default());
+        let userinfo_trick =
+            server
+                .url("/trick.jpg")
+                .replacen("http://", "http://resources.tidal.com@", 1);
+        assert_eq!(test_cache.get(&userinfo_trick, CoverSize::Thumb), None);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            server.request_count(),
+            0,
+            "userinfo trick URL must be rejected before contacting the loopback server"
+        );
+        assert_eq!(test_cache.cache_size_bytes(), 0);
+    }
+
+    #[test]
+    fn failed_fetch_cooldown_blocks_immediate_retry_then_allows_retry_after_backoff() {
+        let good = encode_jpeg(8, 8, 7);
+        let server = TestServer::start({
+            let good = good.clone();
+            move |ordinal| {
+                if ordinal == 1 {
+                    Reply::normal(500, b"nope".to_vec())
+                } else {
+                    Reply::normal(200, good.clone())
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("covers");
+        let backoff = Duration::from_millis(800);
+        let cache = CoverCache::with_config(
+            cache_dir,
+            egui::Context::default(),
+            CacheConfig {
+                failure_backoff: backoff,
+                ..CacheConfig::for_loopback_tests()
+            },
+        );
+        let url = server.url("/flaky.jpg");
+        let path = cache.cover_path(&url, CoverSize::Thumb);
+        assert_eq!(cache.get(&url, CoverSize::Thumb), None);
+        assert!(wait_until(Duration::from_secs(2), || {
+            server.request_count() == 1
+        }));
+        // Give the worker time to record the failure cooldown (before which
+        // gets are still deduplicated by the pending key).
+        std::thread::sleep(Duration::from_millis(100));
+        // Immediate gets during the cooldown return None without contacting
+        // the origin or queueing another attempt.
+        assert_eq!(cache.get(&url, CoverSize::Thumb), None);
+        assert_eq!(cache.get(&url, CoverSize::Thumb), None);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            server.request_count(),
+            1,
+            "cooldown must suppress immediate re-requests of a failing cover"
+        );
+        assert!(!path.exists());
+
+        // After the cooldown elapses a later get retries and succeeds.
+        let found = wait_for_path(&cache, &url, CoverSize::Thumb, Duration::from_secs(3))
+            .expect("get should retry after the failure cooldown");
+        assert_eq!(found, path);
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+        assert_eq!(server.request_count(), 2);
+
+        // A successful fetch leaves no cooldown behind: after the file
+        // disappears a get queues immediately and succeeds again.
+        std::fs::remove_file(&path).unwrap();
+        let started = Instant::now();
+        assert_eq!(cache.get(&url, CoverSize::Thumb), None);
+        let found = wait_for_path(&cache, &url, CoverSize::Thumb, Duration::from_secs(2))
+            .expect("recreated cover should fetch without waiting for an old cooldown");
+        assert_eq!(found, path);
+        assert!(
+            started.elapsed() < backoff,
+            "no cooldown should apply after a successful fetch"
+        );
+        assert_eq!(server.request_count(), 3);
+    }
+
+    #[test]
+    fn invalidate_and_clear_release_failure_cooldown() {
+        let good = encode_jpeg(8, 8, 8);
+        let server = TestServer::start({
+            let good = good.clone();
+            move |ordinal| match ordinal {
+                1 | 3 => Reply::normal(500, b"fail".to_vec()),
+                _ => Reply::normal(200, good.clone()),
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("covers");
+        let cache = CoverCache::with_config(
+            cache_dir,
+            egui::Context::default(),
+            CacheConfig {
+                failure_backoff: Duration::from_secs(5),
+                ..CacheConfig::for_loopback_tests()
+            },
+        );
+        let url1 = server.url("/cooldown-invalidate.jpg");
+        assert_eq!(cache.get(&url1, CoverSize::Thumb), None);
+        assert!(wait_until(Duration::from_secs(2), || {
+            server.request_count() == 1
+        }));
+        std::thread::sleep(Duration::from_millis(120));
+        // Cooldown blocks an immediate retry...
+        assert_eq!(cache.get(&url1, CoverSize::Thumb), None);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            server.request_count(),
+            1,
+            "cooldown should still block retry"
+        );
+        // ...until an explicit invalidate clears it, letting get recover now.
+        cache.invalidate(&url1, CoverSize::Thumb);
+        assert_eq!(cache.get(&url1, CoverSize::Thumb), None);
+        let found = wait_for_path(&cache, &url1, CoverSize::Thumb, Duration::from_secs(2))
+            .expect("invalidate must clear the failure cooldown so get refetches promptly");
+        assert_eq!(std::fs::read(&found).unwrap(), good);
+        assert_eq!(server.request_count(), 2);
+
+        // Same for clear(): after a failure on another cover, a cleared cache
+        // no longer holds a cooldown for it.
+        let url2 = server.url("/cooldown-clear.jpg");
+        assert_eq!(cache.get(&url2, CoverSize::Thumb), None);
+        assert!(wait_until(Duration::from_secs(2), || {
+            server.request_count() == 3
+        }));
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(cache.get(&url2, CoverSize::Thumb), None);
+        cache.clear().unwrap();
+        assert_eq!(cache.get(&url2, CoverSize::Thumb), None);
+        let found = wait_for_path(&cache, &url2, CoverSize::Thumb, Duration::from_secs(2))
+            .expect("clear must clear failure cooldowns so get refetches promptly");
+        assert_eq!(std::fs::read(&found).unwrap(), good);
+        assert_eq!(server.request_count(), 4);
+    }
+
+    #[test]
+    fn cancel_pending_aborts_old_jobs_and_new_get_uses_new_generation() {
+        let jpeg_a = encode_jpeg(8, 8, 10);
+        let jpeg_b = encode_jpeg(16, 16, 11);
+        let gate = Arc::new(Gate::new());
+        let server = TestServer::start({
+            let gate = gate.clone();
+            let jpeg_a = jpeg_a.clone();
+            let jpeg_b = jpeg_b.clone();
+            move |ordinal| {
+                if ordinal <= 6 {
+                    gate.wait();
+                    Reply::normal(200, jpeg_a.clone())
+                } else {
+                    Reply::normal(200, jpeg_b.clone())
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("covers");
+        let cache = new_test_cache(&cache_dir, egui::Context::default());
+        let stalled: Vec<String> = (0..6)
+            .map(|i| server.url(&format!("/stalled-{i}.jpg")))
+            .collect();
+        for url in &stalled {
+            assert_eq!(cache.get(url, CoverSize::Thumb), None);
+        }
+        assert!(
+            wait_until(Duration::from_secs(3), || server.active() == 6),
+            "six old-generation requests should be in flight, active = {}",
+            server.active()
+        );
+        // Seventh old-generation job is queued behind the six semaphore permits.
+        let queued_url = server.url("/queued-old.jpg");
+        assert_eq!(cache.get(&queued_url, CoverSize::Thumb), None);
+
+        // Session ends: revoke all accepted cover work.
+        cache.cancel_pending();
+        gate.release();
+
+        // Old in-flight responses must not publish, and the queued aborted job
+        // must never even reach the origin (only the original six requests).
+        assert!(
+            wait_until(Duration::from_secs(1), || server.active() == 0),
+            "stalled old requests should finish after the gate opens"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            server.request_count(),
+            6,
+            "queued old-generation job must abort before contacting the origin"
+        );
+        assert_eq!(
+            std::fs::read_dir(&cache_dir).unwrap().count(),
+            0,
+            "no old-generation job may publish a file after cancel_pending"
+        );
+
+        // A new get after cancel uses the new generation and works normally.
+        assert_eq!(cache.get(&stalled[0], CoverSize::Thumb), None);
+        let found = wait_for_path(
+            &cache,
+            &stalled[0],
+            CoverSize::Thumb,
+            Duration::from_secs(3),
+        )
+        .expect("new-generation get after cancel_pending should fetch");
+        assert_eq!(std::fs::read(&found).unwrap(), jpeg_b);
+        assert_eq!(server.request_count(), 7);
     }
 }

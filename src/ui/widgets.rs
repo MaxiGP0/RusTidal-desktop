@@ -3,13 +3,15 @@
 use eframe::egui::{self, Align2, CornerRadius, Sense, Vec2};
 
 use crate::app::App;
-use crate::covers::{CoverSize, cache_file_name, cover_header_valid, read_cached_cover};
+use crate::covers::{
+    CoverSize, cache_file_name, cover_bytes_uri_for_name, cover_header_valid, read_cached_cover,
+};
 use crate::ui::theme;
 
 /// `bytes://` URI under which a cached cover is registered with egui, so
 /// different covers and sizes never share an entry in the texture cache.
 pub(crate) fn cover_bytes_uri(cover: &str, size: CoverSize) -> String {
-    format!("bytes://{}", cache_file_name(cover, size))
+    cover_bytes_uri_for_name(&cache_file_name(cover, size))
 }
 
 /// First alphanumeric character of `cover` uppercased for placeholders, or a
@@ -57,6 +59,8 @@ fn discard_bad_cache_entry(
 /// - On a usable disk-cache hit the image bytes are read (bounded by
 ///   [`crate::covers::MAX_COVER_BYTES`]), validated cheaply, and rendered with
 ///   `egui::Image::from_bytes` under a stable `bytes://<cache file name>` URI.
+///   Later frames reuse egui's cached decode state through the same URI
+///   (`egui::Image::from_uri`) without touching the disk again.
 /// - If the cached entry is unreadable, oversized, not an image, or fails
 ///   egui decoding, the entry and its egui image URI are invalidated, a fresh
 ///   download is queued, and the themed placeholder is painted for this frame.
@@ -82,6 +86,25 @@ pub fn show_cover(
     if let Some(cover) = cover {
         let ctx = ui.ctx().clone();
         let uri = cover_bytes_uri(cover, size);
+        // Fast path: egui already holds this cover (decoded or decoding) from
+        // an earlier frame. Render straight from its cached state — no disk
+        // read, header parse or bytes clone. Prune/clear/invalidation call
+        // `forget_image`, which drops this state so the read-and-validate path
+        // below runs again on the next frame.
+        if ctx
+            .try_load_texture(
+                &uri,
+                egui::TextureOptions::LINEAR,
+                egui::load::SizeHint::default(),
+            )
+            .is_ok()
+        {
+            let image = egui::Image::from_uri(uri)
+                .fit_to_exact_size(Vec2::splat(px))
+                .corner_radius(radius);
+            ui.put(rect, image);
+            return;
+        }
         if let Some(path) = app.covers.get(cover, size) {
             let usable = match read_cached_cover(&path) {
                 Ok(bytes) if cover_header_valid(&bytes) => Some(bytes),
@@ -91,8 +114,8 @@ pub fn show_cover(
                 Some(bytes) => {
                     // Mirror `Image::from_bytes` (include bytes + load texture)
                     // so a decode failure is observed here instead of being
-                    // hidden inside the widget; once decoded this is a cache
-                    // hit in egui and costs no extra work.
+                    // hidden inside the widget; once decoded, later frames take
+                    // the fast path above.
                     ctx.include_bytes(uri.clone(), bytes.clone());
                     match ctx.try_load_texture(
                         &uri,
@@ -476,5 +499,68 @@ mod tests {
             "an oversized cached entry must be discarded and refetched"
         );
         assert_eq!(server.request_count(), 1);
+    }
+
+    #[test]
+    fn show_cover_reuses_egui_image_without_rereading_disk_on_later_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let cover = "http://127.0.0.1:9/reuse-in-memory.jpg";
+        let path = app.covers.cover_path(cover, CoverSize::Thumb);
+        std::fs::write(&path, encode_jpeg(8, 8, 9)).unwrap();
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+
+        // First frame: cache hit reads + validates + includes the bytes once.
+        let (used, placeholder, decoded_first) = run_cover_frame(&ctx, &mut app, cover);
+        assert_eq!(used, Vec2::splat(64.0));
+        assert!(!placeholder);
+        let mut decoded = decoded_first;
+
+        // Remove the disk file: later frames must be served from egui's state
+        // (no re-read, no refetch, no placeholder).
+        std::fs::remove_file(&path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !decoded {
+            let (used, placeholder, frame_decoded) = run_cover_frame(&ctx, &mut app, cover);
+            assert_eq!(used, Vec2::splat(64.0));
+            assert!(
+                !placeholder,
+                "later frames must render from egui state, not the placeholder"
+            );
+            decoded = frame_decoded;
+            assert!(
+                Instant::now() < deadline,
+                "cached cover was not decoded from egui state"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !path.exists(),
+            "no refetch should have recreated the deleted file"
+        );
+        assert_eq!(app.covers.cache_size_bytes(), 0);
+
+        // If egui loses the image state while the file is back on disk, the
+        // read-and-validate path runs again and re-decodes the cover.
+        std::fs::write(&path, encode_jpeg(8, 8, 9)).unwrap();
+        let uri = cover_bytes_uri(cover, CoverSize::Thumb);
+        ctx.forget_image(&uri);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (_, placeholder, frame_decoded) = run_cover_frame(&ctx, &mut app, cover);
+            assert!(
+                !placeholder,
+                "re-read path should decode the cached file without placeholder"
+            );
+            if frame_decoded {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cover was not re-decoded after egui forgot it"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
