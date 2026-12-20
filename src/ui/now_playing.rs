@@ -911,6 +911,14 @@ mod tests {
             ..QueueTrack::default()
         };
         queue.play_now(&[track], 0);
+        let config = Config {
+            access_token: Some("access".into()),
+            refresh_token: Some("refresh".into()),
+            expires_at: Some("2030-01-01T00:00:00Z".into()),
+            user_id: Some(1),
+            ..Config::default()
+        };
+        crate::config::save_config(&paths, &config).unwrap();
         session::save_session(
             &paths,
             &SessionFile {
@@ -920,13 +928,6 @@ mod tests {
             },
         )
         .unwrap();
-        let config = Config {
-            access_token: Some("access".into()),
-            refresh_token: Some("refresh".into()),
-            expires_at: Some("2030-01-01T00:00:00Z".into()),
-            user_id: Some(1),
-            ..Config::default()
-        };
         let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_event_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let writer = ConfigWriter::spawn(paths.clone());

@@ -333,6 +333,13 @@ fn read_config_file(paths: &Paths) -> Result<Option<Config>, String> {
     }
 }
 
+/// Best-effort read of `config.json` for cross-instance ownership fences
+/// (`session.json` saves). Never mutates or quarantines the profile; returns
+/// `None` when the file is missing, unreadable or invalid.
+pub(crate) fn read_disk_config(paths: &Paths) -> Option<Config> {
+    read_config_file(paths).ok().flatten()
+}
+
 /// Startup recovery loader: a missing file yields defaults; an unreadable or
 /// invalid file is quarantined (best effort) as `config.json.corrupt` and
 /// defaults are returned so startup never fails.

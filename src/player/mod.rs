@@ -4534,11 +4534,26 @@ mod tests {
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
             })
             .unwrap();
+        // IPC barrier: a `pause` property reply (PROP_PAUSE = 3) is emitted as
+        // `Paused(true)` only after the worker has processed every earlier pipe
+        // line (FIFO), so tests can order pipe lines vs commands without sleeps.
+        async fn pause_ipc_barrier(
+            conn: &mut FakeConn,
+            events: &mut UnboundedReceiver<PlayerEvent>,
+        ) {
+            conn.send_property(3, serde_json::json!(true)).await;
+            let got = wait_event(events, Duration::from_secs(2), |event| {
+                matches!(event, PlayerEvent::Paused(_))
+            })
+            .await;
+            assert_eq!(got, PlayerEvent::Paused(true));
+        }
+
         let mut conn = fake.accept().await;
         let (rid_a, _) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
         conn.send_load_accepted(rid_a, Some(1)).await;
-        // Let the worker adopt entry 1 as current before Play B replaces it.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Barrier: entry 1 is adopted as current before Play B replaces it.
+        pause_ipc_barrier(&mut conn, &mut events).await;
         handle
             .cmds
             .send(PlayerCmd::Play {
@@ -4549,10 +4564,10 @@ mod tests {
         let (_rid_b, uri_b) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
         assert_eq!(uri_b, r"C:\music\b.wav");
 
-        // A's stale `start-file` arrives late (entry 1 is superseded); give the
-        // worker time to process it before Play C is issued.
+        // A's stale `start-file` arrives late (entry 1 is superseded).
         conn.send_start_file(1).await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Barrier: the stale `start-file` is processed BEFORE Play C is sent.
+        pause_ipc_barrier(&mut conn, &mut events).await;
         // Before A's stale `file-loaded` reaches the worker, Play C replaces B.
         handle
             .cmds
@@ -4565,11 +4580,17 @@ mod tests {
         assert_eq!(uri_c, r"C:\music\c.wav");
 
         // The stale `file-loaded` (no id, no start-file of its own) belongs to
-        // A and must not be emitted as Started for C.
+        // A and must not be emitted as Started for C. The next event must be the
+        // FIFO barrier itself, proving the stale `file-loaded` produced nothing.
         conn.send_event("file-loaded").await;
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert!(
-            events.try_recv().is_err(),
+        conn.send_property(3, serde_json::json!(true)).await;
+        let next = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("timeout esperando barrera tras file-loaded viejo")
+            .expect("canal de eventos cerrado");
+        assert_eq!(
+            next,
+            PlayerEvent::Paused(true),
             "el file-loaded viejo de A no debe emitirse como Started de C"
         );
 
@@ -4582,8 +4603,13 @@ mod tests {
         })
         .await;
         assert_eq!(got, PlayerEvent::Started);
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(events.try_recv().is_err(), "un solo Started para C");
+        // FIFO barrier: no second Started was queued before it.
+        conn.send_property(3, serde_json::json!(true)).await;
+        let next = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("timeout esperando barrera tras Started de C")
+            .expect("canal de eventos cerrado");
+        assert_eq!(next, PlayerEvent::Paused(true), "un solo Started para C");
 
         let outcome = handle.shutdown_blocking(Duration::from_secs(3));
         assert_eq!(outcome, Ok(()));

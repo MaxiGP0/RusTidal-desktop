@@ -124,6 +124,11 @@ pub struct PlaybackUi {
     pub prefetch_attempt: u64,
     /// Attempt id that owns the cached `prefetched` stream.
     pub prefetched_attempt: u64,
+    /// Instant when the current `awaiting_start` state was entered (watchdog).
+    pub awaiting_since: Option<Instant>,
+    /// True once the watchdog already issued its single explicit retry for the
+    /// current awaited lifecycle (prevents retry loops).
+    pub watchdog_retried: bool,
 }
 
 impl Default for PlaybackUi {
@@ -147,6 +152,8 @@ impl Default for PlaybackUi {
             awaiting_gapless: false,
             prefetch_attempt: 0,
             prefetched_attempt: 0,
+            awaiting_since: None,
+            watchdog_retried: false,
         }
     }
 }
@@ -308,6 +315,11 @@ pub struct App {
     volume_before_mute: u8,
     /// Active transient message (playback/stream errors).
     pub toast: Option<Toast>,
+    /// When set, a contended startup/fresh-login session load is retried.
+    session_restore_retry_at: Option<Instant>,
+    /// Fresh login finished before `/sessions` supplied the account id; wait
+    /// for a same-generation metadata update to retry owner-scoped restore.
+    session_restore_awaiting_owner: bool,
 }
 
 const FIRST_REQUEST_ID: RequestId = 1;
@@ -317,11 +329,27 @@ const DEFAULT_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 const TEST_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 const SESSION_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(10);
 const TOAST_DURATION: Duration = Duration::from_secs(5);
+/// Watchdog timeout for a pending `Started` confirmation (gapless adoption or
+/// dispatched Play). After this long without confirmation, one explicit
+/// `start_track` retry is issued for the current track.
+pub const AWAITING_START_WATCHDOG: Duration = Duration::from_secs(2);
+/// Delay before retrying a session load that hit lock contention.
+pub const SESSION_RESTORE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Pure watchdog predicate: true once `since` is at least
+/// [`AWAITING_START_WATCHDOG`] old.
+pub fn awaiting_start_expired(now: Instant, since: Instant) -> bool {
+    now.saturating_duration_since(since) >= AWAITING_START_WATCHDOG
+}
+
+fn session_tokens_present(config: &Config) -> bool {
+    config.access_token.is_some() && config.refresh_token.is_some()
+}
 
 /// TIDAL user id when a complete token pair is present: session playback state
 /// is only restored and persisted for a signed-in owner.
 fn session_owner(config: &Config) -> Option<u64> {
-    (config.access_token.is_some() && config.refresh_token.is_some())
+    session_tokens_present(config)
         .then_some(config.user_id)
         .flatten()
 }
@@ -366,22 +394,58 @@ fn restore_session_for_owner(
     Some((queue, playback))
 }
 
+/// Startup result of loading the saved session, including delayed-restore
+/// bookkeeping for lock contention or missing account metadata.
+struct InitialPlaybackState {
+    queue: Queue,
+    playback: PlaybackUi,
+    session_restore_retry_at: Option<Instant>,
+    session_restore_awaiting_owner: bool,
+}
+
 /// Restores the queue and playback bar state from `session.json` and the
 /// persisted preferences. Only a snapshot owned by the currently signed-in user
 /// is restored; otherwise the queue starts empty with the preference
-/// shuffle/repeat flags.
-fn initial_playback_state(paths: &Paths, config: &mut Config) -> (Queue, PlaybackUi) {
-    let saved = session::load_session(paths);
-    if let Some(restored) = restore_session_for_owner(saved, config) {
-        return restored;
+/// shuffle/repeat flags. A contended load schedules a bounded retry; a stored
+/// token pair without `user_id` waits for same-generation metadata.
+fn initial_playback_state(paths: &Paths, config: &mut Config) -> InitialPlaybackState {
+    let clean = |config: &Config,
+                 retry_at: Option<Instant>,
+                 awaiting_owner: bool|
+     -> InitialPlaybackState {
+        InitialPlaybackState {
+            queue: Queue::new(config.prefs.shuffle, config.prefs.repeat),
+            playback: PlaybackUi {
+                volume: config.prefs.volume,
+                ..PlaybackUi::default()
+            },
+            session_restore_retry_at: retry_at,
+            session_restore_awaiting_owner: awaiting_owner,
+        }
+    };
+    match session::load_session_outcome(paths) {
+        session::LoadOutcome::Loaded(saved) => {
+            if let Some((queue, playback)) = restore_session_for_owner(saved, config) {
+                return InitialPlaybackState {
+                    queue,
+                    playback,
+                    session_restore_retry_at: None,
+                    session_restore_awaiting_owner: false,
+                };
+            }
+            // Loaded but owner unknown (tokens present, user_id not supplied
+            // yet): wait for metadata to identify the account.
+            let awaiting_owner = session_tokens_present(config) && config.user_id.is_none();
+            clean(config, None, awaiting_owner)
+        }
+        session::LoadOutcome::Busy => {
+            let awaiting_owner = session_tokens_present(config) && config.user_id.is_none();
+            let retry_at =
+                session_owner(config).map(|_| Instant::now() + SESSION_RESTORE_RETRY_INTERVAL);
+            clean(config, retry_at, awaiting_owner)
+        }
+        session::LoadOutcome::Missing | session::LoadOutcome::Corrupt => clean(config, None, false),
     }
-    (
-        Queue::new(config.prefs.shuffle, config.prefs.repeat),
-        PlaybackUi {
-            volume: config.prefs.volume,
-            ..PlaybackUi::default()
-        },
-    )
 }
 
 /// Derives the initial shell usability gate from the loaded profile: a stored
@@ -409,7 +473,7 @@ impl App {
         let session_generation = has_stored_session.then_some(INITIAL_SESSION_GENERATION);
         let (session_active, session_reconnecting) = initial_session_state(&config, Utc::now());
         let persisted_binding = config.credential_binding();
-        let (queue, playback) = initial_playback_state(&paths, &mut config);
+        let initial = initial_playback_state(&paths, &mut config);
         let volume_before_mute = if config.prefs.volume > 0 {
             config.prefs.volume
         } else {
@@ -455,14 +519,16 @@ impl App {
             pending_login_save: None,
             config_writer,
             clock: system_clock(),
-            queue,
-            playback,
+            queue: initial.queue,
+            playback: initial.playback,
             player,
             player_rx,
             session_dirty: false,
             last_session_save: Instant::now(),
             volume_before_mute,
             toast: None,
+            session_restore_retry_at: initial.session_restore_retry_at,
+            session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
         }
     }
 
@@ -483,7 +549,7 @@ impl App {
             .then_some(INITIAL_SESSION_GENERATION);
         let (session_active, session_reconnecting) = initial_session_state(&config, Utc::now());
         let persisted_binding = config.credential_binding();
-        let (queue, playback) = initial_playback_state(&paths, &mut config);
+        let initial = initial_playback_state(&paths, &mut config);
         let volume_before_mute = if config.prefs.volume > 0 {
             config.prefs.volume
         } else {
@@ -522,14 +588,16 @@ impl App {
             pending_login_save: None,
             config_writer,
             clock: system_clock(),
-            queue,
-            playback,
+            queue: initial.queue,
+            playback: initial.playback,
             player,
             player_rx,
             session_dirty: false,
             last_session_save: Instant::now(),
             volume_before_mute,
             toast: None,
+            session_restore_retry_at: initial.session_restore_retry_at,
+            session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
         }
     }
 
@@ -821,11 +889,59 @@ impl App {
     // -----------------------------------------------------------------
 
     /// Sends a command to the player worker, logging (never panicking) when
-    /// the worker channel is gone.
-    fn send_player(&self, cmd: PlayerCmd) {
-        if self.player.cmds.send(cmd).is_err() {
-            tracing::warn!("el worker de reproducción no está disponible");
+    /// the worker channel is gone. Returns false if the channel is closed.
+    fn send_player(&self, cmd: PlayerCmd) -> bool {
+        match self.player.cmds.send(cmd) {
+            Ok(()) => true,
+            Err(_) => {
+                tracing::warn!("el worker de reproducción no está disponible");
+                false
+            }
         }
+    }
+
+    /// Enters the pending-start state for the current attempt (a Play command
+    /// was accepted by the player channel, or a gapless prefetch was adopted).
+    /// `watchdog_retried` is intentionally preserved: normal attempts reset it
+    /// in `begin_track`, while a watchdog recovery keeps it set.
+    fn mark_awaiting_start(&mut self, gapless: bool) {
+        self.playback.awaiting_start = true;
+        self.playback.awaiting_gapless = gapless;
+        self.playback.awaiting_since = Some(Instant::now());
+    }
+
+    /// Leaves the pending-start state (confirmation, stop, failure, new track).
+    fn clear_awaiting_start(&mut self) {
+        self.playback.awaiting_start = false;
+        self.playback.awaiting_gapless = false;
+        self.playback.awaiting_since = None;
+        self.playback.watchdog_retried = false;
+    }
+
+    /// Dispatches `Play` and only enters the pending-start state when the
+    /// player channel accepted the command. On a closed channel the failure is
+    /// surfaced as a localized `Error` + toast instead of leaving `Loading`.
+    fn dispatch_play(&mut self, track_id: u64, source: PlaySource) -> bool {
+        if self.send_player(PlayerCmd::Play { track_id, source }) {
+            self.mark_awaiting_start(false);
+            true
+        } else {
+            self.fail_player_dispatch();
+            false
+        }
+    }
+
+    fn fail_player_dispatch(&mut self) {
+        self.clear_awaiting_start();
+        self.playback.play_request = None;
+        self.playback.quality = None;
+        self.playback.current_source = None;
+        self.playback.position_at = None;
+        self.clear_prefetch();
+        let message = i18n::strings(self.lang).playback_error.to_owned();
+        self.push_toast(message.clone());
+        self.playback.status = PlaybackStatus::Error(message);
+        self.mark_session_dirty();
     }
 
     /// Local-download playback hook (downloads land in Task 19): returns the
@@ -869,27 +985,73 @@ impl App {
         };
         self.session_dirty = false;
         self.last_session_save = Instant::now();
+        self.session_restore_retry_at = None;
+        self.session_restore_awaiting_owner = false;
     }
 
     /// Re-scopes session playback after a fresh login: adopts `session.json`
     /// only when it belongs to the newly signed-in user, otherwise starts clean.
+    /// A contended load schedules a retry; a login that still lacks `user_id`
+    /// waits for same-generation metadata to identify the owner.
     fn rescope_session_after_login(&mut self) {
-        let volume = self.config.prefs.volume;
         self.withdraw_playback_for_session_end();
-        let saved = session::load_session(&self.paths);
-        if let Some((queue, mut playback)) = restore_session_for_owner(saved, &mut self.config) {
-            playback.volume = volume;
-            self.queue = queue;
-            self.playback = playback;
-        } else {
-            self.queue = Queue::new(self.config.prefs.shuffle, self.config.prefs.repeat);
-            self.playback = PlaybackUi {
-                volume,
-                ..PlaybackUi::default()
-            };
+        self.session_restore_retry_at = None;
+        self.session_restore_awaiting_owner = false;
+        if session_owner(&self.config).is_none() {
+            self.session_restore_awaiting_owner = session_tokens_present(&self.config);
+            self.session_dirty = false;
+            self.last_session_save = Instant::now();
+            return;
         }
+        self.try_restore_session_snapshot();
         self.session_dirty = false;
         self.last_session_save = Instant::now();
+    }
+
+    /// Playback has not been touched by the user since the clean login/startup
+    /// state: late session snapshots may still be adopted.
+    fn playback_untouched(&self) -> bool {
+        self.queue.is_empty()
+            && self.playback.track.is_none()
+            && self.playback.status == PlaybackStatus::Stopped
+            && self.playback.current_source.is_none()
+    }
+
+    /// Attempts an owner-scoped restore (startup Busy retry / fresh-login
+    /// re-scope / delayed account metadata). Applies the snapshot only while
+    /// the signed-in owner is current and playback is still untouched.
+    fn try_restore_session_snapshot(&mut self) {
+        if session_owner(&self.config).is_none() {
+            // Still waiting for account metadata; keep the awaiting flag.
+            return;
+        }
+        self.session_restore_awaiting_owner = false;
+        if !self.playback_untouched() {
+            self.session_restore_retry_at = None;
+            return;
+        }
+        match session::load_session_outcome(&self.paths) {
+            session::LoadOutcome::Loaded(saved) => {
+                self.session_restore_retry_at = None;
+                let volume = self.playback.volume;
+                if let Some((queue, mut playback)) =
+                    restore_session_for_owner(saved, &mut self.config)
+                {
+                    playback.volume = volume;
+                    self.queue = queue;
+                    self.playback = playback;
+                    self.session_dirty = false;
+                    self.last_session_save = Instant::now();
+                }
+            }
+            session::LoadOutcome::Busy => {
+                self.session_restore_retry_at =
+                    Some(Instant::now() + SESSION_RESTORE_RETRY_INTERVAL);
+            }
+            session::LoadOutcome::Missing | session::LoadOutcome::Corrupt => {
+                self.session_restore_retry_at = None;
+            }
+        }
     }
 
     /// Shows a transient localized message over the shell.
@@ -941,8 +1103,7 @@ impl App {
 
     fn begin_track(&mut self, track: QueueTrack, retire_current: bool) {
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
-        self.playback.awaiting_start = false;
-        self.playback.awaiting_gapless = false;
+        self.clear_awaiting_start();
         if retire_current {
             // Manual selection replacement: retire the previous mpv lifecycle
             // immediately so its EOF/polls cannot advance or corrupt the new
@@ -965,11 +1126,7 @@ impl App {
         // Downloaded tracks play from disk immediately (Task 19 hook).
         if let Some(path) = self.downloads_lookup(track.id) {
             self.playback.current_source = Some(PlaySource::Local(path.clone()));
-            self.send_player(PlayerCmd::Play {
-                track_id: track.id,
-                source: PlaySource::Local(path),
-            });
-            self.playback.awaiting_start = true;
+            self.dispatch_play(track.id, PlaySource::Local(path));
             return;
         }
 
@@ -1231,11 +1388,32 @@ impl App {
         self.persist_prefs();
     }
 
-    /// Writes the current queue snapshot and playback position to
-    /// `session.json`, scoped to the signed-in owner. Also used by the exit path
-    /// (Task 21). Signed-out profiles never write, and an empty queue with no
-    /// displayed track is never persisted (so a foreign snapshot is untouched).
+    /// Position persisted in `session.json`: a pending resume point (restored
+    /// session or seek while loading) wins over the zeroed `position_base`
+    /// while `Loading`; after `Started` clears `resume_at` the live position is
+    /// used.
+    pub fn session_position(&self) -> f64 {
+        self.playback
+            .resume_at
+            .unwrap_or_else(|| self.current_position())
+    }
+
+    /// Nonblocking session save (autosave/UI path): writes the current queue
+    /// snapshot and position scoped to the signed-in owner. A held session lock
+    /// or a foreign on-disk profile keeps the dirty flag set for a later retry;
+    /// signed-out profiles and empty queues never write.
     pub fn save_session_now(&mut self) {
+        self.persist_session(false);
+    }
+
+    /// Blocking session save (explicit/exit path, Task 21): waits for the
+    /// session lock and applies the same owner/empty guards.
+    #[allow(dead_code)] // Wired by the Task 21 exit path.
+    pub fn save_session_blocking(&mut self) {
+        self.persist_session(true);
+    }
+
+    fn persist_session(&mut self, blocking: bool) {
         let Some(owner) = session_owner(&self.config) else {
             self.session_dirty = false;
             self.last_session_save = Instant::now();
@@ -1248,11 +1426,26 @@ impl App {
         }
         let session = SessionFile {
             queue: self.queue.snapshot(),
-            position_secs: self.current_position(),
+            position_secs: self.session_position(),
             owner_user_id: Some(owner),
         };
-        match session::save_session(&self.paths, &session) {
-            Ok(()) => self.session_dirty = false,
+        let outcome = if blocking {
+            session::save_session(&self.paths, &session)
+        } else {
+            session::try_save_session(&self.paths, &session)
+        };
+        match outcome {
+            Ok(session::SaveOutcome::Saved) => self.session_dirty = false,
+            Ok(session::SaveOutcome::SkippedBusy) => {
+                // Keep dirty: the next autosave interval retries.
+                tracing::debug!("session.lock ocupado; se reintentará el autosave");
+            }
+            Ok(session::SaveOutcome::SkippedOwnerMismatch) => {
+                // config.json on disk belongs to another account: never overwrite.
+                tracing::info!(
+                    "session.json no se guarda: config.json en disco pertenece a otra cuenta"
+                );
+            }
             Err(err) => tracing::warn!("no se pudo guardar la sesión: {err}"),
         }
         self.last_session_save = Instant::now();
@@ -1276,6 +1469,55 @@ impl App {
         if self.session_dirty && self.last_session_save.elapsed() >= SESSION_AUTOSAVE_INTERVAL {
             self.save_session_now();
         }
+    }
+
+    /// Watchdog for a pending `Started` confirmation: once the bounded timeout
+    /// elapses, falls back to one explicit `start_track` for the current track.
+    pub fn poll_playback_watchdog(&mut self) -> bool {
+        self.poll_playback_watchdog_at(Instant::now())
+    }
+
+    fn poll_playback_watchdog_at(&mut self, now: Instant) -> bool {
+        if !self.playback.awaiting_start || self.playback.watchdog_retried {
+            return false;
+        }
+        let Some(since) = self.playback.awaiting_since else {
+            return false;
+        };
+        if !awaiting_start_expired(now, since) {
+            return false;
+        }
+        // One explicit recovery per awaited lifecycle: the flag survives the
+        // recovery Play dispatch until its own Started confirms (or the user
+        // selects another track), so a silent player cannot loop the watchdog.
+        self.playback.watchdog_retried = true;
+        tracing::warn!("Started no confirmado a tiempo; reintentando Play explícito");
+        if let Some(track) = self
+            .playback
+            .track
+            .clone()
+            .or_else(|| self.queue.current().cloned())
+        {
+            self.start_track(track);
+            self.playback.watchdog_retried = true;
+        } else {
+            self.stop_playback_internal();
+        }
+        true
+    }
+
+    /// Retries a session load that previously hit lock contention when due.
+    /// Returns true if a load was attempted.
+    pub fn poll_session_restore(&mut self) -> bool {
+        let Some(retry_at) = self.session_restore_retry_at else {
+            return false;
+        };
+        if Instant::now() < retry_at {
+            return false;
+        }
+        self.session_restore_retry_at = None;
+        self.try_restore_session_snapshot();
+        true
     }
 
     /// Drains every queued player-worker event in order.
@@ -1431,9 +1673,8 @@ impl App {
         if self.playback.awaiting_start {
             // Confirmation of the current attempt (Play dispatched, gapless
             // prefetch adopted, or a retried Play after a worker error).
+            self.clear_awaiting_start();
             self.playback.status = PlaybackStatus::Playing;
-            self.playback.awaiting_start = false;
-            self.playback.awaiting_gapless = false;
             self.playback.position_at = Some(Instant::now());
             self.playback.consecutive_failures = 0;
             self.mark_session_dirty();
@@ -1447,7 +1688,8 @@ impl App {
         }
         // No start pending: only a media-error recovery where mpv auto-advanced
         // to the queued prefetch entry is meaningful. Any other Started belongs
-        // to a superseded/duplicate attempt and is ignored.
+        // to a superseded/duplicate attempt and is ignored. That Started is
+        // also B's confirmation, so adopt B already confirmed.
         if matches!(self.playback.status, PlaybackStatus::Error(_))
             && self.playback.prefetched_attempt == self.playback.attempt
             && let PeekNext::Track(track) = self.queue.peek_next(true)
@@ -1455,7 +1697,7 @@ impl App {
             && id == track.id
         {
             let _ = self.queue.advance(true);
-            self.adopt_prefetched_track(track, stream);
+            self.adopt_prefetched_track(track, stream, true);
         }
     }
 
@@ -1480,7 +1722,7 @@ impl App {
                 {
                     // mpv already has it queued and is gaplessly starting it.
                     let _ = self.queue.advance(true);
-                    self.adopt_prefetched_track(track, stream);
+                    self.adopt_prefetched_track(track, stream, false);
                 } else {
                     // No usable prefetch: advance and resolve the next explicitly
                     // (mpv already ended the previous entry: no Stop needed).
@@ -1500,12 +1742,14 @@ impl App {
     }
 
     /// Adopts the prefetched stream as the new current track (mpv gaplessly
-    /// moved to it), awaiting its `Started` and refreshing the prefetch for the
-    /// track after it.
-    fn adopt_prefetched_track(&mut self, track: QueueTrack, stream: StreamInfo) {
+    /// moved to it) and refreshes the prefetch for the track after it.
+    /// `confirmed` is true when adoption happens on B's own `Started` (media
+    /// error auto-advance): that Started already confirms B, so B is live
+    /// immediately. EOF adoption passes `false`: B waits for its `Started`
+    /// (or NextFailed/watchdog recovery).
+    fn adopt_prefetched_track(&mut self, track: QueueTrack, stream: StreamInfo, confirmed: bool) {
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
-        self.playback.awaiting_start = true;
-        self.playback.awaiting_gapless = true;
+        self.playback.watchdog_retried = false;
         self.playback.track = Some(track.clone());
         self.playback.quality = Some(stream.clone());
         self.playback.current_source = Some(PlaySource::Stream(stream));
@@ -1516,6 +1760,12 @@ impl App {
         self.playback.play_request = None;
         self.clear_prefetch();
         self.playback.status = PlaybackStatus::Playing;
+        self.playback.consecutive_failures = 0;
+        if confirmed {
+            self.clear_awaiting_start();
+        } else {
+            self.mark_awaiting_start(true);
+        }
         self.mark_session_dirty();
         self.update_prefetch();
     }
@@ -1544,12 +1794,7 @@ impl App {
                 self.playback.current_source = Some(PlaySource::Stream(stream.clone()));
                 self.playback.position_base = 0.0;
                 self.playback.position_at = None;
-                self.send_player(PlayerCmd::Play {
-                    track_id,
-                    source: PlaySource::Stream(stream),
-                });
-                self.playback.awaiting_start = true;
-                self.playback.awaiting_gapless = false;
+                self.dispatch_play(track_id, PlaySource::Stream(stream));
             }
             Ok(_) => {
                 tracing::warn!("respuesta inesperada al resolver el stream actual");
@@ -1611,8 +1856,7 @@ impl App {
         self.clear_prefetch();
         self.playback.quality = None;
         self.playback.current_source = None;
-        self.playback.awaiting_start = false;
-        self.playback.awaiting_gapless = false;
+        self.clear_awaiting_start();
         let action = on_stream_failure(&mut self.queue, &mut self.playback.consecutive_failures);
         match action {
             // The failed attempt never dispatched a Play to mpv (the previous
@@ -1638,8 +1882,7 @@ impl App {
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
-        self.playback.awaiting_start = false;
-        self.playback.awaiting_gapless = false;
+        self.clear_awaiting_start();
         self.playback.status = PlaybackStatus::Stopped;
         self.playback.position_base = 0.0;
         self.playback.position_at = None;
@@ -1655,8 +1898,7 @@ impl App {
     fn abandon_playback_request(&mut self, id: RequestId) {
         if self.playback.play_request.is_some_and(|(req, _)| req == id) {
             self.playback.play_request = None;
-            self.playback.awaiting_start = false;
-            self.playback.awaiting_gapless = false;
+            self.clear_awaiting_start();
             if self.playback.status == PlaybackStatus::Loading {
                 self.playback.status = PlaybackStatus::Stopped;
                 self.playback.position_at = None;
@@ -1689,7 +1931,7 @@ impl App {
         self.playback.resume_at = None;
         if let Some(source) = self.playback.current_source.clone() {
             self.playback.attempt = self.playback.attempt.wrapping_add(1);
-            self.playback.awaiting_gapless = false;
+            self.clear_awaiting_start();
             if retire_current {
                 self.send_player(PlayerCmd::Stop);
                 self.send_player(PlayerCmd::ClearNext);
@@ -1700,11 +1942,7 @@ impl App {
             self.playback.status = PlaybackStatus::Loading;
             self.playback.position_base = 0.0;
             self.playback.position_at = None;
-            self.send_player(PlayerCmd::Play {
-                track_id: track.id,
-                source,
-            });
-            self.playback.awaiting_start = true;
+            self.dispatch_play(track.id, source);
             self.mark_session_dirty();
         } else {
             self.begin_track(track, retire_current);
@@ -1718,8 +1956,7 @@ impl App {
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
-        self.playback.awaiting_start = false;
-        self.playback.awaiting_gapless = false;
+        self.clear_awaiting_start();
         self.playback.status = PlaybackStatus::Stopped;
         self.playback.position_base = 0.0;
         self.playback.position_at = None;
@@ -1862,6 +2099,12 @@ impl App {
                     // lookup still fails stays offline until the lookup recovers.
                     self.renewal_desired = true;
                     self.sync_session_disk();
+                    // Same-generation metadata may have just supplied user_id
+                    // for a fresh login that finished without it: retry the
+                    // owner-scoped restore if playback is still untouched.
+                    if self.session_restore_awaiting_owner {
+                        self.try_restore_session_snapshot();
+                    }
                 }
             },
             ApiEvent::Connectivity {
@@ -2427,6 +2670,8 @@ impl eframe::App for App {
         self.drain_api_events();
         self.poll_persistence();
         self.poll_login_persistence();
+        self.poll_playback_watchdog();
+        self.poll_session_restore();
         self.autosave_session_if_due();
         let expiry_repaint = self.poll_session_expiry();
         if self.session_write.is_some() || self.pending_login_save.is_some() {
@@ -2438,6 +2683,23 @@ impl eframe::App for App {
         }
         // Wake up for the next session autosave even while idle/paused.
         if let Some(delay) = self.session_autosave_delay(self.last_session_save.elapsed()) {
+            ui.ctx().request_repaint_after(delay);
+        }
+        // Pending-start watchdog wakeup.
+        if self.playback.awaiting_start
+            && !self.playback.watchdog_retried
+            && let Some(since) = self.playback.awaiting_since
+        {
+            let delay = AWAITING_START_WATCHDOG
+                .saturating_sub(since.elapsed())
+                .max(std::time::Duration::from_millis(1));
+            ui.ctx().request_repaint_after(delay);
+        }
+        // Busy session-load retry wakeup.
+        if let Some(retry_at) = self.session_restore_retry_at {
+            let delay = retry_at
+                .saturating_duration_since(Instant::now())
+                .max(std::time::Duration::from_millis(1));
             ui.ctx().request_repaint_after(delay);
         }
         ui::show(ui, self);
@@ -2481,7 +2743,7 @@ mod tests {
         let session_generation = (config.access_token.is_some() || config.refresh_token.is_some())
             .then_some(INITIAL_SESSION_GENERATION);
         let (session_active, session_reconnecting) = initial_session_state(&config, Utc::now());
-        let (queue, playback) = initial_playback_state(&paths, &mut config);
+        let initial = initial_playback_state(&paths, &mut config);
         let volume_before_mute = if config.prefs.volume > 0 {
             config.prefs.volume
         } else {
@@ -2519,14 +2781,16 @@ mod tests {
             pending_login_save: None,
             config_writer,
             clock: system_clock(),
-            queue,
-            playback,
+            queue: initial.queue,
+            playback: initial.playback,
             player,
             player_rx,
             session_dirty: false,
             last_session_save: Instant::now(),
             volume_before_mute,
             toast: None,
+            session_restore_retry_at: initial.session_restore_retry_at,
+            session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
         };
         TestEnv {
             app,
@@ -4951,12 +5215,16 @@ mod tests {
         out
     }
 
-    fn respond_stream(env: &mut TestEnv, id: RequestId, stream: StreamInfo) {
-        env.app.handle_api_event(ApiEvent::Response {
+    fn respond_stream_app(app: &mut App, id: RequestId, stream: StreamInfo) {
+        app.handle_api_event(ApiEvent::Response {
             id,
             session_generation: 1,
             result: Ok(ApiPayload::Stream(stream)),
         });
+    }
+
+    fn respond_stream(env: &mut TestEnv, id: RequestId, stream: StreamInfo) {
+        respond_stream_app(&mut env.app, id, stream);
     }
 
     fn respond_error(env: &mut TestEnv, id: RequestId) {
@@ -5099,6 +5367,7 @@ mod tests {
             .map(QueueTrack::from)
             .collect();
         queue.play_now(&queue_tracks, 0);
+        config::save_config(&paths, &signed_in_config()).unwrap();
         session::save_session(
             &paths,
             &SessionFile {
@@ -5599,6 +5868,7 @@ mod tests {
         env.app.handle_player_event(PlayerEvent::Started);
         env.app.handle_player_event(PlayerEvent::Position(12.0));
         assert!(env.app.session_dirty);
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
 
         env.app.save_session_now();
         assert!(!env.app.session_dirty);
@@ -5926,6 +6196,7 @@ mod tests {
         respond_stream(&mut env, prefetch_req, sample_stream(StreamCodec::Aac));
         let _ = drain_player_cmds(&mut env.player_cmds);
         env.app.handle_player_event(PlayerEvent::Position(15.0));
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
         env.app.save_session_now();
         let saved_before = session::load_session(&env.app.paths);
         assert_eq!(saved_before.queue.tracks.len(), 2);
@@ -5957,6 +6228,17 @@ mod tests {
         )
     }
 
+    fn write_config_for_owner(paths: &Paths, owner: u64) {
+        let cfg = Config {
+            access_token: Some("disk-access".to_owned()),
+            refresh_token: Some("disk-refresh".to_owned()),
+            expires_at: Some("2030-01-01T00:00:00Z".to_owned()),
+            user_id: Some(owner),
+            ..Config::default()
+        };
+        config::save_config(paths, &cfg).unwrap();
+    }
+
     fn write_owner_session(paths: &Paths, owner: Option<u64>, position: f64) -> SessionFile {
         let mut queue = Queue::new(false, RepeatMode::Off);
         let qtracks: Vec<QueueTrack> = [sample_track(1, 200), sample_track(2, 210)]
@@ -5964,6 +6246,9 @@ mod tests {
             .map(QueueTrack::from)
             .collect();
         queue.play_now(&qtracks, 0);
+        if let Some(owner) = owner {
+            write_config_for_owner(paths, owner);
+        }
         let session = SessionFile {
             queue: queue.snapshot(),
             position_secs: position,
@@ -6095,23 +6380,33 @@ mod tests {
         );
 
         // A failed save keeps the session dirty and schedules a retry at the
-        // normal interval from the failed attempt. Seed a real queue entry so
-        // the save is not skipped as an empty session.
+        // normal interval measured from the timestamp save_session_now updated.
+        // Seed a real queue entry and matching on-disk owner so the save is not
+        // skipped as empty/foreign session.
         let queued = QueueTrack::from(&sample_track(1, 180));
         env.app.queue.play_now(&[queued], 0);
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
         std::fs::create_dir_all(env.app.paths.session_file()).unwrap();
         env.app.session_dirty = true;
         env.app.last_session_save = Instant::now() - SESSION_AUTOSAVE_INTERVAL;
+        let failed_at = Instant::now();
         env.app.save_session_now();
         assert!(env.app.session_dirty, "failed save stays dirty for retry");
+        assert!(
+            env.app.last_session_save >= failed_at,
+            "save_session_now must stamp the failed attempt time"
+        );
+        let elapsed = env.app.last_session_save.elapsed();
         let delay = env
             .app
-            .session_autosave_delay(Duration::ZERO)
+            .session_autosave_delay(elapsed)
             .expect("dirty session schedules a retry");
-        assert!(
-            delay > Duration::from_secs(9) && delay <= SESSION_AUTOSAVE_INTERVAL,
-            "unexpected retry delay {delay:?}"
+        assert_eq!(
+            delay,
+            SESSION_AUTOSAVE_INTERVAL - elapsed,
+            "retry deadline must derive from the updated last_session_save"
         );
+        assert!(delay > Duration::from_secs(9) && delay <= SESSION_AUTOSAVE_INTERVAL);
     }
 
     #[test]
@@ -6164,5 +6459,495 @@ mod tests {
         assert!(!env.app.playback.awaiting_gapless);
         assert_eq!(env.app.playback.attempt, attempt_b);
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+    }
+
+    // ---------------------------------------------------------------------
+    // CodeRabbit PR #7 fix round 2 tests
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn started_adoption_confirms_prefetched_track_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+        ];
+        start_playing(&mut env, &tracks, 0);
+        let _ = drain_player_cmds(&mut env.player_cmds); // ClearNext from Started
+        let (prefetch_req, _) = expect_api_request(&mut env.api_cmds);
+        let stream_b = sample_stream(StreamCodec::Aac);
+        respond_stream(&mut env, prefetch_req, stream_b.clone());
+        let _ = drain_player_cmds(&mut env.player_cmds); // SetNext B
+        assert_eq!(env.app.playback.prefetched, Some((2, stream_b.clone())));
+
+        // A fails after it started; mpv auto-advances to the prefetched B and
+        // emits B's Started (the only Started B will ever emit).
+        env.app
+            .handle_player_event(PlayerEvent::Error("decode failed".to_owned()));
+        assert!(matches!(env.app.playback.status, PlaybackStatus::Error(_)));
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+
+        env.app.handle_player_event(PlayerEvent::Started);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(
+            !env.app.playback.awaiting_start,
+            "the Started that adopts B must also confirm B"
+        );
+        assert!(!env.app.playback.awaiting_gapless);
+        assert!(env.app.playback.awaiting_since.is_none());
+        assert_eq!(env.app.playback.quality, Some(stream_b));
+        assert!(env.app.playback.current_source.is_some());
+
+        // Adoption confirmation refreshed the prefetch for C.
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::ClearNext)),
+            "{cmds:?}"
+        );
+        let (req_c, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 3, .. }
+        ));
+
+        // B's telemetry and pause events are accepted immediately.
+        env.app.handle_player_event(PlayerEvent::Position(5.0));
+        assert_eq!(env.app.playback.position_base, 5.0);
+        env.app.handle_player_event(PlayerEvent::Duration(195.0));
+        assert_eq!(env.app.playback.duration, 195.0);
+        env.app.handle_player_event(PlayerEvent::Paused(true));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        env.app.handle_player_event(PlayerEvent::Paused(false));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+
+        // A subsequent EOF is processed (advances to C) instead of stalling.
+        respond_error(&mut env, req_c);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(3));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        let (_req_c2, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn closed_player_channel_surfaces_localized_error_instead_of_loading() {
+        let s = i18n::strings(Language::En);
+
+        // Stream dispatch path.
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_playback_env(&dir, signed_in_config());
+        let TestEnv {
+            mut app,
+            mut api_cmds,
+            api_tx: _api_tx,
+            player_cmds,
+            player_tx: _player_tx,
+        } = env;
+        drop(player_cmds); // worker exited: command channel closed
+        let tracks = [sample_track(1, 180)];
+        app.play_now(&tracks, 0, false);
+        let (req, _) = expect_api_request(&mut api_cmds);
+        respond_stream_app(&mut app, req, sample_stream(StreamCodec::Flac));
+        assert!(
+            matches!(app.playback.status, PlaybackStatus::Error(_)),
+            "closed player channel must not leave Loading: {:?}",
+            app.playback.status
+        );
+        assert!(!app.playback.awaiting_start);
+        assert!(app.playback.quality.is_none());
+        assert!(app.playback.current_source.is_none());
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.message.as_str()),
+            Some(s.playback_error)
+        );
+
+        // Cached replay path.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        let tracks2 = [sample_track(1, 180), sample_track(2, 190)];
+        start_playing(&mut env2, &tracks2, 0);
+        let TestEnv {
+            app: mut app2,
+            api_cmds: _api2,
+            api_tx: _api_tx2,
+            player_cmds: player_cmds2,
+            player_tx: _player_tx2,
+        } = env2;
+        drop(player_cmds2);
+        app2.toast = None;
+        app2.previous_manual(); // at order[0] with position 0 -> cached ReplayCurrent
+        assert!(
+            matches!(app2.playback.status, PlaybackStatus::Error(_)),
+            "closed player channel on cached replay must not leave Loading: {:?}",
+            app2.playback.status
+        );
+        assert!(!app2.playback.awaiting_start);
+        assert_eq!(
+            app2.toast.as_ref().map(|t| t.message.as_str()),
+            Some(s.playback_error)
+        );
+    }
+
+    #[test]
+    fn autosave_during_loading_saves_pending_resume_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        write_owner_session(&paths, Some(1), 42.0);
+        let mut env = test_playback_env(&dir, signed_in_config());
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        assert_eq!(env.app.playback.position_base, 42.0);
+        assert_eq!(env.app.playback.resume_at, Some(42.0));
+
+        // Start playback: Loading with position_base=0 but resume_at=42.
+        env.app.toggle_play_pause();
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env.app.playback.position_base, 0.0);
+        assert_eq!(env.app.playback.resume_at, Some(42.0));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (req, _) = expect_api_request(&mut env.api_cmds);
+
+        env.app.session_dirty = true;
+        env.app.save_session_now();
+        assert!(!env.app.session_dirty);
+        let saved = session::load_session(&paths);
+        assert!(
+            (saved.position_secs - 42.0).abs() < 1e-6,
+            "loading autosave must persist the pending resume point, got {}",
+            saved.position_secs
+        );
+
+        // After Started clears resume_at, normal live position is saved.
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started);
+        assert_eq!(env.app.playback.resume_at, None);
+        assert_eq!(env.app.playback.position_base, 42.0);
+        env.app.handle_player_event(PlayerEvent::Position(50.0));
+        env.app.save_session_now();
+        let saved = session::load_session(&paths);
+        assert!(
+            (saved.position_secs - 50.0).abs() < 1.0,
+            "confirmed playback saves live position, got {}",
+            saved.position_secs
+        );
+    }
+
+    #[test]
+    fn busy_session_load_retries_and_applies_snapshot_only_when_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        write_owner_session(&paths, Some(1), 20.0);
+        let lock = session::lock_session_for_tests(&paths).unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        assert!(env.app.queue.is_empty());
+        assert_eq!(env.app.playback.track, None);
+        assert!(
+            env.app.session_restore_retry_at.is_some(),
+            "busy startup load must schedule a retry"
+        );
+
+        // Not due yet: no load attempt.
+        env.app.session_restore_retry_at = Some(Instant::now() + Duration::from_secs(5));
+        assert!(!env.app.poll_session_restore());
+        assert!(env.app.queue.is_empty());
+        assert!(env.app.session_restore_retry_at.is_some());
+
+        // Lock free and retry due: snapshot is applied.
+        drop(lock);
+        env.app.session_restore_retry_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(env.app.poll_session_restore());
+        assert!(env.app.session_restore_retry_at.is_none());
+        assert_eq!(env.app.queue.len(), 2);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(1));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        assert_eq!(env.app.playback.position_base, 20.0);
+        drop(env);
+
+        // User modified playback before retry: late snapshot is ignored.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = test_paths(&dir2);
+        write_owner_session(&paths2, Some(1), 20.0);
+        let lock2 = session::lock_session_for_tests(&paths2).unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        drop(lock2);
+        env2.app.enqueue_tracks(&[sample_track(9, 100)]);
+        assert_eq!(env2.app.queue.len(), 1);
+        env2.app.session_restore_retry_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(env2.app.poll_session_restore());
+        assert_eq!(env2.app.queue.len(), 1, "user queue must be preserved");
+        assert_eq!(env2.app.queue.current(), None);
+        assert!(env2.app.session_restore_retry_at.is_none());
+        drop(env2);
+
+        // Owner changed before retry: owner check still applies.
+        let dir3 = tempfile::tempdir().unwrap();
+        let paths3 = test_paths(&dir3);
+        write_owner_session(&paths3, Some(1), 20.0);
+        let lock3 = session::lock_session_for_tests(&paths3).unwrap();
+        let mut env3 = test_playback_env(&dir3, signed_in_config());
+        drop(lock3);
+        env3.app.config.user_id = Some(2);
+        env3.app.session_restore_retry_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(env3.app.poll_session_restore());
+        assert!(env3.app.queue.is_empty());
+        assert_eq!(env3.app.playback.track, None);
+        assert!(env3.app.session_restore_retry_at.is_none());
+    }
+
+    fn complete_fresh_login_without_user_id(env: &mut TestEnv) {
+        env.app.login_attempt = Some(1);
+        let mut update = login_token_update("fresh-access", "fresh-refresh");
+        update.user_id = None;
+        update.country_code = None;
+        env.app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: Some(1),
+            update,
+        });
+        env.app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: 1,
+            result: Ok(()),
+        });
+        wait_for_login_result(&mut env.app);
+    }
+
+    fn metadata_update_with_user_id(env: &mut TestEnv, user_id: u64) {
+        let mut update = login_token_update("fresh-access", "fresh-refresh");
+        update.user_id = Some(user_id);
+        env.app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: None,
+            update,
+        });
+    }
+
+    #[test]
+    fn delayed_account_metadata_restores_matching_owner_snapshot() {
+        // Matching owner arrives later via same-generation metadata.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        write_owner_session(&paths, Some(4242), 18.0);
+        let mut env = test_playback_env(&dir, Config::default());
+        complete_fresh_login_without_user_id(&mut env);
+        assert!(env.app.signed_in());
+        assert_eq!(env.app.config.user_id, None);
+        assert!(env.app.queue.is_empty());
+        assert!(env.app.session_restore_awaiting_owner);
+        metadata_update_with_user_id(&mut env, 4242);
+        assert_eq!(env.app.config.user_id, Some(4242));
+        assert!(!env.app.session_restore_awaiting_owner);
+        assert_eq!(env.app.queue.len(), 2);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(1));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        assert_eq!(env.app.playback.position_base, 18.0);
+        drop(env);
+
+        // Different owner: snapshot is not adopted.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = test_paths(&dir2);
+        write_owner_session(&paths2, Some(7), 18.0);
+        let mut env2 = test_playback_env(&dir2, Config::default());
+        complete_fresh_login_without_user_id(&mut env2);
+        metadata_update_with_user_id(&mut env2, 4242);
+        assert_eq!(env2.app.config.user_id, Some(4242));
+        assert!(!env2.app.session_restore_awaiting_owner);
+        assert!(env2.app.queue.is_empty());
+        assert_eq!(env2.app.playback.track, None);
+        drop(env2);
+
+        // User changed playback after login: metadata retry must not overwrite.
+        let dir3 = tempfile::tempdir().unwrap();
+        let paths3 = test_paths(&dir3);
+        write_owner_session(&paths3, Some(4242), 18.0);
+        let mut env3 = test_playback_env(&dir3, Config::default());
+        complete_fresh_login_without_user_id(&mut env3);
+        env3.app.enqueue_tracks(&[sample_track(9, 100)]);
+        assert_eq!(env3.app.queue.len(), 1);
+        metadata_update_with_user_id(&mut env3, 4242);
+        assert_eq!(env3.app.config.user_id, Some(4242));
+        assert!(!env3.app.session_restore_awaiting_owner);
+        assert_eq!(env3.app.queue.len(), 1);
+        assert_eq!(env3.app.queue.current(), None);
+        assert_eq!(env3.app.playback.track, None);
+    }
+
+    #[test]
+    fn autosave_keeps_dirty_and_retries_when_session_lock_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let queued = QueueTrack::from(&sample_track(1, 180));
+        env.app.queue.play_now(&[queued], 0);
+        env.app.session_dirty = true;
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+
+        let paths = env.app.paths.clone();
+        let lock = session::lock_session_for_tests(&paths).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(lock);
+        });
+        let started = Instant::now();
+        env.app.save_session_now();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "autosave must not block on a held session lock (took {elapsed:?})"
+        );
+        assert!(
+            env.app.session_dirty,
+            "busy autosave keeps the session dirty for the next interval"
+        );
+        assert!(!paths.session_file().exists());
+        let elapsed_since_save = env.app.last_session_save.elapsed();
+        let delay = env
+            .app
+            .session_autosave_delay(elapsed_since_save)
+            .expect("dirty session schedules a retry");
+        assert!(delay > Duration::from_secs(9) && delay <= SESSION_AUTOSAVE_INTERVAL);
+
+        holder.join().unwrap();
+        env.app.last_session_save = Instant::now() - SESSION_AUTOSAVE_INTERVAL;
+        env.app.autosave_session_if_due();
+        assert!(!env.app.session_dirty);
+        assert!(paths.session_file().exists());
+        let saved = session::load_session(&paths);
+        assert_eq!(saved.owner_user_id, Some(1));
+        assert_eq!(saved.queue.tracks.len(), 1);
+    }
+
+    #[test]
+    fn stale_instance_session_save_is_skipped_for_newer_disk_profile_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        // Newer account B owns config.json and session.json on disk.
+        write_owner_session(&paths, Some(2), 9.0);
+
+        // Stale instance A (in-memory user 1) starts clean, then tries to save.
+        let mut env = test_playback_env(&dir, signed_in_config());
+        assert!(env.app.queue.is_empty());
+        env.app
+            .queue
+            .play_now(&[QueueTrack::from(&sample_track(9, 100))], 0);
+        env.app.session_dirty = true;
+        env.app.save_session_now();
+        assert!(
+            env.app.session_dirty,
+            "owner-fenced skip must not pretend the session was persisted"
+        );
+        let after = session::load_session(&paths);
+        assert_eq!(after.owner_user_id, Some(2), "B's session must stay intact");
+        assert_eq!(after.queue.tracks.len(), 2);
+        assert_eq!(after.position_secs, 9.0);
+
+        // Once the disk profile belongs to A, saving succeeds.
+        write_config_for_owner(&paths, 1);
+        env.app.save_session_now();
+        assert!(!env.app.session_dirty);
+        let saved = session::load_session(&paths);
+        assert_eq!(saved.owner_user_id, Some(1));
+        assert_eq!(saved.queue.tracks.len(), 1);
+        assert_eq!(saved.queue.tracks[0].id, 9);
+    }
+
+    #[test]
+    fn awaiting_start_watchdog_expires_at_timeout() {
+        let t0 = Instant::now();
+        assert!(!awaiting_start_expired(
+            t0 + Duration::from_millis(1999),
+            t0
+        ));
+        assert!(awaiting_start_expired(t0 + AWAITING_START_WATCHDOG, t0));
+        assert!(awaiting_start_expired(
+            t0 + AWAITING_START_WATCHDOG + Duration::from_secs(10),
+            t0
+        ));
+        assert!(!awaiting_start_expired(t0, t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn watchdog_recovers_stalled_gapless_adoption_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_playing(&mut env, &tracks, 0);
+        let _ = drain_player_cmds(&mut env.player_cmds); // ClearNext from Started
+        let (prefetch_req, _) = expect_api_request(&mut env.api_cmds);
+        respond_stream(&mut env, prefetch_req, sample_stream(StreamCodec::Aac));
+        let _ = drain_player_cmds(&mut env.player_cmds); // SetNext B
+
+        // EOF adoption of B; mpv never sends Started nor NextFailed.
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert!(env.app.playback.awaiting_start);
+        assert!(env.app.playback.awaiting_gapless);
+        let since = env
+            .app
+            .playback
+            .awaiting_since
+            .expect("awaiting_since recorded on adoption");
+        let _ = drain_player_cmds(&mut env.player_cmds); // ClearNext from adoption
+
+        // Before the timeout: no recovery.
+        assert!(
+            !env.app
+                .poll_playback_watchdog_at(since + Duration::from_millis(500))
+        );
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+        assert!(env.api_cmds.try_recv().is_err());
+
+        // Timeout: single explicit start_track(B) fallback.
+        assert!(
+            env.app.poll_playback_watchdog_at(
+                since + AWAITING_START_WATCHDOG + Duration::from_millis(1)
+            )
+        );
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Stop, PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+        let (req_b, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 2, .. }
+        ));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert!(env.app.playback.watchdog_retried);
+
+        // Recovery Play dispatched; watchdog must not loop on the retry attempt.
+        respond_stream(&mut env, req_b, sample_stream(StreamCodec::Flac));
+        assert!(env.app.playback.awaiting_start);
+        assert!(
+            env.app.playback.watchdog_retried,
+            "watchdog retry flag survives the recovery Play dispatch"
+        );
+        let _ = drain_player_cmds(&mut env.player_cmds); // Play
+        let since2 = env.app.playback.awaiting_since.expect("awaiting timestamp");
+        assert!(
+            !env.app.poll_playback_watchdog_at(
+                since2 + AWAITING_START_WATCHDOG + Duration::from_secs(30)
+            )
+        );
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+        assert!(env.api_cmds.try_recv().is_err());
+
+        // Confirmation clears awaiting/watchdog state and EOF works again.
+        env.app.handle_player_event(PlayerEvent::Started);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(!env.app.playback.awaiting_start);
+        assert!(!env.app.playback.watchdog_retried);
+        assert!(env.app.playback.awaiting_since.is_none());
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert_eq!(env.app.queue.current(), None);
     }
 }

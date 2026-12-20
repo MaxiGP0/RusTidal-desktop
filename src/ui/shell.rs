@@ -132,6 +132,8 @@ pub(crate) fn view_title(view: &View, s: &'static Strings) -> String {
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     app.drain_player_events();
     app.drain_api_events();
+    app.poll_playback_watchdog();
+    app.poll_session_restore();
     if let Some(remaining) = app.poll_session_expiry() {
         ui.ctx()
             .request_repaint_after(remaining.max(std::time::Duration::from_millis(1)));
