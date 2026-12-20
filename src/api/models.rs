@@ -207,6 +207,28 @@ impl Playlist {
     }
 }
 
+/// Favorites/follows collection payloads distinguish authoritative
+/// relationship membership (`member_ids`) from renderable rows: Tidal can
+/// return a relationship item whose included object is missing or unparseable,
+/// which still proves the account membership.
+#[derive(Clone, Debug, Default)]
+pub struct FavoriteTracks {
+    pub tracks: Vec<Track>,
+    pub member_ids: HashSet<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FavoriteAlbums {
+    pub albums: Vec<Album>,
+    pub member_ids: HashSet<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FavoriteArtists {
+    pub artists: Vec<Artist>,
+    pub member_ids: HashSet<u64>,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum AddOutcome {

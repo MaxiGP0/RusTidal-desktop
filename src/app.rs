@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::api::{
-    Album, ApiError, ApiEvent, ApiHandle, ApiPayload, ApiRequest, Artist, ClockFn,
-    INITIAL_SESSION_GENERATION, LOGIN_CANCELLED_CODE, Playlist, PlaylistKind, RequestId,
-    StreamInfo, TokenUpdate, Track, spawn_api_worker, system_clock,
+    Album, ApiError, ApiEvent, ApiHandle, ApiPayload, ApiRequest, Artist, ClockFn, FavoriteAlbums,
+    FavoriteArtists, FavoriteTracks, INITIAL_SESSION_GENERATION, LOGIN_CANCELLED_CODE, Playlist,
+    PlaylistKind, RequestId, StreamInfo, TokenUpdate, Track, spawn_api_worker, system_clock,
 };
 use crate::config::{
     self, Config, ConfigWriter, CredentialBinding, Paths, RepeatMode, RightPanelTab, SortKey,
@@ -876,6 +876,9 @@ impl App {
     }
 
     fn handle_worker_disconnected(&mut self) {
+        // Library work can never be answered once the worker is gone, even
+        // when no login reconnect is pending: settle spinners and mutations.
+        self.settle_library_on_worker_disconnect();
         if !self.session_reconnecting {
             return;
         }
@@ -884,6 +887,67 @@ impl App {
         self.pending_login_save = None;
         self.login =
             LoginUiState::Failed(i18n::strings(self.lang).login_reconnect_failed.to_owned());
+    }
+
+    /// Settles library loads/mutations when the API worker disappears:
+    /// loading tabs become errors with Retry, in-flight mutations revert to
+    /// their confirmed baseline with a toast, awaiting-reconcile intents stay
+    /// optimistic but surface a tab error with Retry, and library pending
+    /// entries are released.
+    fn settle_library_on_worker_disconnect(&mut self) {
+        let failed = i18n::strings(self.lang).library_load_failed.to_owned();
+        for index in 0..4 {
+            if self.library.loading[index] {
+                self.library.loading[index] = false;
+                if self.library.errors[index].is_none() {
+                    self.library.errors[index] = Some(failed.clone());
+                }
+            }
+        }
+        let in_flight: Vec<(FavoriteEntity, bool)> = self
+            .favorite_mutations
+            .iter()
+            .filter_map(|(entity, state)| state.in_flight.map(|_| (*entity, state.confirmed)))
+            .collect();
+        for (entity, confirmed) in in_flight {
+            self.favorite_mutations.remove(&entity);
+            entity.set_favorite(&mut self.library, confirmed);
+            self.bump_library_mutation_rev(entity.tab());
+            self.push_favorite_failure_toast(entity);
+            self.reconcile_settled_entity_rows(entity);
+        }
+        let mut tabs_needing_retry: Vec<LibraryTab> = self
+            .favorite_mutations
+            .iter()
+            .filter(|(_, state)| state.awaiting_reconcile)
+            .map(|(entity, _)| entity.tab())
+            .collect();
+        for index in 0..4 {
+            if self.library_reload_after[index] {
+                tabs_needing_retry.push(LibraryTab::ALL[index]);
+            }
+        }
+        for tab in tabs_needing_retry {
+            let index = tab.index();
+            self.library.loading[index] = false;
+            if self.library.errors[index].is_none() {
+                self.library.errors[index] = Some(failed.clone());
+            }
+        }
+        self.library_reload_after = [false; 4];
+        self.pending.retain(|_, kind| {
+            !matches!(
+                kind,
+                PendingKind::FavoriteTracks
+                    | PendingKind::FavoriteAlbums
+                    | PendingKind::FavoriteArtists
+                    | PendingKind::UserPlaylists
+                    | PendingKind::OwnedPlaylistIds
+                    | PendingKind::SetFavoriteTrack { .. }
+                    | PendingKind::SetFavoriteAlbum { .. }
+                    | PendingKind::SetFollowArtist { .. }
+            )
+        });
     }
 
     fn redact_detail_for_log(config: &Config, detail: &str) -> String {
@@ -937,8 +1001,22 @@ impl App {
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1);
         self.pending.insert(id, kind);
-        self.api.request(id, req);
+        let _ = self.api.request(id, req);
         id
+    }
+
+    /// Like [`App::send`], but returns `None` (without registering a pending
+    /// entry) when the worker command channel is gone so callers can surface
+    /// a dispatch failure instead of waiting forever for a response.
+    fn try_send(&mut self, req: ApiRequest, kind: PendingKind) -> Option<RequestId> {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        if self.api.request(id, req) {
+            self.pending.insert(id, kind);
+            Some(id)
+        } else {
+            None
+        }
     }
 
     /// Navigates to `view`, remembering the previous view for [`App::back`].
@@ -1010,7 +1088,8 @@ impl App {
         }
     }
 
-    /// Updates the tab's sort preference and persists the config.
+    /// Updates the tab's sort preference and persists it through the ordered,
+    /// conditional preference writer (never overwrites a newer stored login).
     pub fn set_library_sort(&mut self, tab: LibraryTab, key: SortKey) {
         let slot = match tab {
             LibraryTab::Tracks => &mut self.config.prefs.sorts.tracks,
@@ -1020,7 +1099,7 @@ impl App {
         };
         if *slot != key {
             *slot = key;
-            self.save_config();
+            self.persist_prefs();
         }
     }
 
@@ -1072,8 +1151,13 @@ impl App {
             self.favorite_mutations.remove(&entity);
         }
         self.dispatch_favorite_mutation(entity, desired, previous);
+        self.maybe_start_deferred_reload(entity.tab());
     }
 
+    /// Dispatches one favorite/follow request. When the worker channel is
+    /// closed the request is an unsent definite failure: settle against the
+    /// `confirmed` baseline, toast, reconcile rows and leave no in-flight
+    /// entry behind.
     fn dispatch_favorite_mutation(
         &mut self,
         entity: FavoriteEntity,
@@ -1081,17 +1165,65 @@ impl App {
         confirmed: bool,
     ) {
         let (request, kind) = entity.request(desired);
-        let request_id = self.send(request, kind);
-        self.favorite_mutations.insert(
-            entity,
-            FavoriteMutation {
-                confirmed,
-                in_flight: Some((request_id, desired)),
-                queued: None,
-                awaiting_reconcile: false,
-            },
-        );
-        self.bump_library_mutation_rev(entity.tab());
+        let tab = entity.tab();
+        if let Some(request_id) = self.try_send(request, kind) {
+            self.favorite_mutations.insert(
+                entity,
+                FavoriteMutation {
+                    confirmed,
+                    in_flight: Some((request_id, desired)),
+                    queued: None,
+                    awaiting_reconcile: false,
+                },
+            );
+            self.bump_library_mutation_rev(tab);
+        } else {
+            self.favorite_mutations.remove(&entity);
+            entity.set_favorite(&mut self.library, confirmed);
+            self.bump_library_mutation_rev(tab);
+            self.push_favorite_failure_toast(entity);
+            self.reconcile_settled_entity_rows(entity);
+        }
+    }
+
+    fn push_favorite_failure_toast(&mut self, entity: FavoriteEntity) {
+        let strings = i18n::strings(self.lang);
+        let message = match entity {
+            FavoriteEntity::Artist(_) => strings.toast_follow_failed,
+            FavoriteEntity::Track(_) | FavoriteEntity::Album(_) => strings.toast_favorite_failed,
+        };
+        self.push_toast(message.to_owned());
+    }
+
+    fn library_row_exists(&self, entity: FavoriteEntity) -> bool {
+        match entity {
+            FavoriteEntity::Track(id) => self.library.tracks.iter().any(|track| track.id == id),
+            FavoriteEntity::Album(id) => self.library.albums.iter().any(|album| album.id == id),
+            FavoriteEntity::Artist(id) => self.library.artists.iter().any(|artist| artist.id == id),
+        }
+    }
+
+    /// Reconciles collection rows after an entity's final mutation intent
+    /// settles (no pending entry left): confirmed removals prune the row so it
+    /// leaves loaded views and playback lists immediately; confirmed additions
+    /// whose row is missing schedule a forced reload to fetch it. Differing
+    /// queued intents keep their pending entry and therefore preserve rows.
+    fn reconcile_settled_entity_rows(&mut self, entity: FavoriteEntity) {
+        if self.favorite_mutations.contains_key(&entity) {
+            return;
+        }
+        let tab = entity.tab();
+        if entity.is_favorite(&self.library) {
+            if self.library.loaded[tab.index()] && !self.library_row_exists(entity) {
+                self.library_reload_after[tab.index()] = true;
+            }
+        } else {
+            match entity {
+                FavoriteEntity::Track(id) => self.library.tracks.retain(|track| track.id != id),
+                FavoriteEntity::Album(id) => self.library.albums.retain(|album| album.id != id),
+                FavoriteEntity::Artist(id) => self.library.artists.retain(|artist| artist.id != id),
+            }
+        }
     }
 
     /// Resets all library/favorites state and pending mutation coordination
@@ -1159,20 +1291,32 @@ impl App {
         self.library.loading[index] = true;
         self.library_reload_after[index] = false;
         self.library_load_rev[index] = self.library_mutation_rev[index];
-        match tab {
-            LibraryTab::Tracks => {
-                self.send(ApiRequest::FavoriteTracks, PendingKind::FavoriteTracks);
-            }
-            LibraryTab::Albums => {
-                self.send(ApiRequest::FavoriteAlbums, PendingKind::FavoriteAlbums);
-            }
-            LibraryTab::Artists => {
-                self.send(ApiRequest::FavoriteArtists, PendingKind::FavoriteArtists);
-            }
+        let dispatched = match tab {
+            LibraryTab::Tracks => self
+                .try_send(ApiRequest::FavoriteTracks, PendingKind::FavoriteTracks)
+                .is_some(),
+            LibraryTab::Albums => self
+                .try_send(ApiRequest::FavoriteAlbums, PendingKind::FavoriteAlbums)
+                .is_some(),
+            LibraryTab::Artists => self
+                .try_send(ApiRequest::FavoriteArtists, PendingKind::FavoriteArtists)
+                .is_some(),
             LibraryTab::Playlists => {
-                self.send(ApiRequest::UserPlaylists, PendingKind::UserPlaylists);
-                self.send(ApiRequest::OwnedPlaylistIds, PendingKind::OwnedPlaylistIds);
+                let playlists = self
+                    .try_send(ApiRequest::UserPlaylists, PendingKind::UserPlaylists)
+                    .is_some();
+                let owned = self
+                    .try_send(ApiRequest::OwnedPlaylistIds, PendingKind::OwnedPlaylistIds)
+                    .is_some();
+                playlists && owned
             }
+        };
+        if !dispatched {
+            self.library.loading[index] = false;
+            self.library.loaded[index] = false;
+            self.library.errors[index] =
+                Some(i18n::strings(self.lang).library_load_failed.to_owned());
+            self.library_reload_after[index] = false;
         }
     }
 
@@ -1240,47 +1384,33 @@ impl App {
         }
     }
 
-    /// Keeps existing rows for optimistic favorites that are still pending
-    /// (in-flight follow-up) when a fresh snapshot lacks them yet.
-    fn preserve_optimistic_track_rows(&self, rows: &mut Vec<Track>) {
+    /// Preserves existing rows for relationship members whose included object
+    /// was missing/unparseable in a fresh snapshot. Rows whose id is not a
+    /// member of the authoritative snapshot are dropped.
+    fn merge_favorite_track_rows(&self, rows: &mut Vec<Track>, member_ids: &HashSet<u64>) {
         let mut seen: HashSet<u64> = rows.iter().map(|track| track.id).collect();
         for track in &self.library.tracks {
-            if !seen.contains(&track.id)
-                && self.library.favorite_track_ids.contains(&track.id)
-                && self
-                    .favorite_mutations
-                    .contains_key(&FavoriteEntity::Track(track.id))
-            {
+            if member_ids.contains(&track.id) && !seen.contains(&track.id) {
                 seen.insert(track.id);
                 rows.push(track.clone());
             }
         }
     }
 
-    fn preserve_optimistic_album_rows(&self, rows: &mut Vec<Album>) {
+    fn merge_favorite_album_rows(&self, rows: &mut Vec<Album>, member_ids: &HashSet<u64>) {
         let mut seen: HashSet<u64> = rows.iter().map(|album| album.id).collect();
         for album in &self.library.albums {
-            if !seen.contains(&album.id)
-                && self.library.favorite_album_ids.contains(&album.id)
-                && self
-                    .favorite_mutations
-                    .contains_key(&FavoriteEntity::Album(album.id))
-            {
+            if member_ids.contains(&album.id) && !seen.contains(&album.id) {
                 seen.insert(album.id);
                 rows.push(album.clone());
             }
         }
     }
 
-    fn preserve_optimistic_artist_rows(&self, rows: &mut Vec<Artist>) {
+    fn merge_favorite_artist_rows(&self, rows: &mut Vec<Artist>, member_ids: &HashSet<u64>) {
         let mut seen: HashSet<u64> = rows.iter().map(|artist| artist.id).collect();
         for artist in &self.library.artists {
-            if !seen.contains(&artist.id)
-                && self.library.followed_artist_ids.contains(&artist.id)
-                && self
-                    .favorite_mutations
-                    .contains_key(&FavoriteEntity::Artist(artist.id))
-            {
+            if member_ids.contains(&artist.id) && !seen.contains(&artist.id) {
                 seen.insert(artist.id);
                 rows.push(artist.clone());
             }
@@ -1290,17 +1420,16 @@ impl App {
     fn handle_favorite_tracks_response(&mut self, result: Result<ApiPayload, ApiError>) {
         let index = LibraryTab::Tracks.index();
         match result {
-            Ok(ApiPayload::Tracks(tracks)) => {
+            Ok(ApiPayload::FavoriteTracks(FavoriteTracks { tracks, member_ids })) => {
                 if self.favorites_snapshot_is_stale(LibraryTab::Tracks) {
                     tracing::debug!(
                         "instantánea de pistas favoritas obsoleta; se descarta y se recarga"
                     );
                     self.library_reload_after[index] = true;
                 } else {
-                    let snapshot: HashSet<u64> = tracks.iter().map(|track| track.id).collect();
-                    self.apply_favorite_snapshot(LibraryTab::Tracks, &snapshot);
+                    self.apply_favorite_snapshot(LibraryTab::Tracks, &member_ids);
                     let mut rows = tracks;
-                    self.preserve_optimistic_track_rows(&mut rows);
+                    self.merge_favorite_track_rows(&mut rows, &member_ids);
                     self.library.tracks = rows;
                     self.library.loaded[index] = true;
                     self.library.errors[index] = None;
@@ -1323,17 +1452,16 @@ impl App {
     fn handle_favorite_albums_response(&mut self, result: Result<ApiPayload, ApiError>) {
         let index = LibraryTab::Albums.index();
         match result {
-            Ok(ApiPayload::Albums(albums)) => {
+            Ok(ApiPayload::FavoriteAlbums(FavoriteAlbums { albums, member_ids })) => {
                 if self.favorites_snapshot_is_stale(LibraryTab::Albums) {
                     tracing::debug!(
                         "instantánea de álbumes favoritos obsoleta; se descarta y se recarga"
                     );
                     self.library_reload_after[index] = true;
                 } else {
-                    let snapshot: HashSet<u64> = albums.iter().map(|album| album.id).collect();
-                    self.apply_favorite_snapshot(LibraryTab::Albums, &snapshot);
+                    self.apply_favorite_snapshot(LibraryTab::Albums, &member_ids);
                     let mut rows = albums;
-                    self.preserve_optimistic_album_rows(&mut rows);
+                    self.merge_favorite_album_rows(&mut rows, &member_ids);
                     self.library.albums = rows;
                     self.library.loaded[index] = true;
                     self.library.errors[index] = None;
@@ -1356,17 +1484,19 @@ impl App {
     fn handle_favorite_artists_response(&mut self, result: Result<ApiPayload, ApiError>) {
         let index = LibraryTab::Artists.index();
         match result {
-            Ok(ApiPayload::Artists(artists)) => {
+            Ok(ApiPayload::FavoriteArtists(FavoriteArtists {
+                artists,
+                member_ids,
+            })) => {
                 if self.favorites_snapshot_is_stale(LibraryTab::Artists) {
                     tracing::debug!(
                         "instantánea de artistas seguidos obsoleta; se descarta y se recarga"
                     );
                     self.library_reload_after[index] = true;
                 } else {
-                    let snapshot: HashSet<u64> = artists.iter().map(|artist| artist.id).collect();
-                    self.apply_favorite_snapshot(LibraryTab::Artists, &snapshot);
+                    self.apply_favorite_snapshot(LibraryTab::Artists, &member_ids);
                     let mut rows = artists;
-                    self.preserve_optimistic_artist_rows(&mut rows);
+                    self.merge_favorite_artist_rows(&mut rows, &member_ids);
                     self.library.artists = rows;
                     self.library.loaded[index] = true;
                     self.library.errors[index] = None;
@@ -1502,6 +1632,7 @@ impl App {
                 entity.set_favorite(&mut self.library, confirmed);
             }
         }
+        self.reconcile_settled_entity_rows(entity);
         self.maybe_start_deferred_reload(tab);
     }
 
@@ -1527,16 +1658,10 @@ impl App {
             None => {
                 self.favorite_mutations.remove(&entity);
                 entity.set_favorite(&mut self.library, confirmed);
-                let strings = i18n::strings(self.lang);
-                let message = match entity {
-                    FavoriteEntity::Artist(_) => strings.toast_follow_failed,
-                    FavoriteEntity::Track(_) | FavoriteEntity::Album(_) => {
-                        strings.toast_favorite_failed
-                    }
-                };
-                self.push_toast(message.to_owned());
+                self.push_favorite_failure_toast(entity);
             }
         }
+        self.reconcile_settled_entity_rows(entity);
         self.maybe_start_deferred_reload(tab);
     }
 
@@ -8241,6 +8366,48 @@ mod tests {
         });
     }
 
+    fn fav_tracks_payload(tracks: Vec<Track>) -> ApiPayload {
+        let member_ids = tracks.iter().map(|track| track.id).collect();
+        ApiPayload::FavoriteTracks(FavoriteTracks { tracks, member_ids })
+    }
+
+    fn fav_tracks_with_members(tracks: Vec<Track>, member_ids: &[u64]) -> ApiPayload {
+        ApiPayload::FavoriteTracks(FavoriteTracks {
+            tracks,
+            member_ids: member_ids.iter().copied().collect(),
+        })
+    }
+
+    fn fav_albums_payload(albums: Vec<Album>) -> ApiPayload {
+        let member_ids = albums.iter().map(|album| album.id).collect();
+        ApiPayload::FavoriteAlbums(FavoriteAlbums { albums, member_ids })
+    }
+
+    fn fav_albums_with_members(albums: Vec<Album>, member_ids: &[u64]) -> ApiPayload {
+        ApiPayload::FavoriteAlbums(FavoriteAlbums {
+            albums,
+            member_ids: member_ids.iter().copied().collect(),
+        })
+    }
+
+    fn fav_artists_payload(artists: Vec<crate::api::Artist>) -> ApiPayload {
+        let member_ids = artists.iter().map(|artist| artist.id).collect();
+        ApiPayload::FavoriteArtists(FavoriteArtists {
+            artists,
+            member_ids,
+        })
+    }
+
+    fn fav_artists_with_members(
+        artists: Vec<crate::api::Artist>,
+        member_ids: &[u64],
+    ) -> ApiPayload {
+        ApiPayload::FavoriteArtists(FavoriteArtists {
+            artists,
+            member_ids: member_ids.iter().copied().collect(),
+        })
+    }
+
     fn respond_err(app: &mut App, id: RequestId, error: ApiError) {
         app.handle_api_event(ApiEvent::Response {
             id,
@@ -8319,7 +8486,7 @@ mod tests {
         respond_ok(
             &mut app,
             req_id,
-            ApiPayload::Tracks(vec![sample_track(11, 180), sample_track(22, 200)]),
+            fav_tracks_payload(vec![sample_track(11, 180), sample_track(22, 200)]),
         );
         assert!(app.library.loaded[0]);
         assert!(!app.library.loading[0]);
@@ -8337,7 +8504,7 @@ mod tests {
         respond_ok(
             &mut app,
             albums_req,
-            ApiPayload::Albums(vec![sample_album(5, "Five")]),
+            fav_albums_payload(vec![sample_album(5, "Five")]),
         );
         assert!(app.library.loaded[1]);
         assert!(app.is_album_favorite(5));
@@ -8375,7 +8542,7 @@ mod tests {
         respond_ok(
             &mut app,
             retry_id,
-            ApiPayload::Artists(vec![crate::api::Artist {
+            fav_artists_payload(vec![crate::api::Artist {
                 id: 8,
                 name: "Eight".to_owned(),
                 ..Default::default()
@@ -8596,7 +8763,7 @@ mod tests {
         respond_ok(
             &mut app,
             reload_id,
-            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+            fav_tracks_payload(vec![sample_track(1, 100)]),
         );
         assert_eq!(app.library.tracks.len(), 1);
         assert!(app.is_track_favorite(1));
@@ -8616,6 +8783,17 @@ mod tests {
         ));
         respond_ok(&mut app, follow_up_id, ApiPayload::Unit);
         assert!(app.is_track_favorite(3));
+        // Track 3 is confirmed favorite but has no row yet while the tab is
+        // loaded, so rows reconcile via a forced reload that fetches it.
+        let (rows_reload_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        respond_ok(
+            &mut app,
+            rows_reload_id,
+            fav_tracks_with_members(vec![sample_track(1, 100), sample_track(3, 100)], &[1, 3]),
+        );
+        assert!(app.is_track_favorite(3));
+        assert!(app.library.tracks.iter().any(|track| track.id == 3));
         assert!(cmd_rx.try_recv().is_err());
 
         // Worker-classified 5xx unknown outcome also reloads (album favorite).
@@ -8643,7 +8821,7 @@ mod tests {
         );
         let (album_reload, req) = expect_api_request(&mut cmd_rx);
         assert!(matches!(req, ApiRequest::FavoriteAlbums));
-        respond_ok(&mut app, album_reload, ApiPayload::Albums(vec![]));
+        respond_ok(&mut app, album_reload, fav_albums_payload(vec![]));
         assert!(
             app.is_album_favorite(42),
             "snapshot missing desired favorite keeps the optimistic overlay"
@@ -8710,7 +8888,7 @@ mod tests {
         respond_ok(
             &mut app,
             retry_id,
-            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+            fav_tracks_payload(vec![sample_track(1, 100)]),
         );
         assert!(app.is_track_favorite(1));
         assert!(!app.is_track_favorite(2));
@@ -8740,7 +8918,7 @@ mod tests {
         respond_ok(
             &mut app,
             reload_id,
-            ApiPayload::Artists(vec![crate::api::Artist {
+            fav_artists_payload(vec![crate::api::Artist {
                 id: 5,
                 name: "Five".to_owned(),
                 ..Default::default()
@@ -8807,12 +8985,182 @@ mod tests {
     fn library_sort_preferences_persist_to_disk() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        config::save_config(&app.paths, &app.config).unwrap();
         assert_eq!(app.library_sort(LibraryTab::Albums), SortKey::Alpha);
         app.set_library_sort(LibraryTab::Albums, SortKey::Artist);
         assert_eq!(app.library_sort(LibraryTab::Albums), SortKey::Artist);
+        app.flush_config().unwrap();
         let saved = config::load_config(&app.paths);
         assert_eq!(saved.prefs.sorts.albums, SortKey::Artist);
         assert_eq!(saved.prefs.sorts.tracks, SortKey::Alpha);
+    }
+
+    #[test]
+    fn library_sort_change_preserves_newer_stored_login_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        config::save_config(&app.paths, &app.config).unwrap();
+        // Another instance saves a newer login B while this instance still
+        // holds session A.
+        let mut session_b = signed_in_config();
+        session_b.access_token = Some("newer-access".to_owned());
+        session_b.refresh_token = Some("newer-refresh".to_owned());
+        session_b.session_id = Some("newer-session".to_owned());
+        session_b.prefs.volume = 77;
+        config::save_config(&app.paths, &session_b).unwrap();
+
+        app.set_library_sort(LibraryTab::Tracks, SortKey::Date);
+        app.flush_config().unwrap();
+        app.poll_persistence();
+        assert_eq!(
+            config::load_config(&app.paths),
+            session_b,
+            "a stale instance's sort change must not overwrite the newer stored login"
+        );
+        assert!(app.persistence_error.is_none());
+        assert_eq!(app.library_sort(LibraryTab::Tracks), SortKey::Date);
+    }
+
+    #[test]
+    fn library_load_dispatch_failure_settles_with_error_and_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        drop(cmd_rx);
+
+        app.open_library_tab(LibraryTab::Tracks);
+        assert!(!app.library.loading[0]);
+        assert!(!app.library.loaded[0]);
+        assert_eq!(
+            app.library.errors[0].as_deref(),
+            Some(i18n::strings(app.lang).library_load_failed)
+        );
+        assert!(app.pending.is_empty());
+
+        app.retry_library_tab(LibraryTab::Tracks);
+        assert!(!app.library.loading[0]);
+        assert_eq!(
+            app.library.errors[0].as_deref(),
+            Some(i18n::strings(app.lang).library_load_failed)
+        );
+
+        app.open_library_tab(LibraryTab::Albums);
+        assert!(!app.library.loading[1] && !app.library.loaded[1]);
+        assert!(app.library.errors[1].is_some());
+        app.open_library_tab(LibraryTab::Artists);
+        assert!(!app.library.loading[2] && !app.library.loaded[2]);
+        assert!(app.library.errors[2].is_some());
+        app.open_library_tab(LibraryTab::Playlists);
+        assert!(!app.library.loading[3] && !app.library.loaded[3]);
+        assert!(app.library.errors[3].is_some());
+        assert!(app.pending.is_empty());
+
+        // Mutation dispatch failures revert optimistically and toast.
+        let strings = i18n::strings(app.lang);
+        app.library.favorite_track_ids.insert(7);
+        app.set_track_favorite(7, false);
+        assert!(app.is_track_favorite(7));
+        assert!(app.favorite_mutations.is_empty());
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(strings.toast_favorite_failed)
+        );
+
+        app.set_album_favorite(9, true);
+        assert!(!app.is_album_favorite(9));
+        assert!(app.favorite_mutations.is_empty());
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(strings.toast_favorite_failed)
+        );
+
+        app.set_artist_follow(4, true);
+        assert!(!app.is_artist_followed(4));
+        assert!(app.favorite_mutations.is_empty());
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(strings.toast_follow_failed)
+        );
+    }
+
+    #[test]
+    fn worker_disconnect_settles_library_loads_and_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.library.tracks = vec![sample_track(1, 100)];
+        env.app.library.favorite_track_ids = HashSet::from([1]);
+        env.app.library.loaded[0] = true;
+
+        env.app.set_track_favorite(1, false);
+        let _ = expect_api_request(&mut env.api_cmds);
+        env.app.retry_library_tab(LibraryTab::Tracks);
+        let _ = expect_api_request(&mut env.api_cmds);
+        assert!(env.app.library.loading[0]);
+
+        // Worker event channel disconnects while the session is not in
+        // reconnect-pending: library operations must still settle.
+        drop(env.api_tx);
+        env.app.drain_api_events();
+
+        assert!(!env.app.library.loading[0], "loading must not hang");
+        assert!(
+            env.app.library.errors[0].is_some(),
+            "tab error + Retry must surface"
+        );
+        assert!(
+            env.app.favorite_mutations.is_empty(),
+            "in-flight mutation must not linger"
+        );
+        assert!(
+            env.app.is_track_favorite(1),
+            "unsent/lost mutation reverts to the confirmed baseline"
+        );
+        assert_eq!(
+            env.app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(i18n::strings(env.app.lang).toast_favorite_failed)
+        );
+        assert!(
+            env.app.pending.values().all(|kind| !matches!(
+                kind,
+                PendingKind::FavoriteTracks
+                    | PendingKind::FavoriteAlbums
+                    | PendingKind::FavoriteArtists
+                    | PendingKind::UserPlaylists
+                    | PendingKind::OwnedPlaylistIds
+                    | PendingKind::SetFavoriteTrack { .. }
+                    | PendingKind::SetFavoriteAlbum { .. }
+                    | PendingKind::SetFollowArtist { .. }
+            )),
+            "library pending entries must be released on disconnect"
+        );
+        assert_eq!(env.app.library_reload_after, [false; 4]);
+
+        // Awaiting-reconcile intent is kept optimistically with a tab error
+        // and Retry once the worker goes away.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.library.tracks = vec![sample_track(1, 100)];
+        env2.app.library.favorite_track_ids = HashSet::from([1]);
+        env2.app.library.loaded[0] = true;
+        env2.app.set_track_favorite(1, false);
+        let (a_id, _) = expect_api_request(&mut env2.api_cmds);
+        respond_err(
+            &mut env2.app,
+            a_id,
+            ApiError::Transport("timeout".to_owned()),
+        );
+        let _ = expect_api_request(&mut env2.api_cmds); // reload in flight
+        drop(env2.api_tx);
+        env2.app.drain_api_events();
+        assert!(!env2.app.library.loading[0]);
+        assert!(env2.app.library.errors[0].is_some());
+        assert!(!env2.app.is_track_favorite(1), "intent stays optimistic");
+        assert!(
+            env2.app
+                .favorite_mutations
+                .values()
+                .all(|state| state.awaiting_reconcile),
+            "awaiting intent remains pending for Retry"
+        );
     }
 
     // ---------------------------------------------------------------------
@@ -9037,7 +9385,7 @@ mod tests {
         respond_ok(
             &mut app,
             r1_id,
-            ApiPayload::Tracks(vec![sample_track(1, 100), sample_track(2, 100)]),
+            fav_tracks_payload(vec![sample_track(1, 100), sample_track(2, 100)]),
         );
         assert!(
             app.library.tracks.len() == 2,
@@ -9055,7 +9403,7 @@ mod tests {
             "no follow-up mutations are dispatched from a discarded snapshot"
         );
 
-        respond_ok(&mut app, r2_id, ApiPayload::Tracks(vec![]));
+        respond_ok(&mut app, r2_id, fav_tracks_payload(vec![]));
         assert!(!app.is_track_favorite(1) && !app.is_track_favorite(2));
         assert!(app.library.tracks.is_empty());
         assert!(app.library.loaded[0] && !app.library.loading[0]);
@@ -9086,7 +9434,7 @@ mod tests {
         respond_ok(
             &mut app,
             r_id,
-            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+            fav_tracks_payload(vec![sample_track(1, 100)]),
         );
         assert!(app.is_track_favorite(1));
         let (r2_id, req) = expect_api_request(&mut cmd_rx);
@@ -9098,7 +9446,7 @@ mod tests {
         respond_ok(
             &mut app,
             r2_id,
-            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+            fav_tracks_payload(vec![sample_track(1, 100)]),
         );
         assert!(app.is_track_favorite(1));
         assert!(
@@ -9123,7 +9471,7 @@ mod tests {
         respond_ok(
             &mut app2,
             r_id,
-            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+            fav_tracks_payload(vec![sample_track(1, 100)]),
         );
         assert!(
             !app2.is_track_favorite(1),
@@ -9140,7 +9488,7 @@ mod tests {
             matches!(req, ApiRequest::FavoriteTracks),
             "deferred reload starts once the mutation settles"
         );
-        respond_ok(&mut app2, r2_id, ApiPayload::Tracks(vec![]));
+        respond_ok(&mut app2, r2_id, fav_tracks_payload(vec![]));
         assert!(!app2.is_track_favorite(1));
         assert!(app2.library.tracks.is_empty());
         assert!(cmd_rx2.try_recv().is_err());
@@ -9169,7 +9517,7 @@ mod tests {
         respond_ok(
             &mut app,
             r_id,
-            ApiPayload::Albums(vec![sample_album(9, "Nine")]),
+            fav_albums_payload(vec![sample_album(9, "Nine")]),
         );
         assert!(app.is_album_favorite(9));
         assert!(
@@ -9214,7 +9562,7 @@ mod tests {
         respond_ok(
             &mut app2,
             r_id,
-            ApiPayload::Artists(vec![crate::api::Artist {
+            fav_artists_payload(vec![crate::api::Artist {
                 id: 5,
                 name: "Five".to_owned(),
                 ..Default::default()
@@ -9382,15 +9730,19 @@ mod tests {
         respond_ok(
             &mut app,
             r_id,
-            ApiPayload::Tracks(vec![sample_track(1, 100), sample_track(2, 100)]),
+            fav_tracks_payload(vec![sample_track(1, 100), sample_track(2, 100)]),
         );
         assert!(
             !app.is_track_favorite(1),
             "stale snapshot must not restore old membership after M succeeded"
         );
         assert!(
-            app.library.tracks.iter().any(|track| track.id == 1),
-            "stale snapshot must not replace existing rows"
+            !app.library.tracks.iter().any(|track| track.id == 1),
+            "a settled removal prunes its row and the stale snapshot must not resurrect it"
+        );
+        assert!(
+            app.library.tracks.iter().any(|track| track.id == 2),
+            "remaining rows stay intact on stale discard"
         );
         let (r2_id, req) = expect_api_request(&mut cmd_rx);
         assert!(
@@ -9402,7 +9754,7 @@ mod tests {
         respond_ok(
             &mut app,
             r2_id,
-            ApiPayload::Tracks(vec![sample_track(2, 100)]),
+            fav_tracks_payload(vec![sample_track(2, 100)]),
         );
         assert!(!app.is_track_favorite(1));
         assert!(app.is_track_favorite(2));
@@ -9447,7 +9799,7 @@ mod tests {
         respond_ok(
             &mut app2,
             r_id,
-            ApiPayload::Tracks(vec![sample_track(2, 100)]),
+            fav_tracks_payload(vec![sample_track(2, 100)]),
         );
         assert!(
             app2.is_track_favorite(1),
@@ -9467,7 +9819,7 @@ mod tests {
         respond_ok(
             &mut app2,
             r2_id,
-            ApiPayload::Tracks(vec![sample_track(1, 100)]),
+            fav_tracks_payload(vec![sample_track(1, 100)]),
         );
         assert!(app2.is_track_favorite(1));
         assert_eq!(
@@ -9508,19 +9860,23 @@ mod tests {
         respond_ok(
             &mut app3,
             r_id,
-            ApiPayload::Artists(vec![artist(5, "Five"), artist(6, "Six")]),
+            fav_artists_payload(vec![artist(5, "Five"), artist(6, "Six")]),
         );
         assert!(
             !app3.is_artist_followed(5),
             "stale artist snapshot must be discarded"
         );
-        assert!(app3.library.artists.iter().any(|entry| entry.id == 5));
+        assert!(
+            !app3.library.artists.iter().any(|entry| entry.id == 5),
+            "confirmed unfollow pruned the row and the stale snapshot must not restore it"
+        );
+        assert!(app3.library.artists.iter().any(|entry| entry.id == 6));
         let (r2_id, req) = expect_api_request(&mut cmd_rx3);
         assert!(matches!(req, ApiRequest::FavoriteArtists));
         respond_ok(
             &mut app3,
             r2_id,
-            ApiPayload::Artists(vec![artist(6, "Six")]),
+            fav_artists_payload(vec![artist(6, "Six")]),
         );
         assert!(!app3.is_artist_followed(5));
         assert!(app3.is_artist_followed(6));
@@ -9554,7 +9910,7 @@ mod tests {
         respond_ok(
             &mut app,
             r1_id,
-            ApiPayload::Tracks(vec![sample_track(1, 100), sample_track(2, 100)]),
+            fav_tracks_payload(vec![sample_track(1, 100), sample_track(2, 100)]),
         );
         assert!(!app.is_track_favorite(1));
         let (f_id, req) = expect_api_request(&mut cmd_rx);
@@ -9582,7 +9938,7 @@ mod tests {
         respond_ok(
             &mut app,
             r2_id,
-            ApiPayload::Tracks(vec![sample_track(2, 100)]),
+            fav_tracks_payload(vec![sample_track(2, 100)]),
         );
         assert!(!app.is_track_favorite(1));
         assert!(app.is_track_favorite(2));
@@ -9614,7 +9970,7 @@ mod tests {
         respond_ok(
             &mut app,
             r1_id,
-            ApiPayload::Tracks(vec![sample_track(1, 100), sample_track(2, 100)]),
+            fav_tracks_payload(vec![sample_track(1, 100), sample_track(2, 100)]),
         );
         let (f_id, req) = expect_api_request(&mut cmd_rx);
         assert!(matches!(
@@ -9636,13 +9992,17 @@ mod tests {
         respond_ok(
             &mut app,
             stale_id,
-            ApiPayload::Tracks(vec![sample_track(1, 100), sample_track(2, 100)]),
+            fav_tracks_payload(vec![sample_track(1, 100), sample_track(2, 100)]),
         );
         assert!(
             !app.is_track_favorite(1),
             "stale reload after follow-up success must not restore favorite"
         );
-        assert!(app.library.tracks.iter().any(|track| track.id == 1));
+        assert!(
+            !app.library.tracks.iter().any(|track| track.id == 1),
+            "the confirmed removal pruned row 1 and the stale reload must not resurrect it"
+        );
+        assert!(app.library.tracks.iter().any(|track| track.id == 2));
         let (r2_id, req) = expect_api_request(&mut cmd_rx);
         assert!(
             matches!(req, ApiRequest::FavoriteTracks),
@@ -9651,7 +10011,7 @@ mod tests {
         respond_ok(
             &mut app,
             r2_id,
-            ApiPayload::Tracks(vec![sample_track(2, 100)]),
+            fav_tracks_payload(vec![sample_track(2, 100)]),
         );
         assert!(!app.is_track_favorite(1));
         assert!(app.is_track_favorite(2));
@@ -9695,7 +10055,7 @@ mod tests {
         respond_ok(
             &mut app,
             r_id,
-            ApiPayload::Tracks(vec![sample_track(1, 100), sample_track(2, 100)]),
+            fav_tracks_payload(vec![sample_track(1, 100), sample_track(2, 100)]),
         );
         assert!(
             !app.is_track_favorite(1),
@@ -9716,7 +10076,7 @@ mod tests {
         respond_ok(
             &mut app,
             r2_id,
-            ApiPayload::Tracks(vec![sample_track(2, 100)]),
+            fav_tracks_payload(vec![sample_track(2, 100)]),
         );
         assert!(!app.is_track_favorite(1));
         assert!(app.is_track_favorite(2));
@@ -9730,5 +10090,373 @@ mod tests {
         );
         assert!(app.library.loaded[0] && !app.library.loading[0]);
         assert!(cmd_rx.try_recv().is_err());
+    }
+
+    // ---------------------------------------------------------------------
+    // CodeRabbit PR #9 round 1: membership evidence, row reconciliation
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn favorite_membership_evidence_keeps_pending_removal_when_included_row_missing() {
+        // Uncertain removal -> reload snapshot still has membership id 2 but
+        // omits its included track row. Pending removal must stay pending and
+        // dispatch a follow-up removal instead of falsely clearing.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app.library.favorite_track_ids = HashSet::from([1, 2]);
+        app.library.loaded[0] = true;
+
+        app.set_track_favorite(1, false);
+        let (a_id, _) = expect_api_request(&mut cmd_rx);
+        respond_err(&mut app, a_id, ApiError::Transport("timeout".to_owned()));
+        let (r_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteTracks));
+        respond_ok(
+            &mut app,
+            r_id,
+            fav_tracks_with_members(vec![sample_track(2, 100)], &[1, 2]),
+        );
+
+        assert!(
+            !app.is_track_favorite(1),
+            "optimistic removal overlay stays false"
+        );
+        assert!(app.is_track_favorite(2));
+        assert!(
+            app.library.tracks.iter().any(|track| track.id == 1),
+            "membership-present row missing from the response preserves the prior row"
+        );
+        assert_eq!(
+            app.library.favorite_track_ids,
+            HashSet::from([2]),
+            "membership ids drive the favorite set"
+        );
+        assert!(
+            app.favorite_mutations
+                .contains_key(&FavoriteEntity::Track(1)),
+            "pending removal must not clear when membership still contains id 1"
+        );
+        assert!(app.library.loaded[0] && !app.library.loading[0]);
+        assert!(app.library.errors[0].is_none());
+        let (follow_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 1,
+                favorite: false
+            }
+        ));
+
+        // Definite rejection of the follow-up restores the snapshot-confirmed
+        // membership and keeps the row visible with a filled heart.
+        respond_err(
+            &mut app,
+            follow_id,
+            ApiError::Api {
+                status: 403,
+                message: "forbidden".to_owned(),
+            },
+        );
+        assert!(app.is_track_favorite(1));
+        assert!(app.library.tracks.iter().any(|track| track.id == 1));
+        assert!(app.favorite_mutations.is_empty());
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(i18n::strings(app.lang).toast_favorite_failed)
+        );
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Follow-up success prunes the row and keeps membership removed.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        app2.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app2.library.favorite_track_ids = HashSet::from([1, 2]);
+        app2.library.loaded[0] = true;
+        app2.set_track_favorite(1, false);
+        let (a_id, _) = expect_api_request(&mut cmd_rx2);
+        respond_err(&mut app2, a_id, ApiError::Transport("timeout".to_owned()));
+        let (r_id, _) = expect_api_request(&mut cmd_rx2);
+        respond_ok(
+            &mut app2,
+            r_id,
+            fav_tracks_with_members(vec![sample_track(2, 100)], &[1, 2]),
+        );
+        let (follow_id, _) = expect_api_request(&mut cmd_rx2);
+        respond_ok(&mut app2, follow_id, ApiPayload::Unit);
+        assert!(!app2.is_track_favorite(1));
+        assert!(
+            !app2.library.tracks.iter().any(|track| track.id == 1),
+            "confirmed removal prunes the preserved row"
+        );
+        assert_eq!(
+            app2.library
+                .tracks
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(app2.favorite_mutations.is_empty());
+        assert!(cmd_rx2.try_recv().is_err());
+
+        // Latest desired true + membership present + missing row: intent is
+        // satisfied, pending clears with no follow-up, existing row is kept.
+        let dir3 = tempfile::tempdir().unwrap();
+        let (mut app3, mut cmd_rx3) = test_app_with_config(&dir3, signed_in_config());
+        app3.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app3.library.loaded[0] = true;
+        app3.set_track_favorite(1, true);
+        let (a_id, _) = expect_api_request(&mut cmd_rx3);
+        respond_err(&mut app3, a_id, ApiError::Transport("timeout".to_owned()));
+        let (r_id, _) = expect_api_request(&mut cmd_rx3);
+        respond_ok(
+            &mut app3,
+            r_id,
+            fav_tracks_with_members(vec![sample_track(2, 100)], &[1, 2]),
+        );
+        assert!(app3.is_track_favorite(1));
+        assert!(app3.is_track_favorite(2));
+        assert!(app3.favorite_mutations.is_empty());
+        assert!(app3.library.tracks.iter().any(|track| track.id == 1));
+        assert!(
+            cmd_rx3.try_recv().is_err(),
+            "a missing row with matching membership must not trigger a follow-up write"
+        );
+
+        // Fresh snapshot with membership present and a missing included row
+        // preserves the prior renderable row even with no pending mutation.
+        let dir4 = tempfile::tempdir().unwrap();
+        let (mut app4, mut cmd_rx4) = test_app_with_config(&dir4, signed_in_config());
+        app4.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app4.library.favorite_track_ids = HashSet::from([1, 2]);
+        app4.library.loaded[0] = true;
+        app4.retry_library_tab(LibraryTab::Tracks);
+        let (r_id, _) = expect_api_request(&mut cmd_rx4);
+        respond_ok(
+            &mut app4,
+            r_id,
+            fav_tracks_with_members(vec![sample_track(2, 100)], &[1, 2]),
+        );
+        assert_eq!(app4.library.favorite_track_ids, HashSet::from([1, 2]));
+        assert!(app4.library.tracks.iter().any(|track| track.id == 1));
+        assert!(app4.library.tracks.iter().any(|track| track.id == 2));
+        assert!(cmd_rx4.try_recv().is_err());
+    }
+
+    #[test]
+    fn favorite_membership_evidence_applies_to_albums_and_artists() {
+        // Albums: uncertain removal with membership present + row absent keeps
+        // pending/follow-up, then success prunes the row.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.library.albums = vec![sample_album(9, "Nine"), sample_album(10, "Ten")];
+        app.library.favorite_album_ids = HashSet::from([9, 10]);
+        app.library.loaded[1] = true;
+        app.set_album_favorite(9, false);
+        let (a_id, _) = expect_api_request(&mut cmd_rx);
+        respond_err(&mut app, a_id, ApiError::Transport("timeout".to_owned()));
+        let (r_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::FavoriteAlbums));
+        respond_ok(
+            &mut app,
+            r_id,
+            fav_albums_with_members(vec![sample_album(10, "Ten")], &[9, 10]),
+        );
+        assert!(!app.is_album_favorite(9));
+        assert!(
+            app.library.albums.iter().any(|album| album.id == 9),
+            "membership-present album row is preserved when included object is missing"
+        );
+        assert!(
+            app.favorite_mutations
+                .contains_key(&FavoriteEntity::Album(9))
+        );
+        let (follow_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteAlbum {
+                album_id: 9,
+                favorite: false
+            }
+        ));
+        respond_ok(&mut app, follow_id, ApiPayload::Unit);
+        assert!(!app.is_album_favorite(9));
+        assert!(!app.library.albums.iter().any(|album| album.id == 9));
+        assert_eq!(
+            app.library
+                .albums
+                .iter()
+                .map(|album| album.id)
+                .collect::<Vec<_>>(),
+            vec![10]
+        );
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Artists: uncertain unfollow with membership present + missing row
+        // keeps pending; definite rejection restores followed state + row.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        let artist = |id: u64, name: &str| crate::api::Artist {
+            id,
+            name: name.to_owned(),
+            ..Default::default()
+        };
+        app2.library.artists = vec![artist(5, "Five"), artist(6, "Six")];
+        app2.library.followed_artist_ids = HashSet::from([5, 6]);
+        app2.library.loaded[2] = true;
+        app2.set_artist_follow(5, false);
+        let (a_id, _) = expect_api_request(&mut cmd_rx2);
+        respond_err(&mut app2, a_id, ApiError::Transport("timeout".to_owned()));
+        let (r_id, req) = expect_api_request(&mut cmd_rx2);
+        assert!(matches!(req, ApiRequest::FavoriteArtists));
+        respond_ok(
+            &mut app2,
+            r_id,
+            fav_artists_with_members(vec![artist(6, "Six")], &[5, 6]),
+        );
+        assert!(!app2.is_artist_followed(5));
+        assert!(
+            app2.library.artists.iter().any(|entry| entry.id == 5),
+            "membership-present artist row is preserved when included object is missing"
+        );
+        assert!(
+            app2.favorite_mutations
+                .contains_key(&FavoriteEntity::Artist(5))
+        );
+        let (follow_id, req) = expect_api_request(&mut cmd_rx2);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFollowArtist {
+                artist_id: 5,
+                follow: false
+            }
+        ));
+        respond_err(
+            &mut app2,
+            follow_id,
+            ApiError::Api {
+                status: 403,
+                message: "forbidden".to_owned(),
+            },
+        );
+        assert!(app2.is_artist_followed(5));
+        assert!(app2.library.artists.iter().any(|entry| entry.id == 5));
+        assert!(app2.favorite_mutations.is_empty());
+        assert_eq!(
+            app2.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(i18n::strings(app2.lang).toast_follow_failed)
+        );
+        assert!(cmd_rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn settled_favorite_removals_prune_rows_and_refavorites_reload_missing_rows() {
+        // Confirmed removal prunes the row immediately and the playback list
+        // uses the updated rows.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app.library.favorite_track_ids = HashSet::from([1, 2]);
+        app.library.loaded[0] = true;
+        app.set_track_favorite(1, false);
+        let (a_id, _) = expect_api_request(&mut cmd_rx);
+        respond_ok(&mut app, a_id, ApiPayload::Unit);
+        assert!(!app.is_track_favorite(1));
+        assert_eq!(
+            app.library
+                .tracks
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            vec![2],
+            "settled removal prunes the collection row"
+        );
+        assert!(cmd_rx.try_recv().is_err(), "no reload needed after prune");
+        let playback_rows = app.library.tracks.clone();
+        app.play_now(&playback_rows, 0, false);
+        assert_eq!(app.queue.current().map(|track| track.id), Some(2));
+        let (_play_id, req) = expect_api_request(&mut cmd_rx);
+        assert!(matches!(req, ApiRequest::ResolveStream { track_id: 2, .. }));
+
+        // Intermediate queued differing intent preserves the row until the
+        // final intent settles.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        app2.library.tracks = vec![sample_track(1, 100), sample_track(2, 100)];
+        app2.library.favorite_track_ids = HashSet::from([1, 2]);
+        app2.library.loaded[0] = true;
+        app2.set_track_favorite(1, false);
+        let (a_id, _) = expect_api_request(&mut cmd_rx2);
+        app2.set_track_favorite(1, true);
+        respond_ok(&mut app2, a_id, ApiPayload::Unit);
+        let (b_id, req) = expect_api_request(&mut cmd_rx2);
+        assert!(matches!(
+            req,
+            ApiRequest::SetFavoriteTrack {
+                track_id: 1,
+                favorite: true
+            }
+        ));
+        assert!(
+            app2.library.tracks.iter().any(|track| track.id == 1),
+            "row stays while a differing queued intent is pending"
+        );
+        respond_ok(&mut app2, b_id, ApiPayload::Unit);
+        assert!(app2.is_track_favorite(1));
+        assert!(app2.library.tracks.iter().any(|track| track.id == 1));
+        assert!(cmd_rx2.try_recv().is_err());
+
+        // Re-favorite of a missing row schedules a forced reload that fetches it.
+        let dir3 = tempfile::tempdir().unwrap();
+        let (mut app3, mut cmd_rx3) = test_app_with_config(&dir3, signed_in_config());
+        app3.library.tracks = vec![sample_track(2, 100)];
+        app3.library.favorite_track_ids = HashSet::from([2]);
+        app3.library.loaded[0] = true;
+        app3.set_track_favorite(1, true);
+        let (a_id, _) = expect_api_request(&mut cmd_rx3);
+        respond_ok(&mut app3, a_id, ApiPayload::Unit);
+        assert!(app3.is_track_favorite(1));
+        assert!(!app3.library.tracks.iter().any(|track| track.id == 1));
+        let (r_id, req) = expect_api_request(&mut cmd_rx3);
+        assert!(
+            matches!(req, ApiRequest::FavoriteTracks),
+            "a confirmed favorite without a row reloads to fetch it"
+        );
+        assert!(app3.library.loading[0]);
+        respond_ok(
+            &mut app3,
+            r_id,
+            fav_tracks_payload(vec![sample_track(1, 100), sample_track(2, 100)]),
+        );
+        assert!(app3.library.tracks.iter().any(|track| track.id == 1));
+        assert!(app3.library.loaded[0] && !app3.library.loading[0]);
+        assert!(cmd_rx3.try_recv().is_err());
+
+        // Rejected add removes an optimistic phantom row and does not reload.
+        let dir4 = tempfile::tempdir().unwrap();
+        let (mut app4, mut cmd_rx4) = test_app_with_config(&dir4, signed_in_config());
+        app4.library.tracks = vec![sample_track(5, 100)];
+        app4.library.loaded[0] = true;
+        app4.set_track_favorite(5, true);
+        let (a_id, _) = expect_api_request(&mut cmd_rx4);
+        respond_err(
+            &mut app4,
+            a_id,
+            ApiError::Api {
+                status: 403,
+                message: "forbidden".to_owned(),
+            },
+        );
+        assert!(!app4.is_track_favorite(5));
+        assert!(
+            app4.library.tracks.is_empty(),
+            "rejected add prunes the phantom row"
+        );
+        assert_eq!(
+            app4.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(i18n::strings(app4.lang).toast_favorite_failed)
+        );
+        assert!(cmd_rx4.try_recv().is_err());
     }
 }

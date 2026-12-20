@@ -10,8 +10,9 @@ use super::*;
 /// Parses one page of `/userCollectionTracks/me` (or a relationship page of
 /// the same collection). Handles both the collection envelope
 /// (`data.relationships.items.data`) and the flat relationship shape
-/// (`data` as an array).
-fn parse_favorite_tracks_page(resp: &Value) -> (Vec<Track>, Option<NextPage>) {
+/// (`data` as an array). Relationship item ids are always recorded as
+/// membership even when the included track object is missing or unparseable.
+fn parse_favorite_tracks_page(resp: &Value) -> (FavoriteTracks, Option<NextPage>) {
     let refs: Vec<&Value> = resp
         .get("data")
         .and_then(|data| {
@@ -27,10 +28,14 @@ fn parse_favorite_tracks_page(resp: &Value) -> (Vec<Track>, Option<NextPage>) {
     let artwork_map = build_included_map(resp, "artworks");
 
     let mut tracks = Vec::new();
+    let mut member_ids = HashSet::new();
     for item_ref in refs {
         let Some(id) = item_ref.get("id").and_then(Value::as_str) else {
             continue;
         };
+        if let Ok(member_id) = id.parse::<u64>() {
+            member_ids.insert(member_id);
+        }
         let Some(track_obj) = track_map.get(id) else {
             continue;
         };
@@ -61,7 +66,10 @@ fn parse_favorite_tracks_page(resp: &Value) -> (Vec<Track>, Option<NextPage>) {
         }
         tracks.push(track);
     }
-    (tracks, parse_next_page(resp, Some("items")))
+    (
+        FavoriteTracks { tracks, member_ids },
+        parse_next_page(resp, Some("items")),
+    )
 }
 
 /// Parses `GET /tracks/{id}?include=albums.coverArt&include=artists`.
@@ -141,16 +149,29 @@ const FAVORITE_TRACK_GUIDANCE: (&str, &str) = (
 );
 
 impl ApiClient {
+    #[cfg(test)]
     pub async fn get_favorite_tracks(&self) -> Result<Vec<Track>, ApiError> {
+        Ok(self.get_favorite_tracks_collection().await?.tracks)
+    }
+
+    /// Fetches favorite tracks with both renderable rows and authoritative
+    /// relationship membership ids across all pages.
+    pub async fn get_favorite_tracks_collection(&self) -> Result<FavoriteTracks, ApiError> {
         let params = [
             ("locale", "en-US".to_owned()),
             ("include", "items,items.artists".to_owned()),
         ];
-        self.fetch_openapi_all(
+        self.fetch_openapi_pages(
             "/userCollectionTracks/me",
             &params,
             Some("items,items.artists"),
-            parse_favorite_tracks_page,
+            FavoriteTracks::default(),
+            |resp, acc| {
+                let (mut page, next) = parse_favorite_tracks_page(resp);
+                acc.tracks.append(&mut page.tracks);
+                acc.member_ids.extend(page.member_ids);
+                next
+            },
         )
         .await
     }
@@ -689,8 +710,14 @@ mod tests {
                 }, "relationships": null }
             ]
         });
-        let (tracks, next) = parse_favorite_tracks_page(&resp);
+        let (parsed, next) = parse_favorite_tracks_page(&resp);
         assert!(next.is_none());
+        let tracks = parsed.tracks;
+        assert_eq!(
+            parsed.member_ids,
+            std::collections::HashSet::from([1, 2]),
+            "membership ids are collected for every relationship item"
+        );
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].duration, 0);
         assert!(tracks[0].artists.is_empty());
@@ -705,16 +732,38 @@ mod tests {
         assert_eq!(tracks[1].disc_number, Some(2));
         assert!(tracks[1].artists.is_empty());
 
-        // included: null and missing relationships do not panic.
+        // included: null and missing relationships do not panic, and the
+        // relationship id remains authoritative membership even without a row.
         let null_included = json!({
             "data": { "relationships": { "items": { "data": [
                 { "id": "1", "type": "tracks" }
             ] } } },
             "included": null
         });
-        let (tracks, next) = parse_favorite_tracks_page(&null_included);
-        assert!(tracks.is_empty());
+        let (parsed, next) = parse_favorite_tracks_page(&null_included);
+        assert!(parsed.tracks.is_empty());
+        assert_eq!(parsed.member_ids, std::collections::HashSet::from([1]));
         assert!(next.is_none());
+
+        // An included track object can be absent even though the relationship
+        // item is present: membership must include its id while rows omit it.
+        let missing_included = json!({
+            "data": { "relationships": { "items": { "data": [
+                { "id": "10", "type": "tracks" },
+                { "id": "11", "type": "tracks" }
+            ] } } },
+            "included": [
+                { "id": "10", "type": "tracks", "attributes": { "title": "Present" } }
+            ]
+        });
+        let (parsed, _) = parse_favorite_tracks_page(&missing_included);
+        assert_eq!(parsed.tracks.len(), 1);
+        assert_eq!(parsed.tracks[0].id, 10);
+        assert_eq!(
+            parsed.member_ids,
+            std::collections::HashSet::from([10, 11]),
+            "a missing included track must still prove membership"
+        );
 
         // Track details with null included and sparse attributes.
         let sparse_details = json!({
@@ -738,8 +787,9 @@ mod tests {
         assert_eq!(track.duration, 0);
         assert!(cover.is_none());
 
-        let (tracks, next) = parse_favorite_tracks_page(&json!({}));
-        assert!(tracks.is_empty());
+        let (parsed, next) = parse_favorite_tracks_page(&json!({}));
+        assert!(parsed.tracks.is_empty());
+        assert!(parsed.member_ids.is_empty());
         assert!(next.is_none());
 
         assert_eq!(parse_lyrics(&json!({})).lyrics, None);
@@ -1326,5 +1376,64 @@ mod tests {
                 .is_empty()
         );
         assert!(requests_to(&server, "/oauth2/token").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn favorite_tracks_collection_accumulates_membership_and_rows_across_pages() {
+        const PAGE_1: &str = r#"{
+          "data": { "relationships": { "items": { "data": [
+            { "id": "101", "type": "tracks", "meta": { "addedAt": "2026-01-02T00:00:00Z" } },
+            { "id": "102", "type": "tracks", "meta": { "addedAt": "2026-01-01T00:00:00Z" } }
+          ] } } },
+          "links": { "meta": { "nextCursor": "cursor-2" } },
+          "included": [
+            { "id": "101", "type": "tracks", "attributes": { "title": "Page One", "duration": "PT1M" } }
+          ]
+        }"#;
+        const PAGE_2: &str = r#"{
+          "data": { "relationships": { "items": { "data": [
+            { "id": "201", "type": "tracks" },
+            { "id": "202", "type": "tracks" }
+          ] } } },
+          "included": [
+            { "id": "201", "type": "tracks", "attributes": { "title": "Page Two", "duration": "PT2M" } }
+          ]
+        }"#;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/userCollectionTracks/me"))
+            .and(query_param_is_missing("page[cursor]"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(PAGE_1)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/userCollectionTracks/me"))
+            .and(query_param("page[cursor]", "cursor-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fixture(PAGE_2)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _rx) = test_client(&server);
+        let favorites = client
+            .get_favorite_tracks_collection()
+            .await
+            .expect("favorite track collection should accumulate pages");
+
+        assert_eq!(
+            favorites
+                .tracks
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            vec![101, 201],
+            "only renderable rows are returned"
+        );
+        assert_eq!(
+            favorites.member_ids,
+            std::collections::HashSet::from([101, 102, 201, 202]),
+            "membership accumulates missing-included relationship ids across pages"
+        );
     }
 }

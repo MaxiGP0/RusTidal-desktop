@@ -6,8 +6,10 @@ use serde_json::Value;
 use super::*;
 
 /// Parses one page of `/userCollectionArtists/me`, handling both the
-/// collection envelope and the flat relationship shape.
-fn parse_favorite_artists_page(resp: &Value) -> (Vec<Artist>, Option<NextPage>) {
+/// collection envelope and the flat relationship shape. Relationship item ids
+/// are recorded as membership even when the included artist object is missing
+/// or unparseable.
+fn parse_favorite_artists_page(resp: &Value) -> (FavoriteArtists, Option<NextPage>) {
     let refs: Vec<&Value> = resp
         .get("data")
         .and_then(|data| {
@@ -20,15 +22,20 @@ fn parse_favorite_artists_page(resp: &Value) -> (Vec<Artist>, Option<NextPage>) 
     let artist_map = build_included_map(resp, "artists");
     let artwork_map = build_included_map(resp, "artworks");
     let mut artists = Vec::new();
+    let mut member_ids = HashSet::new();
     for item_ref in refs {
         let Some(id) = item_ref.get("id").and_then(Value::as_str) else {
             continue;
         };
+        let member_id = id.parse::<u64>().ok();
+        if let Some(member_id) = member_id {
+            member_ids.insert(member_id);
+        }
         let Some(artist_obj) = artist_map.get(id) else {
             continue;
         };
         artists.push(Artist {
-            id: id.parse().unwrap_or(0),
+            id: member_id.unwrap_or(0),
             name: artist_obj
                 .pointer("/attributes/name")
                 .and_then(Value::as_str)
@@ -41,7 +48,13 @@ fn parse_favorite_artists_page(resp: &Value) -> (Vec<Artist>, Option<NextPage>) 
             picture: resolve_profile_art(artist_obj, &artwork_map),
         });
     }
-    (artists, parse_next_page(resp, Some("items")))
+    (
+        FavoriteArtists {
+            artists,
+            member_ids,
+        },
+        parse_next_page(resp, Some("items")),
+    )
 }
 
 /// Parses `GET /artists/{id}?locale=en-US&include=profileArt`.
@@ -120,16 +133,29 @@ const FOLLOW_ARTIST_GUIDANCE: (&str, &str) = (
 );
 
 impl ApiClient {
+    #[cfg(test)]
     pub async fn get_favorite_artists(&self) -> Result<Vec<Artist>, ApiError> {
+        Ok(self.get_favorite_artists_collection().await?.artists)
+    }
+
+    /// Fetches followed artists with both renderable rows and authoritative
+    /// relationship membership ids across all pages.
+    pub async fn get_favorite_artists_collection(&self) -> Result<FavoriteArtists, ApiError> {
         let params = [
             ("locale", "en-US".to_owned()),
             ("include", "items.profileArt".to_owned()),
         ];
-        self.fetch_openapi_all(
+        self.fetch_openapi_pages(
             "/userCollectionArtists/me",
             &params,
             Some("items.profileArt"),
-            parse_favorite_artists_page,
+            FavoriteArtists::default(),
+            |resp, acc| {
+                let (mut page, next) = parse_favorite_artists_page(resp);
+                acc.artists.append(&mut page.artists);
+                acc.member_ids.extend(page.member_ids);
+                next
+            },
         )
         .await
     }
@@ -669,5 +695,41 @@ mod tests {
                 ("include".to_owned(), "biography".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn favorite_artists_membership_survives_missing_included_object() {
+        let resp = serde_json::json!({
+            "data": { "relationships": { "items": { "data": [
+                { "id": "8847", "type": "artists" },
+                { "id": "19368", "type": "artists" }
+            ] } } },
+            "included": [
+                { "id": "8847", "type": "artists", "attributes": { "name": "Daft Punk" } }
+            ]
+        });
+        let (parsed, next) = super::parse_favorite_artists_page(&resp);
+        assert!(next.is_none());
+        assert_eq!(parsed.artists.len(), 1);
+        assert_eq!(parsed.artists[0].id, 8847);
+        assert_eq!(
+            parsed.member_ids,
+            std::collections::HashSet::from([8847, 19368]),
+            "missing included artist still proves membership"
+        );
+
+        let null_included = serde_json::json!({
+            "data": { "relationships": { "items": { "data": [
+                { "id": "5", "type": "artists" }
+            ] } } },
+            "included": null
+        });
+        let (parsed, _) = super::parse_favorite_artists_page(&null_included);
+        assert!(parsed.artists.is_empty());
+        assert_eq!(parsed.member_ids, std::collections::HashSet::from([5]));
+
+        let (parsed, _) = super::parse_favorite_artists_page(&serde_json::json!({}));
+        assert!(parsed.artists.is_empty());
+        assert!(parsed.member_ids.is_empty());
     }
 }

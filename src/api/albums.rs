@@ -5,7 +5,9 @@ use serde_json::Value;
 use super::*;
 
 /// Parses one page of `/userCollectionAlbums/me/relationships/items`.
-fn parse_favorite_albums_page(resp: &Value) -> (Vec<Album>, Option<NextPage>) {
+/// Relationship item ids are recorded as membership even when the included
+/// album object is missing or unparseable.
+fn parse_favorite_albums_page(resp: &Value) -> (FavoriteAlbums, Option<NextPage>) {
     let refs: Vec<&Value> = resp
         .get("data")
         .and_then(|data| {
@@ -21,10 +23,14 @@ fn parse_favorite_albums_page(resp: &Value) -> (Vec<Album>, Option<NextPage>) {
     let artwork_map = build_included_map(resp, "artworks");
 
     let mut albums = Vec::new();
+    let mut member_ids = HashSet::new();
     for item_ref in refs {
         let Some(id) = item_ref.get("id").and_then(Value::as_str) else {
             continue;
         };
+        if let Ok(member_id) = id.parse::<u64>() {
+            member_ids.insert(member_id);
+        }
         let Some(album_obj) = album_map.get(id) else {
             continue;
         };
@@ -37,7 +43,10 @@ fn parse_favorite_albums_page(resp: &Value) -> (Vec<Album>, Option<NextPage>) {
             .map(str::to_owned);
         albums.push(album);
     }
-    (albums, parse_next_page(resp, Some("items")))
+    (
+        FavoriteAlbums { albums, member_ids },
+        parse_next_page(resp, Some("items")),
+    )
 }
 
 /// Parses `GET /albums/{id}?include=coverArt,artists` into `(album, cover_url)`.
@@ -126,17 +135,30 @@ const FAVORITE_ALBUM_GUIDANCE: (&str, &str) = (
 );
 
 impl ApiClient {
+    #[cfg(test)]
     pub async fn get_favorite_albums(&self) -> Result<Vec<Album>, ApiError> {
+        Ok(self.get_favorite_albums_collection().await?.albums)
+    }
+
+    /// Fetches favorite albums with both renderable rows and authoritative
+    /// relationship membership ids across all pages.
+    pub async fn get_favorite_albums_collection(&self) -> Result<FavoriteAlbums, ApiError> {
         let params = [
             ("locale", "en-US".to_owned()),
             ("sort", "-addedAt".to_owned()),
             ("include", "items.artists,items.coverArt".to_owned()),
         ];
-        self.fetch_openapi_all(
+        self.fetch_openapi_pages(
             "/userCollectionAlbums/me/relationships/items",
             &params,
             Some("items.artists,items.coverArt"),
-            parse_favorite_albums_page,
+            FavoriteAlbums::default(),
+            |resp, acc| {
+                let (mut page, next) = parse_favorite_albums_page(resp);
+                acc.albums.append(&mut page.albums);
+                acc.member_ids.extend(page.member_ids);
+                next
+            },
         )
         .await
     }
@@ -602,5 +624,41 @@ mod tests {
             ["items.albums,items.artists"],
             "include is not duplicated when the next link already carries it"
         );
+    }
+
+    #[test]
+    fn favorite_albums_membership_survives_missing_included_object() {
+        let resp = serde_json::json!({
+            "data": [
+                { "id": "20115556", "type": "albums" },
+                { "id": "191871116", "type": "albums" }
+            ],
+            "included": [
+                { "id": "20115556", "type": "albums", "attributes": { "title": "Present" } }
+            ]
+        });
+        let (parsed, next) = super::parse_favorite_albums_page(&resp);
+        assert!(next.is_none());
+        assert_eq!(parsed.albums.len(), 1);
+        assert_eq!(parsed.albums[0].id, 20115556);
+        assert_eq!(
+            parsed.member_ids,
+            std::collections::HashSet::from([20115556, 191871116]),
+            "missing included album still proves membership"
+        );
+
+        let null_included = serde_json::json!({
+            "data": { "relationships": { "items": { "data": [
+                { "id": "7", "type": "albums" }
+            ] } } },
+            "included": null
+        });
+        let (parsed, _) = super::parse_favorite_albums_page(&null_included);
+        assert!(parsed.albums.is_empty());
+        assert_eq!(parsed.member_ids, std::collections::HashSet::from([7]));
+
+        let (parsed, _) = super::parse_favorite_albums_page(&serde_json::json!({}));
+        assert!(parsed.albums.is_empty());
+        assert!(parsed.member_ids.is_empty());
     }
 }
