@@ -1267,7 +1267,9 @@ impl Worker {
                 self.stop_requested = false;
                 // Cualquier Play anterior pendiente queda superado: su reply se ignora.
                 self.play_pending = None;
-                self.stale_start_hint = false;
+                // `stale_start_hint` se conserva: un `file-loaded` viejo sin id
+                // todavía puede llegar después de este Play y no debe emitirse
+                // como `Started` de la entrada nueva.
                 // Un `start-file` cuyo `file-loaded` todavía no llegó pertenece
                 // a una carga que este Play reemplaza: su id queda superado,
                 // pero se conserva el hint para reconocer ese `file-loaded`
@@ -1402,7 +1404,6 @@ impl Worker {
                 self.current_pending_load = None;
                 self.play_pending = None;
                 self.start_hint = None;
-                self.stale_start_hint = false;
                 self.retire_all_manifests();
                 if self.session.is_some() {
                     let _ = self.send_lines(&[mpv::stop_line()]).await;
@@ -4507,6 +4508,82 @@ mod tests {
         assert_eq!(got, PlayerEvent::Started);
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(events.try_recv().is_err(), "un solo Started para B");
+
+        let outcome = handle.shutdown_blocking(Duration::from_secs(3));
+        assert_eq!(outcome, Ok(()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn worker_keeps_stale_start_hint_across_another_play_replacement() {
+        let cache = tempfile::tempdir().unwrap();
+        let fake = FakePipe::new("stale-start-c");
+        let (handle, mut events) = spawn_player_with_options(
+            fake_child_exe(),
+            fake.pipe.clone(),
+            Duration::from_secs(2),
+            cache.path().to_path_buf(),
+            egui::Context::default(),
+        );
+
+        // Play A (entry 1) then Play B replaces it.
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 1,
+                source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
+            })
+            .unwrap();
+        let mut conn = fake.accept().await;
+        let (rid_a, _) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        conn.send_load_accepted(rid_a, Some(1)).await;
+        // Let the worker adopt entry 1 as current before Play B replaces it.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 2,
+                source: PlaySource::Local(PathBuf::from(r"C:\music\b.wav")),
+            })
+            .unwrap();
+        let (_rid_b, uri_b) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(uri_b, r"C:\music\b.wav");
+
+        // A's stale `start-file` arrives late (entry 1 is superseded); give the
+        // worker time to process it before Play C is issued.
+        conn.send_start_file(1).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Before A's stale `file-loaded` reaches the worker, Play C replaces B.
+        handle
+            .cmds
+            .send(PlayerCmd::Play {
+                track_id: 3,
+                source: PlaySource::Local(PathBuf::from(r"C:\music\c.wav")),
+            })
+            .unwrap();
+        let (_rid_c, uri_c) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
+        assert_eq!(uri_c, r"C:\music\c.wav");
+
+        // The stale `file-loaded` (no id, no start-file of its own) belongs to
+        // A and must not be emitted as Started for C.
+        conn.send_event("file-loaded").await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            events.try_recv().is_err(),
+            "el file-loaded viejo de A no debe emitirse como Started de C"
+        );
+
+        // C's real reply + start-file + file-loaded still emit one Started.
+        conn.send_load_accepted(_rid_c, Some(3)).await;
+        conn.send_start_file(3).await;
+        conn.send_event("file-loaded").await;
+        let got = wait_event(&mut events, Duration::from_secs(2), |event| {
+            matches!(event, PlayerEvent::Started | PlayerEvent::Error(_))
+        })
+        .await;
+        assert_eq!(got, PlayerEvent::Started);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(events.try_recv().is_err(), "un solo Started para C");
 
         let outcome = handle.shutdown_blocking(Duration::from_secs(3));
         assert_eq!(outcome, Ok(()));

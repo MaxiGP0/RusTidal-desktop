@@ -130,8 +130,8 @@ pub(crate) fn view_title(view: &View, s: &'static Strings) -> String {
 
 /// Paints the whole application shell into the root `ui` provided by eframe.
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
-    app.drain_api_events();
     app.drain_player_events();
+    app.drain_api_events();
     if let Some(remaining) = app.poll_session_expiry() {
         ui.ctx()
             .request_repaint_after(remaining.max(std::time::Duration::from_millis(1)));

@@ -916,6 +916,7 @@ mod tests {
             &SessionFile {
                 queue: queue.snapshot(),
                 position_secs: 30.0,
+                owner_user_id: Some(1),
             },
         )
         .unwrap();
@@ -923,6 +924,7 @@ mod tests {
             access_token: Some("access".into()),
             refresh_token: Some("refresh".into()),
             expires_at: Some("2030-01-01T00:00:00Z".into()),
+            user_id: Some(1),
             ..Config::default()
         };
         let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
