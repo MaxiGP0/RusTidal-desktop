@@ -948,7 +948,9 @@ mod tests {
             dir.path().join("roaming").join(APP_DIR),
             dir.path().join("local").join(APP_DIR),
         );
-        let cover = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+        // Loopback URL (served from the pre-populated cache below) so even a
+        // regression that requeues could not reach a real network host.
+        let cover = "http://127.0.0.1:9/now-playing-cover.jpg";
         let mut queue = Queue::new(false, RepeatMode::Off);
         queue.play_now(
             &[QueueTrack {
