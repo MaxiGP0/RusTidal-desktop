@@ -189,6 +189,9 @@ pub enum SaveOutcome {
     SkippedBusy,
     /// The on-disk profile belongs to another account (owner fence).
     SkippedOwnerMismatch,
+    /// An explicit empty snapshot was refused because the existing
+    /// `session.json` belongs to a different account (retained foreign queue).
+    SkippedForeignSnapshot,
 }
 
 /// Loads `session.json` under the nonblocking session lock and classifies the
@@ -259,6 +262,25 @@ fn profile_owner_conflict(paths: &Paths, owner: Option<u64>) -> bool {
     }
 }
 
+/// True when `s` is an explicit empty queue snapshot (no tracks/order) and the
+/// existing `session.json` is a readable snapshot owned by another account (or
+/// legacy ownerless). Callers must hold `session.lock` + `config.lock` so the
+/// read-check-write is atomic with respect to other savers/config switches.
+/// A missing or corrupt existing file is not a retained foreign queue and is
+/// replaced normally.
+fn empty_snapshot_conflicts_with_existing(paths: &Paths, s: &SessionFile) -> bool {
+    if !s.queue.tracks.is_empty() || !s.queue.order.is_empty() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(paths.session_file()) else {
+        return false;
+    };
+    match serde_json::from_slice::<SessionFile>(&bytes) {
+        Ok(existing) => existing.owner_user_id != s.owner_user_id,
+        Err(_) => false,
+    }
+}
+
 /// Performs the owner check + atomic session commit. Callers must hold BOTH
 /// `session.lock` and `config.lock` (consistent order: session then config),
 /// so a concurrent ConfigWriter cannot switch the profile owner between the
@@ -269,6 +291,12 @@ fn save_session_locked(paths: &Paths, s: &SessionFile) -> anyhow::Result<SaveOut
             "session.json no se sobrescribe: config.json en disco pertenece a otra cuenta"
         );
         return Ok(SaveOutcome::SkippedOwnerMismatch);
+    }
+    if empty_snapshot_conflicts_with_existing(paths, s) {
+        tracing::info!(
+            "session.json no se sobrescribe con una cola vacía: pertenece a otra cuenta"
+        );
+        return Ok(SaveOutcome::SkippedForeignSnapshot);
     }
     notify_save_owner_checked();
     let mut bytes = serde_json::to_vec_pretty(s)?;
@@ -780,5 +808,88 @@ mod tests {
         );
         assert_eq!(result.unwrap(), SaveOutcome::SkippedOwnerMismatch);
         assert_eq!(load_session(&paths).owner_user_id, Some(1));
+    }
+
+    #[test]
+    fn empty_snapshot_is_refused_for_foreign_account_but_allowed_same_owner_or_missing() {
+        fn empty_session(owner: Option<u64>) -> SessionFile {
+            SessionFile {
+                queue: QueueSnapshot::default(),
+                position_secs: 0.0,
+                owner_user_id: owner,
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        // Existing session.json retained by account A while config owner is B.
+        write_config_owner(&paths, Some(2));
+        let foreign_a = session_with_one_track(Some(1), 20.0);
+        std::fs::write(
+            paths.session_file(),
+            serde_json::to_vec_pretty(&foreign_a).unwrap(),
+        )
+        .unwrap();
+        let empty_b = empty_session(Some(2));
+        for outcome in [
+            save_session(&paths, &empty_b).unwrap(),
+            try_save_session(&paths, &empty_b).unwrap(),
+            save_session_until(
+                &paths,
+                &empty_b,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .unwrap(),
+        ] {
+            assert_eq!(outcome, SaveOutcome::SkippedForeignSnapshot);
+        }
+        let intact = load_session(&paths);
+        assert_eq!(intact.owner_user_id, Some(1));
+        assert_eq!(intact.queue.tracks.len(), 1);
+        assert_eq!(intact.position_secs, 20.0);
+
+        // Legacy ownerless retained snapshot is also not replaced by an owned
+        // empty snapshot.
+        let legacy = session_with_one_track(None, 5.0);
+        std::fs::write(
+            paths.session_file(),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            save_session(&paths, &empty_b).unwrap(),
+            SaveOutcome::SkippedForeignSnapshot
+        );
+        let still_legacy = load_session(&paths);
+        assert_eq!(still_legacy.owner_user_id, None);
+        assert_eq!(still_legacy.queue.tracks.len(), 1);
+
+        // Corrupt existing file is not a retained foreign queue: replaceable.
+        std::fs::write(paths.session_file(), b"{ roto").unwrap();
+        assert_eq!(save_session(&paths, &empty_b).unwrap(), SaveOutcome::Saved);
+        let replaced = load_session(&paths);
+        assert_eq!(replaced.owner_user_id, Some(2));
+        assert!(replaced.queue.tracks.is_empty());
+
+        // Same owner empty snapshot overwrites normally.
+        write_config_owner(&paths, Some(1));
+        let existing_a = session_with_one_track(Some(1), 12.0);
+        assert_eq!(
+            save_session(&paths, &existing_a).unwrap(),
+            SaveOutcome::Saved
+        );
+        assert_eq!(
+            save_session(&paths, &empty_session(Some(1))).unwrap(),
+            SaveOutcome::Saved
+        );
+        assert!(load_session(&paths).queue.tracks.is_empty());
+
+        // Missing session.json + owned empty snapshot is allowed.
+        std::fs::remove_file(paths.session_file()).unwrap();
+        write_config_owner(&paths, Some(2));
+        assert_eq!(save_session(&paths, &empty_b).unwrap(), SaveOutcome::Saved);
+        let written = load_session(&paths);
+        assert_eq!(written.owner_user_id, Some(2));
+        assert!(written.queue.tracks.is_empty());
     }
 }

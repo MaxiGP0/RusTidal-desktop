@@ -18,8 +18,9 @@ use crate::config::{
 };
 use crate::covers::CoverCache;
 use crate::i18n::{self, Language, LanguagePref};
+use crate::lyrics::{self, ParsedLyrics};
 use crate::player::{self, PlaySource, PlayerCmd, PlayerEvent, PlayerHandle};
-use crate::queue::{NextAction, PeekNext, Queue, QueueTrack};
+use crate::queue::{NextAction, PeekNext, Queue, QueueTrack, RemoveResult};
 use crate::search::{SEARCH_MIN_CHARS, SearchState, TabState};
 use crate::session::{self, SessionFile};
 use crate::ui;
@@ -345,6 +346,10 @@ pub enum PendingKind {
     PrefetchNext {
         track_id: u64,
     },
+    /// `Lyrics` for the now-playing track (`request_lyrics_for_current`).
+    Lyrics {
+        track_id: u64,
+    },
     FavoriteTracks,
     FavoriteAlbums,
     FavoriteArtists,
@@ -545,6 +550,40 @@ fn mutation_outcome_unknown(err: &ApiError) -> bool {
         ApiError::Unauthorized(_) => false,
         ApiError::Api { status, message } => {
             *status == 429 || *status >= 500 || message.contains("outcome unknown")
+        }
+    }
+}
+
+/// State machine for the right-panel lyrics tab, scoped to one track id.
+#[derive(Clone, Debug, Default)]
+pub enum LyricsState {
+    #[default]
+    Empty,
+    Loading {
+        track_id: u64,
+    },
+    Loaded {
+        track_id: u64,
+        lyrics: ParsedLyrics,
+    },
+    NotFound {
+        track_id: u64,
+    },
+    Error {
+        track_id: u64,
+        message: String,
+    },
+}
+
+impl LyricsState {
+    /// Track the state belongs to, or `None` for [`LyricsState::Empty`].
+    fn track_id(&self) -> Option<u64> {
+        match self {
+            LyricsState::Empty => None,
+            LyricsState::Loading { track_id }
+            | LyricsState::Loaded { track_id, .. }
+            | LyricsState::NotFound { track_id }
+            | LyricsState::Error { track_id, .. } => Some(*track_id),
         }
     }
 }
@@ -769,10 +808,18 @@ pub struct App {
     pub queue: Queue,
     /// Playback controller state rendered by the now-playing bar.
     pub playback: PlaybackUi,
+    /// Lyrics state for the current track (right-panel lyrics tab).
+    pub lyrics: LyricsState,
+    /// In-flight `Lyrics` request: (request id, track id).
+    lyrics_request: Option<(RequestId, u64)>,
     player: PlayerHandle,
     player_rx: tokio::sync::mpsc::UnboundedReceiver<PlayerEvent>,
     /// True when queue/playback changed since the last session autosave.
     session_dirty: bool,
+    /// Set by a deliberate removal that empties the playback queue: an empty
+    /// snapshot must be persisted for the current owner (normal empty states
+    /// never overwrite a saved session).
+    session_empty_save_pending: bool,
     last_session_save: Instant,
     volume_before_mute: u8,
     /// Transient toast notifications (bottom-left overlay).
@@ -1052,7 +1099,7 @@ impl App {
             player::spawn_player(paths.cache_dir.join("cache"), cc.egui_ctx.clone());
         let _ = player.cmds.send(PlayerCmd::SetVolume(config.prefs.volume));
 
-        Self {
+        let mut app = Self {
             paths,
             covers,
             config,
@@ -1087,9 +1134,12 @@ impl App {
             clock: system_clock(),
             queue: initial.queue,
             playback: initial.playback,
+            lyrics: LyricsState::Empty,
+            lyrics_request: None,
             player,
             player_rx,
             session_dirty: false,
+            session_empty_save_pending: false,
             last_session_save: Instant::now(),
             volume_before_mute,
             toasts: ToastState::default(),
@@ -1133,7 +1183,9 @@ impl App {
             library_load_rev: [0; 4],
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
-        }
+        };
+        app.request_lyrics_for_current();
+        app
     }
 
     /// Test-only constructor so UI modules can render an `App` without an
@@ -1161,7 +1213,7 @@ impl App {
         };
         let covers = CoverCache::new_for_tests(paths.covers_dir(), egui::Context::default());
         let (player, _player_cmds, _player_tx, player_rx) = PlayerHandle::test_pair();
-        Self {
+        let mut app = Self {
             paths,
             covers,
             config,
@@ -1196,9 +1248,12 @@ impl App {
             clock: system_clock(),
             queue: initial.queue,
             playback: initial.playback,
+            lyrics: LyricsState::Empty,
+            lyrics_request: None,
             player,
             player_rx,
             session_dirty: false,
+            session_empty_save_pending: false,
             last_session_save: Instant::now(),
             volume_before_mute,
             toasts: ToastState::default(),
@@ -1242,7 +1297,9 @@ impl App {
             library_load_rev: [0; 4],
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
-        }
+        };
+        app.request_lyrics_for_current();
+        app
     }
 
     #[cfg(test)]
@@ -1318,6 +1375,7 @@ impl App {
         self.settle_detail_on_worker_disconnect();
         self.settle_home_on_worker_disconnect();
         self.settle_playlists_on_worker_disconnect();
+        self.settle_lyrics_on_worker_disconnect();
         if !self.session_reconnecting {
             return;
         }
@@ -1690,6 +1748,22 @@ impl App {
     fn abandon_dropped_response(&mut self, id: RequestId, kind: &Option<PendingKind>) {
         self.abandon_playback_request(id);
         self.abandon_playlist_request(id, kind);
+        if let Some(PendingKind::Lyrics { track_id }) = kind
+            && self.lyrics_request == Some((id, *track_id))
+        {
+            // The accepted session/generation can no longer deliver this
+            // response: release the in-flight marker and leave Loading with a
+            // short localized error (never a stale Loading spinner).
+            self.lyrics_request = None;
+            if matches!(self.lyrics, LyricsState::Loading { track_id: loading } if loading == *track_id)
+            {
+                let message = i18n::strings(self.lang).lyrics_error.to_owned();
+                self.lyrics = LyricsState::Error {
+                    track_id: *track_id,
+                    message,
+                };
+            }
+        }
         let section = match kind {
             Some(PendingKind::DailyMixes) => HomeSection::Daily,
             Some(PendingKind::DiscoveryMixes) => HomeSection::Discovery,
@@ -5271,6 +5345,10 @@ impl App {
                 self.playback.prefetch_request == Some((id, *track_id))
                     && self.playback.prefetch_attempt == self.playback.attempt
             }
+            // Lyrics are an optional panel data source: a lyrics-only failure
+            // (including transport errors) stays local to LyricsState::Error
+            // and never drives session-wide offline/reconnect-pending state.
+            Some(PendingKind::Lyrics { .. }) => false,
             Some(PendingKind::UserPlaylists) => {
                 self.playlists_meta_request == Some(id)
                     && self.library_mutation_rev[LibraryTab::Playlists.index()]
@@ -5534,6 +5612,10 @@ impl App {
     /// [`App::persistence_error`].
     #[allow(dead_code)] // Wired to the settings view in a later task.
     pub fn sign_out(&mut self) {
+        // An explicit empty-removal snapshot still pending cannot be written
+        // after sign-out (the old owner's session.json is preserved): warn the
+        // user after teardown clears previous toasts.
+        let unsaved_empty_removal = self.session_empty_save_pending;
         self.config.clear_auth();
         self.session_generation = None;
         self.session_active = false;
@@ -5547,6 +5629,9 @@ impl App {
         self.clear_search_state();
         self.clear_detail_state();
         self.withdraw_playback_for_session_end();
+        if unsaved_empty_removal {
+            self.warn_discarded_empty_save();
+        }
         self.offline = false;
         self.sign_out_result = None;
         self.retry_requested = false;
@@ -5666,6 +5751,9 @@ impl App {
         self.send_player(PlayerCmd::ClearNext);
         let volume = self.playback.volume;
         let attempt = self.playback.attempt.wrapping_add(1);
+        self.clear_lyrics_state();
+        self.pending
+            .retain(|_, kind| !matches!(kind, PendingKind::Lyrics { .. }));
         self.queue = Queue::new(self.config.prefs.shuffle, self.config.prefs.repeat);
         self.playback = PlaybackUi {
             volume,
@@ -5673,6 +5761,7 @@ impl App {
             ..PlaybackUi::default()
         };
         self.session_dirty = false;
+        self.session_empty_save_pending = false;
         self.last_session_save = Instant::now();
         self.session_restore_retry_at = None;
         self.session_restore_awaiting_owner = false;
@@ -5689,18 +5778,23 @@ impl App {
         if session_owner(&self.config).is_none() {
             self.session_restore_awaiting_owner = session_tokens_present(&self.config);
             self.session_dirty = false;
+            self.session_empty_save_pending = false;
             self.last_session_save = Instant::now();
             return;
         }
         self.try_restore_session_snapshot();
         self.session_dirty = false;
+        self.session_empty_save_pending = false;
         self.last_session_save = Instant::now();
     }
 
     /// Playback has not been touched by the user since the clean login/startup
-    /// state: late session snapshots may still be adopted.
+    /// state: late session snapshots may still be adopted. A pending explicit
+    /// empty save means the user removed the queue, so a late snapshot must
+    /// never revive it.
     fn playback_untouched(&self) -> bool {
-        self.queue.is_empty()
+        !self.session_empty_save_pending
+            && self.queue.is_empty()
             && self.playback.track.is_none()
             && self.playback.status == PlaybackStatus::Stopped
             && self.playback.current_source.is_none()
@@ -5730,7 +5824,9 @@ impl App {
                     self.queue = queue;
                     self.playback = playback;
                     self.session_dirty = false;
+                    self.session_empty_save_pending = false;
                     self.last_session_save = Instant::now();
+                    self.request_lyrics_for_current();
                 }
             }
             session::LoadOutcome::Busy => {
@@ -5748,6 +5844,15 @@ impl App {
         self.toasts.push(level, text);
     }
 
+    /// Warns that an explicit empty-removal snapshot could not be persisted
+    /// before the session ended and was therefore discarded.
+    fn warn_discarded_empty_save(&mut self) {
+        let message = i18n::strings(self.lang)
+            .queue_empty_unsaved_signout
+            .to_owned();
+        self.toast(ToastLevel::Error, message);
+    }
+
     /// Current playback position in seconds: `position_base` plus elapsed time
     /// while playing, clamped to `[0, duration]` and frozen otherwise.
     pub fn current_position(&self) -> f64 {
@@ -5761,6 +5866,104 @@ impl App {
             0.0
         };
         crate::ui::now_playing::interpolated_position(p.position_base, elapsed, playing, p.duration)
+    }
+
+    /// Track id currently shown by the playback bar (falling back to the queue
+    /// cursor before the first resolve is dispatched).
+    fn current_playback_track_id(&self) -> Option<u64> {
+        self.playback
+            .track
+            .as_ref()
+            .map(|track| track.id)
+            .or_else(|| self.queue.current().map(|track| track.id))
+    }
+
+    /// Requests lyrics for the current queue entry when its state is not
+    /// already known for that track id. No current entry clears the lyrics
+    /// state. A closed worker channel settles immediately into a localized
+    /// error instead of leaving the panel Loading forever.
+    pub fn request_lyrics_for_current(&mut self) {
+        let Some(track_id) = self.queue.current().map(|track| track.id) else {
+            self.clear_lyrics_state();
+            return;
+        };
+        if self.lyrics.track_id() == Some(track_id) {
+            return;
+        }
+        self.lyrics = LyricsState::Loading { track_id };
+        match self.try_send(
+            ApiRequest::Lyrics { track_id },
+            PendingKind::Lyrics { track_id },
+        ) {
+            Some(request_id) => self.lyrics_request = Some((request_id, track_id)),
+            None => {
+                self.lyrics_request = None;
+                let message = i18n::strings(self.lang).lyrics_error.to_owned();
+                self.lyrics = LyricsState::Error { track_id, message };
+            }
+        }
+    }
+
+    /// Applies a `Lyrics` response only when it belongs to the active request
+    /// and the still-current track. Empty synced+plain payloads become
+    /// `NotFound`; failures and unexpected payloads become a localized short
+    /// error (no toast, no token logging).
+    fn handle_lyrics_response(
+        &mut self,
+        id: RequestId,
+        track_id: u64,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        if self.lyrics_request != Some((id, track_id)) {
+            return;
+        }
+        self.lyrics_request = None;
+        if self.current_playback_track_id() != Some(track_id)
+            || !matches!(self.lyrics, LyricsState::Loading { track_id: loading } if loading == track_id)
+        {
+            return;
+        }
+        match result {
+            Ok(ApiPayload::Lyrics(resp)) => {
+                let parsed = lyrics::parse_lyrics(&resp);
+                if parsed.synced.is_empty() && parsed.plain.is_none() {
+                    self.lyrics = LyricsState::NotFound { track_id };
+                } else {
+                    self.lyrics = LyricsState::Loaded {
+                        track_id,
+                        lyrics: parsed,
+                    };
+                }
+            }
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al cargar las letras");
+                let message = i18n::strings(self.lang).lyrics_error.to_owned();
+                self.lyrics = LyricsState::Error { track_id, message };
+            }
+            Err(_) => {
+                tracing::warn!("no se pudieron cargar las letras");
+                let message = i18n::strings(self.lang).lyrics_error.to_owned();
+                self.lyrics = LyricsState::Error { track_id, message };
+            }
+        }
+    }
+
+    /// Drops lyrics state and in-flight tracking (queue stopped/session end).
+    fn clear_lyrics_state(&mut self) {
+        self.lyrics = LyricsState::Empty;
+        self.lyrics_request = None;
+    }
+
+    /// Worker disappeared: settle a pending lyrics load into the short error
+    /// state and release its pending entry.
+    fn settle_lyrics_on_worker_disconnect(&mut self) {
+        if let LyricsState::Loading { track_id } = self.lyrics {
+            let message = i18n::strings(self.lang).lyrics_error.to_owned();
+            self.lyrics = LyricsState::Error { track_id, message };
+        }
+        self.lyrics_request = None;
+        self.pending
+            .retain(|_, kind| !matches!(kind, PendingKind::Lyrics { .. }));
     }
 
     /// Resolves the stream for `track` (or reuses a downloaded local file) and
@@ -5804,6 +6007,7 @@ impl App {
         if let Some(path) = self.downloads_lookup(track.id) {
             self.playback.current_source = Some(PlaySource::Local(path.clone()));
             self.dispatch_play(track.id, PlaySource::Local(path));
+            self.request_lyrics_for_current();
             return;
         }
 
@@ -5815,6 +6019,7 @@ impl App {
             PendingKind::PlayNow { track_id: track.id },
         );
         self.playback.play_request = Some((req, track.id));
+        self.request_lyrics_for_current();
     }
 
     /// Replaces the queue with `tracks`, selects `start` and begins playback.
@@ -5859,6 +6064,106 @@ impl App {
         self.queue.play_next(QueueTrack::from(track));
         self.mark_session_dirty();
         self.update_prefetch();
+    }
+
+    /// A user-initiated queue change supersedes any pending radio request and
+    /// its unconfirmed start so a delayed radio response cannot replace the
+    /// user's queue.
+    fn invalidate_pending_radio(&mut self) {
+        self.radio_intent = None;
+        self.radio_confirm_attempt = None;
+    }
+
+    /// Arms the explicit empty-session intent (even without a known owner:
+    /// unknown owner blocks only the disk write, not tracking the edit) and
+    /// immediately attempts a nonblocking save. Busy/foreign/unknown-owner
+    /// outcomes keep the pending flag + dirty bit for retry and the inline
+    /// unsaved warning.
+    fn arm_and_try_save_empty_session(&mut self) {
+        self.session_dirty = true;
+        self.session_empty_save_pending = true;
+        self.save_session_now();
+    }
+
+    /// Moves the entry at `order_pos` one slot earlier in playback order.
+    /// Out-of-range and first-position moves are no-ops.
+    pub fn queue_move_up(&mut self, order_pos: usize) {
+        if order_pos == 0 || order_pos >= self.queue.len() {
+            return;
+        }
+        self.invalidate_pending_radio();
+        self.queue.move_order(order_pos, order_pos - 1);
+        self.update_prefetch();
+        self.mark_session_dirty();
+    }
+
+    /// Moves the entry at `order_pos` one slot later in playback order.
+    /// Out-of-range and last-position moves are no-ops.
+    pub fn queue_move_down(&mut self, order_pos: usize) {
+        if order_pos >= self.queue.len() || order_pos + 1 >= self.queue.len() {
+            return;
+        }
+        self.invalidate_pending_radio();
+        self.queue.move_order(order_pos, order_pos + 1);
+        self.update_prefetch();
+        self.mark_session_dirty();
+    }
+
+    /// Removes the entry at `order_pos`. Removing the current entry starts the
+    /// next one (`CurrentAdvanced`) or stops playback cleanly (`CurrentStopped`,
+    /// clearing the bar and lyrics). Out-of-range positions are no-ops.
+    pub fn queue_remove(&mut self, order_pos: usize) {
+        if order_pos >= self.queue.len() {
+            return;
+        }
+        self.invalidate_pending_radio();
+        match self.queue.remove_at(order_pos) {
+            RemoveResult::Removed => {
+                self.update_prefetch();
+                self.mark_session_dirty();
+                if self.queue.is_empty() && self.playback.track.is_none() {
+                    // Removing the last stopped/history entry empties playback:
+                    // persist the explicit empty snapshot like CurrentStopped.
+                    self.arm_and_try_save_empty_session();
+                }
+            }
+            RemoveResult::CurrentAdvanced(track) => {
+                // start_track retires the old lifecycle, resolves the new
+                // current stream and requests its lyrics.
+                self.start_track(track);
+            }
+            RemoveResult::CurrentStopped => {
+                // Empties the now-playing state, sends Stop + ClearNext and
+                // clears lyrics because the queue has no current entry. The
+                // explicit empty intent is armed and a nonblocking save is
+                // attempted immediately; failures stay pending with a warning.
+                self.stop_playback_internal();
+                self.update_prefetch();
+                self.arm_and_try_save_empty_session();
+            }
+        }
+    }
+
+    /// Makes the entry at `order_pos` current and starts it; out-of-range
+    /// positions are a no-op.
+    pub fn queue_jump(&mut self, order_pos: usize) {
+        if let Some(track) = self.queue.jump_to(order_pos) {
+            self.invalidate_pending_radio();
+            self.start_track(track);
+        }
+    }
+
+    /// Drops every upcoming entry while keeping history and the current track
+    /// playing; refreshes the prefetch (which clears mpv's queued next entry).
+    /// No-op when there is nothing upcoming.
+    pub fn queue_clear_upcoming(&mut self) {
+        if self.queue.upcoming().is_empty() {
+            return;
+        }
+        self.invalidate_pending_radio();
+        self.queue.clear_upcoming();
+        self.update_prefetch();
+        self.mark_session_dirty();
     }
 
     /// Toggles pause on the active mpv session. On a restored (paused, not yet
@@ -6093,16 +6398,23 @@ impl App {
             .unwrap_or_else(|| self.current_position())
     }
 
+    /// True while an explicit empty-queue removal still awaits a successful
+    /// session write (busy lock, unknown owner, foreign profile or I/O error).
+    pub fn empty_queue_save_unsaved(&self) -> bool {
+        self.session_empty_save_pending && self.session_dirty
+    }
+
     /// Nonblocking session save (autosave/UI path): writes the current queue
-    /// snapshot and position scoped to the signed-in owner. A held session lock
-    /// or a foreign on-disk profile keeps the dirty flag set for a later retry;
-    /// signed-out profiles and empty queues never write.
+    /// snapshot and position scoped to the signed-in owner. An explicit removal
+    /// that emptied playback (`session_empty_save_pending`) still writes the
+    /// empty snapshot; normal empty states never write. A held session lock or
+    /// a foreign on-disk profile keeps the dirty/pending state for a retry.
     pub fn save_session_now(&mut self) {
         self.persist_session(false);
     }
 
     /// Blocking session save (explicit/exit path, Task 21): waits for the
-    /// session lock and applies the same owner/empty guards.
+    /// session lock and applies the same owner/empty/explicit-empty guards.
     #[allow(dead_code)] // Wired by the Task 21 exit path.
     pub fn save_session_blocking(&mut self) {
         self.persist_session(true);
@@ -6110,18 +6422,24 @@ impl App {
 
     fn persist_session(&mut self, blocking: bool) {
         let Some(owner) = session_owner(&self.config) else {
-            self.session_dirty = false;
+            // Missing owner prevents the disk write but never erases an
+            // explicit empty-removal intent: token-backed profiles may learn
+            // the owner later via same-generation metadata.
+            if !self.session_empty_save_pending {
+                self.session_dirty = false;
+            }
             self.last_session_save = Instant::now();
             return;
         };
-        if self.queue.is_empty() && self.playback.track.is_none() {
+        let empty = self.queue.is_empty() && self.playback.track.is_none();
+        if empty && !self.session_empty_save_pending {
             self.session_dirty = false;
             self.last_session_save = Instant::now();
             return;
         }
         let session = SessionFile {
             queue: self.queue.snapshot(),
-            position_secs: self.session_position(),
+            position_secs: if empty { 0.0 } else { self.session_position() },
             owner_user_id: Some(owner),
         };
         let outcome = if blocking {
@@ -6130,7 +6448,10 @@ impl App {
             session::try_save_session(&self.paths, &session)
         };
         match outcome {
-            Ok(session::SaveOutcome::Saved) => self.session_dirty = false,
+            Ok(session::SaveOutcome::Saved) => {
+                self.session_dirty = false;
+                self.session_empty_save_pending = false;
+            }
             Ok(session::SaveOutcome::SkippedBusy) => {
                 // Keep dirty: the next autosave interval retries.
                 tracing::debug!("session.lock ocupado; se reintentará el autosave");
@@ -6141,37 +6462,61 @@ impl App {
                     "session.json no se guarda: config.json en disco pertenece a otra cuenta"
                 );
             }
+            Ok(session::SaveOutcome::SkippedForeignSnapshot) => {
+                // session.json belongs to another account (retained foreign
+                // queue): never replace it with this account's empty snapshot.
+                // Settle the pending empty intent so no retry loop remains.
+                tracing::info!(
+                    "session.json conserva la cola de otra cuenta; no se guarda la cola vacía"
+                );
+                self.session_dirty = false;
+                self.session_empty_save_pending = false;
+            }
             Err(err) => tracing::warn!("no se pudo guardar la sesión: {err}"),
         }
         self.last_session_save = Instant::now();
     }
 
     /// Blocking, deadline-bounded owner-checked session flush for application
-    /// exit (wired into `graceful_shutdown`). Skips clean/signed-out/empty
-    /// sessions and never exceeds the shutdown budget.
+    /// exit (wired into `graceful_shutdown`). Skips clean/unarmed-empty/signed-out
+    /// sessions and never exceeds the shutdown budget. An explicit removal that
+    /// emptied playback (`session_empty_save_pending`) writes the empty snapshot
+    /// so the next launch does not restore removed tracks.
     fn save_session_on_exit(&mut self, deadline: Instant) {
-        if !self.session_dirty {
+        if !self.session_dirty && !self.session_empty_save_pending {
             return;
         }
         let Some(owner) = session_owner(&self.config) else {
             self.session_dirty = false;
+            self.session_empty_save_pending = false;
             return;
         };
-        if self.queue.is_empty() && self.playback.track.is_none() {
+        let empty = self.queue.is_empty() && self.playback.track.is_none();
+        if empty && !self.session_empty_save_pending {
             self.session_dirty = false;
             return;
         }
         let session = SessionFile {
             queue: self.queue.snapshot(),
-            position_secs: self.session_position(),
+            position_secs: if empty { 0.0 } else { self.session_position() },
             owner_user_id: Some(owner),
         };
         match session::save_session_until(&self.paths, &session, deadline) {
-            Ok(session::SaveOutcome::Saved) => self.session_dirty = false,
+            Ok(session::SaveOutcome::Saved) => {
+                self.session_dirty = false;
+                self.session_empty_save_pending = false;
+            }
             Ok(session::SaveOutcome::SkippedOwnerMismatch) => {
                 tracing::info!(
                     "session.json no se guarda al salir: config.json en disco pertenece a otra cuenta"
                 );
+            }
+            Ok(session::SaveOutcome::SkippedForeignSnapshot) => {
+                tracing::info!(
+                    "session.json conserva la cola de otra cuenta; no se guarda la cola vacía al salir"
+                );
+                self.session_dirty = false;
+                self.session_empty_save_pending = false;
             }
             Ok(session::SaveOutcome::SkippedBusy) => {
                 tracing::warn!("session.lock ocupado al salir; sesión sin guardar");
@@ -6187,7 +6532,7 @@ impl App {
     /// nothing dirty to persist. A failed save keeps the session dirty, so the
     /// retry is scheduled one normal interval after the failed attempt.
     pub fn session_autosave_delay(&self, elapsed_since_last_save: Duration) -> Option<Duration> {
-        if !self.session_dirty {
+        if !self.session_dirty && !self.session_empty_save_pending {
             return None;
         }
         Some(
@@ -6198,7 +6543,9 @@ impl App {
     }
 
     fn autosave_session_if_due(&mut self) {
-        if self.session_dirty && self.last_session_save.elapsed() >= SESSION_AUTOSAVE_INTERVAL {
+        if (self.session_dirty || self.session_empty_save_pending)
+            && self.last_session_save.elapsed() >= SESSION_AUTOSAVE_INTERVAL
+        {
             self.save_session_now();
         }
     }
@@ -6558,6 +6905,7 @@ impl App {
         }
         self.mark_session_dirty();
         self.update_prefetch();
+        self.request_lyrics_for_current();
     }
 
     fn handle_play_now_response(
@@ -6747,6 +7095,7 @@ impl App {
             self.playback.position_at = None;
             self.dispatch_play(track.id, source);
             self.mark_session_dirty();
+            self.request_lyrics_for_current();
         } else {
             self.begin_track(track, retire_current);
         }
@@ -6773,6 +7122,7 @@ impl App {
             self.playback.quality = None;
             self.playback.current_source = None;
             self.playback.duration = 0.0;
+            self.clear_lyrics_state();
         }
         self.mark_session_dirty();
     }
@@ -6905,9 +7255,14 @@ impl App {
                     self.sync_session_disk();
                     // Same-generation metadata may have just supplied user_id
                     // for a fresh login that finished without it: retry the
-                    // owner-scoped restore if playback is still untouched.
+                    // owner-scoped restore if playback is still untouched. An
+                    // explicit empty edit makes playback touched and arms the
+                    // empty snapshot for the now-known owner instead.
                     if self.session_restore_awaiting_owner {
                         self.try_restore_session_snapshot();
+                    }
+                    if self.session_empty_save_pending && session_owner(&self.config).is_some() {
+                        self.persist_session(false);
                     }
                 }
             },
@@ -6939,6 +7294,7 @@ impl App {
                 if self.session_generation == Some(session_generation) {
                     let safe_detail = Self::redact_detail_for_log(&self.config, &detail);
                     tracing::warn!(reason = %safe_detail, "sesión expirada");
+                    let unsaved_empty_removal = self.session_empty_save_pending;
                     self.config.clear_auth();
                     self.session_generation = None;
                     self.session_active = false;
@@ -6949,6 +7305,9 @@ impl App {
                     self.clear_search_state();
                     self.clear_detail_state();
                     self.withdraw_playback_for_session_end();
+                    if unsaved_empty_removal {
+                        self.warn_discarded_empty_save();
+                    }
                     self.offline = false;
                     self.renewal_desired = false;
                     self.staged_clear_binding = None;
@@ -7014,6 +7373,9 @@ impl App {
                     }
                     Some(PendingKind::PrefetchNext { track_id }) => {
                         self.handle_prefetch_response(id, track_id, result);
+                    }
+                    Some(PendingKind::Lyrics { track_id }) => {
+                        self.handle_lyrics_response(id, track_id, result);
                     }
                     Some(PendingKind::FavoriteTracks) => {
                         self.handle_favorite_tracks_response(result);
@@ -7486,6 +7848,7 @@ impl App {
             .map(|committed| committed.binding.clone())
             .unwrap_or_else(|| pending.save_snapshot.credential_binding());
         self.login_attempt = None;
+        let unsaved_empty_removal = self.session_empty_save_pending;
         self.config.clear_auth();
         self.session_generation = None;
         self.session_active = false;
@@ -7496,6 +7859,9 @@ impl App {
         self.clear_search_state();
         self.clear_detail_state();
         self.withdraw_playback_for_session_end();
+        if unsaved_empty_removal {
+            self.warn_discarded_empty_save();
+        }
         self.offline = false;
         self.renewal_desired = false;
         self.retry_requested = false;
@@ -7517,6 +7883,7 @@ impl App {
             self.login_attempt = None;
         }
         self.pending_login_save = None;
+        let unsaved_empty_removal = self.session_empty_save_pending;
         self.config.clear_auth();
         self.session_generation = None;
         self.session_active = false;
@@ -7527,6 +7894,9 @@ impl App {
         self.clear_search_state();
         self.clear_detail_state();
         self.withdraw_playback_for_session_end();
+        if unsaved_empty_removal {
+            self.warn_discarded_empty_save();
+        }
         self.renewal_desired = false;
         if let Err(signout_err) = self.api.sign_out() {
             tracing::warn!(
@@ -7754,7 +8124,7 @@ mod tests {
             80
         };
         let covers = CoverCache::new_for_tests(paths.covers_dir(), egui::Context::default());
-        let app = App {
+        let mut app = App {
             paths,
             covers,
             config,
@@ -7789,9 +8159,12 @@ mod tests {
             clock: system_clock(),
             queue: initial.queue,
             playback: initial.playback,
+            lyrics: LyricsState::Empty,
+            lyrics_request: None,
             player,
             player_rx,
             session_dirty: false,
+            session_empty_save_pending: false,
             last_session_save: Instant::now(),
             volume_before_mute,
             toasts: ToastState::default(),
@@ -7836,6 +8209,7 @@ mod tests {
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
         };
+        app.request_lyrics_for_current();
         TestEnv {
             app,
             api_cmds: cmd_rx,
@@ -10242,9 +10616,65 @@ mod tests {
     fn expect_api_request(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
     ) -> (RequestId, ApiRequest) {
-        match rx.try_recv() {
-            Ok(WorkerCmd::Request { id, req }) => (id, req),
-            other => panic!("expected worker request, got {other:?}"),
+        // Lyrics requests are issued automatically on every track change and
+        // are covered by dedicated lyrics tests; playback tests assert the
+        // stream-resolution requests only.
+        loop {
+            match rx.try_recv() {
+                Ok(WorkerCmd::Request { req, .. }) if matches!(req, ApiRequest::Lyrics { .. }) => {
+                    continue;
+                }
+                Ok(WorkerCmd::Request { id, req }) => return (id, req),
+                other => panic!("expected worker request, got {other:?}"),
+            }
+        }
+    }
+
+    /// Drains every queued worker request in order (including automatic
+    /// `Lyrics` requests) for tests that inspect exact request sequences.
+    fn drain_api_requests(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
+    ) -> Vec<(RequestId, ApiRequest)> {
+        let mut requests = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let WorkerCmd::Request { id, req } = cmd {
+                requests.push((id, req));
+            }
+        }
+        requests
+    }
+
+    fn lyrics_request_id(requests: &[(RequestId, ApiRequest)], track_id: u64) -> Option<RequestId> {
+        requests.iter().find_map(|(id, req)| match req {
+            ApiRequest::Lyrics {
+                track_id: requested,
+            } if *requested == track_id => Some(*id),
+            _ => None,
+        })
+    }
+
+    fn respond_lyrics(app: &mut App, id: RequestId, lyrics: Option<&str>, subtitles: Option<&str>) {
+        app.handle_api_event(ApiEvent::Response {
+            id,
+            session_generation: 1,
+            result: Ok(ApiPayload::Lyrics(crate::api::LyricsResponse {
+                lyrics: lyrics.map(str::to_owned),
+                subtitles: subtitles.map(str::to_owned),
+            })),
+        });
+    }
+
+    /// Asserts no non-lyrics worker request is queued, draining any automatic
+    /// lyrics requests so leftover state from a track change never leaks.
+    fn assert_no_playback_requests(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>) {
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                WorkerCmd::Request {
+                    req: ApiRequest::Lyrics { .. },
+                    ..
+                } => continue,
+                other => panic!("unexpected worker command: {other:?}"),
+            }
         }
     }
 
@@ -10378,7 +10808,7 @@ mod tests {
             matches!(cmds.as_slice(), [PlayerCmd::ClearNext]),
             "{cmds:?}"
         );
-        assert!(env.api_cmds.try_recv().is_err());
+        assert_no_playback_requests(&mut env.api_cmds);
     }
 
     #[test]
@@ -10521,10 +10951,7 @@ mod tests {
         assert_eq!(env.app.playback.consecutive_failures, 0);
         assert_eq!(env.app.playback.play_request, None);
         assert_eq!(env.app.queue.current().map(|t| t.id), Some(5));
-        assert!(
-            env.api_cmds.try_recv().is_err(),
-            "no request after stopping"
-        );
+        assert_no_playback_requests(&mut env.api_cmds); // no request after stopping
         let cmds = drain_player_cmds(&mut env.player_cmds);
         assert!(
             matches!(cmds.as_slice(), [PlayerCmd::Stop, PlayerCmd::ClearNext]),
@@ -10574,7 +11001,7 @@ mod tests {
             token: env.app.playback.attempt,
         });
         let _ = drain_player_cmds(&mut env.player_cmds);
-        assert!(env.api_cmds.try_recv().is_err(), "no next after last track");
+        assert_no_playback_requests(&mut env.api_cmds);
 
         // EOF at the end of the queue: stop and clear the bar.
         env.app.handle_player_event(PlayerEvent::TrackEnded);
@@ -10604,10 +11031,7 @@ mod tests {
         env.app.handle_player_event(PlayerEvent::Started {
             token: env.app.playback.attempt,
         });
-        assert!(
-            env.api_cmds.try_recv().is_err(),
-            "repeat-track does not prefetch"
-        );
+        assert_no_playback_requests(&mut env.api_cmds); // repeat-track does not prefetch
         let cmds = drain_player_cmds(&mut env.player_cmds);
         assert!(
             matches!(cmds.as_slice(), [PlayerCmd::ClearNext]),
@@ -11027,7 +11451,7 @@ mod tests {
         assert_eq!(env.app.playback.position_base, 0.0);
         assert_eq!(env.app.playback.duration, 190.0);
         assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
-        assert!(env.api_cmds.try_recv().is_err(), "no skip to C/stop");
+        assert_no_playback_requests(&mut env.api_cmds);
 
         // B resolves and plays normally.
         let stream_b = sample_stream(StreamCodec::Aac);
@@ -11132,7 +11556,7 @@ mod tests {
 
         // The Play control is a no-op on the empty/stopped bar.
         env.app.toggle_play_pause();
-        assert!(env.api_cmds.try_recv().is_err());
+        assert_no_playback_requests(&mut env.api_cmds);
         assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
         assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
     }
@@ -11984,7 +12408,7 @@ mod tests {
                 .poll_playback_watchdog_at(since + Duration::from_millis(500))
         );
         assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
-        assert!(env.api_cmds.try_recv().is_err());
+        assert_no_playback_requests(&mut env.api_cmds);
 
         // Timeout: single explicit start_track(B) fallback.
         assert!(
@@ -16286,6 +16710,11 @@ mod tests {
     ) -> Vec<(RequestId, ApiRequest)> {
         let mut out = Vec::new();
         while let Ok(WorkerCmd::Request { id, req }) = rx.try_recv() {
+            // Automatic per-track lyrics requests are covered by dedicated
+            // tests; feature tests inspect their own domain requests only.
+            if matches!(req, ApiRequest::Lyrics { .. }) {
+                continue;
+            }
             out.push((id, req));
         }
         out
@@ -23351,5 +23780,1666 @@ mod tests {
             !app.playlist_tracks_is_stale("p1"),
             "confirmed still-existing playlist is usable again"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 17: right panel queue actions + synced lyrics
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn request_lyrics_for_current_sends_once_and_skips_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+
+        // No current track: state stays Empty and no request is sent.
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+        env.app.request_lyrics_for_current();
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_requests: Vec<&ApiRequest> = requests
+            .iter()
+            .map(|(_, req)| req)
+            .filter(|req| matches!(req, ApiRequest::Lyrics { .. }))
+            .collect();
+        assert_eq!(lyrics_requests.len(), 1, "{requests:?}");
+        assert!(matches!(
+            lyrics_requests[0],
+            ApiRequest::Lyrics { track_id: 1 }
+        ));
+        let lyrics_id = lyrics_request_id(&requests, 1).expect("lyrics request id");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 1 }
+        ));
+        assert_eq!(env.app.lyrics_request, Some((lyrics_id, 1)));
+        assert!(matches!(
+            env.app.pending.get(&lyrics_id),
+            Some(PendingKind::Lyrics { track_id: 1 })
+        ));
+
+        // Calling again while Loading for the same track is a no-op.
+        env.app.request_lyrics_for_current();
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+        assert_eq!(env.app.lyrics_request, Some((lyrics_id, 1)));
+
+        // Loaded for the same track also suppresses duplicate requests.
+        respond_lyrics(
+            &mut env.app,
+            lyrics_id,
+            Some("Plain words"),
+            Some("[00:01.00]Synced"),
+        );
+        match &env.app.lyrics {
+            LyricsState::Loaded { track_id, lyrics } => {
+                assert_eq!(*track_id, 1);
+                assert_eq!(lyrics.synced.len(), 1);
+                assert_eq!(lyrics.plain.as_deref(), Some("Plain words"));
+            }
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+        assert!(env.app.lyrics_request.is_none());
+        env.app.request_lyrics_for_current();
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+    }
+
+    #[test]
+    fn lyrics_responses_map_loaded_not_found_error_and_unexpected_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+        ];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 1).expect("lyrics request for track 1");
+
+        // Both fields empty -> NotFound, and the panel shows no toast.
+        respond_lyrics(&mut env.app, lyrics_id, None, None);
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::NotFound { track_id: 1 }
+        ));
+        assert!(env.app.toasts.items.is_empty());
+        assert!(env.app.lyrics_request.is_none());
+        env.app.request_lyrics_for_current();
+        assert!(
+            drain_api_requests(&mut env.api_cmds).is_empty(),
+            "NotFound for the same track is not re-requested"
+        );
+
+        // Request error -> localized Error message, no toast, no stuck request.
+        env.app.queue_jump(1);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 2).expect("lyrics request for track 2");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+        env.app.handle_api_event(ApiEvent::Response {
+            id: lyrics_id,
+            session_generation: 1,
+            result: Err(ApiError::Api {
+                status: 500,
+                message: "boom".to_owned(),
+            }),
+        });
+        match &env.app.lyrics {
+            LyricsState::Error { track_id, message } => {
+                assert_eq!(*track_id, 2);
+                assert_eq!(message, strings.lyrics_error);
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert!(env.app.toasts.items.is_empty());
+        assert!(env.app.lyrics_request.is_none());
+        // Error for the same track also suppresses duplicates.
+        env.app.request_lyrics_for_current();
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+
+        // Unexpected payload variant -> localized Error.
+        env.app.queue_jump(2);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 3).expect("lyrics request for track 3");
+        env.app.handle_api_event(ApiEvent::Response {
+            id: lyrics_id,
+            session_generation: 1,
+            result: Ok(ApiPayload::Tracks(Vec::new())),
+        });
+        match &env.app.lyrics {
+            LyricsState::Error { track_id, message } => {
+                assert_eq!(*track_id, 3);
+                assert_eq!(message, strings.lyrics_error);
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert!(env.app.toasts.items.is_empty());
+
+        // Whitespace/metadata-only payload -> NotFound.
+        env.app.queue_jump(0);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 1).expect("fresh lyrics request for track 1");
+        respond_lyrics(&mut env.app, lyrics_id, Some("  \n "), Some("[ti:Title]\n"));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::NotFound { track_id: 1 }
+        ));
+    }
+
+    #[test]
+    fn stale_lyrics_responses_old_tracks_and_generations_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let stale_id = lyrics_request_id(&requests, 1).expect("lyrics request for track 1");
+
+        // Advance while track 1 lyrics are still Loading: new request for 2.
+        env.app.next_manual();
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let current_id = lyrics_request_id(&requests, 2).expect("lyrics request for track 2");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+        assert_eq!(env.app.lyrics_request, Some((current_id, 2)));
+
+        // Delayed response for track 1 must not overwrite track 2's Loading.
+        respond_lyrics(
+            &mut env.app,
+            stale_id,
+            Some("Stale plain"),
+            Some("[00:01.00]Stale synced"),
+        );
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+        assert_eq!(env.app.lyrics_request, Some((current_id, 2)));
+
+        // Unknown request id is ignored as well.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: 9_999,
+            session_generation: 1,
+            result: Ok(ApiPayload::Lyrics(crate::api::LyricsResponse {
+                lyrics: Some("Ghost".to_owned()),
+                subtitles: None,
+            })),
+        });
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+
+        // Response tagged with another session generation is dropped without
+        // applying its payload; Loading settles instead of hanging.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: current_id,
+            session_generation: 2,
+            result: Ok(ApiPayload::Lyrics(crate::api::LyricsResponse {
+                lyrics: Some("Wrong generation".to_owned()),
+                subtitles: None,
+            })),
+        });
+        // Response tagged with another session generation is dropped without
+        // applying its payload; Loading settles to a localized Error instead
+        // of hanging or reviving stale state.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: current_id,
+            session_generation: 2,
+            result: Ok(ApiPayload::Lyrics(crate::api::LyricsResponse {
+                lyrics: Some("Wrong generation".to_owned()),
+                subtitles: None,
+            })),
+        });
+        match &env.app.lyrics {
+            LyricsState::Error { track_id, message } => {
+                assert_eq!(*track_id, 2);
+                assert_eq!(message, &i18n::strings(env.app.lang).lyrics_error);
+            }
+            other => panic!("stale generation response must settle to Error, got {other:?}"),
+        }
+        assert!(env.app.lyrics_request.is_none());
+
+        // A fresh request for the same track can still succeed afterwards.
+        env.app.queue_jump(0);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 1).expect("fresh lyrics for track 1");
+        respond_lyrics(&mut env.app, lyrics_id, None, Some("[00:02.00]Track one"));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loaded { track_id: 1, .. }
+        ));
+
+        // Session end clears the state; a late old response cannot revive it.
+        env.app.sign_out();
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+        assert!(env.app.lyrics_request.is_none());
+        assert!(
+            !env.app
+                .pending
+                .values()
+                .any(|kind| matches!(kind, PendingKind::Lyrics { .. }))
+        );
+        respond_lyrics(&mut env.app, lyrics_id, Some("After sign-out"), None);
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+    }
+
+    #[test]
+    fn lyrics_dispatch_failure_sets_error_without_toast_or_stuck_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        drop(cmd_rx);
+        app.play_now(&[sample_track(1, 180)], 0, false);
+        match &app.lyrics {
+            LyricsState::Error { track_id, message } => {
+                assert_eq!(*track_id, 1);
+                assert_eq!(message, i18n::strings(app.lang).lyrics_error);
+            }
+            other => panic!("expected Error after dispatch failure, got {other:?}"),
+        }
+        assert!(app.lyrics_request.is_none());
+        assert!(app.toasts.items.is_empty(), "lyrics errors are inline only");
+    }
+
+    #[test]
+    fn playback_transitions_request_lyrics_on_start_gapless_adoption_and_advance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+        ];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, req)| matches!(req, ApiRequest::Lyrics { .. }))
+                .count(),
+            1,
+            "start requests lyrics exactly once: {requests:?}"
+        );
+        let resolve1 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 1, .. })
+        });
+        let lyrics1 = lyrics_request_id(&requests, 1).expect("lyrics request on start");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 1 }
+        ));
+        respond_lyrics(&mut env.app, lyrics1, None, Some("[00:01.00]One"));
+
+        respond_stream(&mut env, resolve1, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        // Started refreshes the prefetch for track 2 (no extra lyrics request
+        // for the unchanged current track 1).
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            lyrics_request_id(&requests, 1).is_none(),
+            "Started must not re-request lyrics for the same track: {requests:?}"
+        );
+        let prefetch2 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })
+        });
+        respond_stream(&mut env, prefetch2, sample_stream(StreamCodec::Aac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // Gapless adoption (TrackEnded with prefetched track 2) requests lyrics
+        // for the adopted current track.
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics2 = lyrics_request_id(&requests, 2).expect("lyrics for adopted track 2");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+        respond_lyrics(&mut env.app, lyrics2, None, Some("[00:01.00]Two"));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loaded { track_id: 2, .. }
+        ));
+        // Confirm the adopted track so its natural EOF is accepted.
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+
+        // Explicit advance without usable prefetch (start_track_natural)
+        // requests lyrics for track 3.
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(3));
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 3, .. })),
+            "{requests:?}"
+        );
+        let lyrics3 = lyrics_request_id(&requests, 3).expect("lyrics for explicit advance");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 3 }
+        ));
+        respond_lyrics(&mut env.app, lyrics3, Some("Plain three"), None);
+        match &env.app.lyrics {
+            LyricsState::Loaded { track_id, lyrics } => {
+                assert_eq!(*track_id, 3);
+                assert_eq!(lyrics.plain.as_deref(), Some("Plain three"));
+            }
+            other => panic!("expected Loaded 3, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn restored_session_requests_lyrics_for_restored_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(
+            dir.path().join("roaming").join(config::APP_DIR),
+            dir.path().join("local").join(config::APP_DIR),
+        );
+        let mut queue = Queue::new(false, RepeatMode::Off);
+        let queue_tracks: Vec<QueueTrack> = [sample_track(7, 200)]
+            .iter()
+            .map(QueueTrack::from)
+            .collect();
+        queue.play_now(&queue_tracks, 0);
+        config::save_config(&paths, &signed_in_config()).unwrap();
+        session::save_session(
+            &paths,
+            &SessionFile {
+                queue: queue.snapshot(),
+                position_secs: 15.0,
+                owner_user_id: Some(1),
+            },
+        )
+        .unwrap();
+
+        let mut env = test_playback_env(&dir, signed_in_config());
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(7));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 7 }
+        ));
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 7).expect("restore requests lyrics");
+        respond_lyrics(&mut env.app, lyrics_id, None, Some("[00:01.00]Restored"));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loaded { track_id: 7, .. }
+        ));
+        // Resuming the restored track does not duplicate the lyrics request.
+        env.app.toggle_play_pause();
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(lyrics_request_id(&requests, 7).is_none(), "{requests:?}");
+    }
+
+    #[test]
+    fn track_end_clear_and_session_end_reset_lyrics_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180)];
+        let _ = start_playing(&mut env, &tracks, 0);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 1).expect("lyrics request");
+        respond_lyrics(&mut env.app, lyrics_id, None, Some("[00:01.00]One"));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loaded { track_id: 1, .. }
+        ));
+
+        // Natural EOF at the end of the queue stops and clears lyrics.
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+        assert!(env.app.lyrics_request.is_none());
+
+        // Session expiry clears lyrics and ignores late responses.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.play_now(&[sample_track(2, 190)], 0, false);
+        let requests = drain_api_requests(&mut env2.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 2).expect("lyrics request 2");
+        respond_lyrics(&mut env2.app, lyrics_id, None, Some("[00:01.00]Two"));
+        assert!(matches!(
+            env2.app.lyrics,
+            LyricsState::Loaded { track_id: 2, .. }
+        ));
+        env2.app.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 1,
+            detail: "invalid_grant".to_owned(),
+        });
+        assert!(matches!(env2.app.lyrics, LyricsState::Empty));
+        assert!(env2.app.lyrics_request.is_none());
+        assert!(
+            !env2
+                .app
+                .pending
+                .values()
+                .any(|kind| matches!(kind, PendingKind::Lyrics { .. }))
+        );
+        respond_lyrics(&mut env2.app, lyrics_id, Some("Late"), None);
+        assert!(matches!(env2.app.lyrics, LyricsState::Empty));
+
+        // Worker disconnect settles a pending lyrics load into Error.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut env3 = test_playback_env(&dir3, signed_in_config());
+        env3.app.play_now(&[sample_track(3, 200)], 0, false);
+        assert!(matches!(
+            env3.app.lyrics,
+            LyricsState::Loading { track_id: 3 }
+        ));
+        drop(env3.api_tx);
+        env3.app.drain_api_events();
+        assert!(matches!(
+            env3.app.lyrics,
+            LyricsState::Error { track_id: 3, .. }
+        ));
+        assert!(env3.app.lyrics_request.is_none());
+        assert!(
+            !env3
+                .app
+                .pending
+                .values()
+                .any(|kind| matches!(kind, PendingKind::Lyrics { .. }))
+        );
+    }
+
+    fn queue_order_ids(app: &App) -> Vec<u64> {
+        app.queue
+            .playback_order()
+            .iter()
+            .map(|track| track.id)
+            .collect()
+    }
+
+    #[test]
+    fn queue_move_up_and_down_bounds_order_prefetch_and_session_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+            sample_track(4, 210),
+        ];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let resolve1 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 1, .. })
+        });
+        respond_stream(&mut env, resolve1, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let prefetch2 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })
+        });
+        respond_stream(&mut env, prefetch2, sample_stream(StreamCodec::Aac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert_eq!(
+            env.app.playback.prefetched.as_ref().map(|(id, _)| *id),
+            Some(2)
+        );
+        let _ = drain_api_requests(&mut env.api_cmds);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 2, 3, 4]);
+
+        // Out-of-range and boundary moves are no-ops.
+        env.app.session_dirty = false;
+        env.app.queue_move_up(0);
+        env.app.queue_move_up(99);
+        env.app.queue_move_down(3);
+        env.app.queue_move_down(99);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 2, 3, 4]);
+        assert!(!env.app.session_dirty);
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+
+        // Moving track 2 down makes track 3 the next: prefetch is replaced.
+        env.app.queue_move_down(1);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 3, 2, 4]);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert!(env.app.session_dirty);
+        assert!(env.app.playback.prefetched.is_none());
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let prefetch3 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 3, .. })
+        });
+        assert_eq!(env.app.playback.prefetch_request, Some((prefetch3, 3)));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::ClearNext)),
+            "{cmds:?}"
+        );
+
+        // Moving it back up restores order and prefetches track 2 again.
+        env.app.session_dirty = false;
+        env.app.queue_move_up(2);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 2, 3, 4]);
+        assert!(env.app.session_dirty);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let prefetch2b = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })
+        });
+        assert_eq!(env.app.playback.prefetch_request, Some((prefetch2b, 2)));
+        // Late response for the superseded prefetch target is discarded.
+        respond_stream(&mut env, prefetch3, sample_stream(StreamCodec::Flac));
+        assert_eq!(env.app.playback.prefetch_request, Some((prefetch2b, 2)));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // Moving the current entry keeps the cursor attached to it.
+        env.app.queue_move_down(0);
+        assert_eq!(queue_order_ids(&env.app), vec![2, 1, 3, 4]);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert_eq!(env.app.queue.current_order_index(), Some(1));
+    }
+
+    #[test]
+    fn queue_remove_handles_upcoming_current_advanced_current_stopped_and_out_of_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+        ];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let resolve1 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 1, .. })
+        });
+        let lyrics1 = lyrics_request_id(&requests, 1).expect("lyrics request for track 1");
+        respond_stream(&mut env, resolve1, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let prefetch2 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })
+        });
+        respond_stream(&mut env, prefetch2, sample_stream(StreamCodec::Aac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert_eq!(
+            env.app.playback.prefetched.as_ref().map(|(id, _)| *id),
+            Some(2)
+        );
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+
+        // Out-of-range removal is a no-op.
+        env.app.session_dirty = false;
+        env.app.queue_remove(99);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 2, 3]);
+        assert!(!env.app.session_dirty);
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+
+        // Removing an upcoming entry refreshes the prefetch and dirties session.
+        env.app.queue_remove(1);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 3]);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(1));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(env.app.session_dirty);
+        assert!(env.app.playback.prefetched.is_none());
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let prefetch3 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 3, .. })
+        });
+        assert_eq!(env.app.playback.prefetch_request, Some((prefetch3, 3)));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::ClearNext)),
+            "{cmds:?}"
+        );
+
+        // Removing the current entry advances to the next one and starts it.
+        let attempt_before = env.app.playback.attempt;
+        env.app.session_dirty = false;
+        env.app.queue_remove(0);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(3));
+        assert_eq!(queue_order_ids(&env.app), vec![3]);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(3));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env.app.playback.attempt, attempt_before.wrapping_add(1));
+        assert!(env.app.playback.prefetched.is_none());
+        assert!(env.app.playback.prefetch_request.is_none());
+        assert!(env.app.session_dirty);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::Stop))
+                && cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::ClearNext)),
+            "manual replacement must retire the previous lifecycle: {cmds:?}"
+        );
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 3, .. }))
+        );
+        let lyrics3 = lyrics_request_id(&requests, 3).expect("lyrics for new current");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 3 }
+        ));
+        assert_eq!(env.app.lyrics_request, Some((lyrics3, 3)));
+        // Late response for the removed track's lyrics is ignored.
+        respond_lyrics(&mut env.app, lyrics1, Some("Stale"), None);
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 3 }
+        ));
+
+        // Removing the last remaining current stops playback and clears lyrics.
+        env.app.session_dirty = false;
+        env.app.queue_remove(0);
+        assert_eq!(env.app.queue.current(), None);
+        assert!(env.app.queue.is_empty());
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert_eq!(env.app.playback.track, None);
+        assert_eq!(env.app.playback.quality, None);
+        assert_eq!(env.app.playback.duration, 0.0);
+        assert!(env.app.playback.current_source.is_none());
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+        assert!(env.app.lyrics_request.is_none());
+        assert!(env.app.session_dirty);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::Stop))
+                && cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::ClearNext)),
+            "{cmds:?}"
+        );
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+    }
+
+    #[test]
+    fn queue_jump_starts_target_and_out_of_range_is_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+        ];
+        let _ = start_playing(&mut env, &tracks, 0);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics1 = lyrics_request_id(&requests, 1).expect("lyrics request");
+        respond_lyrics(&mut env.app, lyrics1, None, Some("[00:01.00]One"));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+
+        env.app.session_dirty = false;
+        env.app.queue_jump(99);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(!env.app.session_dirty);
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+
+        let attempt_before = env.app.playback.attempt;
+        env.app.queue_jump(2);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(3));
+        assert_eq!(env.app.queue.current_order_index(), Some(2));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(3));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env.app.playback.attempt, attempt_before.wrapping_add(1));
+        assert!(env.app.session_dirty);
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 3 }
+        ));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Stop, PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 3, .. }))
+        );
+        let lyrics3 = lyrics_request_id(&requests, 3).expect("lyrics request for jump target");
+        respond_lyrics(&mut env.app, lyrics3, Some("Plain three"), None);
+        match &env.app.lyrics {
+            LyricsState::Loaded { track_id, lyrics } => {
+                assert_eq!(*track_id, 3);
+                assert_eq!(lyrics.plain.as_deref(), Some("Plain three"));
+            }
+            other => panic!("expected Loaded 3, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn queue_clear_upcoming_clears_prefetch_and_keeps_current_playing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+        ];
+        let _ = start_playing(&mut env, &tracks, 0);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let prefetch2 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })
+        });
+        let lyrics1 = lyrics_request_id(&requests, 1).expect("lyrics request");
+        respond_lyrics(&mut env.app, lyrics1, None, Some("[00:01.00]One"));
+        respond_stream(&mut env, prefetch2, sample_stream(StreamCodec::Aac));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::SetNext { .. })),
+            "{cmds:?}"
+        );
+        assert_eq!(
+            env.app.playback.prefetched.as_ref().map(|(id, _)| *id),
+            Some(2)
+        );
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+
+        env.app.session_dirty = false;
+        env.app.queue_clear_upcoming();
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert!(env.app.queue.upcoming().is_empty());
+        assert_eq!(queue_order_ids(&env.app), vec![1]);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(1));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loaded { track_id: 1, .. }
+        ));
+        assert!(env.app.session_dirty);
+        assert!(env.app.playback.prefetched.is_none());
+        assert!(env.app.playback.prefetch_request.is_none());
+        assert_eq!(env.app.playback.prefetch_attempt, 0);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+
+        // Nothing upcoming anymore: a second call is a pure no-op.
+        env.app.session_dirty = false;
+        env.app.queue_clear_upcoming();
+        assert!(!env.app.session_dirty);
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 17 review fix round 1: explicit empty session persistence
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn queue_remove_last_entry_persists_empty_session_for_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.play_now(&tracks, 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.save_session_now();
+        assert!(!env.app.session_dirty);
+        let saved_before = session::load_session(&env.app.paths);
+        assert_eq!(saved_before.owner_user_id, Some(1));
+        assert_eq!(saved_before.queue.tracks.len(), 2);
+        assert_eq!(saved_before.queue.cursor, Some(0));
+
+        // First removal advances to track 2; second removal empties the queue.
+        env.app.queue_remove(0);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.queue_remove(0);
+        assert!(env.app.queue.is_empty());
+        assert_eq!(env.app.queue.current(), None);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert_eq!(env.app.playback.track, None);
+        assert!(env.app.playback.current_source.is_none());
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+        assert!(
+            !env.app.session_dirty,
+            "removal attempts an immediate nonblocking save that commits the empty snapshot"
+        );
+        assert!(!env.app.session_empty_save_pending);
+        assert!(!env.app.empty_queue_save_unsaved());
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::Stop))
+                && cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::ClearNext)),
+            "explicit empty stop must still retire mpv: {cmds:?}"
+        );
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+
+        let disk = session::load_session(&env.app.paths);
+        assert_eq!(disk.owner_user_id, Some(1));
+        assert!(
+            disk.queue.tracks.is_empty(),
+            "removed tracks must not persist"
+        );
+        assert_eq!(disk.queue.cursor, None);
+        assert_eq!(disk.position_secs, 0.0);
+        // A later explicit save is idempotent and keeps the empty snapshot.
+        env.app.save_session_now();
+        assert!(!env.app.session_dirty);
+        assert!(!env.app.session_empty_save_pending);
+        drop(env);
+
+        // Next launch for the same owner restores an empty queue, not the old one.
+        let env2 = test_playback_env(&dir, signed_in_config());
+        assert!(env2.app.queue.is_empty());
+        assert_eq!(env2.app.queue.current(), None);
+        assert_eq!(env2.app.playback.track, None);
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Stopped);
+        assert!(matches!(env2.app.lyrics, LyricsState::Empty));
+        assert!(!env2.app.session_dirty);
+        assert!(!env2.app.session_empty_save_pending);
+    }
+
+    #[test]
+    fn queue_remove_last_entry_exit_save_persists_empty_state_within_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        env.app.play_now(&[sample_track(1, 180)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.save_session_now();
+        assert_eq!(session::load_session(&env.app.paths).queue.tracks.len(), 1);
+
+        // Hold the lock during removal so the immediate nonblocking attempt
+        // cannot commit and the pending empty save reaches the exit path.
+        let paths = env.app.paths.clone();
+        let lock = session::lock_session_for_tests(&paths).unwrap();
+        env.app.queue_remove(0);
+        assert!(env.app.queue.is_empty());
+        assert!(env.app.session_dirty);
+        assert!(env.app.session_empty_save_pending);
+        assert!(env.app.empty_queue_save_unsaved());
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        drop(lock);
+        assert_eq!(
+            session::load_session(&paths).queue.tracks.len(),
+            1,
+            "busy immediate attempt leaves the old snapshot intact"
+        );
+
+        env.app
+            .save_session_on_exit(Instant::now() + Duration::from_secs(1));
+        assert!(!env.app.session_dirty);
+        assert!(!env.app.session_empty_save_pending);
+        assert!(!env.app.empty_queue_save_unsaved());
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(1));
+        assert!(disk.queue.tracks.is_empty());
+        assert_eq!(disk.queue.cursor, None);
+        assert_eq!(disk.position_secs, 0.0);
+    }
+
+    #[test]
+    fn queue_remove_empty_save_keeps_pending_on_busy_lock_and_graceful_shutdown_persists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        env.app.play_now(&[sample_track(1, 180)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.save_session_now();
+        let paths = env.app.paths.clone();
+
+        // Busy lock during removal: the immediate attempt cannot commit, so
+        // pending + dirty stay set (visible warning state) without clearing the
+        // old saved snapshot.
+        let lock = session::lock_session_for_tests(&paths).unwrap();
+        env.app.queue_remove(0);
+        assert!(env.app.session_dirty);
+        assert!(env.app.session_empty_save_pending);
+        assert!(env.app.empty_queue_save_unsaved());
+        assert!(env.app.session_autosave_delay(Duration::ZERO).is_some());
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        drop(lock);
+        assert_eq!(
+            session::load_session(&paths).queue.tracks.len(),
+            1,
+            "busy save must not overwrite the old snapshot"
+        );
+
+        // Autosave retry once unlocked writes the pending empty snapshot.
+        env.app.last_session_save = Instant::now() - SESSION_AUTOSAVE_INTERVAL;
+        env.app.autosave_session_if_due();
+        assert!(!env.app.session_dirty);
+        assert!(!env.app.session_empty_save_pending);
+        assert!(!env.app.empty_queue_save_unsaved());
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(1));
+        assert!(disk.queue.tracks.is_empty());
+        assert_eq!(disk.position_secs, 0.0);
+
+        // Fresh subcase: graceful exit path persists the pending empty state.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        config::save_config(&env2.app.paths, &env2.app.config).unwrap();
+        env2.app.play_now(&[sample_track(3, 150)], 0, false);
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        let _ = drain_api_requests(&mut env2.api_cmds);
+        env2.app.save_session_now();
+        let paths2 = env2.app.paths.clone();
+        let lock2 = session::lock_session_for_tests(&paths2).unwrap();
+        env2.app.queue_remove(0);
+        assert!(env2.app.session_dirty);
+        assert!(env2.app.session_empty_save_pending);
+        assert!(env2.app.empty_queue_save_unsaved());
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        drop(lock2);
+        env2.app.graceful_shutdown();
+        assert!(!env2.app.session_dirty);
+        assert!(!env2.app.session_empty_save_pending);
+        let disk2 = session::load_session(&paths2);
+        assert_eq!(disk2.owner_user_id, Some(1));
+        assert!(disk2.queue.tracks.is_empty());
+        assert_eq!(disk2.queue.cursor, None);
+        assert_eq!(disk2.position_secs, 0.0);
+    }
+
+    #[test]
+    fn queue_remove_empty_save_never_overwrites_foreign_owner_or_writes_signed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        write_owner_session(&paths, Some(2), 9.0);
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.play_now(&[sample_track(9, 100)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.queue_remove(0);
+        assert!(env.app.queue.is_empty());
+        assert!(env.app.session_dirty);
+        assert!(env.app.session_empty_save_pending);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        env.app.save_session_now();
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(2));
+        assert_eq!(disk.queue.tracks.len(), 2);
+        assert_eq!(disk.queue.tracks[0].id, 1);
+        assert_eq!(disk.position_secs, 9.0);
+        assert!(
+            env.app.session_dirty,
+            "owner-fenced skip keeps retry pending"
+        );
+        assert!(env.app.session_empty_save_pending);
+        assert!(env.app.empty_queue_save_unsaved());
+
+        env.app
+            .save_session_on_exit(Instant::now() + Duration::from_secs(1));
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(2));
+        assert_eq!(disk.queue.tracks.len(), 2);
+        assert_eq!(disk.position_secs, 9.0);
+        drop(env);
+
+        // Unknown owner (signed out): the explicit empty intent is still armed
+        // for a possible future owner, but no disk write or overwrite occurs.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = test_paths(&dir2);
+        let mut env_out = test_playback_env(&dir2, Config::default());
+        env_out.app.play_now(&[sample_track(3, 150)], 0, false);
+        let _ = drain_player_cmds(&mut env_out.player_cmds);
+        let _ = drain_api_requests(&mut env_out.api_cmds);
+        env_out.app.queue_remove(0);
+        assert!(env_out.app.queue.is_empty());
+        assert!(
+            env_out.app.session_empty_save_pending,
+            "explicit empty intent is tracked even without a known owner"
+        );
+        assert!(env_out.app.session_dirty);
+        assert!(env_out.app.empty_queue_save_unsaved());
+        env_out.app.save_session_now();
+        assert!(!paths2.session_file().exists());
+    }
+
+    #[test]
+    fn normal_empty_startup_and_login_do_not_clobber_saved_session() {
+        // Normal owner-scoped empty state (no explicit empty pending) must
+        // leave a previously saved queue untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        write_owner_session(&paths, Some(1), 20.0);
+        let mut env = test_playback_env(&dir, signed_in_config());
+        assert_eq!(env.app.queue.len(), 2);
+        env.app.withdraw_playback_for_session_end();
+        assert!(env.app.queue.is_empty());
+        assert!(!env.app.session_dirty);
+        assert!(!env.app.session_empty_save_pending);
+        env.app.save_session_now();
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(1));
+        assert_eq!(disk.queue.tracks.len(), 2);
+        assert_eq!(disk.position_secs, 20.0);
+        drop(env);
+
+        // Normal fresh login for another owner starts empty and never clobbers.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = test_paths(&dir2);
+        write_owner_session(&paths2, Some(1), 20.0);
+        let mut env2 = test_playback_env(&dir2, Config::default());
+        env2.app.login_attempt = Some(1);
+        env2.app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: Some(1),
+            update: login_token_update("fresh-access", "fresh-refresh"),
+        });
+        env2.app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: 1,
+            result: Ok(()),
+        });
+        wait_for_login_result(&mut env2.app);
+        assert!(env2.app.signed_in());
+        assert_eq!(env2.app.config.user_id, Some(4242));
+        assert!(env2.app.queue.is_empty(), "foreign queue is not adopted");
+        assert!(!env2.app.session_empty_save_pending);
+        env2.app.save_session_now();
+        let disk2 = session::load_session(&paths2);
+        assert_eq!(disk2.owner_user_id, Some(1));
+        assert_eq!(disk2.queue.tracks.len(), 2);
+        assert_eq!(disk2.position_secs, 20.0);
+        drop(env2);
+
+        // Normal startup with a busy session lock is empty and must not
+        // overwrite the saved snapshot before the delayed restore succeeds.
+        let dir3 = tempfile::tempdir().unwrap();
+        let paths3 = test_paths(&dir3);
+        write_owner_session(&paths3, Some(1), 20.0);
+        let lock3 = session::lock_session_for_tests(&paths3).unwrap();
+        let mut env3 = test_playback_env(&dir3, signed_in_config());
+        assert!(env3.app.queue.is_empty());
+        assert!(!env3.app.session_empty_save_pending);
+        env3.app.save_session_now();
+        drop(lock3);
+        let disk3 = session::load_session(&paths3);
+        assert_eq!(disk3.owner_user_id, Some(1));
+        assert_eq!(disk3.queue.tracks.len(), 2);
+        assert_eq!(disk3.position_secs, 20.0);
+    }
+
+    // ---------------------------------------------------------------------
+    // CodeRabbit PR #14 fix round 1 tests
+    // ---------------------------------------------------------------------
+
+    fn radio_queue_env(track_ids: &[u64]) -> (tempfile::TempDir, TestEnv) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks: Vec<Track> = track_ids.iter().map(|id| sample_track(*id, 180)).collect();
+        env.app.play_now(&tracks, 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        (dir, env)
+    }
+
+    fn pending_radio_id(env: &mut TestEnv) -> RequestId {
+        env.app.start_radio_track(777);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let radio_id = requests
+            .iter()
+            .find_map(|(id, req)| {
+                matches!(req, ApiRequest::RadioTrack { track_id: 777 }).then_some(*id)
+            })
+            .expect("radio request dispatched");
+        assert_eq!(env.app.radio_intent, Some(radio_id));
+        radio_id
+    }
+
+    #[test]
+    fn effective_queue_actions_invalidate_pending_radio_requests() {
+        // queue_jump supersedes a pending radio response.
+        let (_dir, mut env) = radio_queue_env(&[1, 2, 3]);
+        let radio_id = pending_radio_id(&mut env);
+        env.app.queue_jump(2);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(3));
+        assert!(env.app.radio_intent.is_none(), "jump clears radio intent");
+        respond_ok(
+            &mut env.app,
+            radio_id,
+            ApiPayload::Tracks(vec![sample_track(99, 100)]),
+        );
+        assert_eq!(queue_order_ids(&env.app), vec![1, 2, 3]);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(3));
+        assert!(
+            env.app.toasts.items.is_empty(),
+            "ignored radio must not toast"
+        );
+        drop(_dir);
+
+        // queue_move_down supersedes a pending radio response.
+        let (_dir, mut env) = radio_queue_env(&[1, 2, 3]);
+        let radio_id = pending_radio_id(&mut env);
+        env.app.queue_move_down(1);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 3, 2]);
+        assert!(env.app.radio_intent.is_none(), "move clears radio intent");
+        respond_ok(
+            &mut env.app,
+            radio_id,
+            ApiPayload::Tracks(vec![sample_track(99, 100)]),
+        );
+        assert_eq!(queue_order_ids(&env.app), vec![1, 3, 2]);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert!(env.app.toasts.items.is_empty());
+        drop(_dir);
+
+        // queue_remove supersedes a pending radio response.
+        let (_dir, mut env) = radio_queue_env(&[1, 2, 3]);
+        let radio_id = pending_radio_id(&mut env);
+        env.app.queue_remove(1);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 3]);
+        assert!(env.app.radio_intent.is_none(), "remove clears radio intent");
+        respond_ok(
+            &mut env.app,
+            radio_id,
+            ApiPayload::Tracks(vec![sample_track(99, 100)]),
+        );
+        assert_eq!(queue_order_ids(&env.app), vec![1, 3]);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert!(env.app.toasts.items.is_empty());
+        drop(_dir);
+
+        // queue_clear_upcoming supersedes a pending radio response.
+        let (_dir, mut env) = radio_queue_env(&[1, 2, 3]);
+        let radio_id = pending_radio_id(&mut env);
+        env.app.queue_clear_upcoming();
+        assert_eq!(queue_order_ids(&env.app), vec![1]);
+        assert!(
+            env.app.radio_intent.is_none(),
+            "clear upcoming clears radio intent"
+        );
+        respond_ok(
+            &mut env.app,
+            radio_id,
+            ApiPayload::Tracks(vec![sample_track(99, 100)]),
+        );
+        assert_eq!(queue_order_ids(&env.app), vec![1]);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert!(env.app.toasts.items.is_empty());
+        drop(_dir);
+    }
+
+    #[test]
+    fn invalid_queue_actions_leave_pending_radio_intact() {
+        // Invalid positions/boundaries are no-ops: radio intent remains armed
+        // and the delayed radio response still commits.
+        let (_dir, mut env) = radio_queue_env(&[1, 2]);
+        let radio_id = pending_radio_id(&mut env);
+        env.app.queue_move_up(0);
+        env.app.queue_move_down(1);
+        env.app.queue_jump(99);
+        env.app.queue_remove(99);
+        assert_eq!(env.app.radio_intent, Some(radio_id));
+        respond_ok(
+            &mut env.app,
+            radio_id,
+            ApiPayload::Tracks(vec![sample_track(50, 100), sample_track(51, 110)]),
+        );
+        assert_eq!(queue_order_ids(&env.app), vec![50, 51]);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(50));
+        assert!(env.app.radio_intent.is_none());
+        drop(_dir);
+
+        // No upcoming entries: clear_upcoming is a no-op and keeps radio intent.
+        let (_dir, mut env) = radio_queue_env(&[1]);
+        let radio_id = pending_radio_id(&mut env);
+        env.app.queue_clear_upcoming();
+        assert_eq!(env.app.radio_intent, Some(radio_id));
+        respond_ok(
+            &mut env.app,
+            radio_id,
+            ApiPayload::Tracks(vec![sample_track(60, 100)]),
+        );
+        assert_eq!(queue_order_ids(&env.app), vec![60]);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(60));
+        assert!(env.app.radio_intent.is_none());
+        drop(_dir);
+    }
+
+    #[test]
+    fn lyrics_transport_failure_does_not_drive_offline_or_reconnect_pending() {
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let start = Utc::now();
+        let mut cfg = signed_in_config();
+        cfg.expires_at = Some((start + TimeDelta::seconds(120)).to_rfc3339());
+        let mut env = test_playback_env(&dir, cfg);
+        let clock_now = Arc::new(StdMutex::new(start));
+        let clock_value = clock_now.clone();
+        env.app.set_clock_for_tests(Arc::new(move || {
+            *clock_value
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }));
+        assert!(env.app.session_usable());
+
+        env.app.play_now(&[sample_track(1, 180)], 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 1).expect("lyrics request");
+        *clock_now
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = start + TimeDelta::seconds(60);
+
+        env.app.handle_api_event(ApiEvent::Response {
+            id: lyrics_id,
+            session_generation: 1,
+            result: Err(ApiError::Transport("lyrics timeout".to_owned())),
+        });
+        match &env.app.lyrics {
+            LyricsState::Error { track_id, message } => {
+                assert_eq!(*track_id, 1);
+                assert_eq!(message, i18n::strings(env.app.lang).lyrics_error);
+            }
+            other => panic!("expected localized lyrics Error, got {other:?}"),
+        }
+        assert!(
+            !env.app.offline,
+            "lyrics-only transport error must not mark the app offline"
+        );
+        assert_eq!(
+            env.app.poll_session_expiry(),
+            None,
+            "no offline state => no reconnect boundary"
+        );
+        assert!(env.app.session_usable(), "shell stays usable at margin");
+        assert!(env.app.session_active);
+        assert!(!env.app.session_reconnecting);
+        drop(env);
+
+        // Control: a non-lyrics transport failure still updates shared offline.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.play_now(&[sample_track(1, 180)], 0, false);
+        let requests = drain_api_requests(&mut env2.api_cmds);
+        let resolve_id = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 1, .. })
+        });
+        env2.app.handle_api_event(ApiEvent::Response {
+            id: resolve_id,
+            session_generation: 1,
+            result: Err(ApiError::Transport("stream timeout".to_owned())),
+        });
+        assert!(
+            env2.app.offline,
+            "non-lyrics transport failures still drive offline connectivity"
+        );
+    }
+
+    #[test]
+    fn queue_remove_stopped_entries_emptying_queue_persists_empty_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        // Queue a track while stopped (cursor absent).
+        env.app.enqueue_tracks(&[sample_track(7, 120)]);
+        assert!(env.app.queue.current().is_none());
+        assert_eq!(env.app.queue.len(), 1);
+        env.app.save_session_now();
+        let saved = session::load_session(&env.app.paths);
+        assert_eq!(saved.owner_user_id, Some(1));
+        assert_eq!(saved.queue.tracks.len(), 1);
+        assert_eq!(saved.queue.cursor, None);
+
+        env.app.queue_remove(0);
+        assert!(env.app.queue.is_empty());
+        assert_eq!(env.app.playback.track, None);
+        assert!(!env.app.session_dirty);
+        assert!(!env.app.session_empty_save_pending);
+        let disk = session::load_session(&env.app.paths);
+        assert_eq!(disk.owner_user_id, Some(1));
+        assert!(
+            disk.queue.tracks.is_empty(),
+            "removing the last stopped queued entry persists the empty snapshot"
+        );
+        assert_eq!(disk.queue.cursor, None);
+    }
+
+    #[test]
+    fn sign_out_and_session_expiry_warn_when_pending_empty_save_is_discarded() {
+        let strings = i18n::strings(Language::En);
+
+        // Sign-out before the pending empty snapshot is committed: toast warns
+        // that the removal was not saved; the old disk snapshot stays intact.
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        env.app.play_now(&[sample_track(1, 180)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.save_session_now();
+        let paths = env.app.paths.clone();
+        let lock = session::lock_session_for_tests(&paths).unwrap();
+        env.app.queue_remove(0);
+        assert!(env.app.empty_queue_save_unsaved());
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        drop(lock);
+
+        env.app.sign_out();
+        assert_eq!(
+            env.app.toasts.items.last().map(|toast| toast.text.as_str()),
+            Some(strings.queue_empty_unsaved_signout),
+            "sign-out must warn that the pending empty removal was not saved"
+        );
+        assert!(!env.app.session_dirty);
+        assert!(!env.app.session_empty_save_pending);
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(1));
+        assert_eq!(disk.queue.tracks.len(), 1);
+        drop(env);
+
+        // Session expiry with a pending empty removal also warns.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        config::save_config(&env2.app.paths, &env2.app.config).unwrap();
+        env2.app.play_now(&[sample_track(2, 190)], 0, false);
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        let _ = drain_api_requests(&mut env2.api_cmds);
+        env2.app.save_session_now();
+        let paths2 = env2.app.paths.clone();
+        let lock2 = session::lock_session_for_tests(&paths2).unwrap();
+        env2.app.queue_remove(0);
+        assert!(env2.app.empty_queue_save_unsaved());
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        drop(lock2);
+
+        env2.app.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 1,
+            detail: "invalid_grant".to_owned(),
+        });
+        assert_eq!(
+            env2.app
+                .toasts
+                .items
+                .last()
+                .map(|toast| toast.text.as_str()),
+            Some(strings.queue_empty_unsaved_signout),
+            "session expiry must warn that the pending empty removal was not saved"
+        );
+        assert!(!env2.app.session_dirty);
+        assert!(!env2.app.session_empty_save_pending);
+        let disk2 = session::load_session(&paths2);
+        assert_eq!(disk2.owner_user_id, Some(1));
+        assert_eq!(disk2.queue.tracks.len(), 1);
+        drop(env2);
+
+        // A committed empty removal shows no warning toast on sign-out.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut env3 = test_playback_env(&dir3, signed_in_config());
+        config::save_config(&env3.app.paths, &env3.app.config).unwrap();
+        env3.app.play_now(&[sample_track(3, 200)], 0, false);
+        let _ = drain_player_cmds(&mut env3.player_cmds);
+        let _ = drain_api_requests(&mut env3.api_cmds);
+        env3.app.queue_remove(0);
+        assert!(!env3.app.empty_queue_save_unsaved());
+        env3.app.sign_out();
+        assert!(
+            !env3
+                .app
+                .toasts
+                .items
+                .iter()
+                .any(|toast| toast.text == strings.queue_empty_unsaved_signout),
+            "no warning when the empty snapshot was already saved"
+        );
+    }
+
+    #[test]
+    fn unknown_owner_empty_removal_is_not_revived_by_later_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        write_owner_session(&paths, Some(4242), 18.0);
+
+        // Token-backed profile whose owner user_id is not known yet.
+        let mut cfg = signed_in_config();
+        cfg.access_token = Some("stored-access".to_owned());
+        cfg.refresh_token = Some("stored-refresh".to_owned());
+        cfg.expires_at = Some("2030-01-01T00:00:00Z".to_owned());
+        cfg.user_id = None;
+        let mut env = test_playback_env(&dir, cfg);
+        assert!(env.app.queue.is_empty());
+        assert!(env.app.session_restore_awaiting_owner);
+
+        // User starts playback and removes the only track while owner unknown.
+        env.app.play_now(&[sample_track(9, 100)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.queue_remove(0);
+        assert!(env.app.queue.is_empty());
+        assert!(
+            env.app.session_empty_save_pending,
+            "explicit empty intent is armed even when owner is unknown"
+        );
+        assert!(env.app.session_dirty);
+        assert!(env.app.empty_queue_save_unsaved());
+        assert_eq!(
+            session::load_session(&paths).queue.tracks.len(),
+            2,
+            "unknown owner prevents disk writes"
+        );
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // Same-generation metadata supplies the owner: old snapshot must not be
+        // adopted, and the armed empty snapshot persists for the known owner.
+        let mut update = login_token_update("fresh-access", "fresh-refresh");
+        update.user_id = Some(4242);
+        env.app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: None,
+            update,
+        });
+        assert_eq!(env.app.config.user_id, Some(4242));
+        assert!(!env.app.session_restore_awaiting_owner);
+        assert!(
+            env.app.queue.is_empty(),
+            "old snapshot must not revive after the explicit empty edit"
+        );
+        assert_eq!(env.app.playback.track, None);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        env.app.flush_config().unwrap();
+        if env.app.empty_queue_save_unsaved() {
+            env.app.save_session_now();
+        }
+        assert!(!env.app.empty_queue_save_unsaved());
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(4242));
+        assert!(disk.queue.tracks.is_empty());
+        assert_eq!(disk.queue.cursor, None);
+        assert_eq!(disk.position_secs, 0.0);
+    }
+
+    // ---------------------------------------------------------------------
+    // CodeRabbit PR #14 fix round 2 tests
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn empty_save_never_erases_foreign_account_retained_queue_after_profile_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        // Account A owns the profile + retained queue snapshot (2 tracks).
+        write_owner_session(&paths, Some(1), 20.0);
+
+        // Account B signs in on the same profile: A's snapshot is not restored.
+        let mut cfg_b = signed_in_config();
+        cfg_b.user_id = Some(2);
+        let mut env = test_playback_env(&dir, cfg_b.clone());
+        assert!(env.app.queue.is_empty());
+        env.app.play_now(&[sample_track(9, 100)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+
+        // Profile still points at A: the immediate empty attempt hits the
+        // config-owner fence and stays pending.
+        env.app.queue_remove(0);
+        assert!(env.app.queue.is_empty());
+        assert!(env.app.session_empty_save_pending);
+        assert!(env.app.session_dirty);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // Config profile switch completes to B while A's session.json remains.
+        write_config_for_owner(&env.app.paths, 2);
+        env.app.save_session_now();
+        let disk = session::load_session(&env.app.paths);
+        assert_eq!(
+            disk.owner_user_id,
+            Some(1),
+            "B's empty save must not erase A's retained queue"
+        );
+        assert_eq!(disk.queue.tracks.len(), 2);
+        assert_eq!(disk.position_secs, 20.0);
+        assert!(
+            !env.app.session_empty_save_pending,
+            "foreign-snapshot skip settles the empty-save intent"
+        );
+        assert!(!env.app.session_dirty);
+        assert_eq!(
+            env.app.session_autosave_delay(Duration::ZERO),
+            None,
+            "foreign-snapshot skip must not leave a retry loop"
+        );
+        // Subsequent saves remain no-ops for A's snapshot.
+        env.app.save_session_now();
+        assert_eq!(session::load_session(&env.app.paths).owner_user_id, Some(1));
+        drop(env);
+
+        // B restarting still does not restore A's queue.
+        let env_b_again = test_playback_env(&dir, cfg_b);
+        assert!(env_b_again.app.queue.is_empty());
+        assert_eq!(env_b_again.app.playback.track, None);
+        drop(env_b_again);
+
+        // A comes back: retained queue restores intact.
+        write_config_for_owner(&paths, 1);
+        let env_a = test_playback_env(&dir, signed_in_config());
+        assert_eq!(env_a.app.queue.len(), 2);
+        assert_eq!(env_a.app.queue.current().map(|t| t.id), Some(1));
+        assert_eq!(env_a.app.playback.status, PlaybackStatus::Paused);
+        assert_eq!(env_a.app.playback.position_base, 20.0);
+    }
+
+    #[test]
+    fn empty_save_exit_and_missing_file_paths_respect_foreign_snapshot_rule() {
+        // Exit flush discovers the foreign snapshot after a busy immediate
+        // attempt: A's file stays intact and B's pending/dirty settle.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        write_owner_session(&paths, Some(1), 20.0);
+        write_config_for_owner(&paths, 2);
+        let mut cfg_b = signed_in_config();
+        cfg_b.user_id = Some(2);
+        let mut env = test_playback_env(&dir, cfg_b);
+        env.app.play_now(&[sample_track(9, 100)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        let lock = session::lock_session_for_tests(&paths).unwrap();
+        env.app.queue_remove(0);
+        assert!(env.app.session_empty_save_pending);
+        assert!(env.app.session_dirty);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        drop(lock);
+
+        env.app
+            .save_session_on_exit(Instant::now() + Duration::from_secs(1));
+        assert!(!env.app.session_empty_save_pending);
+        assert!(!env.app.session_dirty);
+        assert_eq!(env.app.session_autosave_delay(Duration::ZERO), None);
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(1));
+        assert_eq!(disk.queue.tracks.len(), 2);
+        assert_eq!(disk.position_secs, 20.0);
+        drop(env);
+
+        // Same owner with no existing session.json: armed empty write allowed.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = test_paths(&dir2);
+        write_config_for_owner(&paths2, 1);
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.play_now(&[sample_track(5, 150)], 0, false);
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        let _ = drain_api_requests(&mut env2.api_cmds);
+        env2.app.queue_remove(0);
+        assert!(!env2.app.session_empty_save_pending);
+        assert!(!env2.app.session_dirty);
+        let disk2 = session::load_session(&paths2);
+        assert_eq!(disk2.owner_user_id, Some(1));
+        assert!(disk2.queue.tracks.is_empty());
+    }
+
+    #[test]
+    fn lyrics_unauthorized_response_stays_local_and_preserves_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let stale_lyrics = lyrics_request_id(&requests, 1).expect("lyrics request 1");
+        env.app.next_manual();
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let current_lyrics = lyrics_request_id(&requests, 2).expect("lyrics request 2");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+
+        // Delayed Unauthorized for the previous track's lyrics is ignored.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: stale_lyrics,
+            session_generation: 1,
+            result: Err(ApiError::Unauthorized("stale rejected".to_owned())),
+        });
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+        assert!(env.app.signed_in());
+        assert_eq!(env.app.session_generation, Some(1));
+
+        // Unauthorized for the current lyrics request becomes a local Error:
+        // session, credentials, queue and playback stay intact.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: current_lyrics,
+            session_generation: 1,
+            result: Err(ApiError::Unauthorized("lyrics rejected".to_owned())),
+        });
+        match &env.app.lyrics {
+            LyricsState::Error { track_id, message } => {
+                assert_eq!(*track_id, 2);
+                assert_eq!(message, i18n::strings(env.app.lang).lyrics_error);
+            }
+            other => panic!("expected localized lyrics Error, got {other:?}"),
+        }
+        assert!(env.app.signed_in());
+        assert_eq!(env.app.session_generation, Some(1));
+        assert!(env.app.session_active);
+        assert_eq!(env.app.config.access_token.as_deref(), Some("old-access"));
+        assert_eq!(env.app.config.refresh_token.as_deref(), Some("old-refresh"));
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
+        assert!(env.app.toasts.items.is_empty());
+        assert!(env.app.lyrics_request.is_none());
     }
 }

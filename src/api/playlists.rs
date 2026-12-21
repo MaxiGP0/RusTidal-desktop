@@ -460,7 +460,7 @@ impl ApiClient {
             .await
         {
             Ok(result) => result,
-            Err(SendFailure::NotSent(err)) => {
+            Err(SendFailure::NotSent(err) | SendFailure::RefreshFailed(err)) => {
                 return Err(maybe_committed_http_failure(operation, recovery, err));
             }
             Err(SendFailure::OutcomeUnknown(detail)) => {
@@ -552,7 +552,7 @@ impl ApiClient {
             .await
         {
             Ok(result) => result,
-            Err(SendFailure::NotSent(err)) => {
+            Err(SendFailure::NotSent(err) | SendFailure::RefreshFailed(err)) => {
                 return Err(maybe_committed_http_failure(operation, recovery, err));
             }
             Err(SendFailure::OutcomeUnknown(detail)) => {

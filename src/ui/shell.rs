@@ -14,7 +14,7 @@ use crate::i18n::{self, Strings};
 use crate::ui::theme;
 
 pub const SIDEBAR_WIDTH: f32 = 232.0;
-pub const RIGHT_PANEL_WIDTH: f32 = 280.0;
+pub const RIGHT_PANEL_WIDTH: f32 = 340.0;
 pub const TOP_BAR_HEIGHT: f32 = 56.0;
 
 const SIDEBAR_MARGIN: i8 = 16;
@@ -163,16 +163,18 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         )
         .show(ui, |ui| sidebar(ui, app, s));
 
-    egui::Panel::right("right_panel")
-        .exact_size(RIGHT_PANEL_WIDTH)
-        .resizable(false)
-        .show_separator_line(false)
-        .frame(
-            egui::Frame::new()
-                .fill(theme::SURFACE)
-                .inner_margin(Margin::same(16)),
-        )
-        .show(ui, |ui| right_placeholder(ui));
+    if app.config.prefs.queue_panel_open {
+        egui::Panel::right("right_panel")
+            .exact_size(RIGHT_PANEL_WIDTH)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ui, |ui| crate::ui::right_panel(ui, app, s));
+    }
 
     egui::Panel::top("top_bar")
         .exact_size(TOP_BAR_HEIGHT)
@@ -565,70 +567,6 @@ fn placeholder_content(ui: &mut egui::Ui, title: &str) {
             skeleton(p, bar_x, cy + 4.0, sub_w, 8.0, 4);
             skeleton(p, rect.right() - 64.0, cy - 3.0, 28.0, 7.0, 4);
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Right placeholder panel (replaced by queue/lyrics in Task 17)
-// ---------------------------------------------------------------------------
-
-fn right_placeholder(ui: &mut egui::Ui) {
-    let rect = ui.max_rect();
-    let p = ui.painter();
-    skeleton(p, rect.left(), rect.top() + 4.0, 64.0, 12.0, 5);
-    skeleton(p, rect.left() + 84.0, rect.top() + 4.0, 64.0, 12.0, 5);
-    let line_y = rect.top() + 30.0;
-    p.line_segment(
-        [
-            Pos2::new(rect.left(), line_y),
-            Pos2::new(rect.right(), line_y),
-        ],
-        Stroke::new(1.0, theme::SURFACE_ELEVATED),
-    );
-
-    let cover = Rect::from_min_size(Pos2::new(rect.left(), line_y + 16.0), Vec2::splat(52.0));
-    p.rect_filled(
-        cover,
-        CornerRadius::same(theme::RADIUS_SM),
-        theme::SURFACE_ELEVATED,
-    );
-    skeleton(
-        p,
-        cover.right() + 12.0,
-        cover.top() + 12.0,
-        rect.width() * 0.45,
-        10.0,
-        5,
-    );
-    skeleton(
-        p,
-        cover.right() + 12.0,
-        cover.top() + 30.0,
-        rect.width() * 0.30,
-        8.0,
-        4,
-    );
-
-    let divider_y = cover.bottom() + 12.0;
-    p.line_segment(
-        [
-            Pos2::new(rect.left(), divider_y),
-            Pos2::new(rect.right(), divider_y),
-        ],
-        Stroke::new(1.0, theme::SURFACE_ELEVATED),
-    );
-    let row_h = 44.0;
-    let mut y = divider_y + 10.0;
-    while y + row_h <= rect.bottom() {
-        let art = Rect::from_min_size(Pos2::new(rect.left(), y + 4.0), Vec2::splat(32.0));
-        p.rect_filled(
-            art,
-            CornerRadius::same(theme::RADIUS_SM),
-            theme::SURFACE_ELEVATED,
-        );
-        skeleton(p, art.right() + 10.0, y + 10.0, rect.width() * 0.42, 9.0, 4);
-        skeleton(p, art.right() + 10.0, y + 24.0, rect.width() * 0.28, 7.0, 4);
-        y += row_h;
     }
 }
 

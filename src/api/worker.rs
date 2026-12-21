@@ -700,10 +700,30 @@ async fn worker_loop(
                 let task_events = event_tx.clone();
                 let task_ctx = ctx.clone();
                 tokio::spawn(async move {
-                    let result = execute_request(&client, req).await;
-                    let expired = match &result {
-                        Err(ApiError::Unauthorized(detail)) => Some(detail.clone()),
-                        _ => None,
+                    // Lyrics are optional panel data: a direct resource 401
+                    // must surface as a request error without expiring a still
+                    // valid session. A rejected token refresh (invalid_grant)
+                    // still means the session credentials are invalid and
+                    // expires it like any required request.
+                    let (result, expired) = match req {
+                        ApiRequest::Lyrics { track_id } => {
+                            match client.get_track_lyrics_optional(track_id).await {
+                                Ok(resp) => (Ok(ApiPayload::Lyrics(resp)), None),
+                                Err(OptionalApiError::RefreshFailed(ApiError::Unauthorized(
+                                    detail,
+                                ))) => (Err(ApiError::Unauthorized(detail.clone())), Some(detail)),
+                                Err(OptionalApiError::RefreshFailed(err))
+                                | Err(OptionalApiError::Request(err)) => (Err(err), None),
+                            }
+                        }
+                        other => {
+                            let result = execute_request(&client, other).await;
+                            let expired = match &result {
+                                Err(ApiError::Unauthorized(detail)) => Some(detail.clone()),
+                                _ => None,
+                            };
+                            (result, expired)
+                        }
                     };
                     emit(
                         &task_events,
@@ -4491,6 +4511,185 @@ mod tests {
         let requests = recorded(&server).await;
         assert_eq!(request_paths(&requests, "/v1/sessions").len(), 1);
         assert_eq!(request_paths(&requests, "/oauth2/token").len(), 1);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn lyrics_401_returns_error_without_expiring_session() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(session_ok("sess-verified", 7, "ES"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(token_ok("refreshed-access", "refreshed-refresh"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/tracks/111/relationships/lyrics"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "errors": [{"detail": "Lyrics endpoint rejected token"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/userCollectionArtists/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(favorite_artists_json()))
+            .mount(&server)
+            .await;
+
+        let mut cfg = Config::default();
+        valid_cfg(&mut cfg);
+        let ctx = egui::Context::default();
+        let (handle, mut rx) = spawn_api_worker_with(cfg, mock_endpoints(&server), ctx);
+        wait_for(&mut rx, |event| {
+            matches!(
+                event,
+                ApiEvent::TokensUpdated { session_generation: 1, login_attempt: None, update }
+                    if update.session_id.as_deref() == Some("sess-verified")
+            )
+        })
+        .await;
+
+        handle.request(21, ApiRequest::Lyrics { track_id: 111 });
+        let (event, skipped) = wait_for(&mut rx, |event| {
+            matches!(event, ApiEvent::Response { id: 21, .. })
+        })
+        .await;
+        assert!(
+            !skipped
+                .iter()
+                .any(|event| matches!(event, ApiEvent::SessionExpired { .. })),
+            "lyrics 401 must not emit SessionExpired: {skipped:?}"
+        );
+        match event {
+            ApiEvent::Response {
+                session_generation,
+                result,
+                ..
+            } => {
+                assert_eq!(session_generation, 1);
+                assert!(
+                    matches!(result, Err(ApiError::Unauthorized(_))),
+                    "lyrics 401 must be delivered as a request error, got {result:?}"
+                );
+            }
+            other => panic!("expected Response, got {other:?}"),
+        }
+
+        // Session/client remain active: a required request still succeeds and
+        // no delayed SessionExpired arrives.
+        handle.request(22, ApiRequest::FavoriteArtists);
+        let (event, skipped) = wait_for(&mut rx, |event| {
+            matches!(event, ApiEvent::Response { id: 22, .. })
+        })
+        .await;
+        assert!(
+            !skipped
+                .iter()
+                .any(|event| matches!(event, ApiEvent::SessionExpired { .. })),
+            "lyrics 401 must not emit a delayed SessionExpired: {skipped:?}"
+        );
+        match event {
+            ApiEvent::Response { result, .. } => assert!(
+                matches!(result, Ok(ApiPayload::FavoriteArtists(_))),
+                "session must stay usable after lyrics 401, got {result:?}"
+            ),
+            other => panic!("expected Response, got {other:?}"),
+        }
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn lyrics_refresh_rejection_still_expires_session() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sessions"))
+            .respond_with(session_ok("sess-verified", 7, "ES"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/tracks/111/relationships/lyrics"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "errors": [{"detail": "Lyrics endpoint rejected token"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})),
+            )
+            .mount(&server)
+            .await;
+
+        let mut cfg = Config::default();
+        valid_cfg(&mut cfg);
+        let ctx = egui::Context::default();
+        let (handle, mut rx) = spawn_api_worker_with(cfg, mock_endpoints(&server), ctx);
+        wait_for(&mut rx, |event| {
+            matches!(
+                event,
+                ApiEvent::TokensUpdated { session_generation: 1, login_attempt: None, update }
+                    if update.session_id.as_deref() == Some("sess-verified")
+            )
+        })
+        .await;
+
+        handle.request(31, ApiRequest::Lyrics { track_id: 111 });
+        let (event, skipped) = wait_for(&mut rx, |event| {
+            matches!(event, ApiEvent::Response { id: 31, .. })
+        })
+        .await;
+        assert!(
+            !skipped
+                .iter()
+                .any(|event| matches!(event, ApiEvent::SessionExpired { .. })),
+            "SessionExpired must follow the response, not precede it: {skipped:?}"
+        );
+        match event {
+            ApiEvent::Response { result, .. } => match result {
+                Err(ApiError::Unauthorized(message)) => {
+                    assert!(message.contains("invalid_grant"), "{message}");
+                }
+                other => panic!("expected Unauthorized invalid_grant, got {other:?}"),
+            },
+            other => panic!("expected Response, got {other:?}"),
+        }
+
+        // A rejected refresh grant is session-invalid even on the optional
+        // lyrics request: SessionExpired still follows.
+        match next_event(&mut rx).await {
+            ApiEvent::SessionExpired {
+                session_generation,
+                detail,
+            } => {
+                assert_eq!(session_generation, 1);
+                assert!(detail.contains("invalid_grant"), "{detail}");
+            }
+            other => panic!("expected SessionExpired, got {other:?}"),
+        }
+
+        handle.request(32, ApiRequest::Lyrics { track_id: 111 });
+        let (event, skipped) = wait_for(&mut rx, |event| {
+            matches!(event, ApiEvent::Response { id: 32, .. })
+        })
+        .await;
+        assert!(
+            !skipped
+                .iter()
+                .any(|event| matches!(event, ApiEvent::SessionExpired { .. })),
+            "dropped client must not emit a second SessionExpired: {skipped:?}"
+        );
+        match event {
+            ApiEvent::Response { result, .. } => match result {
+                Err(ApiError::Unauthorized(message)) => assert_eq!(message, NOT_SIGNED_IN),
+                other => panic!("expected Unauthorized not signed in, got {other:?}"),
+            },
+            other => panic!("expected Response, got {other:?}"),
+        }
         handle.shutdown();
     }
 }

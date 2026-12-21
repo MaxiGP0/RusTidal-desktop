@@ -299,13 +299,25 @@ mod tests {
 
     #[test]
     fn login_card_fits_the_minimum_window_and_wide_windows() {
-        let central_at_1024 =
+        let central_closed_1024 = 1024.0 - SIDEBAR_WIDTH - 2.0 * CONTENT_MARGIN as f32;
+        assert_eq!(central_closed_1024, 736.0);
+        let (inner, padding) = login_card_layout(central_closed_1024);
+        assert!(inner + 2.0 * padding as f32 <= central_closed_1024);
+        assert_eq!(padding, LOGIN_CARD_WIDE_PADDING_X);
+        assert_eq!(inner, LOGIN_CARD_MAX_INNER_WIDTH);
+
+        // With the 340 px right panel open at the minimum window width the
+        // login card still fits the remaining central width.
+        let central_open_1024 =
             1024.0 - SIDEBAR_WIDTH - RIGHT_PANEL_WIDTH - 2.0 * CONTENT_MARGIN as f32;
-        assert_eq!(central_at_1024, 456.0);
-        let (inner, padding) = login_card_layout(central_at_1024);
-        assert!(inner + 2.0 * padding as f32 <= central_at_1024);
+        assert_eq!(central_open_1024, 396.0);
+        let (inner, padding) = login_card_layout(central_open_1024);
+        assert!(inner + 2.0 * padding as f32 <= central_open_1024);
         assert_eq!(padding, LOGIN_CARD_NARROW_PADDING_X);
-        assert!(inner >= 400.0, "code and buttons still fit at 1024 px");
+        assert!(
+            inner >= 360.0,
+            "code and buttons still fit with the panel open"
+        );
 
         let central_at_1280 =
             1280.0 - SIDEBAR_WIDTH - RIGHT_PANEL_WIDTH - 2.0 * CONTENT_MARGIN as f32;

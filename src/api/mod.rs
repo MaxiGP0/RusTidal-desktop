@@ -165,8 +165,23 @@ pub(crate) enum SendFailure {
     /// The request was definitely not delivered or definitely rejected
     /// (connect failure, token refresh failure, or a mapped HTTP error).
     NotSent(ApiError),
+    /// Token acquisition / the forced refresh grant itself failed. An
+    /// `Unauthorized` here means the session credentials were rejected, not
+    /// merely that one resource endpoint answered 401.
+    RefreshFailed(ApiError),
     /// The request may have reached Tidal without a usable response arriving.
     OutcomeUnknown(String),
+}
+
+/// Failure classification for optional endpoints (lyrics): an ordinary resource
+/// 401 after a successful refresh is non-fatal for the session, while a
+/// rejected auth refresh still identifies invalid credentials.
+#[derive(Debug)]
+pub(crate) enum OptionalApiError {
+    /// Token selection/refresh failed before the resource call.
+    RefreshFailed(ApiError),
+    /// The resource request failed (including a direct 401 after refresh).
+    Request(ApiError),
 }
 
 /// Refresh margin: tokens expiring within 60 s are renewed proactively.
@@ -474,12 +489,42 @@ impl ApiClient {
             .await
         {
             Ok((_, text)) => text,
-            Err(SendFailure::NotSent(err)) => return Err(err),
+            Err(SendFailure::NotSent(err) | SendFailure::RefreshFailed(err)) => return Err(err),
             Err(SendFailure::OutcomeUnknown(detail)) => {
                 return Err(ApiError::Transport(detail));
             }
         };
         parse_json(&text)
+    }
+
+    /// Like [`get_openapi`], but keeps the auth-refresh failure separate from
+    /// resource failures so optional callers (lyrics) can avoid expiring a
+    /// valid session on a resource-only 401.
+    pub(crate) async fn get_openapi_optional<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<T, OptionalApiError> {
+        let base = reqwest::Url::parse(&join_url(&self.endpoints.v2, path)).map_err(|err| {
+            OptionalApiError::Request(ApiError::Transport(format!("invalid API URL: {err}")))
+        })?;
+        let base_url = base.as_str().to_owned();
+        let text = match self
+            .send_checked_detailed_with(&self.http, false, Method::GET, &base_url, None, |auth| {
+                auth.openapi_query(params)
+            })
+            .await
+        {
+            Ok((_, text)) => text,
+            Err(SendFailure::RefreshFailed(err)) => {
+                return Err(OptionalApiError::RefreshFailed(err));
+            }
+            Err(SendFailure::NotSent(err)) => return Err(OptionalApiError::Request(err)),
+            Err(SendFailure::OutcomeUnknown(detail)) => {
+                return Err(OptionalApiError::Request(ApiError::Transport(detail)));
+            }
+        };
+        parse_json(&text).map_err(OptionalApiError::Request)
     }
 
     pub(crate) async fn get_v1<T: DeserializeOwned>(
@@ -534,7 +579,7 @@ impl ApiClient {
             .await
         {
             Ok((_, text)) => text,
-            Err(SendFailure::NotSent(err)) => return Err(err),
+            Err(SendFailure::NotSent(err) | SendFailure::RefreshFailed(err)) => return Err(err),
             Err(SendFailure::OutcomeUnknown(detail)) => {
                 return Err(ApiError::Transport(detail));
             }
@@ -590,7 +635,7 @@ impl ApiClient {
         let (operation, recovery) = guidance;
         match self.send_openapi_raw(method, path, body).await {
             Ok(_) => Ok(()),
-            Err(SendFailure::NotSent(err)) => {
+            Err(SendFailure::NotSent(err) | SendFailure::RefreshFailed(err)) => {
                 Err(maybe_committed_http_failure(operation, recovery, err))
             }
             Err(SendFailure::OutcomeUnknown(detail)) => {
@@ -616,7 +661,7 @@ impl ApiClient {
             .await
         {
             Ok((_, text)) => Ok(text),
-            Err(SendFailure::NotSent(err)) => Err(err),
+            Err(SendFailure::NotSent(err) | SendFailure::RefreshFailed(err)) => Err(err),
             Err(SendFailure::OutcomeUnknown(detail)) => Err(ApiError::Transport(detail)),
         }
     }
@@ -920,7 +965,7 @@ impl ApiClient {
         let auth = self
             .select_request_auth()
             .await
-            .map_err(SendFailure::NotSent)?;
+            .map_err(SendFailure::RefreshFailed)?;
         self.send_checked_detailed_after_auth(
             http,
             reject_redirects_as_unknown,
@@ -959,7 +1004,7 @@ impl ApiClient {
             let refreshed = self
                 .refresh_token(Some(&active_token))
                 .await
-                .map_err(SendFailure::NotSent)?;
+                .map_err(SendFailure::RefreshFailed)?;
             let retry_auth = self.snapshot_after_refresh(refreshed).await;
             active_token = retry_auth.token.clone();
             if !sensitive.iter().any(|token| token == &active_token) {
@@ -1031,7 +1076,7 @@ impl ApiClient {
     ) -> Result<String, ApiError> {
         match self.send_checked_detailed(method, url, query, body).await {
             Ok((_, text)) => Ok(text),
-            Err(SendFailure::NotSent(err)) => Err(err),
+            Err(SendFailure::NotSent(err) | SendFailure::RefreshFailed(err)) => Err(err),
             Err(SendFailure::OutcomeUnknown(detail)) => Err(ApiError::Transport(detail)),
         }
     }
@@ -1339,7 +1384,7 @@ impl ApiClient {
             .await
         {
             Ok((_, text)) => text,
-            Err(SendFailure::NotSent(err)) => return Err(err),
+            Err(SendFailure::NotSent(err) | SendFailure::RefreshFailed(err)) => return Err(err),
             Err(SendFailure::OutcomeUnknown(detail)) => {
                 return Err(ApiError::Transport(detail));
             }
@@ -1422,7 +1467,9 @@ impl ApiClient {
                 .await
             {
                 Ok((_, text)) => text,
-                Err(SendFailure::NotSent(err)) => return Err(err),
+                Err(SendFailure::NotSent(err) | SendFailure::RefreshFailed(err)) => {
+                    return Err(err);
+                }
                 Err(SendFailure::OutcomeUnknown(detail)) => {
                     return Err(ApiError::Transport(detail));
                 }
