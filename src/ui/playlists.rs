@@ -74,7 +74,7 @@ fn kind_label(kind: PlaylistKind, s: &'static Strings) -> &'static str {
     }
 }
 
-fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+fn primary_button_response(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     let text = RichText::new(label)
         .font(theme::semibold(13.5))
         .color(if enabled {
@@ -92,10 +92,13 @@ fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
             })
             .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
     )
-    .clicked()
 }
 
-fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    primary_button_response(ui, label, enabled).clicked()
+}
+
+fn secondary_button_response(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     let text = RichText::new(label)
         .font(theme::semibold(13.5))
         .color(theme::TEXT);
@@ -105,7 +108,10 @@ fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
             .fill(theme::SURFACE_ELEVATED)
             .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
     )
-    .clicked()
+}
+
+fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    secondary_button_response(ui, label, enabled).clicked()
 }
 
 fn menu_item(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
@@ -407,13 +413,29 @@ fn detail_header(
             }
             ui.add_space(10.0);
             let has_tracks = !state.tracks.is_empty();
+            let pagination_complete = state.next.is_none() && !state.loading_more;
+            let fresh = !app.playlist_tracks_is_stale(uuid);
+            let playback_ready = pagination_complete && fresh;
+            let can_play = has_tracks && playback_ready;
+            let play_hint =
+                (!can_play && has_tracks).then_some(s.playlist_playback_incomplete_hint);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if primary_button(ui, s.play, has_tracks) {
+                let play = primary_button_response(ui, s.play, can_play);
+                let play = match play_hint {
+                    Some(hint) => play.on_hover_text(hint),
+                    None => play,
+                };
+                if play.clicked() {
                     let tracks = app.playlist_detail.tracks.clone();
                     app.play_now(&tracks, 0, false);
                 }
-                if secondary_button(ui, s.shuffle, has_tracks) {
+                let shuffle = secondary_button_response(ui, s.shuffle, can_play);
+                let shuffle = match play_hint {
+                    Some(hint) => shuffle.on_hover_text(hint),
+                    None => shuffle,
+                };
+                if shuffle.clicked() {
                     let tracks = app.playlist_detail.tracks.clone();
                     app.play_now(&tracks, 0, true);
                 }
@@ -454,10 +476,16 @@ fn detail_overflow_menu(
 ) {
     let has_tracks = !state.tracks.is_empty();
     let pagination_complete = state.next.is_none() && !state.loading_more;
-    let add_all_enabled = has_tracks && pagination_complete;
+    let fresh = !app.playlist_tracks_is_stale(uuid);
+    let add_all_enabled = has_tracks && pagination_complete && fresh;
     let add_all = ui.add_enabled(add_all_enabled, egui::Button::new(s.add_all_queue));
     let add_all = if !add_all_enabled && has_tracks {
-        add_all.on_hover_text(s.add_all_queue_incomplete_hint)
+        let hint = if !pagination_complete {
+            s.add_all_queue_incomplete_hint
+        } else {
+            s.playlist_playback_incomplete_hint
+        };
+        add_all.on_hover_text(hint)
     } else {
         add_all
     };
@@ -535,7 +563,9 @@ fn tracks_section(
 
     let tracks = state.tracks.clone();
     let editable = state.owned && kind != PlaylistKind::Mix;
-    let move_busy = app.playlist_move_busy();
+    let playback_ready =
+        state.next.is_none() && !state.loading_more && !app.playlist_tracks_is_stale(uuid);
+    let move_busy = app.playlist_move_busy() || app.playlist_tracks_is_stale(uuid);
     for (index, track) in tracks.iter().enumerate() {
         let ordinal = widgets::track_duplicate_ordinal(&tracks, index);
         if editable {
@@ -591,7 +621,7 @@ fn tracks_section(
                     activated
                 })
                 .inner;
-            if activated {
+            if activated && playback_ready {
                 app.play_now(&tracks, index, false);
             }
         } else {
@@ -605,7 +635,7 @@ fn tracks_section(
                     duplicate_ordinal: ordinal,
                 },
             );
-            if activated {
+            if activated && playback_ready {
                 app.play_now(&tracks, index, false);
             }
         }
@@ -621,7 +651,8 @@ fn tracks_section(
             let enabled = !state.loading_more
                 && state.next.is_some()
                 && !app.playlist_detail.loading
-                && !app.playlist_move_busy();
+                && !app.playlist_move_busy()
+                && !app.playlist_tracks_is_stale(uuid);
             let button = egui::Button::new(
                 RichText::new(s.load_more)
                     .font(theme::semibold(13.0))
@@ -969,6 +1000,66 @@ mod tests {
         let texts = rendered_texts(&output);
         output.drop_without_applying_deltas();
         texts
+    }
+
+    fn input_at(events: Vec<Event>, time: f64) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 820.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn double_click_at(
+        ctx: &egui::Context,
+        app: &mut App,
+        pos: Pos2,
+        draw: &dyn Fn(&mut egui::Ui, &mut App),
+    ) -> egui::FullOutput {
+        let steps = [(0.0, true), (0.02, false), (0.09, true), (0.11, false)];
+        let base = 1.0;
+        for (index, (dt, pressed)) in steps.into_iter().enumerate() {
+            let input = input_at(
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::default(),
+                    },
+                ],
+                base + dt,
+            );
+            let out = run_frame(ctx, input, app, draw);
+            if index + 1 == steps.len() {
+                return out;
+            }
+            out.drop_without_applying_deltas();
+        }
+        unreachable!("double click sequence always returns on its last frame")
+    }
+
+    /// Double-clicks a track row's left padding (outside the selectable text
+    /// children) using its rendered index label to locate the row vertically.
+    fn row_double_click(
+        ctx: &egui::Context,
+        app: &mut App,
+        row_number: u32,
+        draw: &dyn Fn(&mut egui::Ui, &mut App),
+    ) -> egui::FullOutput {
+        let output = run_frame(ctx, screen_input(vec![]), app, draw);
+        let label = row_number.to_string();
+        let index_center = text_center(&output, &label).unwrap_or_else(|| {
+            panic!(
+                "row index {label:?} not rendered; texts: {:?}",
+                rendered_texts(&output)
+            )
+        });
+        output.drop_without_applying_deltas();
+        let pos = Pos2::new(index_center.x - 30.0, index_center.y);
+        double_click_at(ctx, app, pos, draw)
     }
 
     fn click_label(
@@ -1426,6 +1517,57 @@ mod tests {
         }
         assert!(!has(&texts, "Save"), "owned playlist must not offer Save");
 
+        // Move down on the first row of two is second-to-last → before None
+        // (positionBefore omitted = move to the end). The confirmed move marks
+        // the snapshot stale and requires the authoritative refresh before the
+        // next edit is allowed.
+        let output = click_label(&ctx, &mut app, "↓", &draw_owned);
+        output.drop_without_applying_deltas();
+        let reqs = requests_since(&mut cmd_rx);
+        let move_id = *reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::MovePlaylistItem {
+                    uuid,
+                    track_id: 1,
+                    item_id,
+                    before_item_id: None,
+                } if uuid == "p1" && item_id == "item-1" => Some(id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected boundary move request: {reqs:?}"));
+        app.handle_api_event(crate::api::ApiEvent::Response {
+            id: move_id,
+            session_generation: 1,
+            result: Ok(crate::api::ApiPayload::Unit),
+        });
+        assert!(app.playlist_tracks_is_stale("p1"));
+        let reqs = requests_since(&mut cmd_rx);
+        let refresh_id = *reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1" => Some(id),
+                _ => None,
+            })
+            .expect("authoritative refresh after move");
+        app.handle_api_event(crate::api::ApiEvent::Response {
+            id: refresh_id,
+            session_generation: 1,
+            result: Ok(crate::api::ApiPayload::PlaylistPage(
+                crate::api::PlaylistPage {
+                    tracks: vec![
+                        detail_track(1, "First Song", Some("item-1")),
+                        detail_track(2, "Second Song", Some("item-2")),
+                    ],
+                    total: 2,
+                    next: None,
+                    description: None,
+                    cover: None,
+                },
+            )),
+        });
+        assert!(!app.playlist_tracks_is_stale("p1"));
+
         // Remove (first row ✕) requires item id and dispatches RemoveFromPlaylist.
         let output = click_label(&ctx, &mut app, "✕", &draw_owned);
         output.drop_without_applying_deltas();
@@ -1433,17 +1575,6 @@ mod tests {
         assert!(reqs.iter().any(|(_, req)| matches!(
             req,
             ApiRequest::RemoveFromPlaylist { uuid, track_id: 1, item_id } if uuid == "p1" && item_id == "item-1"
-        )));
-
-        // Move down on the first row of two is second-to-last → before None
-        // (positionBefore omitted = move to the end).
-        let output = click_label(&ctx, &mut app, "↓", &draw_owned);
-        output.drop_without_applying_deltas();
-        let reqs = requests_since(&mut cmd_rx);
-        assert!(reqs.iter().any(|(_, req)| matches!(
-            req,
-            ApiRequest::MovePlaylistItem { uuid, track_id: 1, item_id, before_item_id: None }
-                if uuid == "p1" && item_id == "item-1"
         )));
 
         // Header overflow menu exposes add-all-to-queue, copy link and owned editing.
@@ -1815,6 +1946,193 @@ mod tests {
                 .count(),
             1,
             "Add all to queue must toast once for the complete playlist"
+        );
+    }
+
+    #[test]
+    fn playlist_detail_playback_and_queue_require_complete_fresh_tracks() {
+        let three_tracks = vec![
+            detail_track(1, "First Song", Some("item-1")),
+            detail_track(2, "Second Song", Some("item-2")),
+            detail_track(3, "Third Song", Some("item-3")),
+        ];
+        let draw = |ui: &mut egui::Ui, app: &mut App| {
+            show_detail(
+                ui,
+                app,
+                "p1".to_owned(),
+                PlaylistKind::Yours,
+                "Road Trip".to_owned(),
+            );
+        };
+
+        // Partial pagination: Play, Shuffle, row activation and Add all to
+        // queue are all disabled and never touch the queue.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        let ctx = egui::Context::default();
+        loaded_library(&mut app);
+        let mut partial = detail_state("p1", PlaylistKind::Yours);
+        partial.owned = true;
+        partial.next = Some("/next".to_owned());
+        partial.total = 4;
+        partial.tracks = three_tracks.clone();
+        app.playlist_detail = partial;
+        let output = click_label(&ctx, &mut app, "Play", &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.queue.len(),
+            0,
+            "Play must be disabled while pagination is incomplete"
+        );
+        let output = click_label(&ctx, &mut app, "Shuffle", &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.queue.len(),
+            0,
+            "Shuffle must be disabled while pagination is incomplete"
+        );
+        let output = row_double_click(&ctx, &mut app, 1, &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.queue.len(),
+            0,
+            "row activation must be disabled while pagination is incomplete"
+        );
+        let output = click_label(&ctx, &mut app, "⋯", &draw);
+        output.drop_without_applying_deltas();
+        run_frame(&ctx, screen_input(vec![]), &mut app, &draw).drop_without_applying_deltas();
+        let output = click_label(&ctx, &mut app, "Add all to queue", &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.queue.len(),
+            0,
+            "Add all to queue must be disabled while pagination is incomplete"
+        );
+        assert!(
+            requests_since(&mut cmd_rx).is_empty(),
+            "blocked partial playback/queue must not request streams or queue work"
+        );
+
+        // Complete playlist: Play queues all tracks in order and starts track 1.
+        let dir_play = tempfile::tempdir().unwrap();
+        let (mut app_play, mut rx_play) = test_app(&dir_play);
+        let ctx_play = egui::Context::default();
+        loaded_library(&mut app_play);
+        let mut complete = detail_state("p1", PlaylistKind::Yours);
+        complete.owned = true;
+        complete.next = None;
+        complete.total = 3;
+        complete.tracks = three_tracks.clone();
+        app_play.playlist_detail = complete.clone();
+        let output = click_label(&ctx_play, &mut app_play, "Play", &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app_play
+                .queue
+                .playback_order()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "Play on a complete playlist must queue every track in order"
+        );
+        let reqs = requests_since(&mut rx_play);
+        assert!(
+            reqs.iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 1, .. })),
+            "Play must start resolving the first track: {reqs:?}"
+        );
+
+        // Complete playlist: Shuffle includes every track.
+        let dir_shuffle = tempfile::tempdir().unwrap();
+        let (mut app_shuffle, _rx_shuffle) = test_app(&dir_shuffle);
+        let ctx_shuffle = egui::Context::default();
+        loaded_library(&mut app_shuffle);
+        app_shuffle.playlist_detail = complete.clone();
+        let output = click_label(&ctx_shuffle, &mut app_shuffle, "Shuffle", &draw);
+        output.drop_without_applying_deltas();
+        let mut shuffled = app_shuffle
+            .queue
+            .playback_order()
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>();
+        shuffled.sort();
+        assert_eq!(shuffled, vec![1, 2, 3]);
+        assert_eq!(app_shuffle.queue.len(), 3);
+
+        // Complete playlist: double-clicking a row starts the whole playlist at
+        // that row index.
+        let dir_row = tempfile::tempdir().unwrap();
+        let (mut app_row, mut rx_row) = test_app(&dir_row);
+        let ctx_row = egui::Context::default();
+        loaded_library(&mut app_row);
+        app_row.playlist_detail = complete.clone();
+        let output = row_double_click(&ctx_row, &mut app_row, 2, &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app_row.queue.current().map(|t| t.id),
+            Some(2),
+            "double-click must start playback from the activated row"
+        );
+        assert_eq!(app_row.queue.len(), 3);
+        let reqs = requests_since(&mut rx_row);
+        assert!(
+            reqs.iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })),
+            "row activation must resolve the clicked track: {reqs:?}"
+        );
+
+        // Stale post-edit snapshot (refresh pending/failed): blocked until the
+        // authoritative refresh clears the stale flag.
+        let dir_stale = tempfile::tempdir().unwrap();
+        let (mut app_stale, mut rx_stale) = test_app(&dir_stale);
+        let ctx_stale = egui::Context::default();
+        loaded_library(&mut app_stale);
+        app_stale.playlist_detail = complete.clone();
+        app_stale.mark_playlist_tracks_stale("p1");
+        let output = click_label(&ctx_stale, &mut app_stale, "Play", &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(app_stale.queue.len(), 0, "stale snapshot must not play");
+        let output = click_label(&ctx_stale, &mut app_stale, "Shuffle", &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(app_stale.queue.len(), 0, "stale snapshot must not shuffle");
+        let output = row_double_click(&ctx_stale, &mut app_stale, 1, &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app_stale.queue.len(),
+            0,
+            "stale snapshot must not start from a row"
+        );
+        let output = click_label(&ctx_stale, &mut app_stale, "⋯", &draw);
+        output.drop_without_applying_deltas();
+        run_frame(&ctx_stale, screen_input(vec![]), &mut app_stale, &draw)
+            .drop_without_applying_deltas();
+        let output = click_label(&ctx_stale, &mut app_stale, "Add all to queue", &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app_stale.queue.len(),
+            0,
+            "stale snapshot must not be added to the queue"
+        );
+        assert!(
+            app_stale.toasts.items.is_empty(),
+            "blocked stale queue action must not report success"
+        );
+        assert!(
+            requests_since(&mut rx_stale).is_empty(),
+            "blocked stale playback/queue must not request streams"
+        );
+
+        // Clearing stale (authoritative refresh succeeded) re-enables Play.
+        app_stale.clear_playlist_tracks_stale("p1");
+        let output = click_label(&ctx_stale, &mut app_stale, "Play", &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app_stale.queue.len(),
+            3,
+            "fresh complete playlist plays normally again"
         );
     }
 }

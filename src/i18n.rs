@@ -162,6 +162,7 @@ pub struct Strings {
     pub mix: &'static str,
     pub add_all_queue: &'static str,
     pub add_all_queue_incomplete_hint: &'static str,
+    pub playlist_playback_incomplete_hint: &'static str,
     pub move_up: &'static str,
     pub move_down: &'static str,
     pub remove_track: &'static str,
@@ -356,6 +357,7 @@ pub static STRINGS_ES: Strings = Strings {
     mix: "Mix",
     add_all_queue: "Añadir todo a la cola",
     add_all_queue_incomplete_hint: "Carga todas las páginas antes de añadir la playlist a la cola.",
+    playlist_playback_incomplete_hint: "Carga todas las páginas y espera la actualización antes de reproducir la playlist.",
     move_up: "Subir",
     move_down: "Bajar",
     remove_track: "Quitar de la playlist",
@@ -528,6 +530,7 @@ pub static STRINGS_EN: Strings = Strings {
     mix: "Mix",
     add_all_queue: "Add all to queue",
     add_all_queue_incomplete_hint: "Load all pages before adding the playlist to the queue.",
+    playlist_playback_incomplete_hint: "Load all pages and wait for the refresh before playing the playlist.",
     move_up: "Move up",
     move_down: "Move down",
     remove_track: "Remove from playlist",
@@ -733,6 +736,7 @@ mod tests {
             mix,
             add_all_queue,
             add_all_queue_incomplete_hint,
+            playlist_playback_incomplete_hint,
             move_up,
             move_down,
             remove_track,
@@ -910,6 +914,10 @@ mod tests {
                 "add_all_queue_incomplete_hint",
                 add_all_queue_incomplete_hint,
             ),
+            (
+                "playlist_playback_incomplete_hint",
+                playlist_playback_incomplete_hint,
+            ),
             ("move_up", move_up),
             ("move_down", move_down),
             ("remove_track", remove_track),
@@ -947,7 +955,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 169, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 170, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
