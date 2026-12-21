@@ -61,31 +61,44 @@ fn parse_timestamp(raw: &str) -> Option<f64> {
     total.is_finite().then_some(total)
 }
 
-/// True for LRC metadata tags such as `[ar:...]`, `[ti:...]`, `[offset:...]`:
-/// a short ASCII-letter key followed by a colon. Non-tag bracket text such as
-/// `[Chorus]` is left untouched when stripping timestamps.
-fn is_metadata_tag(inner: &str) -> bool {
+/// Recognized LRC metadata keys (`[ar:...]`, `[ti:...]`, `[offset:...]`, ...).
+/// Unknown bracketed groups such as `[Oh-oh]` or `[xx:bad]` are lyric text and
+/// must be preserved both when parsing synced lines and when stripping.
+fn is_recognized_metadata_tag(inner: &str) -> bool {
+    const KEYS: [&str; 15] = [
+        "ti", "ar", "al", "au", "lr", "length", "by", "offset", "re", "ve", "tool", "encoding",
+        "lang", "la", "id",
+    ];
     let trimmed = inner.trim();
     let Some((key, _value)) = trimmed.split_once(':') else {
         return false;
     };
-    !key.is_empty() && key.len() <= 16 && key.bytes().all(|b| b.is_ascii_alphabetic())
+    let key = key.trim();
+    !key.is_empty()
+        && key.len() <= 16
+        && key.bytes().all(|b| b.is_ascii_alphabetic())
+        && KEYS.iter().any(|known| key.eq_ignore_ascii_case(known))
 }
 
-/// Splits leading `[tag]` groups from an LRC line. Every leading bracketed
-/// group is consumed (timestamps as well as metadata/other non-time tags);
-/// the remainder is the lyric text.
+/// Splits leading timestamp/metadata groups from an LRC line. Only valid
+/// timestamps and recognized metadata tags are consumed; the first unknown
+/// bracketed group (e.g. `[Oh-oh]`) and everything after it stay as lyric text.
 fn split_leading_tags(line: &str) -> (Vec<&str>, &str) {
-    let mut tags = Vec::new();
+    let mut stamps = Vec::new();
     let mut rest = line.trim_start();
     while let Some(after_open) = rest.strip_prefix('[') {
         let Some(end) = after_open.find(']') else {
             break;
         };
-        tags.push(&after_open[..end]);
+        let inner = &after_open[..end];
+        if parse_timestamp(inner).is_some() {
+            stamps.push(inner);
+        } else if !is_recognized_metadata_tag(inner) {
+            break;
+        }
         rest = after_open[end + 1..].trim_start();
     }
-    (tags, rest)
+    (stamps, rest)
 }
 
 /// Parses LRC text into timed lines sorted by timestamp (stable).
@@ -167,7 +180,7 @@ pub fn strip_lrc_timestamps(text: &str) -> String {
             match after_open.find(']') {
                 Some(end) => {
                     let inner = &after_open[..end];
-                    if parse_timestamp(inner).is_none() && !is_metadata_tag(inner) {
+                    if parse_timestamp(inner).is_none() && !is_recognized_metadata_tag(inner) {
                         cleaned.push('[');
                         cleaned.push_str(inner);
                         cleaned.push(']');
@@ -455,5 +468,49 @@ mod tests {
         assert_eq!(active_line(&lines, 1.0), Some(1));
         assert_eq!(active_line(&lines, 2.0), Some(1));
         assert_eq!(active_line(&lines, 5.0), Some(3));
+    }
+
+    #[test]
+    fn parse_lrc_preserves_bracketed_lyrics_and_unknown_metadata_like_text() {
+        let parsed = parse_lrc(
+            "[ar:Artist]\r\n\
+             [00:01][Oh-oh]\r\n\
+             [00:02]Next\r\n\
+             [00:03][00:04][Oh-oh] again\r\n\
+             [00:05][xx:bad] Sung text\r\n\
+             [ti:Title][00:06]After metadata\r\n\
+             [Chorus] untimed\r\n\
+             [foo:bar] also untimed",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                timed(1.0, "[Oh-oh]"),
+                timed(2.0, "Next"),
+                timed(3.0, "[Oh-oh] again"),
+                timed(4.0, "[Oh-oh] again"),
+                timed(5.0, "[xx:bad] Sung text"),
+                timed(6.0, "After metadata"),
+            ]
+        );
+
+        let stripped = strip_lrc_timestamps(
+            "[00:01][Oh-oh]\n\
+             [00:02]Next\n\
+             [xx:bad] kept\n\
+             [ar:Artist]\n\
+             [00:03][foo:bar] tail",
+        );
+        assert_eq!(stripped, "[Oh-oh]\nNext\n[xx:bad] kept\n[foo:bar] tail");
+
+        let fallback = parse_lyrics(&LyricsResponse {
+            lyrics: None,
+            subtitles: Some("[00:01][Oh-oh]\n[00:02]Next".to_owned()),
+        });
+        assert_eq!(
+            fallback.synced,
+            vec![timed(1.0, "[Oh-oh]"), timed(2.0, "Next")]
+        );
+        assert_eq!(fallback.plain.as_deref(), Some("[Oh-oh]\nNext"));
     }
 }

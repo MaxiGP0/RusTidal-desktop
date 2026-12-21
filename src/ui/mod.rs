@@ -315,4 +315,127 @@ mod tests {
             "now-playing bar must keep its own bottom area: {empty_bar:?}"
         );
     }
+
+    fn run_right_panel(ctx: &egui::Context, app: &mut App, height: f32) -> egui::FullOutput {
+        ctx.run_ui(screen_input(372.0, height), |ui| {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(crate::ui::theme::SURFACE)
+                        .inner_margin(egui::Margin::same(16)),
+                )
+                .show(ui, |ui| {
+                    let s = strings(app.lang);
+                    right_panel(ui, app, s);
+                });
+        })
+    }
+
+    #[test]
+    fn right_panel_tabs_and_tracks_keep_independent_scroll_offsets() {
+        use crate::app::{LyricsState, PlaybackStatus};
+        use crate::config::RepeatMode;
+        use crate::lyrics::{ParsedLyrics, parse_lrc};
+        use crate::queue::{Queue, QueueTrack};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.config.prefs.queue_panel_open = true;
+        app.config.prefs.right_panel_tab = RightPanelTab::Lyrics;
+        app.queue = Queue::new(false, RepeatMode::Off);
+        app.queue.play_now(
+            &[QueueTrack {
+                id: 1,
+                title: "Song One".to_owned(),
+                artists: "Artist".to_owned(),
+                duration: 400,
+                ..QueueTrack::default()
+            }],
+            0,
+        );
+        app.playback.track = app.queue.current().cloned();
+        app.playback.status = PlaybackStatus::Paused;
+        app.playback.duration = 400.0;
+        app.playback.position_base = 25.0;
+        let lrc = (0..40)
+            .map(|index| format!("[00:{:02}.00]Line {:02}", index, index))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.lyrics = LyricsState::Loaded {
+            track_id: 1,
+            lyrics: ParsedLyrics {
+                synced: parse_lrc(&lrc),
+                plain: None,
+            },
+        };
+        let ctx = egui::Context::default();
+        let height = 360.0;
+
+        // Initial frames scroll the active line (25) into view.
+        let first = run_right_panel(&ctx, &mut app, height);
+        first.drop_without_applying_deltas();
+        let output = run_right_panel(&ctx, &mut app, height);
+        let y = text_center(&output, "Line 25")
+            .expect("active line visible before tab switch")
+            .y;
+        output.drop_without_applying_deltas();
+        assert!(y > 0.0 && y < height, "active line y={y}");
+
+        // Switch to the short Queue tab and back: the lyrics ScrollArea must
+        // keep its own offset (active_changed is false on return).
+        app.config.prefs.right_panel_tab = RightPanelTab::Queue;
+        let queue_frame = run_right_panel(&ctx, &mut app, height);
+        queue_frame.drop_without_applying_deltas();
+        let queue_frame = run_right_panel(&ctx, &mut app, height);
+        queue_frame.drop_without_applying_deltas();
+        app.config.prefs.right_panel_tab = RightPanelTab::Lyrics;
+        let output = run_right_panel(&ctx, &mut app, height);
+        let y = text_center(&output, "Line 25")
+            .map(|pos| pos.y)
+            .unwrap_or_else(|| panic!("Line 25 lost after tab round-trip"));
+        output.drop_without_applying_deltas();
+        assert!(
+            y > 0.0 && y < height,
+            "lyrics offset must survive Queue tab round-trip, y={y}"
+        );
+
+        // A different track's lyrics document gets a distinct scroll identity:
+        // track 2 has no active line at position 0, so it must start at the top
+        // instead of inheriting track 1's mid-document offset.
+        app.queue = Queue::new(false, RepeatMode::Off);
+        app.queue.play_now(
+            &[QueueTrack {
+                id: 2,
+                title: "Song Two".to_owned(),
+                artists: "Artist".to_owned(),
+                duration: 400,
+                ..QueueTrack::default()
+            }],
+            0,
+        );
+        app.playback.track = app.queue.current().cloned();
+        app.playback.position_base = 0.0;
+        let lrc2 = (0..40)
+            .map(|index| format!("[00:{:02}.00]Track2 {:02}", index + 5, index))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.lyrics = LyricsState::Loaded {
+            track_id: 2,
+            lyrics: ParsedLyrics {
+                synced: parse_lrc(&lrc2),
+                plain: None,
+            },
+        };
+        let first = run_right_panel(&ctx, &mut app, height);
+        first.drop_without_applying_deltas();
+        let output = run_right_panel(&ctx, &mut app, height);
+        let y = text_center(&output, "Track2 00")
+            .map(|pos| pos.y)
+            .unwrap_or_else(|| panic!("track 2 lyrics must start at the top"));
+        output.drop_without_applying_deltas();
+        assert!(
+            y > 0.0 && y < height / 2.0,
+            "track 2 must not inherit track 1 offset, y={y}"
+        );
+    }
 }

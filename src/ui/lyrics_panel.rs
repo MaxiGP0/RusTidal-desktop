@@ -71,6 +71,7 @@ fn show_loaded(
         .filter(|text| !text.trim().is_empty())
     {
         egui::ScrollArea::vertical()
+            .id_salt(("lyrics_plain", track_id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -96,6 +97,7 @@ fn show_synced(ui: &mut egui::Ui, app: &mut App, synced: &[lyrics::LyricLine], t
     let active_changed = last != Some((track_id, active));
 
     egui::ScrollArea::vertical()
+        .id_salt(("lyrics_synced", track_id))
         .auto_shrink([false, false])
         .animated(false)
         .show(ui, |ui| {

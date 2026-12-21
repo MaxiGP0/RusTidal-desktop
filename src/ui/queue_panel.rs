@@ -34,8 +34,29 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             .collect(),
         None => Vec::new(),
     };
+    // With no current entry (stopped playback) "Add to queue" appends tracks
+    // without a cursor: render those entries with their absolute order
+    // positions instead of hiding them behind the empty state.
+    let stopped_tracks: Vec<(usize, QueueTrack)> = if current_index.is_none() {
+        app.queue
+            .playback_order()
+            .into_iter()
+            .cloned()
+            .enumerate()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let rows: &[(usize, QueueTrack)] = if current_index.is_some() {
+        &upcoming
+    } else {
+        &stopped_tracks
+    };
+    let clear_upcoming_enabled = !upcoming.is_empty();
+    let empty_save_unsaved = app.empty_queue_save_unsaved();
 
     egui::ScrollArea::vertical()
+        .id_salt("queue_panel_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -45,17 +66,35 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                 (Some(track), Some(order_pos)) => {
                     current_row(ui, app, track, order_pos, s);
                 }
+                _ if !rows.is_empty() => {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(s.now_playing_empty)
+                            .font(theme::regular(12.5))
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                }
                 _ => {
                     empty_state(ui, s);
                 }
+            }
+            if empty_save_unsaved {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(s.queue_empty_unsaved)
+                            .font(theme::regular(12.0))
+                            .color(theme::ERROR),
+                    )
+                    .wrap(),
+                );
             }
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 widgets::section_header(ui, s.queue_up_next);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let enabled = !upcoming.is_empty();
-                    let color = if enabled {
+                    let color = if clear_upcoming_enabled {
                         theme::TEXT
                     } else {
                         theme::TEXT_SECONDARY.gamma_multiply(0.55)
@@ -68,13 +107,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                     .fill(theme::SURFACE_ELEVATED)
                     .corner_radius(CornerRadius::same(theme::RADIUS_SM))
                     .stroke(Stroke::NONE);
-                    if ui.add_enabled(enabled, button).clicked() {
+                    if ui.add_enabled(clear_upcoming_enabled, button).clicked() {
                         app.queue_clear_upcoming();
                     }
                 });
             });
             ui.add_space(4.0);
-            if upcoming.is_empty() {
+            if rows.is_empty() {
                 if current.is_some() {
                     ui.add_space(2.0);
                     ui.label(
@@ -84,8 +123,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                     );
                 }
             } else {
-                let total = upcoming.len();
-                for (index, (order_pos, track)) in upcoming.iter().enumerate() {
+                let total = rows.len();
+                for (index, (order_pos, track)) in rows.iter().enumerate() {
                     upcoming_row(ui, app, track, *order_pos, index, total, s);
                 }
             }
@@ -582,5 +621,94 @@ mod tests {
         assert_eq!(app_clear.playback.status, PlaybackStatus::Paused);
         click_text_at(&ctx4, &mut app_clear, "Clear upcoming", 0);
         assert_eq!(order_ids(&app_clear), vec![1]);
+    }
+
+    #[test]
+    fn queue_panel_renders_stopped_queued_tracks_and_unsaved_empty_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app(&dir);
+        let ctx = egui::Context::default();
+        app.queue = Queue::new(false, crate::config::RepeatMode::Off);
+        app.queue.enqueue(&[
+            queue_track(7, "Queued one", "Artist Q", 100),
+            queue_track(8, "Queued two", "Artist R", 120),
+        ]);
+        app.playback.status = PlaybackStatus::Stopped;
+        app.playback.track = None;
+
+        // Stopped queue with entries: both rows render (no false empty state).
+        let output = run_frame(&ctx, &mut app, screen_input());
+        let texts = rendered_texts(&output);
+        let one_y = text_centers(&output, "Queued one")[0].y;
+        let two_y = text_centers(&output, "Queued two")[0].y;
+        assert_eq!(text_centers(&output, "↑").len(), 2);
+        assert_eq!(text_centers(&output, "↓").len(), 2);
+        assert_eq!(text_centers(&output, "✕").len(), 2);
+        output.drop_without_applying_deltas();
+        assert!(one_y < two_y, "{one_y} {two_y}");
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == crate::i18n::strings(Language::En).queue_empty),
+            "stopped queue with entries must not show empty state: {texts:?}"
+        );
+
+        // Reorder stopped rows: first ↓ swaps the two entries.
+        click_text_at(&ctx, &mut app, "↓", 0);
+        assert_eq!(order_ids(&app), vec![8, 7]);
+        assert_eq!(app.queue.current(), None);
+
+        // Clicking a stopped row jumps to its absolute order position.
+        click_text_at(&ctx, &mut app, "Queued one", 0);
+        assert_eq!(app.queue.current().map(|t| t.id), Some(7));
+        assert_eq!(app.playback.status, PlaybackStatus::Loading);
+
+        // Fresh stopped queue: removing rows empties it without a false empty
+        // state and shows the localized unsaved-empty warning (signed-out test
+        // app cannot persist an owner-scoped empty snapshot).
+        let (mut app_remove, _cmd_rx2) = test_app(&dir);
+        let ctx2 = egui::Context::default();
+        app_remove.queue = Queue::new(false, crate::config::RepeatMode::Off);
+        app_remove.queue.enqueue(&[
+            queue_track(7, "Queued one", "Artist Q", 100),
+            queue_track(8, "Queued two", "Artist R", 120),
+        ]);
+        click_text_at(&ctx2, &mut app_remove, "✕", 0);
+        assert_eq!(order_ids(&app_remove), vec![8]);
+        assert_eq!(app_remove.queue.current(), None);
+        let output = run_frame(&ctx2, &mut app_remove, screen_input());
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(texts.iter().any(|text| text == "Queued two"), "{texts:?}");
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == crate::i18n::strings(Language::En).queue_empty),
+            "{texts:?}"
+        );
+
+        click_text_at(&ctx2, &mut app_remove, "✕", 0);
+        assert!(app_remove.queue.is_empty());
+        assert_eq!(app_remove.playback.status, PlaybackStatus::Stopped);
+        assert_eq!(app_remove.playback.track, None);
+        assert!(
+            app_remove.empty_queue_save_unsaved(),
+            "explicit empty removal stays pending when no owner can persist it"
+        );
+        let output = run_frame(&ctx2, &mut app_remove, screen_input());
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == crate::i18n::strings(Language::En).queue_empty),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == crate::i18n::strings(Language::En).queue_empty_unsaved),
+            "pending empty snapshot must show the inline retry warning: {texts:?}"
+        );
     }
 }

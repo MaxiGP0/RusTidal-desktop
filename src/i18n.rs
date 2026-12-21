@@ -200,6 +200,8 @@ pub struct Strings {
     pub queue_clear_upcoming: &'static str,
     pub queue_remove: &'static str,
     pub queue_empty: &'static str,
+    pub queue_empty_unsaved: &'static str,
+    pub queue_empty_unsaved_signout: &'static str,
     pub lyrics_loading: &'static str,
     pub lyrics_none: &'static str,
     pub lyrics_error: &'static str,
@@ -405,6 +407,8 @@ pub static STRINGS_ES: Strings = Strings {
     queue_clear_upcoming: "Vaciar próximas",
     queue_remove: "Quitar de la cola",
     queue_empty: "La cola está vacía.",
+    queue_empty_unsaved: "La cola vacía aún no se guardó. Se reintentará.",
+    queue_empty_unsaved_signout: "La cola vacía no se guardó antes de cerrar la sesión.",
     lyrics_loading: "Cargando letras…",
     lyrics_none: "Sin letras para esta pista",
     lyrics_error: "No se pudieron cargar las letras.",
@@ -588,6 +592,8 @@ pub static STRINGS_EN: Strings = Strings {
     queue_clear_upcoming: "Clear upcoming",
     queue_remove: "Remove from queue",
     queue_empty: "The queue is empty.",
+    queue_empty_unsaved: "The empty queue has not been saved yet. It will be retried.",
+    queue_empty_unsaved_signout: "The empty queue was not saved before the session ended.",
     lyrics_loading: "Loading lyrics…",
     lyrics_none: "No lyrics for this track",
     lyrics_error: "Could not load the lyrics.",
@@ -804,6 +810,8 @@ mod tests {
             queue_clear_upcoming,
             queue_remove,
             queue_empty,
+            queue_empty_unsaved,
+            queue_empty_unsaved_signout,
             lyrics_loading,
             lyrics_none,
             lyrics_error,
@@ -995,6 +1003,8 @@ mod tests {
             ("queue_clear_upcoming", queue_clear_upcoming),
             ("queue_remove", queue_remove),
             ("queue_empty", queue_empty),
+            ("queue_empty_unsaved", queue_empty_unsaved),
+            ("queue_empty_unsaved_signout", queue_empty_unsaved_signout),
             ("lyrics_loading", lyrics_loading),
             ("lyrics_none", lyrics_none),
             ("lyrics_error", lyrics_error),
@@ -1005,7 +1015,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 180, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 182, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
