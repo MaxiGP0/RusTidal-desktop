@@ -816,6 +816,10 @@ pub struct App {
     player_rx: tokio::sync::mpsc::UnboundedReceiver<PlayerEvent>,
     /// True when queue/playback changed since the last session autosave.
     session_dirty: bool,
+    /// Set by a deliberate removal that empties the playback queue: an empty
+    /// snapshot must be persisted for the current owner (normal empty states
+    /// never overwrite a saved session).
+    session_empty_save_pending: bool,
     last_session_save: Instant,
     volume_before_mute: u8,
     /// Transient toast notifications (bottom-left overlay).
@@ -1135,6 +1139,7 @@ impl App {
             player,
             player_rx,
             session_dirty: false,
+            session_empty_save_pending: false,
             last_session_save: Instant::now(),
             volume_before_mute,
             toasts: ToastState::default(),
@@ -1248,6 +1253,7 @@ impl App {
             player,
             player_rx,
             session_dirty: false,
+            session_empty_save_pending: false,
             last_session_save: Instant::now(),
             volume_before_mute,
             toasts: ToastState::default(),
@@ -5751,6 +5757,7 @@ impl App {
             ..PlaybackUi::default()
         };
         self.session_dirty = false;
+        self.session_empty_save_pending = false;
         self.last_session_save = Instant::now();
         self.session_restore_retry_at = None;
         self.session_restore_awaiting_owner = false;
@@ -5767,18 +5774,23 @@ impl App {
         if session_owner(&self.config).is_none() {
             self.session_restore_awaiting_owner = session_tokens_present(&self.config);
             self.session_dirty = false;
+            self.session_empty_save_pending = false;
             self.last_session_save = Instant::now();
             return;
         }
         self.try_restore_session_snapshot();
         self.session_dirty = false;
+        self.session_empty_save_pending = false;
         self.last_session_save = Instant::now();
     }
 
     /// Playback has not been touched by the user since the clean login/startup
-    /// state: late session snapshots may still be adopted.
+    /// state: late session snapshots may still be adopted. A pending explicit
+    /// empty save means the user removed the queue, so a late snapshot must
+    /// never revive it.
     fn playback_untouched(&self) -> bool {
-        self.queue.is_empty()
+        !self.session_empty_save_pending
+            && self.queue.is_empty()
             && self.playback.track.is_none()
             && self.playback.status == PlaybackStatus::Stopped
             && self.playback.current_source.is_none()
@@ -5808,6 +5820,7 @@ impl App {
                     self.queue = queue;
                     self.playback = playback;
                     self.session_dirty = false;
+                    self.session_empty_save_pending = false;
                     self.last_session_save = Instant::now();
                     self.request_lyrics_for_current();
                 }
@@ -6088,6 +6101,7 @@ impl App {
                     // Persist the emptied queue even though `mark_session_dirty`
                     // guards on non-empty queue/playback content.
                     self.session_dirty = true;
+                    self.session_empty_save_pending = true;
                 }
             }
         }
@@ -6346,15 +6360,16 @@ impl App {
     }
 
     /// Nonblocking session save (autosave/UI path): writes the current queue
-    /// snapshot and position scoped to the signed-in owner. A held session lock
-    /// or a foreign on-disk profile keeps the dirty flag set for a later retry;
-    /// signed-out profiles and empty queues never write.
+    /// snapshot and position scoped to the signed-in owner. An explicit removal
+    /// that emptied playback (`session_empty_save_pending`) still writes the
+    /// empty snapshot; normal empty states never write. A held session lock or
+    /// a foreign on-disk profile keeps the dirty/pending state for a retry.
     pub fn save_session_now(&mut self) {
         self.persist_session(false);
     }
 
     /// Blocking session save (explicit/exit path, Task 21): waits for the
-    /// session lock and applies the same owner/empty guards.
+    /// session lock and applies the same owner/empty/explicit-empty guards.
     #[allow(dead_code)] // Wired by the Task 21 exit path.
     pub fn save_session_blocking(&mut self) {
         self.persist_session(true);
@@ -6363,17 +6378,19 @@ impl App {
     fn persist_session(&mut self, blocking: bool) {
         let Some(owner) = session_owner(&self.config) else {
             self.session_dirty = false;
+            self.session_empty_save_pending = false;
             self.last_session_save = Instant::now();
             return;
         };
-        if self.queue.is_empty() && self.playback.track.is_none() {
+        let empty = self.queue.is_empty() && self.playback.track.is_none();
+        if empty && !self.session_empty_save_pending {
             self.session_dirty = false;
             self.last_session_save = Instant::now();
             return;
         }
         let session = SessionFile {
             queue: self.queue.snapshot(),
-            position_secs: self.session_position(),
+            position_secs: if empty { 0.0 } else { self.session_position() },
             owner_user_id: Some(owner),
         };
         let outcome = if blocking {
@@ -6382,7 +6399,10 @@ impl App {
             session::try_save_session(&self.paths, &session)
         };
         match outcome {
-            Ok(session::SaveOutcome::Saved) => self.session_dirty = false,
+            Ok(session::SaveOutcome::Saved) => {
+                self.session_dirty = false;
+                self.session_empty_save_pending = false;
+            }
             Ok(session::SaveOutcome::SkippedBusy) => {
                 // Keep dirty: the next autosave interval retries.
                 tracing::debug!("session.lock ocupado; se reintentará el autosave");
@@ -6399,27 +6419,34 @@ impl App {
     }
 
     /// Blocking, deadline-bounded owner-checked session flush for application
-    /// exit (wired into `graceful_shutdown`). Skips clean/signed-out/empty
-    /// sessions and never exceeds the shutdown budget.
+    /// exit (wired into `graceful_shutdown`). Skips clean/unarmed-empty/signed-out
+    /// sessions and never exceeds the shutdown budget. An explicit removal that
+    /// emptied playback (`session_empty_save_pending`) writes the empty snapshot
+    /// so the next launch does not restore removed tracks.
     fn save_session_on_exit(&mut self, deadline: Instant) {
-        if !self.session_dirty {
+        if !self.session_dirty && !self.session_empty_save_pending {
             return;
         }
         let Some(owner) = session_owner(&self.config) else {
             self.session_dirty = false;
+            self.session_empty_save_pending = false;
             return;
         };
-        if self.queue.is_empty() && self.playback.track.is_none() {
+        let empty = self.queue.is_empty() && self.playback.track.is_none();
+        if empty && !self.session_empty_save_pending {
             self.session_dirty = false;
             return;
         }
         let session = SessionFile {
             queue: self.queue.snapshot(),
-            position_secs: self.session_position(),
+            position_secs: if empty { 0.0 } else { self.session_position() },
             owner_user_id: Some(owner),
         };
         match session::save_session_until(&self.paths, &session, deadline) {
-            Ok(session::SaveOutcome::Saved) => self.session_dirty = false,
+            Ok(session::SaveOutcome::Saved) => {
+                self.session_dirty = false;
+                self.session_empty_save_pending = false;
+            }
             Ok(session::SaveOutcome::SkippedOwnerMismatch) => {
                 tracing::info!(
                     "session.json no se guarda al salir: config.json en disco pertenece a otra cuenta"
@@ -6439,7 +6466,7 @@ impl App {
     /// nothing dirty to persist. A failed save keeps the session dirty, so the
     /// retry is scheduled one normal interval after the failed attempt.
     pub fn session_autosave_delay(&self, elapsed_since_last_save: Duration) -> Option<Duration> {
-        if !self.session_dirty {
+        if !self.session_dirty && !self.session_empty_save_pending {
             return None;
         }
         Some(
@@ -6450,7 +6477,9 @@ impl App {
     }
 
     fn autosave_session_if_due(&mut self) {
-        if self.session_dirty && self.last_session_save.elapsed() >= SESSION_AUTOSAVE_INTERVAL {
+        if (self.session_dirty || self.session_empty_save_pending)
+            && self.last_session_save.elapsed() >= SESSION_AUTOSAVE_INTERVAL
+        {
             self.save_session_now();
         }
     }
@@ -8052,6 +8081,7 @@ mod tests {
             player,
             player_rx,
             session_dirty: false,
+            session_empty_save_pending: false,
             last_session_save: Instant::now(),
             volume_before_mute,
             toasts: ToastState::default(),
@@ -23875,11 +23905,24 @@ mod tests {
                 subtitles: None,
             })),
         });
-        assert!(
-            !matches!(env.app.lyrics, LyricsState::Loaded { .. }),
-            "stale generation payload must never be applied: {:?}",
-            env.app.lyrics
-        );
+        // Response tagged with another session generation is dropped without
+        // applying its payload; Loading settles to a localized Error instead
+        // of hanging or reviving stale state.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: current_id,
+            session_generation: 2,
+            result: Ok(ApiPayload::Lyrics(crate::api::LyricsResponse {
+                lyrics: Some("Wrong generation".to_owned()),
+                subtitles: None,
+            })),
+        });
+        match &env.app.lyrics {
+            LyricsState::Error { track_id, message } => {
+                assert_eq!(*track_id, 2);
+                assert_eq!(message, &i18n::strings(env.app.lang).lyrics_error);
+            }
+            other => panic!("stale generation response must settle to Error, got {other:?}"),
+        }
         assert!(env.app.lyrics_request.is_none());
 
         // A fresh request for the same track can still succeed afterwards.
@@ -24459,5 +24502,274 @@ mod tests {
         assert!(!env.app.session_dirty);
         assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
         assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 17 review fix round 1: explicit empty session persistence
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn queue_remove_last_entry_persists_empty_session_for_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.play_now(&tracks, 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.save_session_now();
+        assert!(!env.app.session_dirty);
+        let saved_before = session::load_session(&env.app.paths);
+        assert_eq!(saved_before.owner_user_id, Some(1));
+        assert_eq!(saved_before.queue.tracks.len(), 2);
+        assert_eq!(saved_before.queue.cursor, Some(0));
+
+        // First removal advances to track 2; second removal empties the queue.
+        env.app.queue_remove(0);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.queue_remove(0);
+        assert!(env.app.queue.is_empty());
+        assert_eq!(env.app.queue.current(), None);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert_eq!(env.app.playback.track, None);
+        assert!(env.app.playback.current_source.is_none());
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+        assert!(env.app.session_dirty);
+        assert!(env.app.session_empty_save_pending);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::Stop))
+                && cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::ClearNext)),
+            "explicit empty stop must still retire mpv: {cmds:?}"
+        );
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+
+        // Nonblocking save writes the explicit empty snapshot for the owner.
+        env.app.save_session_now();
+        assert!(!env.app.session_dirty);
+        assert!(!env.app.session_empty_save_pending);
+        let disk = session::load_session(&env.app.paths);
+        assert_eq!(disk.owner_user_id, Some(1));
+        assert!(
+            disk.queue.tracks.is_empty(),
+            "removed tracks must not persist"
+        );
+        assert_eq!(disk.queue.cursor, None);
+        assert_eq!(disk.position_secs, 0.0);
+        drop(env);
+
+        // Next launch for the same owner restores an empty queue, not the old one.
+        let env2 = test_playback_env(&dir, signed_in_config());
+        assert!(env2.app.queue.is_empty());
+        assert_eq!(env2.app.queue.current(), None);
+        assert_eq!(env2.app.playback.track, None);
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Stopped);
+        assert!(matches!(env2.app.lyrics, LyricsState::Empty));
+        assert!(!env2.app.session_dirty);
+        assert!(!env2.app.session_empty_save_pending);
+    }
+
+    #[test]
+    fn queue_remove_last_entry_exit_save_persists_empty_state_within_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        env.app.play_now(&[sample_track(1, 180)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.save_session_now();
+        assert_eq!(session::load_session(&env.app.paths).queue.tracks.len(), 1);
+
+        env.app.queue_remove(0);
+        assert!(env.app.queue.is_empty());
+        assert!(env.app.session_dirty);
+        assert!(env.app.session_empty_save_pending);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        env.app
+            .save_session_on_exit(Instant::now() + Duration::from_secs(1));
+        assert!(!env.app.session_dirty);
+        assert!(!env.app.session_empty_save_pending);
+        let disk = session::load_session(&env.app.paths);
+        assert_eq!(disk.owner_user_id, Some(1));
+        assert!(disk.queue.tracks.is_empty());
+        assert_eq!(disk.queue.cursor, None);
+        assert_eq!(disk.position_secs, 0.0);
+    }
+
+    #[test]
+    fn queue_remove_empty_save_keeps_pending_on_busy_lock_and_graceful_shutdown_persists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        env.app.play_now(&[sample_track(1, 180)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.save_session_now();
+        env.app.queue_remove(0);
+        assert!(env.app.session_dirty);
+        assert!(env.app.session_empty_save_pending);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let paths = env.app.paths.clone();
+
+        // Busy lock: keep pending + dirty without clearing the old snapshot.
+        let lock = session::lock_session_for_tests(&paths).unwrap();
+        env.app.save_session_now();
+        assert!(env.app.session_dirty);
+        assert!(env.app.session_empty_save_pending);
+        assert!(env.app.session_autosave_delay(Duration::ZERO).is_some());
+        drop(lock);
+        assert_eq!(
+            session::load_session(&paths).queue.tracks.len(),
+            1,
+            "busy save must not overwrite the old snapshot"
+        );
+
+        // Autosave retry once unlocked writes the pending empty snapshot.
+        env.app.last_session_save = Instant::now() - SESSION_AUTOSAVE_INTERVAL;
+        env.app.autosave_session_if_due();
+        assert!(!env.app.session_dirty);
+        assert!(!env.app.session_empty_save_pending);
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(1));
+        assert!(disk.queue.tracks.is_empty());
+        assert_eq!(disk.position_secs, 0.0);
+
+        // Fresh subcase: graceful exit path persists the pending empty state.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        config::save_config(&env2.app.paths, &env2.app.config).unwrap();
+        env2.app.play_now(&[sample_track(3, 150)], 0, false);
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        let _ = drain_api_requests(&mut env2.api_cmds);
+        env2.app.save_session_now();
+        env2.app.queue_remove(0);
+        assert!(env2.app.session_dirty);
+        assert!(env2.app.session_empty_save_pending);
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.graceful_shutdown();
+        assert!(!env2.app.session_dirty);
+        assert!(!env2.app.session_empty_save_pending);
+        let disk2 = session::load_session(&env2.app.paths);
+        assert_eq!(disk2.owner_user_id, Some(1));
+        assert!(disk2.queue.tracks.is_empty());
+        assert_eq!(disk2.queue.cursor, None);
+        assert_eq!(disk2.position_secs, 0.0);
+    }
+
+    #[test]
+    fn queue_remove_empty_save_never_overwrites_foreign_owner_or_writes_signed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        write_owner_session(&paths, Some(2), 9.0);
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.play_now(&[sample_track(9, 100)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.queue_remove(0);
+        assert!(env.app.queue.is_empty());
+        assert!(env.app.session_dirty);
+        assert!(env.app.session_empty_save_pending);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        env.app.save_session_now();
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(2));
+        assert_eq!(disk.queue.tracks.len(), 2);
+        assert_eq!(disk.queue.tracks[0].id, 1);
+        assert_eq!(disk.position_secs, 9.0);
+        assert!(
+            env.app.session_dirty,
+            "owner-fenced skip keeps retry pending"
+        );
+        assert!(env.app.session_empty_save_pending);
+
+        env.app
+            .save_session_on_exit(Instant::now() + Duration::from_secs(1));
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(2));
+        assert_eq!(disk.queue.tracks.len(), 2);
+        assert_eq!(disk.position_secs, 9.0);
+        drop(env);
+
+        // Signed-out profile: explicit empty stop never arms or writes.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = test_paths(&dir2);
+        let mut env_out = test_playback_env(&dir2, Config::default());
+        env_out.app.play_now(&[sample_track(3, 150)], 0, false);
+        let _ = drain_player_cmds(&mut env_out.player_cmds);
+        let _ = drain_api_requests(&mut env_out.api_cmds);
+        env_out.app.queue_remove(0);
+        assert!(env_out.app.queue.is_empty());
+        assert!(!env_out.app.session_empty_save_pending);
+        assert!(!env_out.app.session_dirty);
+        env_out.app.save_session_now();
+        assert!(!paths2.session_file().exists());
+    }
+
+    #[test]
+    fn normal_empty_startup_and_login_do_not_clobber_saved_session() {
+        // Normal owner-scoped empty state (no explicit empty pending) must
+        // leave a previously saved queue untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        write_owner_session(&paths, Some(1), 20.0);
+        let mut env = test_playback_env(&dir, signed_in_config());
+        assert_eq!(env.app.queue.len(), 2);
+        env.app.withdraw_playback_for_session_end();
+        assert!(env.app.queue.is_empty());
+        assert!(!env.app.session_dirty);
+        assert!(!env.app.session_empty_save_pending);
+        env.app.save_session_now();
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(1));
+        assert_eq!(disk.queue.tracks.len(), 2);
+        assert_eq!(disk.position_secs, 20.0);
+        drop(env);
+
+        // Normal fresh login for another owner starts empty and never clobbers.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = test_paths(&dir2);
+        write_owner_session(&paths2, Some(1), 20.0);
+        let mut env2 = test_playback_env(&dir2, Config::default());
+        env2.app.login_attempt = Some(1);
+        env2.app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: Some(1),
+            update: login_token_update("fresh-access", "fresh-refresh"),
+        });
+        env2.app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: 1,
+            result: Ok(()),
+        });
+        wait_for_login_result(&mut env2.app);
+        assert!(env2.app.signed_in());
+        assert_eq!(env2.app.config.user_id, Some(4242));
+        assert!(env2.app.queue.is_empty(), "foreign queue is not adopted");
+        assert!(!env2.app.session_empty_save_pending);
+        env2.app.save_session_now();
+        let disk2 = session::load_session(&paths2);
+        assert_eq!(disk2.owner_user_id, Some(1));
+        assert_eq!(disk2.queue.tracks.len(), 2);
+        assert_eq!(disk2.position_secs, 20.0);
+        drop(env2);
+
+        // Normal startup with a busy session lock is empty and must not
+        // overwrite the saved snapshot before the delayed restore succeeds.
+        let dir3 = tempfile::tempdir().unwrap();
+        let paths3 = test_paths(&dir3);
+        write_owner_session(&paths3, Some(1), 20.0);
+        let lock3 = session::lock_session_for_tests(&paths3).unwrap();
+        let mut env3 = test_playback_env(&dir3, signed_in_config());
+        assert!(env3.app.queue.is_empty());
+        assert!(!env3.app.session_empty_save_pending);
+        env3.app.save_session_now();
+        drop(lock3);
+        let disk3 = session::load_session(&paths3);
+        assert_eq!(disk3.owner_user_id, Some(1));
+        assert_eq!(disk3.queue.tracks.len(), 2);
+        assert_eq!(disk3.position_secs, 20.0);
     }
 }
