@@ -1488,10 +1488,16 @@ impl App {
     /// Settles in-flight work whose response was dropped by the session gate
     /// (stale session generation, or an unresolved device-login form making
     /// `signed_in()` false while a request is still in flight). Playback/radio
-    /// markers are released through [`App::abandon_playback_request`]; a
-    /// matching Home section clears its active request and stops loading,
-    /// keeping any cached data and recording no bogus error so `load_home`
-    /// and Retry can dispatch again once the session is usable.
+    /// markers are released through [`App::abandon_playback_request`].
+    ///
+    /// A matching Home section clears its active request and stops loading,
+    /// always keeping any cached data:
+    /// - with cached data (`data.is_some()`), `load_home` and
+    ///   `ensure_home_loaded` skip the section, so a localized error is
+    ///   recorded to keep the inline Retry path reachable for refreshing it;
+    /// - without data, the error is left unset so the next `load_home` (Home
+    ///   entry/login) or `ensure_home_loaded` render guard automatically
+    ///   re-dispatches the section once the session is usable again.
     fn abandon_dropped_response(&mut self, id: RequestId, kind: &Option<PendingKind>) {
         self.abandon_playback_request(id);
         let section = match kind {
@@ -1505,7 +1511,10 @@ impl App {
             return;
         }
         self.home_active[index] = None;
-        self.home_section_mut(section).loading = false;
+        let message = i18n::strings(self.lang).home_load_failed.to_owned();
+        let state = self.home_section_mut(section);
+        state.loading = false;
+        state.error = state.data.is_some().then_some(message);
     }
 
     /// Resets Home mixes and pending entries (sign-out, session expiry, fresh
@@ -3388,20 +3397,18 @@ impl App {
     /// superseded completions (Search request ids, favorite mutation ids,
     /// playback request ids, ownership snapshot ordering) must not flip
     /// connectivity: an abandoned failure must not mark the shell offline and
-    /// an abandoned success must not clear a genuine offline state.
+    /// an abandoned success must not clear a genuine offline state. Home mix
+    /// completions are section-local and never update connectivity.
     fn response_updates_connectivity(&self, id: RequestId, kind: &Option<PendingKind>) -> bool {
         match kind {
-            // Home responses only reflect connectivity while they are the
-            // active request for their section (never a superseded id).
-            Some(PendingKind::DailyMixes) => {
-                self.home_active[HomeSection::Daily.index()] == Some(id)
-            }
-            Some(PendingKind::DiscoveryMixes) => {
-                self.home_active[HomeSection::Discovery.index()] == Some(id)
-            }
-            Some(PendingKind::NewReleaseMixes) => {
-                self.home_active[HomeSection::NewReleases.index()] == Some(id)
-            }
+            // Home mix failures stay section-local: a mix timeout must neither
+            // mark the shell offline nor push a token at its refresh margin
+            // into reconnect-pending, and Home successes must not clear a
+            // genuine offline state. Neither active nor superseded Home
+            // responses update session-wide connectivity.
+            Some(PendingKind::DailyMixes)
+            | Some(PendingKind::DiscoveryMixes)
+            | Some(PendingKind::NewReleaseMixes) => false,
             Some(PendingKind::Search {
                 kind,
                 query,
@@ -16895,7 +16902,7 @@ mod tests {
     }
 
     #[test]
-    fn home_response_errors_and_unexpected_payloads_are_localized_and_keep_connectivity() {
+    fn home_response_errors_and_unexpected_payloads_are_localized_without_driving_connectivity() {
         let dir = tempfile::tempdir().unwrap();
         let mut env = test_playback_env(&dir, signed_in_config());
         let strings = i18n::strings(env.app.lang);
@@ -16906,6 +16913,22 @@ mod tests {
         let discovery_req = req_id_for(&requests, |r| matches!(r, ApiRequest::DiscoveryMixes));
         let releases_req = req_id_for(&requests, |r| matches!(r, ApiRequest::NewReleaseMixes));
 
+        // Home kinds are excluded from session-wide connectivity entirely:
+        // neither active nor superseded/stale ids may flip the shared flag.
+        for (id, kind) in [
+            (daily_req, PendingKind::DailyMixes),
+            (discovery_req, PendingKind::DiscoveryMixes),
+            (releases_req, PendingKind::NewReleaseMixes),
+            (999, PendingKind::DailyMixes),
+            (999, PendingKind::DiscoveryMixes),
+            (999, PendingKind::NewReleaseMixes),
+        ] {
+            assert!(
+                !env.app.response_updates_connectivity(id, &Some(kind)),
+                "Home kinds must never update connectivity (id={id})"
+            );
+        }
+
         // Unexpected payload: localized error, loading settles, not offline.
         respond_ok(&mut env.app, daily_req, ApiPayload::Unit);
         assert!(!env.app.home.daily.loading);
@@ -16914,12 +16937,10 @@ mod tests {
             env.app.home.daily.error.as_deref(),
             Some(strings.home_load_failed)
         );
-        assert!(
-            !env.app.offline,
-            "a successful HTTP response with a bad payload shape is not a transport failure"
-        );
+        assert!(!env.app.offline);
 
-        // Transport failure marks offline and surfaces the error; no data.
+        // Transport failure on a Home mix is section-local: localized error,
+        // no data, and the shared offline flag stays false.
         respond_err(
             &mut env.app,
             discovery_req,
@@ -16931,9 +16952,12 @@ mod tests {
         );
         assert!(!env.app.home.discovery.loading);
         assert!(env.app.home.discovery.data.is_none());
-        assert!(env.app.offline, "transport errors update connectivity");
+        assert!(
+            !env.app.offline,
+            "Home transport errors must not mark the shell offline"
+        );
 
-        // A non-transport API error leaves connectivity unchanged (still offline).
+        // A non-transport API error also leaves connectivity untouched.
         respond_err(
             &mut env.app,
             releases_req,
@@ -16946,13 +16970,9 @@ mod tests {
             env.app.home.new_releases.error.as_deref(),
             Some(strings.home_load_failed)
         );
-        assert!(
-            env.app.offline,
-            "non-transport errors leave connectivity unchanged"
-        );
+        assert!(!env.app.offline);
 
-        // A successful Home response clears offline again: Home requests
-        // participate in connectivity like any other view.
+        // A successful section retry populates it and stays section-local.
         env.app.reload_home_section(HomeSection::Daily);
         let retry = requests_since(&mut env.api_cmds);
         assert_eq!(retry.len(), 1);
@@ -16964,6 +16984,193 @@ mod tests {
         assert!(!env.app.offline);
         assert_eq!(env.app.home.daily.error, None);
         assert!(env.app.home.daily.is_loaded());
+
+        // Even when another endpoint genuinely marked the shell offline, a
+        // Home success must not clear it.
+        env.app.handle_api_event(ApiEvent::Connectivity {
+            session_generation: 1,
+            offline: true,
+        });
+        assert!(env.app.offline);
+        env.app.reload_home_section(HomeSection::Discovery);
+        let discovery_retry = requests_since(&mut env.api_cmds);
+        assert_eq!(discovery_retry.len(), 1);
+        respond_ok(
+            &mut env.app,
+            discovery_retry[0].0,
+            ApiPayload::Playlists(vec![mix_playlist("x1", "Discovery 1")]),
+        );
+        assert!(
+            env.app.offline,
+            "a Home success must not clear a genuine offline state"
+        );
+        assert!(env.app.home.discovery.is_loaded());
+        assert!(env.app.home.discovery.error.is_none());
+
+        // Non-Home endpoints keep their existing connectivity behavior:
+        // a Library transport failure marks offline and its success clears it.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.open_library_tab(LibraryTab::Tracks);
+        let lib = requests_since(&mut env2.api_cmds);
+        let fav_req = req_id_for(&lib, |r| matches!(r, ApiRequest::FavoriteTracks));
+        respond_err(
+            &mut env2.app,
+            fav_req,
+            ApiError::Transport("library down".into()),
+        );
+        assert!(
+            env2.app.offline,
+            "non-Home transport failures still update connectivity"
+        );
+        assert!(env2.app.library.errors[LibraryTab::Tracks.index()].is_some());
+        env2.app.retry_library_tab(LibraryTab::Tracks);
+        let lib_retry = requests_since(&mut env2.api_cmds);
+        let fav_retry = req_id_for(&lib_retry, |r| matches!(r, ApiRequest::FavoriteTracks));
+        respond_ok(
+            &mut env2.app,
+            fav_retry,
+            ApiPayload::FavoriteTracks(FavoriteTracks::default()),
+        );
+        assert!(
+            !env2.app.offline,
+            "non-Home success still clears a transport offline state"
+        );
+        assert!(env2.app.library.loaded[LibraryTab::Tracks.index()]);
+    }
+
+    #[test]
+    fn home_transport_error_does_not_mark_offline_or_enter_reconnect_pending_in_refresh_margin() {
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let start = Utc::now();
+        let mut cfg = signed_in_config();
+        cfg.expires_at = Some((start + TimeDelta::seconds(120)).to_rfc3339());
+        let mut env = test_playback_env(&dir, cfg);
+        let clock_now = Arc::new(StdMutex::new(start));
+        let clock_value = clock_now.clone();
+        let clock: ClockFn = Arc::new(move || {
+            *clock_value
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+        env.app.set_clock_for_tests(clock);
+        let strings = i18n::strings(env.app.lang);
+
+        env.app.load_home();
+        let requests = requests_since(&mut env.api_cmds);
+        assert_eq!(requests.len(), 3);
+        let daily_req = req_id_for(&requests, |r| matches!(r, ApiRequest::DailyMixes));
+        let _discovery_req = req_id_for(&requests, |r| matches!(r, ApiRequest::DiscoveryMixes));
+        let _releases_req = req_id_for(&requests, |r| matches!(r, ApiRequest::NewReleaseMixes));
+
+        // Advance the clock inside the stored token's 60 s refresh margin:
+        // online usage remains valid, but an offline flip would now move the
+        // app to reconnect-pending (Login) on the next poll.
+        *clock_now
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = start + TimeDelta::seconds(90);
+        assert!(env.app.signed_in());
+        assert!(env.app.session_usable());
+        assert!(!env.app.offline);
+
+        // An active Home mix timing out is a section-local failure only.
+        respond_err(
+            &mut env.app,
+            daily_req,
+            ApiError::Transport("mix endpoint timeout".into()),
+        );
+        assert!(
+            !env.app.offline,
+            "Home transport failure must not set the shared offline flag"
+        );
+        assert!(env.app.session_active, "session stays active");
+        assert!(!env.app.session_reconnecting);
+        assert!(env.app.session_usable());
+        assert!(!crate::ui::shell::shows_login(
+            &env.app.view,
+            env.app.session_usable()
+        ));
+        assert!(!env.app.home.daily.loading);
+        assert_eq!(
+            env.app.home.daily.error.as_deref(),
+            Some(strings.home_load_failed)
+        );
+        assert!(env.app.home.daily.data.is_none());
+
+        // Rendering the full shell runs poll_session_expiry: the Home failure
+        // must not replace signed-in Home with reconnect-pending Login, and
+        // the section's localized error + Retry stay visible.
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1000.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            crate::ui::shell::show(ui, &mut env.app);
+        });
+        let texts = {
+            fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        };
+        output.drop_without_applying_deltas();
+        assert!(
+            texts.iter().any(|text| text == strings.home_greeting),
+            "shell must keep rendering signed-in Home: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == strings.home_load_failed),
+            "section-local error must stay visible: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == strings.common_retry),
+            "section Retry must stay reachable: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == strings.login_title),
+            "reconnect-pending Login must not replace Home: {texts:?}"
+        );
+        assert!(!env.app.offline);
+        assert!(env.app.session_active);
+        assert!(!env.app.session_reconnecting);
+        assert!(env.app.session_usable());
+        assert_eq!(env.app.login, LoginUiState::Idle);
+
+        // The section-local Retry works without any session recovery flow.
+        env.app.reload_home_section(HomeSection::Daily);
+        let retry = requests_since(&mut env.api_cmds);
+        assert_eq!(retry.len(), 1);
+        assert!(matches!(retry[0].1, ApiRequest::DailyMixes));
+        assert!(env.app.home.daily.loading);
+        assert_eq!(env.app.home.daily.error, None);
+        respond_ok(
+            &mut env.app,
+            retry[0].0,
+            ApiPayload::Playlists(vec![mix_playlist("d1", "Daily Mix 1")]),
+        );
+        assert!(env.app.home.daily.is_loaded());
+        assert!(!env.app.home.daily.loading);
+        assert!(env.app.home.daily.error.is_none());
+        assert!(!env.app.offline);
+        assert!(env.app.session_usable());
     }
 
     #[test]
@@ -17002,7 +17209,9 @@ mod tests {
             Some(releases_req)
         );
 
-        // Fresh env: active request ids gate connectivity and state updates.
+        // Fresh env: Home kinds never update session-wide connectivity, whether
+        // active or superseded/stale, while state updates stay gated by the
+        // active request ids.
         let dir2 = tempfile::tempdir().unwrap();
         let mut env2 = test_playback_env(&dir2, signed_in_config());
         env2.app.load_home();
@@ -17012,7 +17221,8 @@ mod tests {
         let releases2 = req_id_for(&active, |r| matches!(r, ApiRequest::NewReleaseMixes));
 
         assert!(
-            env2.app
+            !env2
+                .app
                 .response_updates_connectivity(daily2, &Some(PendingKind::DailyMixes))
         );
         assert!(
@@ -17021,7 +17231,8 @@ mod tests {
                 .response_updates_connectivity(999, &Some(PendingKind::DailyMixes))
         );
         assert!(
-            env2.app
+            !env2
+                .app
                 .response_updates_connectivity(discovery2, &Some(PendingKind::DiscoveryMixes))
         );
         assert!(
@@ -17030,7 +17241,8 @@ mod tests {
                 .response_updates_connectivity(999, &Some(PendingKind::DiscoveryMixes))
         );
         assert!(
-            env2.app
+            !env2
+                .app
                 .response_updates_connectivity(releases2, &Some(PendingKind::NewReleaseMixes))
         );
         assert!(
@@ -17272,9 +17484,12 @@ mod tests {
         assert!(env.app.home.discovery.loading);
         assert!(env.app.home.new_releases.loading);
 
+        let strings = i18n::strings(env.app.lang);
+
         // Daily reload dropped by the gate: pending released, active slot
         // cleared, loading settled, cached data preserved, dropped payload not
-        // applied, no bogus error, no connectivity change.
+        // applied, and a retryable error keeps the inline Retry reachable for
+        // the cached section.
         env.app.handle_api_event(ApiEvent::Response {
             id: daily_reload,
             session_generation: 1,
@@ -17286,11 +17501,16 @@ mod tests {
         assert!(!env.app.pending.contains_key(&daily_reload));
         assert_eq!(env.app.home_active[HomeSection::Daily.index()], None);
         assert!(!env.app.home.daily.loading);
-        assert!(env.app.home.daily.error.is_none());
+        assert_eq!(
+            env.app.home.daily.error.as_deref(),
+            Some(strings.home_load_failed),
+            "a cached section dropped by the gate must keep an inline Retry path"
+        );
         assert_eq!(env.app.home.daily.data.as_ref().unwrap()[0].uuid, "cached");
         assert!(env.app.home.daily.is_loaded());
 
-        // Discovery initial load dropped by the gate: no data, no error.
+        // Discovery initial load dropped by the gate: no data, and no error so
+        // it stays eligible for automatic loading once the session is usable.
         env.app.handle_api_event(ApiEvent::Response {
             id: discovery_initial,
             session_generation: 1,
@@ -17308,8 +17528,9 @@ mod tests {
             "dropped payload is not applied"
         );
 
-        // New Releases initial load dropped with a transport error: the gate
-        // drop is not a section failure and must not flip connectivity.
+        // New Releases initial load dropped with a transport error: without
+        // data it stays error-free and eligible for automatic retry, and the
+        // gate drop does not change connectivity either.
         env.app.handle_api_event(ApiEvent::Response {
             id: releases_initial,
             session_generation: 1,
@@ -17320,7 +17541,7 @@ mod tests {
         assert!(!env.app.home.new_releases.loading);
         assert!(
             env.app.home.new_releases.error.is_none(),
-            "gate drop must not record a bogus section error"
+            "an uncached gate drop must not record an error"
         );
         assert!(env.app.home.new_releases.data.is_none());
         assert!(
@@ -17330,8 +17551,8 @@ mod tests {
         assert!(env.app.home_active.iter().all(Option::is_none));
 
         // Restoring a usable signed-in state (cancel the login form) lets the
-        // missing sections load again and the cached section be retried:
-        // nothing stays skipped as permanently loading.
+        // render-time guard automatically re-dispatch the error-free uncached
+        // sections, while the cached section keeps its inline error for Retry.
         env.app.cancel_login();
         assert!(matches!(
             env.api_cmds.try_recv(),
@@ -17343,7 +17564,7 @@ mod tests {
             result: Err(LOGIN_CANCELLED_CODE.to_owned()),
         });
         assert!(env.app.signed_in());
-        env.app.load_home();
+        env.app.ensure_home_loaded();
         let retry = requests_since(&mut env.api_cmds);
         assert_eq!(retry.len(), 2, "missing sections re-dispatch: {retry:?}");
         let discovery_retry = req_id_for(&retry, |r| matches!(r, ApiRequest::DiscoveryMixes));
@@ -17354,16 +17575,25 @@ mod tests {
             !env.app.home.daily.loading,
             "cached section stays settled until explicitly retried"
         );
+        assert_eq!(
+            env.app.home.daily.error.as_deref(),
+            Some(strings.home_load_failed),
+            "inline Retry remains available for the cached section"
+        );
         assert!(env.app.home.discovery.error.is_none());
         assert!(env.app.home.new_releases.error.is_none());
 
-        // Forced Retry on the cached section works again too (the gate drop
-        // did not leave it stuck loading).
+        // Forced Retry on the cached section clears its error, reloads while
+        // keeping cached data, and works again (not stuck loading).
         env.app.reload_home_section(HomeSection::Daily);
         let daily_retry = requests_since(&mut env.api_cmds);
         assert_eq!(daily_retry.len(), 1);
         assert!(matches!(daily_retry[0].1, ApiRequest::DailyMixes));
         assert!(env.app.home.daily.loading);
+        assert!(
+            env.app.home.daily.error.is_none(),
+            "starting Retry clears the inline error"
+        );
         assert_eq!(env.app.home.daily.data.as_ref().unwrap()[0].uuid, "cached");
 
         respond_ok(

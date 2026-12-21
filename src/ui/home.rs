@@ -331,8 +331,8 @@ mod tests {
     use super::*;
     use eframe::egui::{Pos2, Rect, Shape};
 
-    use crate::api::ApiHandle;
     use crate::api::worker::{ApiRequest, WorkerCmd};
+    use crate::api::{ApiError, ApiEvent, ApiHandle, ApiPayload, LOGIN_CANCELLED_CODE};
     use crate::app::{HomeState, LoadState, LoginUiState};
     use crate::config::{APP_DIR, Config, ConfigWriter, Paths};
     use crate::i18n::Language;
@@ -639,6 +639,98 @@ mod tests {
             env.app.home.daily.data.is_some(),
             "cached data stays while the forced reload is in flight"
         );
+    }
+
+    #[test]
+    fn home_gate_dropped_cached_reload_shows_inline_retry_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_app(&dir);
+        let message = i18n::strings(env.app.lang).home_load_failed.to_owned();
+        env.app.home = HomeState {
+            daily: LoadState {
+                data: None,
+                loading: false,
+                error: None,
+            },
+            discovery: loaded(vec![]),
+            new_releases: loaded(vec![]),
+        };
+
+        // Daily loads cached data; then a forced reload is in flight.
+        env.app.load_home();
+        let mut daily_req = None;
+        while let Ok(WorkerCmd::Request { id, req }) = env.cmds.try_recv() {
+            match req {
+                ApiRequest::DailyMixes => daily_req = Some(id),
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+        let daily_req = daily_req.expect("DailyMixes initial request");
+        env.app.handle_api_event(ApiEvent::Response {
+            id: daily_req,
+            session_generation: 1,
+            result: Ok(ApiPayload::Playlists(vec![mix("cached", "Cached Daily")])),
+        });
+        assert!(env.app.home.daily.is_loaded());
+        env.app.reload_home_section(HomeSection::Daily);
+        let mut daily_reload = None;
+        while let Ok(WorkerCmd::Request { id, req }) = env.cmds.try_recv() {
+            match req {
+                ApiRequest::DailyMixes => daily_reload = Some(id),
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+        let daily_reload = daily_reload.expect("DailyMixes reload request");
+
+        // Starting a device login makes the response gate drop the in-flight
+        // reload: the cached section settles with a retryable error.
+        env.app.begin_login();
+        env.app.handle_api_event(ApiEvent::Response {
+            id: daily_reload,
+            session_generation: 1,
+            result: Err(ApiError::Transport("gate dropped".into())),
+        });
+        assert!(!env.app.home.daily.loading);
+        assert_eq!(env.app.home.daily.error.as_deref(), Some(message.as_str()));
+        assert_eq!(env.app.home.daily.data.as_ref().unwrap()[0].uuid, "cached");
+
+        // Restore signed-in state and clear the login worker commands.
+        env.app.cancel_login();
+        let attempt = env.app.login_attempt.expect("login attempt");
+        env.app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: attempt,
+            result: Err(LOGIN_CANCELLED_CODE.to_owned()),
+        });
+        assert!(env.app.signed_in());
+        while env.cmds.try_recv().is_ok() {}
+
+        // The cached card and inline error banner with Retry are rendered.
+        let ctx = egui::Context::default();
+        let output = run_frame(&ctx, &mut env.app, screen_input());
+        let texts = rendered_texts(&output);
+        let retry_pos = text_center(&output, "Retry").expect("inline Retry button rendered");
+        output.drop_without_applying_deltas();
+        assert!(has(&texts, "Cached Daily"), "{texts:?}");
+        assert!(has(&texts, &message), "{texts:?}");
+        assert!(
+            env.cmds.try_recv().is_err(),
+            "inline Retry waits for an explicit click"
+        );
+
+        // Clicking Retry clears the error, keeps cached data and reloads Daily.
+        let press = run_frame(&ctx, &mut env.app, point_input(retry_pos, true));
+        press.drop_without_applying_deltas();
+        let release = run_frame(&ctx, &mut env.app, point_input(retry_pos, false));
+        release.drop_without_applying_deltas();
+        let mut requests = Vec::new();
+        while let Ok(WorkerCmd::Request { req, .. }) = env.cmds.try_recv() {
+            requests.push(req);
+        }
+        assert_eq!(requests.len(), 1, "unexpected requests: {requests:?}");
+        assert!(matches!(requests[0], ApiRequest::DailyMixes));
+        assert!(env.app.home.daily.loading);
+        assert!(env.app.home.daily.error.is_none());
+        assert_eq!(env.app.home.daily.data.as_ref().unwrap()[0].uuid, "cached");
     }
 
     #[test]
