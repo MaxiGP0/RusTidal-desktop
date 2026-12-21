@@ -546,6 +546,26 @@ pub fn show_artist_row(ui: &mut egui::Ui, app: &mut App, artist: &Artist) -> boo
 /// right-click shared playlist menu. Returns true when double-clicked or
 /// activated with Enter.
 pub fn show_playlist_row(ui: &mut egui::Ui, app: &mut App, playlist: &Playlist) -> bool {
+    show_playlist_row_inner(ui, app, playlist, None)
+}
+
+/// Playlist row variant that appends a localized kind label to the subtitle
+/// (used by the Playlists list view: Owned / Saved / From Tidal).
+pub fn show_playlist_row_with_kind(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    playlist: &Playlist,
+    kind_label: &str,
+) -> bool {
+    show_playlist_row_inner(ui, app, playlist, Some(kind_label))
+}
+
+fn show_playlist_row_inner(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    playlist: &Playlist,
+    kind_label: Option<&str>,
+) -> bool {
     let strings = i18n::strings(app.lang);
     let (rect, row) = allocate_row(ui, MEDIA_ROW_HEIGHT);
     let mut child = row_contents(ui, rect, ("playlist", playlist.uuid.as_str()));
@@ -560,7 +580,7 @@ pub fn show_playlist_row(ui: &mut egui::Ui, app: &mut App, playlist: &Playlist) 
         MEDIA_COVER_PX,
         f32::from(theme::RADIUS_SM),
     );
-    let subtitle = playlist
+    let count = playlist
         .number_of_tracks
         .map(|count| {
             strings
@@ -568,6 +588,12 @@ pub fn show_playlist_row(ui: &mut egui::Ui, app: &mut App, playlist: &Playlist) 
                 .replace("{count}", &count.to_string())
         })
         .unwrap_or_default();
+    let subtitle = match (count.is_empty(), kind_label) {
+        (false, Some(label)) => format!("{count} · {label}"),
+        (true, Some(label)) => label.to_owned(),
+        (false, None) => count,
+        (true, None) => String::new(),
+    };
     two_line_text(&mut child, text_w, &playlist.title, &subtitle, 14.0, 12.5);
     let mut more = MoreTrigger {
         clicked: false,
@@ -1701,7 +1727,7 @@ mod tests {
         output.drop_without_applying_deltas();
         let output = run_row_frame(&ctx2, plain_input(), &mut app2, playlist_draw);
         let texts = rendered_texts(&output);
-        for expected in ["Open", "Play", "Shuffle"] {
+        for expected in ["Open", "Save", "Copy Tidal link"] {
             assert!(
                 texts.iter().any(|text| text == expected),
                 "playlist overflow menu missing {expected:?}: {texts:?}"
@@ -1894,7 +1920,7 @@ mod tests {
         let output = open_first_overflow(&ctx4, &mut app4, draw_playlists);
         let texts = rendered_texts(&output);
         assert!(
-            texts.iter().any(|text| text == "Shuffle"),
+            texts.iter().any(|text| text == "Copy Tidal link"),
             "playlist menu must open: {texts:?}"
         );
         output.drop_without_applying_deltas();
@@ -1902,7 +1928,7 @@ mod tests {
         let output = run_row_frame(&ctx4, plain_input(), &mut app4, draw_playlists);
         let texts = rendered_texts(&output);
         assert!(
-            !texts.iter().any(|text| text == "Shuffle"),
+            !texts.iter().any(|text| text == "Copy Tidal link"),
             "shifted playlist row must not inherit the removed row's popup: {texts:?}"
         );
         assert!(has_text(&texts, "Focus"));

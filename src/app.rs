@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::api::{
-    Album, AlbumKind, ApiError, ApiEvent, ApiHandle, ApiPayload, ApiRequest, Artist, ArtistProfile,
-    ClockFn, FavoriteAlbums, FavoriteArtists, FavoriteTracks, INITIAL_SESSION_GENERATION,
-    LOGIN_CANCELLED_CODE, Playlist, PlaylistKind, RequestId, SearchKind, StreamInfo, TokenUpdate,
-    Track, spawn_api_worker, system_clock,
+    AddOutcome, Album, AlbumKind, ApiError, ApiEvent, ApiHandle, ApiPayload, ApiRequest, Artist,
+    ArtistProfile, ClockFn, FavoriteAlbums, FavoriteArtists, FavoriteTracks,
+    INITIAL_SESSION_GENERATION, LOGIN_CANCELLED_CODE, Playlist, PlaylistKind, PlaylistPage,
+    RequestId, SearchKind, StreamInfo, TokenUpdate, Track, spawn_api_worker, system_clock,
 };
 use crate::config::{
     self, Config, ConfigWriter, CredentialBinding, Paths, RepeatMode, RightPanelTab, SortKey,
@@ -158,6 +158,57 @@ pub struct AlbumDetailState {
     pub loading: bool,
     pub error: Option<String>,
     pub tracks_error: Option<String>,
+}
+
+/// Loaded state of the playlist/mix detail view (`View::Playlist`).
+#[derive(Clone, Debug, Default)]
+pub struct PlaylistDetailState {
+    pub uuid: String,
+    pub kind: Option<PlaylistKind>,
+    pub title: String,
+    pub cover: Option<String>,
+    pub description: Option<String>,
+    pub total: u32,
+    pub tracks: Vec<Track>,
+    pub next: Option<String>,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub error: Option<String>,
+    pub owned: bool,
+    pub saved: bool,
+}
+
+/// State of the add-to-playlist picker modal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlaylistPickerState {
+    pub open: bool,
+    pub track_id: Option<u64>,
+    pub new_name: String,
+    pub busy: bool,
+}
+
+/// Draft state of the rename-playlist dialog.
+#[derive(Clone, Debug)]
+pub struct PlaylistRenameDialog {
+    pub uuid: String,
+    pub name: String,
+}
+
+/// Target of the delete-playlist confirmation dialog.
+#[derive(Clone, Debug)]
+pub struct PlaylistDeleteDialog {
+    pub uuid: String,
+    pub title: String,
+}
+
+/// Playlist creation/rename/delete dialogs, rendered as global modals.
+#[derive(Clone, Debug, Default)]
+pub struct PlaylistDialogs {
+    pub create_open: bool,
+    pub create_name: String,
+    pub create_focus: bool,
+    pub rename: Option<PlaylistRenameDialog>,
+    pub delete: Option<PlaylistDeleteDialog>,
 }
 
 /// Loaded state of the artist detail view (`View::Artist`).
@@ -331,6 +382,47 @@ pub enum PendingKind {
     },
     ArtistBio(u64),
     RadioTracks,
+    PlaylistDetail {
+        uuid: String,
+    },
+    PlaylistTracks {
+        uuid: String,
+        append: bool,
+    },
+    MixTracks {
+        mix_id: String,
+        append: bool,
+    },
+    CreatePlaylist {
+        name: String,
+        then_add_track: Option<u64>,
+    },
+    RenamePlaylist {
+        uuid: String,
+        name: String,
+    },
+    DeletePlaylist {
+        uuid: String,
+    },
+    AddToPlaylist {
+        uuid: String,
+        track_id: u64,
+    },
+    RemoveFromPlaylist {
+        uuid: String,
+        track_id: u64,
+        item_id: String,
+    },
+    MovePlaylistItem {
+        uuid: String,
+        track_id: u64,
+        item_id: String,
+        before_item_id: Option<String>,
+    },
+    SetPlaylistSaved {
+        uuid: String,
+        saved: bool,
+    },
 }
 
 /// Entity addressed by a favorite/follow mutation coordinator entry.
@@ -698,6 +790,56 @@ pub struct App {
     pub artist_detail: ArtistDetailState,
     /// Track waiting for the Task 16 "add to playlist" picker.
     pub pending_add_to_playlist: Option<u64>,
+    /// Playlist/mix detail view state (`View::Playlist`).
+    pub playlist_detail: PlaylistDetailState,
+    /// Add-to-playlist picker modal state.
+    pub playlist_picker: PlaylistPickerState,
+    /// Create/rename/delete playlist dialogs.
+    pub playlist_dialogs: PlaylistDialogs,
+    /// Active `Playlist` metadata request for the current detail.
+    playlist_detail_request: Option<RequestId>,
+    /// Active `PlaylistTracks`/`MixTracks` request for the current detail.
+    playlist_tracks_request: Option<RequestId>,
+    /// Active `MovePlaylistItem` request and its target playlist. Preserved
+    /// across detail reopens until the move response arrives so a confirmed or
+    /// uncertain move still bumps the revision and refreshes the reopened view.
+    playlist_move_request: Option<(RequestId, String)>,
+    /// Playlists whose loaded tracks may be a pre-edit snapshot (confirmed
+    /// move/remove/add awaiting an authoritative first page). Cleared only when
+    /// a fresh full tracks page succeeds for that uuid, never on failure,
+    /// disconnect or reopen.
+    playlist_tracks_stale: HashSet<String>,
+    /// Request id owning `playlist_picker.busy` (create+add or picker add).
+    playlist_picker_request: Option<RequestId>,
+    /// Owned playlists whose deletion outcome was unknown and await an
+    /// authoritative playlist/ownership reload to reconcile. Every accepted
+    /// delete is preserved independently until a fresh snapshot settles it.
+    playlist_delete_unconfirmed: HashSet<String>,
+    /// Per-source playlist detail errors; `playlist_detail.error` mirrors
+    /// metadata.or(tracks).or(load-more) so a success clears only its own
+    /// source regardless of response order.
+    playlist_meta_error: Option<String>,
+    playlist_tracks_error: Option<String>,
+    playlist_more_error: Option<String>,
+    /// Per-playlist tracks revision bumped on track mutations (remove/move/
+    /// add) for the target playlist; tracks pages captured an older revision
+    /// are discarded and an authoritative reload is scheduled.
+    playlist_tracks_revs: HashMap<String, u64>,
+    /// Tracks revision captured when the active page request was issued.
+    playlist_tracks_load_rev: u64,
+    /// True once a `UserPlaylists` snapshot has been received for this session
+    /// (so collection membership can be trusted even while owned ids reload).
+    playlists_collection_loaded: bool,
+    /// Active library `UserPlaylists` request id (stale responses ignored).
+    playlists_meta_request: Option<RequestId>,
+    /// True when the current Playlists library load discarded a snapshot
+    /// (stale mutation revision or superseded request); `finish_playlists_load`
+    /// then skips sync/reconciliation and starts a fresh authoritative reload.
+    playlists_load_discarded: bool,
+    /// Playlist mutation revision captured when the newest `OwnedPlaylistIds`
+    /// request was issued; older/completed snapshots are discarded when the
+    /// revision moved (playlist mutation happened in between).
+    owned_ids_load_rev: u64,
     /// Newest radio request id whose response may still replace the queue.
     /// Cleared when a newer radio starts or the user selects other playback.
     radio_intent: Option<RequestId>,
@@ -957,6 +1099,24 @@ impl App {
             album_detail: AlbumDetailState::default(),
             artist_detail: ArtistDetailState::default(),
             pending_add_to_playlist: None,
+            playlist_detail: PlaylistDetailState::default(),
+            playlist_picker: PlaylistPickerState::default(),
+            playlist_dialogs: PlaylistDialogs::default(),
+            playlist_detail_request: None,
+            playlist_tracks_request: None,
+            playlist_move_request: None,
+            playlist_picker_request: None,
+            playlist_delete_unconfirmed: HashSet::new(),
+            playlist_meta_error: None,
+            playlist_tracks_error: None,
+            playlist_more_error: None,
+            playlist_tracks_revs: HashMap::new(),
+            playlist_tracks_load_rev: 0,
+            playlist_tracks_stale: HashSet::new(),
+            playlists_collection_loaded: false,
+            playlists_meta_request: None,
+            playlists_load_discarded: false,
+            owned_ids_load_rev: 0,
             album_detail_id: 0,
             album_requests: None,
             artist_requests: None,
@@ -1048,6 +1208,24 @@ impl App {
             album_detail: AlbumDetailState::default(),
             artist_detail: ArtistDetailState::default(),
             pending_add_to_playlist: None,
+            playlist_detail: PlaylistDetailState::default(),
+            playlist_picker: PlaylistPickerState::default(),
+            playlist_dialogs: PlaylistDialogs::default(),
+            playlist_detail_request: None,
+            playlist_tracks_request: None,
+            playlist_move_request: None,
+            playlist_picker_request: None,
+            playlist_delete_unconfirmed: HashSet::new(),
+            playlist_meta_error: None,
+            playlist_tracks_error: None,
+            playlist_more_error: None,
+            playlist_tracks_revs: HashMap::new(),
+            playlist_tracks_load_rev: 0,
+            playlist_tracks_stale: HashSet::new(),
+            playlists_collection_loaded: false,
+            playlists_meta_request: None,
+            playlists_load_discarded: false,
+            owned_ids_load_rev: 0,
             album_detail_id: 0,
             album_requests: None,
             artist_requests: None,
@@ -1139,6 +1317,7 @@ impl App {
         self.settle_search_on_worker_disconnect();
         self.settle_detail_on_worker_disconnect();
         self.settle_home_on_worker_disconnect();
+        self.settle_playlists_on_worker_disconnect();
         if !self.session_reconnecting {
             return;
         }
@@ -1360,6 +1539,16 @@ impl App {
                     self.load_artist(id, name);
                 }
             }
+            View::Playlists => self.load_library_tab(LibraryTab::Playlists),
+            View::Playlist { uuid, kind, title } => {
+                // Entering through `open_view` (Home cards, Library rows,
+                // Search activation, Back, direct view replacement) starts the
+                // detail load unless this retained detail already belongs to
+                // the same playlist (loaded or failed: Retry reloads it).
+                if self.playlist_detail.uuid != uuid {
+                    self.begin_playlist_detail(uuid, kind, title);
+                }
+            }
             _ => {}
         }
         if !matches!(self.view, View::Search) {
@@ -1500,6 +1689,7 @@ impl App {
     ///   re-dispatches the section once the session is usable again.
     fn abandon_dropped_response(&mut self, id: RequestId, kind: &Option<PendingKind>) {
         self.abandon_playback_request(id);
+        self.abandon_playlist_request(id, kind);
         let section = match kind {
             Some(PendingKind::DailyMixes) => HomeSection::Daily,
             Some(PendingKind::DiscoveryMixes) => HomeSection::Discovery,
@@ -2165,6 +2355,7 @@ impl App {
         self.album_detail = AlbumDetailState::default();
         self.artist_detail = ArtistDetailState::default();
         self.pending_add_to_playlist = None;
+        self.clear_playlist_state();
         self.album_detail_id = 0;
         self.album_requests = None;
         self.artist_requests = None;
@@ -2247,6 +2438,1548 @@ impl App {
                     | PendingKind::RadioTracks
             )
         });
+    }
+
+    // -----------------------------------------------------------------
+    // Playlists (list, detail, editing and add-to-playlist picker)
+    // -----------------------------------------------------------------
+
+    /// Resets playlist detail, picker, dialogs and pending playlist request
+    /// envelopes (sign-out, session expiry, fresh login adoption, failed login).
+    fn clear_playlist_state(&mut self) {
+        self.playlist_detail = PlaylistDetailState::default();
+        self.playlist_picker = PlaylistPickerState::default();
+        self.playlist_dialogs = PlaylistDialogs::default();
+        self.pending_add_to_playlist = None;
+        self.playlist_detail_request = None;
+        self.playlist_tracks_request = None;
+        self.playlist_move_request = None;
+        self.playlist_picker_request = None;
+        self.playlist_delete_unconfirmed.clear();
+        self.playlist_meta_error = None;
+        self.playlist_tracks_error = None;
+        self.playlist_more_error = None;
+        self.playlist_tracks_revs.clear();
+        self.playlist_tracks_load_rev = 0;
+        self.playlist_tracks_stale.clear();
+        self.pending
+            .retain(|_, kind| !is_playlist_pending_kind(kind));
+    }
+
+    /// True when the open playlist's retained tracks must not be consumed by
+    /// playback/queue actions: a confirmed edit awaits its authoritative
+    /// refresh, a track mutation is still in flight, or a refresh failed.
+    pub fn playlist_tracks_is_stale(&self, uuid: &str) -> bool {
+        self.playlist_tracks_stale.contains(uuid)
+            || self.pending.values().any(|kind| match kind {
+                PendingKind::MovePlaylistItem { uuid: pending, .. }
+                | PendingKind::RemoveFromPlaylist { uuid: pending, .. }
+                | PendingKind::AddToPlaylist { uuid: pending, .. } => pending == uuid,
+                _ => false,
+            })
+    }
+
+    /// Marks `uuid`'s retained tracks as pre-edit/stale until an authoritative
+    /// first page succeeds.
+    pub(crate) fn mark_playlist_tracks_stale(&mut self, uuid: &str) {
+        self.playlist_tracks_stale.insert(uuid.to_owned());
+    }
+
+    /// Clears the stale block for `uuid` (authoritative refresh success or a
+    /// reconciled still-existing playlist after an uncertain delete).
+    pub(crate) fn clear_playlist_tracks_stale(&mut self, uuid: &str) {
+        self.playlist_tracks_stale.remove(uuid);
+    }
+
+    /// Mirrors the per-source playlist detail errors into the public `error`
+    /// field: metadata failure wins over tracks/load-more failures, and a
+    /// success in one source can never clear another source's error.
+    fn sync_playlist_detail_error(&mut self) {
+        self.playlist_detail.error = self
+            .playlist_meta_error
+            .clone()
+            .or_else(|| self.playlist_tracks_error.clone())
+            .or_else(|| self.playlist_more_error.clone());
+    }
+
+    /// Current tracks mutation revision for `uuid` (per-playlist so a
+    /// mutation on another playlist never invalidates this playlist's pages).
+    fn playlist_tracks_rev(&self, uuid: &str) -> u64 {
+        self.playlist_tracks_revs.get(uuid).copied().unwrap_or(0)
+    }
+
+    fn bump_playlist_tracks_rev(&mut self, uuid: &str) {
+        let entry = self
+            .playlist_tracks_revs
+            .entry(uuid.to_owned())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    /// Settles in-flight playlist loads/mutations and picker/dialog busy state
+    /// when the API worker disappears: loading details surface a retryable
+    /// error (preserving loaded tracks), pending entries are released and no
+    /// spinner or picker busy flag can remain stuck.
+    fn settle_playlists_on_worker_disconnect(&mut self) {
+        let strings = i18n::strings(self.lang);
+        // Pending deletes whose result was lost with the worker are
+        // outcome-unknown: keep every UUID for authoritative reconciliation and
+        // surface a retryable/uncertain state instead of silently dropping it.
+        let pending_deletes: Vec<String> = self
+            .pending
+            .values()
+            .filter_map(|kind| match kind {
+                PendingKind::DeletePlaylist { uuid } => Some(uuid.clone()),
+                _ => None,
+            })
+            .collect();
+        for uuid in &pending_deletes {
+            self.playlist_delete_unconfirmed.insert(uuid.clone());
+            self.bump_playlist_tracks_rev(uuid);
+            if self.playlist_detail.uuid == *uuid {
+                self.mark_playlist_tracks_stale(uuid);
+                if self.playlist_meta_error.is_none() {
+                    self.playlist_meta_error = Some(strings.playlist_unconfirmed.to_owned());
+                }
+            }
+        }
+        if !pending_deletes.is_empty() {
+            self.bump_playlist_mutation_rev();
+            let index = LibraryTab::Playlists.index();
+            if self.library.errors[index].is_none() {
+                self.library.errors[index] = Some(strings.playlist_unconfirmed.to_owned());
+            }
+            self.toast(ToastLevel::Error, strings.playlist_unconfirmed);
+        }
+        // A pending move whose result was lost with the worker is also
+        // outcome-unknown: keep the retained order blocked/stale with a
+        // retryable error until a fresh authoritative page succeeds.
+        if let Some((_, pending_uuid)) = self.playlist_move_request.take() {
+            self.bump_playlist_tracks_rev(&pending_uuid);
+            if self.playlist_detail.uuid == pending_uuid {
+                self.mark_playlist_tracks_stale(&pending_uuid);
+                if self.playlist_tracks_error.is_none() && self.playlist_more_error.is_none() {
+                    self.playlist_tracks_error = Some(strings.playlist_unconfirmed.to_owned());
+                }
+            }
+        }
+        let had_detail_request = self.playlist_detail_request.is_some();
+        let had_tracks_request = self.playlist_tracks_request.is_some();
+        if had_detail_request && self.playlist_meta_error.is_none() {
+            self.playlist_meta_error = Some(strings.playlist_load_failed.to_owned());
+        }
+        if self.playlist_detail.loading || had_tracks_request {
+            self.playlist_detail.loading = false;
+            self.playlist_detail.loading_more = false;
+            if self.playlist_tracks_error.is_none() && self.playlist_more_error.is_none() {
+                let message = if self.playlist_detail.tracks.is_empty() {
+                    strings.playlist_load_failed
+                } else {
+                    strings.playlist_tracks_load_failed
+                };
+                self.playlist_tracks_error = Some(message.to_owned());
+            }
+        }
+        self.sync_playlist_detail_error();
+        self.playlist_detail_request = None;
+        self.playlist_tracks_request = None;
+        self.playlist_move_request = None;
+        self.playlist_picker_request = None;
+        self.playlist_picker.busy = false;
+        self.pending
+            .retain(|_, kind| !is_playlist_pending_kind(kind));
+    }
+
+    /// Settles a playlist response dropped by the session gate (stale
+    /// generation or an unresolved login form): matching active request ids
+    /// release their flags/errors so nothing spins forever.
+    fn abandon_playlist_request(&mut self, id: RequestId, kind: &Option<PendingKind>) {
+        let strings = i18n::strings(self.lang);
+        match kind {
+            Some(PendingKind::PlaylistDetail { uuid })
+                if self.playlist_detail.uuid == *uuid
+                    && self.playlist_detail_request == Some(id) =>
+            {
+                self.playlist_detail_request = None;
+                if self.playlist_tracks_request.is_none() {
+                    self.playlist_detail.loading = false;
+                }
+                if self.playlist_meta_error.is_none() {
+                    self.playlist_meta_error = Some(strings.playlist_load_failed.to_owned());
+                }
+                self.sync_playlist_detail_error();
+            }
+            Some(PendingKind::PlaylistTracks { uuid, append })
+                if self.playlist_detail.uuid == *uuid
+                    && self.playlist_tracks_request == Some(id) =>
+            {
+                self.playlist_tracks_request = None;
+                self.playlist_detail.loading = false;
+                self.playlist_detail.loading_more = false;
+                if *append {
+                    if self.playlist_more_error.is_none() {
+                        self.playlist_more_error =
+                            Some(strings.playlist_tracks_load_failed.to_owned());
+                    }
+                } else if self.playlist_tracks_error.is_none() {
+                    let message = if self.playlist_detail.tracks.is_empty() {
+                        strings.playlist_load_failed
+                    } else {
+                        strings.playlist_tracks_load_failed
+                    };
+                    self.playlist_tracks_error = Some(message.to_owned());
+                }
+                self.sync_playlist_detail_error();
+            }
+            Some(PendingKind::MixTracks { mix_id, append })
+                if self.playlist_detail.uuid == *mix_id
+                    && self.playlist_tracks_request == Some(id) =>
+            {
+                self.playlist_tracks_request = None;
+                self.playlist_detail.loading = false;
+                self.playlist_detail.loading_more = false;
+                if *append {
+                    if self.playlist_more_error.is_none() {
+                        self.playlist_more_error =
+                            Some(strings.playlist_tracks_load_failed.to_owned());
+                    }
+                } else if self.playlist_tracks_error.is_none() {
+                    self.playlist_tracks_error =
+                        Some(strings.playlist_tracks_load_failed.to_owned());
+                }
+                self.sync_playlist_detail_error();
+            }
+            Some(PendingKind::MovePlaylistItem { uuid, .. })
+                if self.playlist_move_request.as_ref().is_some_and(
+                    |(pending_id, pending_uuid)| *pending_id == id && pending_uuid == uuid,
+                ) =>
+            {
+                self.bump_playlist_tracks_rev(uuid);
+                let detail_matches = self.playlist_detail.uuid == *uuid;
+                self.playlist_move_request = None;
+                if detail_matches {
+                    self.mark_playlist_tracks_stale(uuid);
+                    if self.playlist_tracks_error.is_none() && self.playlist_more_error.is_none() {
+                        self.playlist_tracks_error = Some(strings.playlist_unconfirmed.to_owned());
+                        self.sync_playlist_detail_error();
+                    }
+                }
+            }
+            Some(PendingKind::AddToPlaylist { .. })
+            | Some(PendingKind::CreatePlaylist {
+                then_add_track: Some(_),
+                ..
+            }) if self.playlist_picker_request == Some(id) => {
+                self.playlist_picker_request = None;
+                self.playlist_picker.busy = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// True once collection membership for `uuid` can be trusted (library
+    /// Playlists tab loaded or a user-playlists snapshot arrived or the
+    /// playlist is already present in the collection).
+    pub fn playlist_saved_known(&self, uuid: &str) -> bool {
+        self.playlists_collection_loaded
+            || self.library.loaded[LibraryTab::Playlists.index()]
+            || self.library.playlists.iter().any(|p| p.uuid == uuid)
+    }
+
+    /// True while a move/reorder or authoritative tracks refresh is in flight
+    /// for the open playlist; owned track controls are disabled meanwhile.
+    pub fn playlist_move_busy(&self) -> bool {
+        self.playlist_move_request.is_some() || self.playlist_tracks_request.is_some()
+    }
+
+    /// Opens `View::Playlist` and starts loading its detail:
+    /// - Mix: only `MixTracks { mix_id }` (no metadata, no membership lookup);
+    /// - anything else: `Playlist { uuid }` + first `PlaylistTracks` page, plus
+    ///   the library Playlists membership load (guarded, ordering-safe) so
+    ///   `saved`/`owned` come from authoritative lists.
+    ///
+    /// Re-opening the playlist already on screen restarts the load (Retry).
+    pub fn open_playlist(&mut self, uuid: String, kind: PlaylistKind, title: String) {
+        self.begin_playlist_detail(uuid.clone(), kind, title.clone());
+        let same_playlist_on_screen =
+            matches!(&self.view, View::Playlist { uuid: current, .. } if *current == uuid);
+        let view = View::Playlist { uuid, kind, title };
+        if self.view == view {
+            self.search.focused = false;
+        } else if same_playlist_on_screen {
+            // Retry/reopen of the playlist already on screen with a different
+            // display title: replace the view in place, never push a duplicate.
+            self.view = view;
+            self.search.focused = false;
+        } else {
+            self.open_view(view);
+        }
+    }
+
+    fn begin_playlist_detail(&mut self, uuid: String, kind: PlaylistKind, title: String) {
+        let strings = i18n::strings(self.lang);
+        self.playlist_detail_request = None;
+        self.playlist_tracks_request = None;
+        // `playlist_move_request` is intentionally preserved across reopens so
+        // a move that settles later still bumps revisions and refreshes this
+        // reopened detail.
+        self.playlist_meta_error = None;
+        self.playlist_tracks_error = None;
+        self.playlist_more_error = None;
+        self.playlist_tracks_load_rev = self.playlist_tracks_rev(&uuid);
+        let owned = kind == PlaylistKind::Yours || self.library.owned_ids.contains(&uuid);
+        let saved = self.library.playlists.iter().any(|p| p.uuid == uuid);
+        self.playlist_detail = PlaylistDetailState {
+            uuid: uuid.clone(),
+            kind: Some(kind),
+            title,
+            owned,
+            saved,
+            loading: true,
+            ..PlaylistDetailState::default()
+        };
+        if kind == PlaylistKind::Mix {
+            let pending = PendingKind::MixTracks {
+                mix_id: uuid.clone(),
+                append: false,
+            };
+            match self.try_send(ApiRequest::MixTracks { mix_id: uuid }, pending) {
+                Some(id) => self.playlist_tracks_request = Some(id),
+                None => {
+                    self.playlist_detail.loading = false;
+                    self.playlist_tracks_error = Some(strings.playlist_load_failed.to_owned());
+                    self.sync_playlist_detail_error();
+                }
+            }
+            return;
+        }
+        match self.try_send(
+            ApiRequest::Playlist { uuid: uuid.clone() },
+            PendingKind::PlaylistDetail { uuid: uuid.clone() },
+        ) {
+            Some(id) => self.playlist_detail_request = Some(id),
+            None => {
+                self.playlist_meta_error = Some(strings.playlist_load_failed.to_owned());
+                self.sync_playlist_detail_error();
+            }
+        }
+        match self.try_send(
+            ApiRequest::PlaylistTracks {
+                uuid: uuid.clone(),
+                next: None,
+            },
+            PendingKind::PlaylistTracks {
+                uuid: uuid.clone(),
+                append: false,
+            },
+        ) {
+            Some(id) => self.playlist_tracks_request = Some(id),
+            None => {
+                self.playlist_detail.loading = false;
+                self.playlist_tracks_error = Some(strings.playlist_load_failed.to_owned());
+                self.sync_playlist_detail_error();
+            }
+        }
+        self.ensure_membership_loaded(LibraryTab::Playlists);
+    }
+
+    /// Requests the next page (`next` from the last [`PlaylistPage`]) with
+    /// `append: true`. Guarded against duplicate clicks and missing cursors.
+    /// Mix continuations are unsupported by `ApiRequest::MixTracks` (no cursor
+    /// field), so they are a no-op instead of duplicating the first page.
+    pub fn load_more_playlist_tracks(&mut self) {
+        if self.playlist_detail.uuid.is_empty()
+            || self.playlist_detail.kind == Some(PlaylistKind::Mix)
+        {
+            return;
+        }
+        if self.playlist_detail.loading
+            || self.playlist_detail.loading_more
+            || self.playlist_tracks_request.is_some()
+            || self.playlist_move_request.is_some()
+        {
+            return;
+        }
+        let Some(next) = self.playlist_detail.next.clone() else {
+            return;
+        };
+        let uuid = self.playlist_detail.uuid.clone();
+        if self.playlist_tracks_is_stale(&uuid) {
+            return;
+        }
+        let load_rev = self.playlist_tracks_rev(&uuid);
+        match self.try_send(
+            ApiRequest::PlaylistTracks {
+                uuid: uuid.clone(),
+                next: Some(next),
+            },
+            PendingKind::PlaylistTracks { uuid, append: true },
+        ) {
+            Some(id) => {
+                self.playlist_tracks_request = Some(id);
+                self.playlist_tracks_load_rev = load_rev;
+                self.playlist_detail.loading_more = true;
+                self.playlist_more_error = None;
+                self.sync_playlist_detail_error();
+            }
+            None => {
+                self.playlist_detail.loading_more = false;
+                self.playlist_more_error = Some(
+                    i18n::strings(self.lang)
+                        .playlist_tracks_load_failed
+                        .to_owned(),
+                );
+                self.sync_playlist_detail_error();
+            }
+        }
+    }
+
+    /// Re-fetches the first page of the currently open playlist, superseding
+    /// any in-flight page request. Loaded tracks stay visible until the
+    /// authoritative page lands; this is required after moves (the API only
+    /// confirms a relative placement) and after uncertain mutations.
+    fn refresh_open_playlist_tracks(&mut self, uuid: &str) {
+        if self.playlist_detail.uuid != uuid || self.playlist_detail.kind == Some(PlaylistKind::Mix)
+        {
+            return;
+        }
+        self.playlist_tracks_request = None;
+        let strings = i18n::strings(self.lang);
+        match self.try_send(
+            ApiRequest::PlaylistTracks {
+                uuid: uuid.to_owned(),
+                next: None,
+            },
+            PendingKind::PlaylistTracks {
+                uuid: uuid.to_owned(),
+                append: false,
+            },
+        ) {
+            Some(id) => {
+                self.playlist_tracks_request = Some(id);
+                self.playlist_tracks_load_rev = self.playlist_tracks_rev(uuid);
+                if self.playlist_detail.tracks.is_empty() {
+                    self.playlist_detail.loading = true;
+                } else {
+                    self.playlist_detail.loading_more = true;
+                }
+                // A full refresh restarts pagination; metadata failures stay.
+                self.playlist_tracks_error = None;
+                self.playlist_more_error = None;
+                self.sync_playlist_detail_error();
+            }
+            None => {
+                self.playlist_detail.loading = false;
+                self.playlist_detail.loading_more = false;
+                self.playlist_tracks_error = Some(strings.playlist_tracks_load_failed.to_owned());
+                self.sync_playlist_detail_error();
+            }
+        }
+    }
+
+    /// Re-fetches metadata for the open playlist (used to reconcile a rename
+    /// or delete whose outcome was unknown).
+    fn reload_open_playlist_metadata(&mut self, uuid: &str) {
+        if self.playlist_detail.uuid != uuid || self.playlist_detail.kind == Some(PlaylistKind::Mix)
+        {
+            return;
+        }
+        self.playlist_detail_request = None;
+        let strings = i18n::strings(self.lang);
+        match self.try_send(
+            ApiRequest::Playlist {
+                uuid: uuid.to_owned(),
+            },
+            PendingKind::PlaylistDetail {
+                uuid: uuid.to_owned(),
+            },
+        ) {
+            Some(id) => self.playlist_detail_request = Some(id),
+            None => {
+                self.playlist_meta_error = Some(strings.playlist_load_failed.to_owned());
+                self.sync_playlist_detail_error();
+            }
+        }
+    }
+
+    fn handle_playlist_detail_response(
+        &mut self,
+        id: RequestId,
+        uuid: String,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        if self.playlist_detail_request != Some(id) || self.playlist_detail.uuid != uuid {
+            return;
+        }
+        self.playlist_detail_request = None;
+        let strings = i18n::strings(self.lang);
+        match result {
+            Ok(ApiPayload::Playlist(playlist)) => {
+                self.playlist_meta_error = None;
+                self.apply_playlist_metadata(&playlist);
+            }
+            Ok(_) => {
+                self.playlist_meta_error = Some(strings.playlist_load_failed.to_owned());
+            }
+            Err(err) => {
+                tracing::debug!(reason = %err, "no se pudo cargar la playlist");
+                self.playlist_meta_error = Some(strings.playlist_load_failed.to_owned());
+            }
+        }
+        self.sync_playlist_detail_error();
+    }
+
+    fn apply_playlist_metadata(&mut self, playlist: &Playlist) {
+        let uuid = self.playlist_detail.uuid.clone();
+        if !playlist.title.trim().is_empty() {
+            self.playlist_detail.title = playlist.title.clone();
+            self.update_playlist_view_title(&uuid, &playlist.title);
+        }
+        if playlist.description.is_some() {
+            self.playlist_detail.description = playlist.description.clone();
+        }
+        if playlist.cover.is_some() {
+            self.playlist_detail.cover = playlist.cover.clone();
+        }
+        if let Some(count) = playlist.number_of_tracks
+            && self.playlist_detail.tracks.is_empty()
+        {
+            self.playlist_detail.total = count;
+        }
+    }
+
+    fn handle_playlist_tracks_response(
+        &mut self,
+        id: RequestId,
+        uuid: String,
+        append: bool,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        if self.playlist_tracks_request != Some(id) || self.playlist_detail.uuid != uuid {
+            return;
+        }
+        self.playlist_tracks_request = None;
+        if self.playlist_tracks_rev(&uuid) != self.playlist_tracks_load_rev {
+            tracing::debug!(
+                "respuesta de pistas de playlist obsoleta tras una mutación; se descarta y se recarga"
+            );
+            self.refresh_open_playlist_tracks(&uuid);
+            return;
+        }
+        let strings = i18n::strings(self.lang);
+        match result {
+            Ok(ApiPayload::PlaylistPage(page)) => self.apply_playlist_page(page, append),
+            Ok(_) => self.set_playlist_tracks_error(append, strings.playlist_tracks_load_failed),
+            Err(err) => {
+                tracing::debug!(reason = %err, "no se pudieron cargar las pistas de la playlist");
+                self.set_playlist_tracks_error(append, strings.playlist_tracks_load_failed);
+            }
+        }
+    }
+
+    fn handle_mix_tracks_response(
+        &mut self,
+        id: RequestId,
+        mix_id: String,
+        append: bool,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        if self.playlist_tracks_request != Some(id)
+            || self.playlist_detail.uuid != mix_id
+            || self.playlist_detail.kind != Some(PlaylistKind::Mix)
+        {
+            return;
+        }
+        self.playlist_tracks_request = None;
+        if self.playlist_tracks_rev(&mix_id) != self.playlist_tracks_load_rev {
+            tracing::debug!(
+                "respuesta de pistas de mix obsoleta tras una mutación; se descarta y se recarga"
+            );
+            self.refresh_open_playlist_tracks(&mix_id);
+            return;
+        }
+        let strings = i18n::strings(self.lang);
+        match result {
+            Ok(ApiPayload::PlaylistPage(page)) => self.apply_playlist_page(page, append),
+            Ok(_) => self.set_playlist_tracks_error(append, strings.playlist_load_failed),
+            Err(err) => {
+                tracing::debug!(reason = %err, "no se pudieron cargar las pistas del mix");
+                self.set_playlist_tracks_error(append, strings.playlist_load_failed);
+            }
+        }
+    }
+
+    fn apply_playlist_page(&mut self, page: PlaylistPage, append: bool) {
+        let detail = &mut self.playlist_detail;
+        if append {
+            detail.tracks.extend(page.tracks);
+            // Continuation pages may fall back to counting only that page's
+            // items when the response omits the playlist total; never shrink
+            // the known total because of that.
+            detail.total = detail.total.max(page.total).max(detail.tracks.len() as u32);
+        } else {
+            detail.tracks = page.tracks;
+            detail.total = page.total;
+        }
+        detail.next = page.next;
+        if page.description.is_some() {
+            detail.description = page.description;
+        }
+        if page.cover.is_some() {
+            detail.cover = page.cover;
+        }
+        let detail_uuid = detail.uuid.clone();
+        detail.loading = false;
+        detail.loading_more = false;
+        if append {
+            // Loading a continuation page clears only the load-more error;
+            // metadata/first-page failures keep their Retry path.
+            self.playlist_more_error = None;
+        } else {
+            // A complete first page/refresh owns the tracks + pagination
+            // errors and clears the stale post-edit block; a metadata failure
+            // stays visible.
+            self.playlist_tracks_error = None;
+            self.playlist_more_error = None;
+            self.clear_playlist_tracks_stale(&detail_uuid);
+        }
+        self.sync_playlist_detail_error();
+    }
+
+    fn set_playlist_tracks_error(&mut self, append: bool, message: &str) {
+        let detail = &mut self.playlist_detail;
+        detail.loading = false;
+        detail.loading_more = false;
+        if append {
+            self.playlist_more_error = Some(message.to_owned());
+        } else {
+            self.playlist_tracks_error = Some(message.to_owned());
+        }
+        self.sync_playlist_detail_error();
+    }
+
+    /// Trims `name`; creates the playlist, refreshes user playlists + owned ids
+    /// and then either adds `then_add_track` (picker flow, stays on the current
+    /// view) or opens the new playlist. Empty names are rejected locally.
+    pub fn create_playlist(&mut self, name: String, then_add_track: Option<u64>) {
+        let strings = i18n::strings(self.lang);
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            self.toast(ToastLevel::Error, strings.playlist_name_required);
+            return;
+        }
+        let picker_flow = then_add_track.is_some();
+        if picker_flow {
+            self.playlist_picker.open = false;
+            self.playlist_picker.busy = true;
+            self.playlist_picker.new_name.clear();
+            self.playlist_picker.track_id = None;
+        }
+        match self.try_send(
+            ApiRequest::CreatePlaylist { name: name.clone() },
+            PendingKind::CreatePlaylist {
+                name,
+                then_add_track,
+            },
+        ) {
+            Some(id) => {
+                if picker_flow {
+                    self.playlist_picker_request = Some(id);
+                }
+                self.bump_playlist_mutation_rev();
+            }
+            None => {
+                if picker_flow && self.playlist_picker_request.is_none() {
+                    self.playlist_picker.busy = false;
+                }
+                self.toast(ToastLevel::Error, strings.playlist_create_failed);
+            }
+        }
+    }
+
+    fn clear_picker_busy_if(&mut self, id: RequestId) -> bool {
+        if self.playlist_picker_request == Some(id) {
+            self.playlist_picker_request = None;
+            self.playlist_picker.busy = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_create_playlist_response(
+        &mut self,
+        id: RequestId,
+        then_add_track: Option<u64>,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        self.bump_playlist_mutation_rev();
+        let strings = i18n::strings(self.lang);
+        match result {
+            Ok(ApiPayload::Playlist(playlist)) => {
+                self.clear_picker_busy_if(id);
+                self.toast(ToastLevel::Success, strings.playlist_created);
+                self.retry_library_tab(LibraryTab::Playlists);
+                match then_add_track {
+                    Some(track_id) => {
+                        // Picker flow: add the track to the new playlist and
+                        // stay on the current view; the add result toasts.
+                        // Only busy/request state belongs to this chain: a
+                        // picker reopened meanwhile for another track keeps
+                        // its open state, selected track and draft intact.
+                        self.playlist_picker.busy = true;
+                        self.dispatch_add_to_playlist(playlist.uuid, track_id, true);
+                    }
+                    None => {
+                        self.open_playlist(playlist.uuid, PlaylistKind::Yours, playlist.title);
+                    }
+                }
+            }
+            Ok(_) => self.handle_create_playlist_unknown(id, then_add_track),
+            Err(err) if mutation_outcome_unknown(&err) => {
+                tracing::warn!(
+                    reason = %err,
+                    "resultado incierto al crear una playlist; recargando playlists"
+                );
+                self.handle_create_playlist_unknown(id, then_add_track);
+            }
+            Err(_) => {
+                self.clear_picker_busy_if(id);
+                self.toast(ToastLevel::Error, strings.playlist_create_failed);
+            }
+        }
+    }
+
+    fn handle_create_playlist_unknown(&mut self, id: RequestId, then_add_track: Option<u64>) {
+        let _ = then_add_track;
+        // Keep picker state untouched beyond busy: if the user reopened the
+        // picker for another track while this creation was pending, that
+        // selection/draft stays intact and becomes usable once busy clears.
+        self.clear_picker_busy_if(id);
+        self.toast(
+            ToastLevel::Error,
+            i18n::strings(self.lang).playlist_unconfirmed,
+        );
+        // Recover the authoritative playlists instead of retrying blindly.
+        self.retry_library_tab(LibraryTab::Playlists);
+    }
+
+    /// Renames a playlist (trimmed; empty names are rejected locally). On
+    /// success updates the collection, open detail and view title; on an
+    /// uncertain outcome reloads playlists and refreshes the open detail.
+    pub fn rename_playlist(&mut self, uuid: String, name: String) {
+        let strings = i18n::strings(self.lang);
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            self.toast(ToastLevel::Error, strings.playlist_name_required);
+            return;
+        }
+        if self.playlist_is_mix(&uuid) || !self.playlist_owned_by_user(&uuid) {
+            self.toast(ToastLevel::Error, strings.playlist_rename_failed);
+            return;
+        }
+        match self.try_send(
+            ApiRequest::RenamePlaylist {
+                uuid: uuid.clone(),
+                name: name.clone(),
+            },
+            PendingKind::RenamePlaylist { uuid, name },
+        ) {
+            Some(_) => self.bump_playlist_mutation_rev(),
+            None => self.toast(ToastLevel::Error, strings.playlist_rename_failed),
+        }
+    }
+
+    fn handle_rename_playlist_response(
+        &mut self,
+        uuid: String,
+        name: String,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        self.bump_playlist_mutation_rev();
+        let strings = i18n::strings(self.lang);
+        match result {
+            Ok(ApiPayload::Unit) => {
+                if let Some(playlist) = self
+                    .library
+                    .playlists
+                    .iter_mut()
+                    .find(|playlist| playlist.uuid == uuid)
+                {
+                    playlist.title = name.clone();
+                }
+                let detail_matches = self.playlist_detail.uuid == uuid;
+                if detail_matches {
+                    self.playlist_detail.title = name.clone();
+                }
+                self.update_playlist_view_title(&uuid, &name);
+                if self
+                    .playlist_dialogs
+                    .rename
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.uuid == uuid)
+                {
+                    self.playlist_dialogs.rename = None;
+                }
+                self.toast(ToastLevel::Success, strings.playlist_renamed);
+                if detail_matches {
+                    // Replace the pre-rename metadata request with a fresh one:
+                    // the old response (old title, description, cover) is
+                    // ignored while non-title fields are still fetched.
+                    self.reload_open_playlist_metadata(&uuid);
+                }
+            }
+            Ok(_) => self.handle_rename_playlist_unknown(&uuid),
+            Err(err) if mutation_outcome_unknown(&err) => {
+                tracing::warn!(
+                    reason = %err,
+                    "resultado incierto al renombrar una playlist; recargando"
+                );
+                self.handle_rename_playlist_unknown(&uuid);
+            }
+            Err(_) => {
+                self.toast(ToastLevel::Error, strings.playlist_rename_failed);
+            }
+        }
+    }
+
+    fn handle_rename_playlist_unknown(&mut self, uuid: &str) {
+        self.toast(
+            ToastLevel::Error,
+            i18n::strings(self.lang).playlist_unconfirmed,
+        );
+        self.retry_library_tab(LibraryTab::Playlists);
+        self.reload_open_playlist_metadata(uuid);
+    }
+
+    /// Deletes a playlist. After success returns to the Playlists view, clears
+    /// the detail if it matched, removes collection entries locally, toasts and
+    /// reloads playlists/owned ids. Outcome-unknown errors schedule an
+    /// authoritative reconciliation instead of assuming deletion.
+    pub fn delete_playlist(&mut self, uuid: String) {
+        let strings = i18n::strings(self.lang);
+        if self.pending.values().any(
+            |kind| matches!(kind, PendingKind::DeletePlaylist { uuid: pending } if *pending == uuid),
+        ) {
+            return;
+        }
+        if self.playlist_is_mix(&uuid) || !self.playlist_owned_by_user(&uuid) {
+            self.toast(ToastLevel::Error, strings.playlist_delete_failed);
+            return;
+        }
+        match self.try_send(
+            ApiRequest::DeletePlaylist { uuid: uuid.clone() },
+            PendingKind::DeletePlaylist { uuid },
+        ) {
+            Some(_) => self.bump_playlist_mutation_rev(),
+            None => self.toast(ToastLevel::Error, strings.playlist_delete_failed),
+        }
+    }
+
+    fn handle_delete_playlist_response(
+        &mut self,
+        uuid: String,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        self.bump_playlist_mutation_rev();
+        let strings = i18n::strings(self.lang);
+        match result {
+            Ok(ApiPayload::Unit) => {
+                self.library.playlists.retain(|p| p.uuid != uuid);
+                self.library.owned_ids.remove(&uuid);
+                self.playlist_delete_unconfirmed.remove(&uuid);
+                self.finish_confirmed_playlist_delete(&uuid);
+                self.retry_library_tab(LibraryTab::Playlists);
+                self.toast(ToastLevel::Success, strings.playlist_deleted);
+            }
+            Ok(_) => self.handle_delete_playlist_unknown(&uuid),
+            Err(err) if mutation_outcome_unknown(&err) => {
+                tracing::warn!(
+                    reason = %err,
+                    "resultado incierto al borrar una playlist; recargando"
+                );
+                self.handle_delete_playlist_unknown(&uuid);
+            }
+            Err(_) => {
+                self.toast(ToastLevel::Error, strings.playlist_delete_failed);
+            }
+        }
+    }
+
+    fn handle_delete_playlist_unknown(&mut self, uuid: &str) {
+        self.playlist_delete_unconfirmed.insert(uuid.to_owned());
+        self.toast(
+            ToastLevel::Error,
+            i18n::strings(self.lang).playlist_unconfirmed,
+        );
+        // Reload authoritative playlists; also refresh the open detail so it
+        // cannot keep showing a deleted playlist's stale tracks.
+        self.retry_library_tab(LibraryTab::Playlists);
+        self.reload_open_playlist_metadata(uuid);
+        self.refresh_open_playlist_tracks(uuid);
+    }
+
+    /// Clears local detail/dialog/navigation references after a confirmed
+    /// deletion and leaves the detail view for `View::Playlists`.
+    fn finish_confirmed_playlist_delete(&mut self, uuid: &str) {
+        if self.playlist_detail.uuid == uuid {
+            self.playlist_detail = PlaylistDetailState::default();
+            self.playlist_detail_request = None;
+            self.playlist_tracks_request = None;
+            self.playlist_meta_error = None;
+            self.playlist_tracks_error = None;
+            self.playlist_more_error = None;
+            self.playlist_tracks_load_rev = 0;
+        }
+        if self
+            .playlist_move_request
+            .as_ref()
+            .is_some_and(|(_, pending_uuid)| pending_uuid == uuid)
+        {
+            self.playlist_move_request = None;
+        }
+        self.playlist_tracks_revs.remove(uuid);
+        self.playlist_tracks_stale.remove(uuid);
+        if self
+            .playlist_dialogs
+            .delete
+            .as_ref()
+            .is_some_and(|dialog| dialog.uuid == uuid)
+        {
+            self.playlist_dialogs.delete = None;
+        }
+        if self
+            .playlist_dialogs
+            .rename
+            .as_ref()
+            .is_some_and(|dialog| dialog.uuid == uuid)
+        {
+            self.playlist_dialogs.rename = None;
+        }
+        self.remove_playlist_from_nav_stack(uuid);
+        if matches!(&self.view, View::Playlist { uuid: current, .. } if current == uuid) {
+            // Deleting the playlist being viewed returns to the Playlists list
+            // while preserving unrelated navigation history: if Playlists is
+            // already the previous entry, pop it instead of duplicating it;
+            // otherwise keep the stack as-is so Back still reaches the view
+            // the playlist was opened from (Home, Library, Search, ...).
+            if self.nav_stack.last() == Some(&View::Playlists) {
+                self.nav_stack.pop();
+            }
+            self.view = View::Playlists;
+            self.on_view_entered();
+        }
+    }
+
+    /// Reconciles outcome-unknown deletes once authoritative playlists and
+    /// ownership ids are loaded again. Each uncertain playlist is settled
+    /// independently: absence from both lists confirms deletion (cleanup,
+    /// history removal, toast); presence clears only its uncertainty.
+    fn reconcile_unconfirmed_delete(&mut self) {
+        if self.playlist_delete_unconfirmed.is_empty() {
+            return;
+        }
+        let index = LibraryTab::Playlists.index();
+        if self.library.loading[index]
+            || !self.library.loaded[index]
+            || !self.library.owned_ids_loaded
+        {
+            return;
+        }
+        let uncertain: Vec<String> = self.playlist_delete_unconfirmed.iter().cloned().collect();
+        let mut confirmed = Vec::new();
+        let mut still_existing = Vec::new();
+        for uuid in uncertain {
+            self.playlist_delete_unconfirmed.remove(&uuid);
+            let still_exists = self.library.playlists.iter().any(|p| p.uuid == uuid)
+                || self.library.owned_ids.contains(&uuid);
+            if still_exists {
+                still_existing.push(uuid);
+            } else {
+                confirmed.push(uuid);
+            }
+        }
+        if !confirmed.is_empty() {
+            for uuid in &confirmed {
+                self.library.playlists.retain(|p| p.uuid != *uuid);
+                self.library.owned_ids.remove(uuid);
+            }
+            for uuid in &confirmed {
+                self.finish_confirmed_playlist_delete(uuid);
+            }
+            self.toast(
+                ToastLevel::Success,
+                i18n::strings(self.lang).playlist_deleted,
+            );
+        }
+        // A fresh authoritative snapshot still containing a UUID resolves its
+        // uncertainty: clear the temporary warning/stale block so the retained
+        // detail and list are usable again.
+        if !still_existing.is_empty() {
+            let unconfirmed = i18n::strings(self.lang).playlist_unconfirmed.to_owned();
+            let index = LibraryTab::Playlists.index();
+            if self.library.errors[index].as_deref() == Some(unconfirmed.as_str()) {
+                self.library.errors[index] = None;
+            }
+            for uuid in &still_existing {
+                if self.playlist_detail.uuid == *uuid {
+                    if self.playlist_meta_error.as_deref() == Some(unconfirmed.as_str()) {
+                        self.playlist_meta_error = None;
+                        self.sync_playlist_detail_error();
+                    }
+                    self.clear_playlist_tracks_stale(uuid);
+                }
+            }
+        }
+    }
+
+    fn remove_playlist_from_nav_stack(&mut self, uuid: &str) {
+        self.nav_stack
+            .retain(|view| !matches!(view, View::Playlist { uuid: id, .. } if id == uuid));
+    }
+
+    /// True when `uuid` is known to be owned by the signed-in user (owned ids
+    /// snapshot, view kind, or open detail state). Used to guard App-boundary
+    /// rename/delete/save calls against non-owned targets.
+    fn playlist_owned_by_user(&self, uuid: &str) -> bool {
+        self.library.owned_ids.contains(uuid)
+            || matches!(
+                &self.view,
+                View::Playlist {
+                    uuid: current,
+                    kind: PlaylistKind::Yours,
+                    ..
+                } if current == uuid
+            )
+            || (self.playlist_detail.uuid == uuid
+                && (self.playlist_detail.owned
+                    || self.playlist_detail.kind == Some(PlaylistKind::Yours)))
+    }
+
+    /// True when `uuid` addresses a Mix (from the view, open detail or loaded
+    /// collection entry). Mixes never accept rename/delete/save mutations.
+    fn playlist_is_mix(&self, uuid: &str) -> bool {
+        matches!(
+            &self.view,
+            View::Playlist {
+                uuid: current,
+                kind: PlaylistKind::Mix,
+                ..
+            } if current == uuid
+        ) || (self.playlist_detail.uuid == uuid
+            && self.playlist_detail.kind == Some(PlaylistKind::Mix))
+            || self.library.playlists.iter().any(|playlist| {
+                playlist.uuid == uuid && playlist.kind(&self.library.owned_ids) == PlaylistKind::Mix
+            })
+    }
+
+    fn update_playlist_view_title(&mut self, uuid: &str, title: &str) {
+        if let View::Playlist {
+            uuid: current,
+            title: current_title,
+            ..
+        } = &mut self.view
+            && current == uuid
+        {
+            *current_title = title.to_owned();
+        }
+        for view in &mut self.nav_stack {
+            if let View::Playlist {
+                uuid: current,
+                title: current_title,
+                ..
+            } = view
+                && current == uuid
+            {
+                *current_title = title.to_owned();
+            }
+        }
+    }
+
+    /// Refreshes `saved`/`owned` (and renamed/authoritative title/cover when
+    /// the collection is loaded) on the open non-mix detail from library state.
+    fn sync_playlist_detail_membership(&mut self) {
+        if self.playlist_detail.uuid.is_empty()
+            || self.playlist_detail.kind == Some(PlaylistKind::Mix)
+        {
+            return;
+        }
+        let uuid = self.playlist_detail.uuid.clone();
+        if self.library.owned_ids_loaded {
+            self.playlist_detail.owned = self.playlist_detail.kind == Some(PlaylistKind::Yours)
+                || self.library.owned_ids.contains(&uuid);
+        }
+        if self.playlists_collection_loaded || self.library.loaded[LibraryTab::Playlists.index()] {
+            let found = self
+                .library
+                .playlists
+                .iter()
+                .find(|playlist| playlist.uuid == uuid)
+                .cloned();
+            self.playlist_detail.saved = found.is_some();
+            if let Some(playlist) = found {
+                if !playlist.title.trim().is_empty() {
+                    self.playlist_detail.title = playlist.title.clone();
+                    self.update_playlist_view_title(&uuid, &playlist.title);
+                }
+                if playlist.cover.is_some() {
+                    self.playlist_detail.cover = playlist.cover.clone();
+                }
+                if self.playlist_detail.description.is_none() {
+                    self.playlist_detail.description = playlist.description.clone();
+                }
+                if self.playlist_detail.tracks.is_empty()
+                    && let Some(count) = playlist.number_of_tracks
+                {
+                    self.playlist_detail.total = count;
+                }
+            }
+        }
+    }
+
+    /// Adds `track_id` to playlist `uuid`. When the picker triggered the call
+    /// it closes immediately and `playlist_picker.busy` stays set until the
+    /// outcome settles.
+    pub fn add_track_to_playlist(&mut self, uuid: String, track_id: u64) {
+        let picker_flow =
+            self.playlist_picker.open && self.playlist_picker.track_id == Some(track_id);
+        if picker_flow {
+            self.playlist_picker.open = false;
+            self.playlist_picker.busy = true;
+            self.playlist_picker.new_name.clear();
+            self.playlist_picker.track_id = None;
+        }
+        self.dispatch_add_to_playlist(uuid, track_id, picker_flow);
+    }
+
+    fn dispatch_add_to_playlist(&mut self, uuid: String, track_id: u64, picker_flow: bool) {
+        let strings = i18n::strings(self.lang);
+        let target_uuid = uuid.clone();
+        match self.try_send(
+            ApiRequest::AddToPlaylist {
+                uuid: uuid.clone(),
+                track_id,
+            },
+            PendingKind::AddToPlaylist { uuid, track_id },
+        ) {
+            Some(id) => {
+                if picker_flow {
+                    self.playlist_picker_request = Some(id);
+                }
+                self.bump_playlist_mutation_rev();
+                self.bump_playlist_tracks_rev(&target_uuid);
+            }
+            None => {
+                if picker_flow && self.playlist_picker_request.is_none() {
+                    self.playlist_picker.busy = false;
+                }
+                self.toast(ToastLevel::Error, strings.playlist_add_failed);
+            }
+        }
+    }
+
+    fn handle_add_to_playlist_response(
+        &mut self,
+        id: RequestId,
+        uuid: String,
+        track_id: u64,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        let _ = track_id;
+        self.bump_playlist_mutation_rev();
+        self.bump_playlist_tracks_rev(&uuid);
+        let strings = i18n::strings(self.lang);
+        self.clear_picker_busy_if(id);
+        match result {
+            Ok(ApiPayload::AddOutcome(AddOutcome::Added { .. })) => {
+                self.toast(ToastLevel::Success, strings.playlist_added);
+                if let Some(playlist) = self
+                    .library
+                    .playlists
+                    .iter_mut()
+                    .find(|playlist| playlist.uuid == uuid)
+                    && let Some(count) = playlist.number_of_tracks.as_mut()
+                {
+                    *count = count.saturating_add(1);
+                }
+                if self.playlist_detail.uuid == uuid {
+                    self.mark_playlist_tracks_stale(&uuid);
+                    self.refresh_open_playlist_tracks(&uuid);
+                }
+            }
+            Ok(ApiPayload::AddOutcome(AddOutcome::Skipped { reason })) => {
+                let text = strings.playlist_skipped.replace("{reason}", &reason);
+                self.toast(ToastLevel::Info, text);
+            }
+            Ok(_) => self.handle_add_to_playlist_unknown(&uuid),
+            Err(err) if mutation_outcome_unknown(&err) => {
+                tracing::warn!(
+                    reason = %err,
+                    "resultado incierto al añadir una pista; recargando"
+                );
+                self.handle_add_to_playlist_unknown(&uuid);
+            }
+            Err(_) => {
+                self.toast(ToastLevel::Error, strings.playlist_add_failed);
+            }
+        }
+    }
+
+    fn handle_add_to_playlist_unknown(&mut self, uuid: &str) {
+        self.toast(
+            ToastLevel::Error,
+            i18n::strings(self.lang).playlist_unconfirmed,
+        );
+        self.retry_library_tab(LibraryTab::Playlists);
+        if self.playlist_detail.uuid == uuid {
+            self.mark_playlist_tracks_stale(uuid);
+        }
+        self.refresh_open_playlist_tracks(uuid);
+    }
+
+    /// Removes `track` from playlist `uuid`. Requires `track.playlist_item_id`;
+    /// a missing item id toasts a localized error and sends nothing. On success
+    /// removes the matching occurrence from the open detail and decrements its
+    /// total.
+    pub fn remove_track_from_playlist(&mut self, uuid: String, track: &Track) {
+        let strings = i18n::strings(self.lang);
+        let Some(item_id) = track
+            .playlist_item_id
+            .clone()
+            .filter(|item| !item.trim().is_empty())
+        else {
+            self.toast(ToastLevel::Error, strings.playlist_remove_missing_item);
+            return;
+        };
+        let track_id = track.id;
+        let target_uuid = uuid.clone();
+        match self.try_send(
+            ApiRequest::RemoveFromPlaylist {
+                uuid: uuid.clone(),
+                track_id,
+                item_id: item_id.clone(),
+            },
+            PendingKind::RemoveFromPlaylist {
+                uuid,
+                track_id,
+                item_id,
+            },
+        ) {
+            Some(_) => {
+                self.bump_playlist_mutation_rev();
+                self.bump_playlist_tracks_rev(&target_uuid);
+            }
+            None => self.toast(ToastLevel::Error, strings.playlist_remove_failed),
+        }
+    }
+
+    fn handle_remove_from_playlist_response(
+        &mut self,
+        uuid: String,
+        _track_id: u64,
+        item_id: String,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        self.bump_playlist_mutation_rev();
+        self.bump_playlist_tracks_rev(&uuid);
+        let strings = i18n::strings(self.lang);
+        match result {
+            Ok(ApiPayload::Unit) => {
+                if self.playlist_detail.uuid == uuid {
+                    self.mark_playlist_tracks_stale(&uuid);
+                    // Remove only the exact entry (item id), never another
+                    // occurrence of the same track id. If the target row is
+                    // absent the retained snapshot (and its total) stays
+                    // consistent; the authoritative refresh reconciles it.
+                    if let Some(position) = self.playlist_detail.tracks.iter().position(|track| {
+                        track.playlist_item_id.as_deref() == Some(item_id.as_str())
+                    }) {
+                        self.playlist_detail.tracks.remove(position);
+                        self.playlist_detail.total = self
+                            .playlist_detail
+                            .total
+                            .saturating_sub(1)
+                            .max(self.playlist_detail.tracks.len() as u32);
+                    }
+                }
+                if let Some(playlist) = self
+                    .library
+                    .playlists
+                    .iter_mut()
+                    .find(|playlist| playlist.uuid == uuid)
+                    && let Some(count) = playlist.number_of_tracks.as_mut()
+                {
+                    *count = count.saturating_sub(1);
+                }
+                self.toast(ToastLevel::Success, strings.playlist_track_removed);
+                // Reconcile against the authoritative list (covers concurrent
+                // edits and entries outside the loaded page).
+                self.refresh_open_playlist_tracks(&uuid);
+            }
+            Ok(_) => self.handle_remove_from_playlist_unknown(&uuid),
+            Err(err) if mutation_outcome_unknown(&err) => {
+                tracing::warn!(
+                    reason = %err,
+                    "resultado incierto al quitar una pista; recargando"
+                );
+                self.handle_remove_from_playlist_unknown(&uuid);
+            }
+            Err(_) => {
+                self.toast(ToastLevel::Error, strings.playlist_remove_failed);
+                self.refresh_open_playlist_tracks(&uuid);
+            }
+        }
+    }
+
+    fn handle_remove_from_playlist_unknown(&mut self, uuid: &str) {
+        self.toast(
+            ToastLevel::Error,
+            i18n::strings(self.lang).playlist_unconfirmed,
+        );
+        self.retry_library_tab(LibraryTab::Playlists);
+        if self.playlist_detail.uuid == uuid {
+            self.mark_playlist_tracks_stale(uuid);
+        }
+        self.refresh_open_playlist_tracks(uuid);
+    }
+
+    /// Moves the track at `index` one step using [`crate::ui::playlists::move_targets`].
+    /// Only one move may be in flight, and no move starts while a tracks page
+    /// is loading/refreshing. Success only confirms a relative placement, so
+    /// the handler always re-fetches the authoritative order.
+    pub fn move_playlist_track(&mut self, uuid: String, index: usize, up: bool) {
+        if self.playlist_detail.uuid != uuid
+            || self.playlist_move_busy()
+            || self.playlist_tracks_is_stale(&uuid)
+        {
+            return;
+        }
+        let track_count = self.playlist_detail.tracks.len();
+        let Some(track) = self.playlist_detail.tracks.get(index) else {
+            return;
+        };
+        // With a continuation page pending the loaded tracks are only a prefix:
+        // moving down from the second-to-last loaded row would map its missing
+        // anchor to `None`, which Tidal interprets as the true playlist end.
+        // Refuse that boundary move until the playlist is known complete.
+        if !up && self.playlist_detail.next.is_some() && index + 2 >= track_count {
+            return;
+        }
+        let track_id = track.id;
+        let Some((item_id, before_item_id)) =
+            crate::ui::playlists::move_targets(&self.playlist_detail.tracks, index, up)
+        else {
+            return;
+        };
+        let strings = i18n::strings(self.lang);
+        let target_uuid = uuid.clone();
+        match self.try_send(
+            ApiRequest::MovePlaylistItem {
+                uuid: uuid.clone(),
+                track_id,
+                item_id: item_id.clone(),
+                before_item_id: before_item_id.clone(),
+            },
+            PendingKind::MovePlaylistItem {
+                uuid,
+                track_id,
+                item_id,
+                before_item_id,
+            },
+        ) {
+            Some(id) => {
+                self.playlist_move_request = Some((id, target_uuid.clone()));
+                self.bump_playlist_mutation_rev();
+                self.bump_playlist_tracks_rev(&target_uuid);
+            }
+            None => self.toast(ToastLevel::Error, strings.playlist_move_failed),
+        }
+    }
+
+    fn handle_move_playlist_response(
+        &mut self,
+        id: RequestId,
+        uuid: String,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        let active = self
+            .playlist_move_request
+            .as_ref()
+            .is_some_and(|(pending_id, pending_uuid)| *pending_id == id && pending_uuid == &uuid);
+        if !active {
+            return;
+        }
+        self.bump_playlist_mutation_rev();
+        self.bump_playlist_tracks_rev(&uuid);
+        self.playlist_move_request = None;
+        if self.playlist_detail.uuid != uuid {
+            return;
+        }
+        // The retained order is pre-edit until the authoritative refresh
+        // succeeds: block playback/queue consumers meanwhile and across
+        // refresh failures.
+        self.mark_playlist_tracks_stale(&uuid);
+        let strings = i18n::strings(self.lang);
+        match result {
+            Ok(ApiPayload::Unit) => {
+                // Success confirms only the relative placement against Tidal's
+                // current order: always re-fetch and display the authoritative
+                // order instead of assuming the local snapshot was applied.
+                self.refresh_open_playlist_tracks(&uuid);
+            }
+            Ok(_) => {
+                self.toast(ToastLevel::Error, strings.playlist_unconfirmed);
+                self.retry_library_tab(LibraryTab::Playlists);
+                self.refresh_open_playlist_tracks(&uuid);
+            }
+            Err(err) if mutation_outcome_unknown(&err) => {
+                tracing::warn!(
+                    reason = %err,
+                    "resultado incierto al mover una pista; recargando"
+                );
+                self.toast(ToastLevel::Error, strings.playlist_unconfirmed);
+                self.retry_library_tab(LibraryTab::Playlists);
+                self.refresh_open_playlist_tracks(&uuid);
+            }
+            Err(_) => {
+                self.toast(ToastLevel::Error, strings.playlist_move_failed);
+                self.refresh_open_playlist_tracks(&uuid);
+            }
+        }
+    }
+
+    /// Saves (`saved == true`) or unsaves a non-owned playlist in the user's
+    /// collection. Success updates the open detail and reloads the library
+    /// playlists; uncertain outcomes reload instead of blindly reverting.
+    pub fn set_playlist_saved(&mut self, uuid: String, saved: bool) {
+        let strings = i18n::strings(self.lang);
+        if self.playlist_is_mix(&uuid) || self.playlist_owned_by_user(&uuid) {
+            self.toast(ToastLevel::Error, strings.playlist_save_failed);
+            return;
+        }
+        // One save/unsave per playlist at a time: a second request could be
+        // committed out of order (e.g., DELETE then POST) by the worker.
+        if self.pending.values().any(
+            |kind| matches!(kind, PendingKind::SetPlaylistSaved { uuid: pending, .. } if *pending == uuid),
+        ) {
+            return;
+        }
+        match self.try_send(
+            ApiRequest::SetPlaylistSaved {
+                uuid: uuid.clone(),
+                saved,
+            },
+            PendingKind::SetPlaylistSaved { uuid, saved },
+        ) {
+            Some(_) => self.bump_playlist_mutation_rev(),
+            None => self.toast(ToastLevel::Error, strings.playlist_save_failed),
+        }
+    }
+
+    fn handle_set_playlist_saved_response(
+        &mut self,
+        uuid: String,
+        saved: bool,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        self.bump_playlist_mutation_rev();
+        let strings = i18n::strings(self.lang);
+        match result {
+            Ok(ApiPayload::Unit) => {
+                if self.playlist_detail.uuid == uuid {
+                    self.playlist_detail.saved = saved;
+                }
+                if saved {
+                    self.toast(ToastLevel::Success, strings.playlist_saved_toast);
+                } else {
+                    self.library
+                        .playlists
+                        .retain(|playlist| playlist.uuid != uuid);
+                    self.toast(ToastLevel::Success, strings.playlist_unsaved_toast);
+                }
+                self.retry_library_tab(LibraryTab::Playlists);
+            }
+            Ok(_) => self.handle_set_playlist_saved_unknown(&uuid),
+            Err(err) if mutation_outcome_unknown(&err) => {
+                tracing::warn!(
+                    reason = %err,
+                    "resultado incierto al guardar una playlist; recargando"
+                );
+                self.handle_set_playlist_saved_unknown(&uuid);
+            }
+            Err(_) => {
+                self.toast(ToastLevel::Error, strings.playlist_save_failed);
+            }
+        }
+    }
+
+    fn handle_set_playlist_saved_unknown(&mut self, uuid: &str) {
+        let _ = uuid;
+        self.toast(
+            ToastLevel::Error,
+            i18n::strings(self.lang).playlist_unconfirmed,
+        );
+        // Do not assume either outcome; the authoritative collection reload
+        // drives `saved` through `sync_playlist_detail_membership`.
+        self.retry_library_tab(LibraryTab::Playlists);
+    }
+
+    /// Consumes `pending_add_to_playlist` once per frame (called at frame
+    /// start): opens the picker for that track and clears the pending slot.
+    pub fn consume_pending_add_to_playlist(&mut self) {
+        if let Some(track_id) = self.pending_add_to_playlist.take() {
+            self.playlist_picker.open = true;
+            self.playlist_picker.track_id = Some(track_id);
+            self.playlist_picker.new_name.clear();
+            self.playlist_picker.busy = self.playlist_picker_request.is_some();
+        }
+    }
+
+    /// Closes the picker without dispatching anything (Cancel/Esc/backdrop).
+    /// Closing always hides the modal and clears its draft/track, even while a
+    /// previous picker request is still in flight; `busy` stays bound to that
+    /// request until its response settles.
+    pub fn close_playlist_picker(&mut self) {
+        self.playlist_picker.open = false;
+        self.playlist_picker.new_name.clear();
+        self.playlist_picker.track_id = None;
+        if self.playlist_picker_request.is_none() {
+            self.playlist_picker.busy = false;
+        }
+    }
+
+    pub fn open_create_playlist_dialog(&mut self) {
+        self.playlist_dialogs.create_open = true;
+        self.playlist_dialogs.create_name.clear();
+        self.playlist_dialogs.create_focus = true;
+    }
+
+    pub fn close_create_playlist_dialog(&mut self) {
+        self.playlist_dialogs.create_open = false;
+        self.playlist_dialogs.create_name.clear();
+        self.playlist_dialogs.create_focus = false;
+    }
+
+    pub fn open_rename_playlist_dialog(&mut self, uuid: &str, title: &str) {
+        self.playlist_dialogs.rename = Some(PlaylistRenameDialog {
+            uuid: uuid.to_owned(),
+            name: title.to_owned(),
+        });
+    }
+
+    pub fn close_rename_playlist_dialog(&mut self) {
+        self.playlist_dialogs.rename = None;
+    }
+
+    pub fn open_delete_playlist_dialog(&mut self, uuid: &str, title: &str) {
+        self.playlist_dialogs.delete = Some(PlaylistDeleteDialog {
+            uuid: uuid.to_owned(),
+            title: title.to_owned(),
+        });
+    }
+
+    pub fn close_delete_playlist_dialog(&mut self) {
+        self.playlist_dialogs.delete = None;
     }
 
     // -----------------------------------------------------------------
@@ -2457,6 +4190,17 @@ impl App {
         self.library_mutation_rev = [0; 4];
         self.library_load_rev = [0; 4];
         self.owned_ids_request = None;
+        self.playlists_collection_loaded = false;
+        self.playlists_meta_request = None;
+        self.playlists_load_discarded = false;
+        self.owned_ids_load_rev = 0;
+    }
+
+    /// Bumps the Playlists mutation revision: any `UserPlaylists` /
+    /// `OwnedPlaylistIds` snapshot issued before this point is discarded when
+    /// it arrives (and a fresh reload is scheduled after mutations settle).
+    fn bump_playlist_mutation_rev(&mut self) {
+        self.bump_library_mutation_rev(LibraryTab::Playlists);
     }
 
     /// Bumps the tab's mutation revision so any favorites GET issued earlier
@@ -2525,15 +4269,26 @@ impl App {
                 .try_send(ApiRequest::FavoriteArtists, PendingKind::FavoriteArtists)
                 .is_some(),
             LibraryTab::Playlists => {
-                let playlists = self
-                    .try_send(ApiRequest::UserPlaylists, PendingKind::UserPlaylists)
-                    .is_some();
+                // The two requests of one Playlists load share the same
+                // `library_load_rev` snapshot; either response is discarded if
+                // a playlist mutation moved `library_mutation_rev` meanwhile.
+                self.playlists_load_discarded = false;
+                self.playlists_meta_request = None;
+                let playlists =
+                    match self.try_send(ApiRequest::UserPlaylists, PendingKind::UserPlaylists) {
+                        Some(request_id) => {
+                            self.playlists_meta_request = Some(request_id);
+                            true
+                        }
+                        None => false,
+                    };
                 let owned =
                     self.try_send(ApiRequest::OwnedPlaylistIds, PendingKind::OwnedPlaylistIds);
                 if let Some(request_id) = owned {
                     // Every ownership dispatch records the newest request id;
                     // older/library-vs-search completions cannot publish.
                     self.owned_ids_request = Some(request_id);
+                    self.owned_ids_load_rev = self.library_load_rev[index];
                 }
                 playlists && owned.is_some()
             }
@@ -2545,6 +4300,10 @@ impl App {
             self.library.errors[index] =
                 Some(i18n::strings(self.lang).library_load_failed.to_owned());
             self.library_reload_after[index] = false;
+            if tab == LibraryTab::Playlists {
+                self.playlists_load_discarded = false;
+                self.playlists_meta_request = None;
+            }
         }
     }
 
@@ -2783,16 +4542,51 @@ impl App {
         self.finish_library_load(LibraryTab::Artists);
     }
 
-    fn handle_user_playlists_response(&mut self, result: Result<ApiPayload, ApiError>) {
+    fn handle_user_playlists_response(
+        &mut self,
+        id: RequestId,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        // Only the active library UserPlaylists request may publish.
+        if self.playlists_meta_request != Some(id) {
+            return;
+        }
+        self.playlists_meta_request = None;
         let index = LibraryTab::Playlists.index();
+        let stale_rev = self.library_mutation_rev[index] != self.library_load_rev[index];
         match result {
-            Ok(ApiPayload::Playlists(playlists)) => self.library.playlists = playlists,
+            Ok(ApiPayload::Playlists(_)) if stale_rev => {
+                tracing::debug!(
+                    "instantánea de playlists obsoleta tras una mutación; se descarta y se recarga"
+                );
+                self.playlists_load_discarded = true;
+                self.library_reload_after[index] = true;
+            }
+            Ok(ApiPayload::Playlists(playlists)) => {
+                self.library.playlists = playlists;
+                self.playlists_collection_loaded = true;
+            }
+            Ok(_) if stale_rev => {
+                tracing::debug!(
+                    "respuesta inesperada de playlists obsoleta; se descarta y se recarga"
+                );
+                self.playlists_load_discarded = true;
+                self.library_reload_after[index] = true;
+            }
             Ok(_) => {
                 tracing::warn!("respuesta inesperada al cargar playlists");
                 if self.library.errors[index].is_none() {
                     self.library.errors[index] =
                         Some(i18n::strings(self.lang).library_load_failed.to_owned());
                 }
+            }
+            Err(err) if stale_rev => {
+                tracing::debug!(
+                    reason = %err,
+                    "error obsoleto al cargar playlists; se descarta y se recarga"
+                );
+                self.playlists_load_discarded = true;
+                self.library_reload_after[index] = true;
             }
             Err(err) => {
                 tracing::warn!(reason = %err, "no se pudieron cargar las playlists");
@@ -2814,23 +4608,42 @@ impl App {
         // Only the newest ownership request may publish the snapshot or its
         // error; stale completions still settle the Playlists load below.
         let is_latest = self.owned_ids_request == Some(id);
+        if !is_latest {
+            // Superseded request: discard its snapshot/error and never settle
+            // the library load with mixed data; a fresh reload follows.
+            tracing::debug!(
+                "respuesta de propiedad de playlists superada; se descarta y se recarga"
+            );
+            self.playlists_load_discarded = true;
+            self.library_reload_after[index] = true;
+            self.finish_playlists_load();
+            return;
+        }
+        let stale_rev = self.library_mutation_rev[index] != self.owned_ids_load_rev;
+        if stale_rev {
+            tracing::debug!(
+                "instantánea de playlists propias obsoleta tras una mutación; se descarta y se recarga"
+            );
+            self.playlists_load_discarded = true;
+            self.library_reload_after[index] = true;
+            self.finish_playlists_load();
+            return;
+        }
         match result {
             Ok(ApiPayload::OwnedPlaylistIds(ids)) => {
-                if is_latest {
-                    self.library.owned_ids = ids;
-                    self.library.owned_ids_loaded = true;
-                }
+                self.library.owned_ids = ids;
+                self.library.owned_ids_loaded = true;
             }
             Ok(_) => {
                 tracing::warn!("respuesta inesperada al cargar playlists propias");
-                if is_latest && self.library.errors[index].is_none() {
+                if self.library.errors[index].is_none() {
                     self.library.errors[index] =
                         Some(i18n::strings(self.lang).library_load_failed.to_owned());
                 }
             }
             Err(err) => {
                 tracing::warn!(reason = %err, "no se pudieron cargar las playlists propias");
-                if is_latest && self.library.errors[index].is_none() {
+                if self.library.errors[index].is_none() {
                     self.library.errors[index] =
                         Some(i18n::strings(self.lang).library_load_failed.to_owned());
                 }
@@ -2841,6 +4654,9 @@ impl App {
 
     /// The Playlists tab issues two requests (`UserPlaylists` +
     /// `OwnedPlaylistIds`); it only settles once neither remains in flight.
+    /// A load that discarded a stale/superseded snapshot never syncs or
+    /// reconciles from mixed state: it keeps prior loaded/error flags and
+    /// immediately starts a fresh authoritative reload.
     fn finish_playlists_load(&mut self) {
         let index = LibraryTab::Playlists.index();
         let still_pending = self.pending.values().any(|kind| {
@@ -2853,7 +4669,14 @@ impl App {
             return;
         }
         self.library.loading[index] = false;
+        if self.playlists_load_discarded {
+            self.library_reload_after[index] = true;
+            self.maybe_start_deferred_reload(LibraryTab::Playlists);
+            return;
+        }
         self.library.loaded[index] = self.library.errors[index].is_none();
+        self.sync_playlist_detail_membership();
+        self.reconcile_unconfirmed_delete();
         self.maybe_start_deferred_reload(LibraryTab::Playlists);
     }
 
@@ -3069,6 +4892,7 @@ impl App {
                 // Record the newest ownership request id across both dispatch
                 // paths; older completions cannot publish over this one.
                 self.owned_ids_request = Some(id);
+                self.owned_ids_load_rev = self.library_mutation_rev[LibraryTab::Playlists.index()];
                 self.search_owned_ids_loading = true;
                 self.search_owned_ids_failed = false;
             }
@@ -3088,6 +4912,20 @@ impl App {
         // Stale ownership completions must not overwrite a newer snapshot or
         // its failure status; they only clear this request's loading flag.
         if self.owned_ids_request != Some(id) {
+            return;
+        }
+        let index = LibraryTab::Playlists.index();
+        if self.library_mutation_rev[index] != self.owned_ids_load_rev {
+            // A playlist mutation happened after this ownership request was
+            // issued: discard the snapshot/error and refresh authoritatively.
+            tracing::debug!(
+                "instantánea de propiedad de playlists obsoleta tras una mutación; se descarta y se recarga"
+            );
+            if !self.library.owned_ids_loaded {
+                self.search_owned_ids_failed = true;
+            }
+            self.library_reload_after[index] = true;
+            self.maybe_start_deferred_reload(LibraryTab::Playlists);
             return;
         }
         match result {
@@ -3433,8 +5271,15 @@ impl App {
                 self.playback.prefetch_request == Some((id, *track_id))
                     && self.playback.prefetch_attempt == self.playback.attempt
             }
+            Some(PendingKind::UserPlaylists) => {
+                self.playlists_meta_request == Some(id)
+                    && self.library_mutation_rev[LibraryTab::Playlists.index()]
+                        == self.library_load_rev[LibraryTab::Playlists.index()]
+            }
             Some(PendingKind::OwnedPlaylistIds) | Some(PendingKind::SearchOwnedPlaylistIds) => {
                 self.owned_ids_request == Some(id)
+                    && self.library_mutation_rev[LibraryTab::Playlists.index()]
+                        == self.owned_ids_load_rev
             }
             // Detail responses only reflect connectivity while they are the
             // active request for the detail view still on screen; abandoned
@@ -3480,6 +5325,23 @@ impl App {
             // allowed to commit; superseded radio failures/successes must not
             // flip or clear the app's offline state.
             Some(PendingKind::RadioTracks) => self.radio_intent == Some(id),
+            Some(PendingKind::PlaylistDetail { uuid }) => {
+                self.playlist_detail.uuid == *uuid && self.playlist_detail_request == Some(id)
+            }
+            Some(PendingKind::PlaylistTracks { uuid, .. }) => {
+                self.playlist_detail.uuid == *uuid && self.playlist_tracks_request == Some(id)
+            }
+            Some(PendingKind::MixTracks { mix_id, .. }) => {
+                self.playlist_detail.uuid == *mix_id
+                    && self.playlist_detail.kind == Some(PlaylistKind::Mix)
+                    && self.playlist_tracks_request == Some(id)
+            }
+            Some(PendingKind::MovePlaylistItem { uuid, .. }) => {
+                self.playlist_move_request
+                    .as_ref()
+                    .is_some_and(|(pending_id, _)| *pending_id == id)
+                    && self.playlist_detail.uuid == *uuid
+            }
             _ => true,
         }
     }
@@ -5163,7 +7025,7 @@ impl App {
                         self.handle_favorite_artists_response(result);
                     }
                     Some(PendingKind::UserPlaylists) => {
-                        self.handle_user_playlists_response(result);
+                        self.handle_user_playlists_response(id, result);
                     }
                     Some(PendingKind::OwnedPlaylistIds) => {
                         self.handle_owned_playlist_ids_response(id, result);
@@ -5222,6 +7084,50 @@ impl App {
                     }
                     Some(PendingKind::RadioTracks) => {
                         self.handle_radio_tracks_response(id, result);
+                    }
+                    Some(PendingKind::PlaylistDetail { uuid }) => {
+                        self.handle_playlist_detail_response(id, uuid, result);
+                    }
+                    Some(PendingKind::PlaylistTracks { uuid, append }) => {
+                        self.handle_playlist_tracks_response(id, uuid, append, result);
+                    }
+                    Some(PendingKind::MixTracks { mix_id, append }) => {
+                        self.handle_mix_tracks_response(id, mix_id, append, result);
+                    }
+                    Some(PendingKind::CreatePlaylist {
+                        name,
+                        then_add_track,
+                    }) => {
+                        let _ = name;
+                        self.handle_create_playlist_response(id, then_add_track, result);
+                    }
+                    Some(PendingKind::RenamePlaylist { uuid, name }) => {
+                        self.handle_rename_playlist_response(uuid, name, result);
+                    }
+                    Some(PendingKind::DeletePlaylist { uuid }) => {
+                        self.handle_delete_playlist_response(uuid, result);
+                    }
+                    Some(PendingKind::AddToPlaylist { uuid, track_id }) => {
+                        self.handle_add_to_playlist_response(id, uuid, track_id, result);
+                    }
+                    Some(PendingKind::RemoveFromPlaylist {
+                        uuid,
+                        track_id,
+                        item_id,
+                    }) => {
+                        self.handle_remove_from_playlist_response(uuid, track_id, item_id, result);
+                    }
+                    Some(PendingKind::MovePlaylistItem {
+                        uuid,
+                        track_id,
+                        item_id,
+                        before_item_id,
+                    }) => {
+                        let _ = (track_id, item_id, before_item_id);
+                        self.handle_move_playlist_response(id, uuid, result);
+                    }
+                    Some(PendingKind::SetPlaylistSaved { uuid, saved }) => {
+                        self.handle_set_playlist_saved_response(uuid, saved, result);
                     }
                     None => self.abandon_playback_request(id),
                 }
@@ -5696,6 +7602,24 @@ impl App {
     }
 }
 
+/// True for pending envelopes owned by the playlists feature (detail loads,
+/// list pages, playlist mutations and picker create/add flows).
+fn is_playlist_pending_kind(kind: &PendingKind) -> bool {
+    matches!(
+        kind,
+        PendingKind::PlaylistDetail { .. }
+            | PendingKind::PlaylistTracks { .. }
+            | PendingKind::MixTracks { .. }
+            | PendingKind::CreatePlaylist { .. }
+            | PendingKind::RenamePlaylist { .. }
+            | PendingKind::DeletePlaylist { .. }
+            | PendingKind::AddToPlaylist { .. }
+            | PendingKind::RemoveFromPlaylist { .. }
+            | PendingKind::MovePlaylistItem { .. }
+            | PendingKind::SetPlaylistSaved { .. }
+    )
+}
+
 /// Position of a search tab in the fixed [`crate::search::SEARCH_TABS`] order.
 fn search_kind_index(kind: SearchKind) -> usize {
     match kind {
@@ -5877,6 +7801,24 @@ mod tests {
             album_detail: AlbumDetailState::default(),
             artist_detail: ArtistDetailState::default(),
             pending_add_to_playlist: None,
+            playlist_detail: PlaylistDetailState::default(),
+            playlist_picker: PlaylistPickerState::default(),
+            playlist_dialogs: PlaylistDialogs::default(),
+            playlist_detail_request: None,
+            playlist_tracks_request: None,
+            playlist_move_request: None,
+            playlist_picker_request: None,
+            playlist_delete_unconfirmed: HashSet::new(),
+            playlist_meta_error: None,
+            playlist_tracks_error: None,
+            playlist_more_error: None,
+            playlist_tracks_revs: HashMap::new(),
+            playlist_tracks_load_rev: 0,
+            playlist_tracks_stale: HashSet::new(),
+            playlists_collection_loaded: false,
+            playlists_meta_request: None,
+            playlists_load_discarded: false,
+            owned_ids_load_rev: 0,
             album_detail_id: 0,
             album_requests: None,
             artist_requests: None,
@@ -17737,6 +19679,3677 @@ mod tests {
                 .values()
                 .any(|kind| matches!(kind, PendingKind::DailyMixes)),
             "failed reload registers no pending Daily entry"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 16: playlists list/detail, editing and add-to-playlist picker
+    // ---------------------------------------------------------------------
+
+    fn item_track(id: u64, item: &str) -> Track {
+        let mut track = sample_track(id, 180);
+        track.playlist_item_id = Some(item.to_owned());
+        track
+    }
+
+    fn playlist_page(tracks: Vec<Track>, total: u32, next: Option<&str>) -> ApiPayload {
+        ApiPayload::PlaylistPage(PlaylistPage {
+            tracks,
+            total,
+            next: next.map(str::to_owned),
+            description: None,
+            cover: None,
+        })
+    }
+
+    fn playlist_meta(uuid: &str, title: &str) -> Playlist {
+        Playlist {
+            uuid: uuid.to_owned(),
+            title: title.to_owned(),
+            number_of_tracks: Some(3),
+            playlist_type: Some("USER".to_owned()),
+            ..Playlist::default()
+        }
+    }
+
+    fn fill_playlists_library(app: &mut App, playlists: Vec<Playlist>, owned: &[&str]) {
+        app.library.playlists = playlists;
+        app.library.owned_ids = owned.iter().map(|id| (*id).to_owned()).collect();
+        app.library.owned_ids_loaded = true;
+        app.library.loaded[LibraryTab::Playlists.index()] = true;
+        app.playlists_collection_loaded = true;
+    }
+
+    fn assert_playlist_detail_cleared(state: &PlaylistDetailState) {
+        assert!(state.uuid.is_empty());
+        assert!(state.kind.is_none());
+        assert!(state.title.is_empty());
+        assert!(state.cover.is_none());
+        assert!(state.description.is_none());
+        assert_eq!(state.total, 0);
+        assert!(state.tracks.is_empty());
+        assert!(state.next.is_none());
+        assert!(!state.loading);
+        assert!(!state.loading_more);
+        assert!(state.error.is_none());
+        assert!(!state.owned);
+        assert!(!state.saved);
+    }
+
+    fn playlist_membership_requests(
+        requests: &[(RequestId, ApiRequest)],
+    ) -> (Option<RequestId>, Option<RequestId>) {
+        (
+            requests
+                .iter()
+                .find(|(_, req)| matches!(req, ApiRequest::UserPlaylists))
+                .map(|(id, _)| *id),
+            requests
+                .iter()
+                .find(|(_, req)| matches!(req, ApiRequest::OwnedPlaylistIds))
+                .map(|(id, _)| *id),
+        )
+    }
+
+    #[test]
+    fn open_playlist_non_mix_dispatches_metadata_and_tracks_and_loads_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+
+        app.open_playlist(
+            "uuid-1".to_owned(),
+            PlaylistKind::User,
+            "Road Trip".to_owned(),
+        );
+        assert_eq!(
+            app.view,
+            View::Playlist {
+                uuid: "uuid-1".to_owned(),
+                kind: PlaylistKind::User,
+                title: "Road Trip".to_owned(),
+            }
+        );
+        assert_eq!(app.nav_stack, vec![View::Home]);
+        assert_eq!(app.playlist_detail.uuid, "uuid-1");
+        assert_eq!(app.playlist_detail.kind, Some(PlaylistKind::User));
+        assert_eq!(app.playlist_detail.title, "Road Trip");
+        assert!(app.playlist_detail.loading);
+        assert!(!app.playlist_detail.owned);
+        assert!(!app.playlist_detail.saved);
+
+        let requests = requests_since(&mut cmd_rx);
+        let meta_id = req_id_for(
+            &requests,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "uuid-1"),
+        );
+        let tracks_id = req_id_for(
+            &requests,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "uuid-1"),
+        );
+        let (playlists_id, owned_id) = playlist_membership_requests(&requests);
+        let playlists_id = playlists_id.expect("non-mix open must request user playlists");
+        let owned_id = owned_id.expect("non-mix open must request owned playlist ids");
+        assert_eq!(requests.len(), 4, "unexpected requests: {requests:?}");
+        assert!(matches!(
+            app.pending.get(&meta_id),
+            Some(PendingKind::PlaylistDetail { uuid }) if uuid == "uuid-1"
+        ));
+        assert!(matches!(
+            app.pending.get(&tracks_id),
+            Some(PendingKind::PlaylistTracks { uuid, append: false }) if uuid == "uuid-1"
+        ));
+
+        respond_ok(
+            &mut app,
+            meta_id,
+            ApiPayload::Playlist(Playlist {
+                uuid: "uuid-1".to_owned(),
+                title: "Road Trip".to_owned(),
+                number_of_tracks: Some(3),
+                description: Some("Windows down".to_owned()),
+                cover: Some("cover-meta".to_owned()),
+                playlist_type: Some("USER".to_owned()),
+                ..Playlist::default()
+            }),
+        );
+        assert_eq!(app.playlist_detail.title, "Road Trip");
+        assert_eq!(
+            app.playlist_detail.description.as_deref(),
+            Some("Windows down")
+        );
+        assert_eq!(app.playlist_detail.cover.as_deref(), Some("cover-meta"));
+        assert!(app.playlist_detail.loading, "tracks are still pending");
+
+        respond_ok(
+            &mut app,
+            tracks_id,
+            ApiPayload::PlaylistPage(PlaylistPage {
+                tracks: vec![item_track(11, "item-1"), item_track(12, "item-2")],
+                total: 3,
+                next: Some("/playlists/uuid-1/relationships/items?cursor=n1".to_owned()),
+                description: Some("Evening mix".to_owned()),
+                cover: Some("cover-page".to_owned()),
+            }),
+        );
+        assert!(!app.playlist_detail.loading);
+        assert!(app.playlist_detail.error.is_none());
+        assert_eq!(app.playlist_detail.tracks.len(), 2);
+        assert_eq!(app.playlist_detail.total, 3);
+        assert_eq!(
+            app.playlist_detail.next.as_deref(),
+            Some("/playlists/uuid-1/relationships/items?cursor=n1")
+        );
+        assert_eq!(
+            app.playlist_detail.description.as_deref(),
+            Some("Evening mix")
+        );
+        assert_eq!(app.playlist_detail.cover.as_deref(), Some("cover-page"));
+
+        respond_ok(
+            &mut app,
+            playlists_id,
+            ApiPayload::Playlists(vec![playlist_meta("uuid-1", "Road Trip")]),
+        );
+        assert!(
+            app.playlist_detail.owned == false && app.playlist_detail.saved == false,
+            "membership only settles once owned ids arrive too"
+        );
+        respond_ok(
+            &mut app,
+            owned_id,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["uuid-1".to_owned()])),
+        );
+        assert!(app.library.loaded[LibraryTab::Playlists.index()]);
+        assert!(
+            app.playlist_detail.owned,
+            "owned ids mark the detail as editable"
+        );
+        assert!(
+            app.playlist_detail.saved,
+            "collection membership marks the detail as saved"
+        );
+
+        // With the library already loaded, opening a saved non-owned playlist
+        // reads `saved` without issuing membership requests.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        fill_playlists_library(&mut app2, vec![playlist_meta("uuid-2", "Saved List")], &[]);
+        app2.open_playlist(
+            "uuid-2".to_owned(),
+            PlaylistKind::User,
+            "Saved List".to_owned(),
+        );
+        assert!(app2.playlist_detail.saved);
+        assert!(!app2.playlist_detail.owned);
+        let requests2 = requests_since(&mut cmd_rx2);
+        assert_eq!(requests2.len(), 2, "unexpected requests: {requests2:?}");
+        assert!(requests2.iter().all(|(_, req)| matches!(
+            req,
+            ApiRequest::Playlist { .. } | ApiRequest::PlaylistTracks { .. }
+        )));
+    }
+
+    #[test]
+    fn open_playlist_mix_only_requests_mix_tracks_and_applies_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+
+        app.open_playlist(
+            "mix-1".to_owned(),
+            PlaylistKind::Mix,
+            "Daily Mix 1".to_owned(),
+        );
+        assert_eq!(
+            app.view,
+            View::Playlist {
+                uuid: "mix-1".to_owned(),
+                kind: PlaylistKind::Mix,
+                title: "Daily Mix 1".to_owned(),
+            }
+        );
+        assert_eq!(app.playlist_detail.kind, Some(PlaylistKind::Mix));
+        assert!(app.playlist_detail.loading);
+        let requests = requests_since(&mut cmd_rx);
+        assert_eq!(requests.len(), 1, "unexpected requests: {requests:?}");
+        let (mix_id, req) = &requests[0];
+        assert!(matches!(req, ApiRequest::MixTracks { mix_id } if mix_id == "mix-1"));
+        assert!(matches!(
+            app.pending.get(mix_id),
+            Some(PendingKind::MixTracks { mix_id, append: false }) if mix_id == "mix-1"
+        ));
+        let mix_req = *mix_id;
+
+        respond_ok(
+            &mut app,
+            mix_req,
+            ApiPayload::PlaylistPage(PlaylistPage {
+                tracks: vec![item_track(1, "mix-item-1"), item_track(2, "mix-item-2")],
+                total: 2,
+                next: Some("/playlists/mix-1/relationships/items?cursor=m2".to_owned()),
+                description: Some("Made for you".to_owned()),
+                cover: Some("cover-mix".to_owned()),
+            }),
+        );
+        assert!(!app.playlist_detail.loading);
+        assert!(app.playlist_detail.error.is_none());
+        assert_eq!(app.playlist_detail.tracks.len(), 2);
+        assert_eq!(app.playlist_detail.total, 2);
+        assert_eq!(
+            app.playlist_detail.description.as_deref(),
+            Some("Made for you")
+        );
+        assert_eq!(app.playlist_detail.cover.as_deref(), Some("cover-mix"));
+        assert_eq!(app.playlist_detail.title, "Daily Mix 1");
+        assert!(!app.playlist_detail.owned);
+        assert!(!app.playlist_detail.saved);
+        assert!(
+            app.pending.is_empty(),
+            "Mix opens without Playlist metadata or membership requests"
+        );
+
+        // The Mix request carries no cursor, so load-more is a no-op for Mix.
+        app.load_more_playlist_tracks();
+        assert!(
+            requests_since(&mut cmd_rx).is_empty(),
+            "Mix continuation is not supported by the worker request shape"
+        );
+        assert!(!app.playlist_detail.loading_more);
+    }
+
+    #[test]
+    fn playlist_detail_responses_are_gated_by_target_and_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+
+        app.open_playlist("a".to_owned(), PlaylistKind::User, "List A".to_owned());
+        let first = requests_since(&mut cmd_rx);
+        let meta_a = req_id_for(
+            &first,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "a"),
+        );
+        let tracks_a = req_id_for(
+            &first,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "a"),
+        );
+        // Library membership requests stay in flight; opening B must not duplicate them.
+        app.open_playlist("b".to_owned(), PlaylistKind::User, "List B".to_owned());
+        let second = requests_since(&mut cmd_rx);
+        let meta_b = req_id_for(
+            &second,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "b"),
+        );
+        let tracks_b = req_id_for(
+            &second,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "b"),
+        );
+        assert_eq!(second.len(), 2, "unexpected requests: {second:?}");
+        assert_eq!(
+            app.nav_stack,
+            vec![
+                View::Home,
+                View::Playlist {
+                    uuid: "a".to_owned(),
+                    kind: PlaylistKind::User,
+                    title: "List A".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(app.playlist_detail.uuid, "b");
+        assert!(app.playlist_detail.loading);
+
+        // Late responses for the superseded playlist must be ignored.
+        respond_ok(
+            &mut app,
+            meta_a,
+            ApiPayload::Playlist(playlist_meta("a", "Stale A")),
+        );
+        respond_ok(
+            &mut app,
+            tracks_a,
+            playlist_page(vec![item_track(1, "a-1")], 1, None),
+        );
+        assert_eq!(app.playlist_detail.uuid, "b");
+        assert_eq!(app.playlist_detail.title, "List B");
+        assert!(app.playlist_detail.tracks.is_empty());
+        assert!(app.playlist_detail.loading);
+
+        respond_ok(
+            &mut app,
+            meta_b,
+            ApiPayload::Playlist(playlist_meta("b", "List B")),
+        );
+        respond_ok(
+            &mut app,
+            tracks_b,
+            playlist_page(
+                vec![item_track(11, "b-1"), item_track(12, "b-2")],
+                2,
+                Some("/next-b"),
+            ),
+        );
+        assert!(!app.playlist_detail.loading);
+        assert_eq!(app.playlist_detail.tracks.len(), 2);
+        assert_eq!(app.playlist_detail.next.as_deref(), Some("/next-b"));
+
+        // A superseded continuation response must not overwrite a newer refresh.
+        app.load_more_playlist_tracks();
+        let more = requests_since(&mut cmd_rx);
+        let more_id = req_id_for(
+            &more,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: Some(next) } if uuid == "b" && next == "/next-b"),
+        );
+        assert!(matches!(
+            app.pending.get(&more_id),
+            Some(PendingKind::PlaylistTracks { uuid, append: true }) if uuid == "b"
+        ));
+        app.refresh_open_playlist_tracks("b");
+        let refresh = requests_since(&mut cmd_rx);
+        let refresh_id = req_id_for(
+            &refresh,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "b"),
+        );
+        respond_ok(
+            &mut app,
+            more_id,
+            playlist_page(vec![item_track(13, "stale-page")], 3, None),
+        );
+        assert_eq!(
+            app.playlist_detail.tracks.len(),
+            2,
+            "superseded continuation must be ignored"
+        );
+        assert_eq!(app.playlist_detail.next.as_deref(), Some("/next-b"));
+        assert!(app.playlist_detail.loading_more);
+
+        respond_ok(
+            &mut app,
+            refresh_id,
+            playlist_page(vec![item_track(21, "fresh-1")], 1, None),
+        );
+        assert!(!app.playlist_detail.loading_more);
+        assert!(!app.playlist_detail.loading);
+        assert_eq!(app.playlist_detail.tracks.len(), 1);
+        assert_eq!(
+            app.playlist_detail.tracks[0].playlist_item_id.as_deref(),
+            Some("fresh-1")
+        );
+        assert!(app.playlist_detail.next.is_none());
+    }
+
+    #[test]
+    fn load_more_playlist_tracks_appends_and_keeps_tracks_next_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(&mut app, vec![], &[]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { next: None, .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        respond_ok(
+            &mut app,
+            tracks,
+            playlist_page(vec![item_track(1, "i1")], 3, Some("/cursor-1")),
+        );
+
+        app.load_more_playlist_tracks();
+        assert!(app.playlist_detail.loading_more);
+        let more = requests_since(&mut cmd_rx);
+        assert_eq!(more.len(), 1, "unexpected requests: {more:?}");
+        let (more_id, req) = &more[0];
+        assert!(matches!(
+            req,
+            ApiRequest::PlaylistTracks { uuid, next: Some(next) } if uuid == "p1" && next == "/cursor-1"
+        ));
+        assert!(matches!(
+            app.pending.get(more_id),
+            Some(PendingKind::PlaylistTracks { uuid, append: true }) if uuid == "p1"
+        ));
+        let more_id = *more_id;
+
+        // Duplicate load-more clicks are ignored while a page is in flight.
+        app.load_more_playlist_tracks();
+        assert!(requests_since(&mut cmd_rx).is_empty());
+
+        respond_err(&mut app, more_id, ApiError::Transport("offline".to_owned()));
+        assert!(!app.playlist_detail.loading_more);
+        assert_eq!(
+            app.playlist_detail.tracks.len(),
+            1,
+            "load-more failure keeps existing tracks"
+        );
+        assert_eq!(app.playlist_detail.next.as_deref(), Some("/cursor-1"));
+        assert_eq!(
+            app.playlist_detail.error.as_deref(),
+            Some(strings.playlist_tracks_load_failed)
+        );
+        assert!(!app.playlist_detail.loading);
+
+        // Retry reuses the stored next link and appends the page; the next
+        // page's fallback total must not shrink the known total.
+        app.load_more_playlist_tracks();
+        let retry = requests_since(&mut cmd_rx);
+        let retry_id = req_id_for(
+            &retry,
+            |req| matches!(req, ApiRequest::PlaylistTracks { next: Some(next), .. } if next == "/cursor-1"),
+        );
+        assert!(app.playlist_detail.error.is_none());
+        respond_ok(
+            &mut app,
+            retry_id,
+            playlist_page(vec![item_track(2, "i2"), item_track(3, "i3")], 2, None),
+        );
+        assert!(!app.playlist_detail.loading_more);
+        assert!(app.playlist_detail.error.is_none());
+        assert_eq!(app.playlist_detail.tracks.len(), 3);
+        assert_eq!(
+            app.playlist_detail
+                .tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(app.playlist_detail.total, 3);
+        assert!(app.playlist_detail.next.is_none());
+        app.load_more_playlist_tracks();
+        assert!(requests_since(&mut cmd_rx).is_empty());
+    }
+
+    #[test]
+    fn create_playlist_validates_creates_adds_or_opens_and_reconciles_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+
+        // Empty names are rejected locally with a toast and no request.
+        app.create_playlist("   ".to_owned(), None);
+        assert!(requests_since(&mut cmd_rx).is_empty());
+        assert_eq!(
+            app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
+            Some((
+                crate::ui::toast::ToastLevel::Error,
+                strings.playlist_name_required
+            ))
+        );
+
+        // Create + add (picker flow): trims the name, reloads playlists and
+        // then adds the pending track without opening the created playlist.
+        app.playlist_picker.open = true;
+        app.playlist_picker.track_id = Some(7);
+        app.playlist_picker.new_name = "Road Trip".to_owned();
+        app.create_playlist("  Road Trip  ".to_owned(), Some(7));
+        assert!(!app.playlist_picker.open, "picker closes on create request");
+        assert!(app.playlist_picker.busy);
+        let reqs = requests_since(&mut cmd_rx);
+        let create_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::CreatePlaylist { name } if name == "Road Trip"),
+        );
+        assert!(matches!(
+            app.pending.get(&create_id),
+            Some(PendingKind::CreatePlaylist { name, then_add_track: Some(7) }) if name == "Road Trip"
+        ));
+        respond_ok(
+            &mut app,
+            create_id,
+            ApiPayload::Playlist(playlist_meta("new-1", "Road Trip")),
+        );
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_created)
+        );
+        let after_create = requests_since(&mut cmd_rx);
+        let add_id = req_id_for(
+            &after_create,
+            |req| matches!(req, ApiRequest::AddToPlaylist { uuid, track_id: 7 } if uuid == "new-1"),
+        );
+        let (playlists_reload, owned_reload) = playlist_membership_requests(&after_create);
+        let playlists_reload = playlists_reload.expect("create must reload user playlists");
+        let owned_reload = owned_reload.expect("create must reload owned ids");
+        assert_eq!(
+            app.view,
+            View::Home,
+            "picker create+add must not open the new playlist"
+        );
+        assert!(
+            app.playlist_picker.busy,
+            "picker stays busy until the add settles"
+        );
+
+        // Add settles with Added → toast and busy false.
+        respond_ok(
+            &mut app,
+            add_id,
+            ApiPayload::AddOutcome(AddOutcome::Added {
+                item_id: "item-new".to_owned(),
+            }),
+        );
+        assert!(!app.playlist_picker.busy);
+        assert_eq!(
+            app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
+            Some((
+                crate::ui::toast::ToastLevel::Success,
+                strings.playlist_added
+            ))
+        );
+        respond_ok(
+            &mut app,
+            playlists_reload,
+            ApiPayload::Playlists(vec![playlist_meta("new-1", "Road Trip")]),
+        );
+        respond_ok(
+            &mut app,
+            owned_reload,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["new-1".to_owned()])),
+        );
+        // Both snapshots were issued before the add settled (revision moved),
+        // so they are discarded and a fresh authoritative reload starts.
+        assert!(
+            app.library.loading[LibraryTab::Playlists.index()],
+            "stale create reload must trigger a follow-up reload after the add"
+        );
+        let follow_up = requests_since(&mut cmd_rx);
+        let (fresh_meta, fresh_owned) = playlist_membership_requests(&follow_up);
+        let fresh_meta = fresh_meta.expect("follow-up must request user playlists");
+        let fresh_owned = fresh_owned.expect("follow-up must request owned ids");
+        respond_ok(
+            &mut app,
+            fresh_meta,
+            ApiPayload::Playlists(vec![playlist_meta("new-1", "Road Trip")]),
+        );
+        respond_ok(
+            &mut app,
+            fresh_owned,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["new-1".to_owned()])),
+        );
+        assert!(!app.library.loading[LibraryTab::Playlists.index()]);
+        assert!(app.library.loaded[LibraryTab::Playlists.index()]);
+        assert_eq!(app.library.playlists.len(), 1);
+
+        // Plain create opens the created playlist once the playlist list reload
+        // is in flight (no duplicate membership requests).
+        app.create_playlist("Solo".to_owned(), None);
+        let reqs = requests_since(&mut cmd_rx);
+        let solo_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::CreatePlaylist { name } if name == "Solo"),
+        );
+        assert!(matches!(
+            app.pending.get(&solo_id),
+            Some(PendingKind::CreatePlaylist { name, then_add_track: None }) if name == "Solo"
+        ));
+        respond_ok(
+            &mut app,
+            solo_id,
+            ApiPayload::Playlist(Playlist {
+                uuid: "new-2".to_owned(),
+                title: "Solo".to_owned(),
+                number_of_tracks: Some(0),
+                ..Playlist::default()
+            }),
+        );
+        assert_eq!(
+            app.view,
+            View::Playlist {
+                uuid: "new-2".to_owned(),
+                kind: PlaylistKind::Yours,
+                title: "Solo".to_owned(),
+            }
+        );
+        assert_eq!(app.playlist_detail.uuid, "new-2");
+        assert_eq!(app.playlist_detail.kind, Some(PlaylistKind::Yours));
+        assert!(app.playlist_detail.owned);
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(
+            reqs.iter()
+                .any(|(_, req)| matches!(req, ApiRequest::Playlist { uuid } if uuid == "new-2"))
+        );
+        assert!(reqs.iter().any(
+            |(_, req)| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "new-2")
+        ));
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        let _ = (
+            p_reload.expect("plain create reloads playlists"),
+            o_reload.expect("plain create reloads owned ids"),
+        );
+
+        // Outcome-unknown create: reload playlists, never retry silently.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        fill_playlists_library(&mut app2, vec![], &[]);
+        app2.playlist_picker.open = true;
+        app2.playlist_picker.track_id = Some(9);
+        app2.create_playlist("Mystery".to_owned(), Some(9));
+        let reqs = requests_since(&mut cmd_rx2);
+        let create_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::CreatePlaylist { .. })
+        });
+        respond_err(
+            &mut app2,
+            create_id,
+            ApiError::Api {
+                status: 503,
+                message: "mutation outcome unknown".to_owned(),
+            },
+        );
+        assert!(!app2.playlist_picker.open);
+        assert!(!app2.playlist_picker.busy);
+        let reqs = requests_since(&mut cmd_rx2);
+        assert!(
+            !reqs.iter().any(|(_, req)| matches!(
+                req,
+                ApiRequest::CreatePlaylist { .. } | ApiRequest::AddToPlaylist { .. }
+            )),
+            "unknown create must never auto-retry create or add: {reqs:?}"
+        );
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        assert!(p_reload.is_some() && o_reload.is_some());
+        assert_eq!(
+            app2.toasts.items.last().map(|t| t.text.as_str()),
+            Some(i18n::strings(app2.lang).playlist_unconfirmed)
+        );
+    }
+
+    #[test]
+    fn rename_and_delete_playlist_handle_success_definite_unknown_and_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Old Name")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Old Name".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Old Name")),
+        );
+        respond_ok(&mut app, tracks, playlist_page(vec![], 0, None));
+
+        // Rename trims and applies to library, detail and the view title.
+        app.rename_playlist("p1".to_owned(), "  New Name  ".to_owned());
+        let reqs = requests_since(&mut cmd_rx);
+        let rename_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::RenamePlaylist { uuid, name } if uuid == "p1" && name == "New Name"),
+        );
+        assert!(matches!(
+            app.pending.get(&rename_id),
+            Some(PendingKind::RenamePlaylist { uuid, name }) if uuid == "p1" && name == "New Name"
+        ));
+        respond_ok(&mut app, rename_id, ApiPayload::Unit);
+        assert_eq!(app.library.playlists[0].title, "New Name");
+        assert_eq!(app.playlist_detail.title, "New Name");
+        assert_eq!(
+            app.view,
+            View::Playlist {
+                uuid: "p1".to_owned(),
+                kind: PlaylistKind::Yours,
+                title: "New Name".to_owned(),
+            }
+        );
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_renamed)
+        );
+
+        // Definite rejection: localized toast, state untouched, no reload.
+        app.rename_playlist("p1".to_owned(), "Rejected".to_owned());
+        let reqs = requests_since(&mut cmd_rx);
+        let rename_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::RenamePlaylist { .. })
+        });
+        respond_err(
+            &mut app,
+            rename_id,
+            ApiError::Api {
+                status: 403,
+                message: "forbidden".to_owned(),
+            },
+        );
+        assert_eq!(app.library.playlists[0].title, "New Name");
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_rename_failed)
+        );
+        assert!(requests_since(&mut cmd_rx).is_empty());
+
+        // Unknown outcome: reload playlists and refresh the open detail instead
+        // of assuming either success or failure.
+        app.rename_playlist("p1".to_owned(), "Maybe".to_owned());
+        let reqs = requests_since(&mut cmd_rx);
+        let rename_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::RenamePlaylist { .. })
+        });
+        respond_err(
+            &mut app,
+            rename_id,
+            ApiError::Transport("timeout".to_owned()),
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        let p_reload = p_reload.expect("unknown rename reloads playlists");
+        let o_reload = o_reload.expect("unknown rename reloads owned ids");
+        let detail_meta = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p1"),
+        );
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_unconfirmed)
+        );
+        respond_ok(
+            &mut app,
+            detail_meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Maybe")),
+        );
+        assert_eq!(app.playlist_detail.title, "Maybe");
+        respond_ok(
+            &mut app,
+            p_reload,
+            ApiPayload::Playlists(vec![playlist_meta("p1", "Maybe")]),
+        );
+        respond_ok(
+            &mut app,
+            o_reload,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["p1".to_owned()])),
+        );
+
+        // Delete Ok: navigate back to the Playlists view, clear detail, remove
+        // locally, toast and force reload playlists/owned ids.
+        app.delete_playlist("p1".to_owned());
+        let reqs = requests_since(&mut cmd_rx);
+        let delete_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::DeletePlaylist { uuid } if uuid == "p1"),
+        );
+        respond_ok(&mut app, delete_id, ApiPayload::Unit);
+        assert_eq!(app.view, View::Playlists);
+        assert_eq!(app.playlist_detail.uuid, "");
+        assert!(app.library.playlists.is_empty());
+        assert!(app.library.owned_ids.is_empty());
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_deleted)
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        let _ = (
+            p_reload.expect("delete reloads playlists"),
+            o_reload.expect("delete reloads owned ids"),
+        );
+
+        // Definite delete rejection keeps the view and playlist.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        fill_playlists_library(&mut app2, vec![playlist_meta("p2", "Keep Me")], &["p2"]);
+        app2.open_playlist("p2".to_owned(), PlaylistKind::Yours, "Keep Me".to_owned());
+        let _ = requests_since(&mut cmd_rx2);
+        app2.delete_playlist("p2".to_owned());
+        let reqs = requests_since(&mut cmd_rx2);
+        let delete_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::DeletePlaylist { .. })
+        });
+        respond_err(
+            &mut app2,
+            delete_id,
+            ApiError::Api {
+                status: 400,
+                message: "bad request".to_owned(),
+            },
+        );
+        assert_eq!(
+            app2.view,
+            View::Playlist {
+                uuid: "p2".to_owned(),
+                kind: PlaylistKind::Yours,
+                title: "Keep Me".to_owned(),
+            }
+        );
+        assert_eq!(app2.library.playlists.len(), 1);
+        assert_eq!(
+            app2.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_delete_failed)
+        );
+
+        // Unknown delete: force reload; once the authoritative lists omit the
+        // playlist, reconcile confirms deletion and leaves the detail view.
+        app2.delete_playlist("p2".to_owned());
+        let reqs = requests_since(&mut cmd_rx2);
+        let delete_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::DeletePlaylist { .. })
+        });
+        respond_err(
+            &mut app2,
+            delete_id,
+            ApiError::Transport("timeout".to_owned()),
+        );
+        let reqs = requests_since(&mut cmd_rx2);
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        let p_reload = p_reload.expect("unknown delete reloads playlists");
+        let o_reload = o_reload.expect("unknown delete reloads owned ids");
+        let _ = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p2"),
+        );
+        let _ = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p2"),
+        );
+        // Still present in the authoritative reload → deletion was not applied.
+        assert_eq!(
+            app2.view,
+            View::Playlist {
+                uuid: "p2".to_owned(),
+                kind: PlaylistKind::Yours,
+                title: "Keep Me".to_owned(),
+            }
+        );
+        respond_ok(&mut app2, p_reload, ApiPayload::Playlists(vec![]));
+        assert_eq!(
+            app2.view,
+            View::Playlist {
+                uuid: "p2".to_owned(),
+                kind: PlaylistKind::Yours,
+                title: "Keep Me".to_owned(),
+            },
+            "reconciliation waits for both authoritative lists"
+        );
+        respond_ok(
+            &mut app2,
+            o_reload,
+            ApiPayload::OwnedPlaylistIds(HashSet::new()),
+        );
+        assert_eq!(
+            app2.view,
+            View::Playlists,
+            "confirmed absence from the reloaded lists returns to Playlists"
+        );
+        assert_eq!(app2.playlist_detail.uuid, "");
+        assert_eq!(
+            app2.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_deleted)
+        );
+    }
+
+    #[test]
+    fn add_track_to_playlist_outcomes_unknown_reload_and_picker_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        respond_ok(
+            &mut app,
+            tracks,
+            playlist_page(vec![item_track(1, "i1")], 1, None),
+        );
+
+        // Picker consumption opens the modal once and clears the pending track.
+        app.pending_add_to_playlist = Some(9);
+        app.consume_pending_add_to_playlist();
+        assert!(app.playlist_picker.open);
+        assert_eq!(app.playlist_picker.track_id, Some(9));
+        assert!(app.pending_add_to_playlist.is_none());
+
+        // Clicking a playlist closes the picker and dispatches the add.
+        app.add_track_to_playlist("p1".to_owned(), 9);
+        assert!(!app.playlist_picker.open);
+        assert!(app.playlist_picker.busy);
+        let reqs = requests_since(&mut cmd_rx);
+        let add_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::AddToPlaylist { uuid, track_id: 9 } if uuid == "p1"),
+        );
+        assert!(matches!(
+            app.pending.get(&add_id),
+            Some(PendingKind::AddToPlaylist { uuid, track_id: 9 }) if uuid == "p1"
+        ));
+
+        // Added → success toast, busy cleared, open detail refreshed.
+        respond_ok(
+            &mut app,
+            add_id,
+            ApiPayload::AddOutcome(AddOutcome::Added {
+                item_id: "i2".to_owned(),
+            }),
+        );
+        assert!(!app.playlist_picker.busy);
+        assert_eq!(
+            app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
+            Some((
+                crate::ui::toast::ToastLevel::Success,
+                strings.playlist_added
+            ))
+        );
+        let refresh = requests_since(&mut cmd_rx);
+        let refresh_id = req_id_for(
+            &refresh,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+        respond_ok(
+            &mut app,
+            refresh_id,
+            playlist_page(vec![item_track(1, "i1"), item_track(9, "i2")], 2, None),
+        );
+        assert_eq!(app.playlist_detail.tracks.len(), 2);
+
+        // Skipped(reason) → localized toast carrying the reason, no refresh.
+        app.add_track_to_playlist("p1".to_owned(), 10);
+        let reqs = requests_since(&mut cmd_rx);
+        let add_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::AddToPlaylist { track_id: 10, .. })
+        });
+        respond_ok(
+            &mut app,
+            add_id,
+            ApiPayload::AddOutcome(AddOutcome::Skipped {
+                reason: "NOT_AVAILABLE".to_owned(),
+            }),
+        );
+        let expected = strings
+            .playlist_skipped
+            .replace("{reason}", "NOT_AVAILABLE");
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(expected.as_str())
+        );
+        assert!(requests_since(&mut cmd_rx).is_empty());
+        assert!(!app.playlist_picker.busy);
+
+        // Definite rejection → error toast.
+        app.add_track_to_playlist("p1".to_owned(), 11);
+        let reqs = requests_since(&mut cmd_rx);
+        let add_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::AddToPlaylist { track_id: 11, .. })
+        });
+        respond_err(
+            &mut app,
+            add_id,
+            ApiError::Api {
+                status: 400,
+                message: "bad request".to_owned(),
+            },
+        );
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_add_failed)
+        );
+        assert!(requests_since(&mut cmd_rx).is_empty());
+
+        // Outcome-unknown → reload authoritative detail tracks AND playlists,
+        // never auto-retrying the add.
+        app.add_track_to_playlist("p1".to_owned(), 12);
+        let reqs = requests_since(&mut cmd_rx);
+        let add_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::AddToPlaylist { track_id: 12, .. })
+        });
+        respond_err(
+            &mut app,
+            add_id,
+            ApiError::Api {
+                status: 503,
+                message: "mutation outcome unknown".to_owned(),
+            },
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(
+            !reqs
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::AddToPlaylist { .. })),
+            "unknown add must not retry automatically: {reqs:?}"
+        );
+        let refresh_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        let p_reload = p_reload.expect("unknown add reloads playlists");
+        let o_reload = o_reload.expect("unknown add reloads owned ids");
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_unconfirmed)
+        );
+        respond_ok(
+            &mut app,
+            refresh_id,
+            playlist_page(vec![item_track(1, "i1"), item_track(12, "i3")], 2, None),
+        );
+        assert_eq!(app.playlist_detail.tracks.len(), 2);
+        respond_ok(
+            &mut app,
+            p_reload,
+            ApiPayload::Playlists(vec![playlist_meta("p1", "Mine")]),
+        );
+        respond_ok(
+            &mut app,
+            o_reload,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["p1".to_owned()])),
+        );
+    }
+
+    #[test]
+    fn remove_track_from_playlist_requires_item_id_and_reconciles_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        respond_ok(
+            &mut app,
+            tracks,
+            playlist_page(
+                vec![
+                    item_track(1, "i1"),
+                    item_track(2, "i2"),
+                    item_track(3, "i3"),
+                ],
+                3,
+                None,
+            ),
+        );
+
+        // Missing playlist_item_id → localized toast, no request.
+        let no_item = sample_track(1, 180);
+        app.remove_track_from_playlist("p1".to_owned(), &no_item);
+        assert!(requests_since(&mut cmd_rx).is_empty());
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_remove_missing_item)
+        );
+
+        // Ok removes the matching occurrence and decrements total.
+        let track2 = item_track(2, "i2");
+        app.remove_track_from_playlist("p1".to_owned(), &track2);
+        let reqs = requests_since(&mut cmd_rx);
+        let remove_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::RemoveFromPlaylist { uuid, track_id: 2, item_id } if uuid == "p1" && item_id == "i2"),
+        );
+        assert!(matches!(
+            app.pending.get(&remove_id),
+            Some(PendingKind::RemoveFromPlaylist { uuid, track_id: 2, item_id }) if uuid == "p1" && item_id == "i2"
+        ));
+        respond_ok(&mut app, remove_id, ApiPayload::Unit);
+        assert_eq!(
+            app.playlist_detail
+                .tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert_eq!(app.playlist_detail.total, 2);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_track_removed)
+        );
+
+        // Definite rejection → toast, list unchanged.
+        app.remove_track_from_playlist("p1".to_owned(), &item_track(1, "i1"));
+        let reqs = requests_since(&mut cmd_rx);
+        let remove_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::RemoveFromPlaylist { .. })
+        });
+        respond_err(
+            &mut app,
+            remove_id,
+            ApiError::Api {
+                status: 403,
+                message: "forbidden".to_owned(),
+            },
+        );
+        assert_eq!(app.playlist_detail.tracks.len(), 2);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_remove_failed)
+        );
+
+        // Unknown outcome → authoritative tracks and playlists reload, no auto retry.
+        app.remove_track_from_playlist("p1".to_owned(), &item_track(1, "i1"));
+        let reqs = requests_since(&mut cmd_rx);
+        let remove_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::RemoveFromPlaylist { .. })
+        });
+        respond_err(
+            &mut app,
+            remove_id,
+            ApiError::Transport("connection reset".to_owned()),
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(
+            !reqs
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::RemoveFromPlaylist { .. }))
+        );
+        let _ = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        let _ = (
+            p_reload.expect("unknown remove reloads playlists"),
+            o_reload.expect("unknown remove reloads owned ids"),
+        );
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_unconfirmed)
+        );
+        // Existing tracks are kept until the authoritative refresh lands.
+        assert_eq!(app.playlist_detail.tracks.len(), 2);
+    }
+
+    #[test]
+    fn move_playlist_track_sends_targets_refetches_authoritative_order_and_guards_concurrency() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        let original = vec![
+            item_track(1, "i1"),
+            item_track(2, "i2"),
+            item_track(3, "i3"),
+        ];
+        respond_ok(&mut app, tracks, playlist_page(original, 3, None));
+
+        // First track cannot move up; last track cannot move down. Moving the
+        // second track down targets the end (index+2 out of range → None).
+        app.move_playlist_track("p1".to_owned(), 0, true);
+        assert!(requests_since(&mut cmd_rx).is_empty());
+        app.move_playlist_track("p1".to_owned(), 2, false);
+        assert!(
+            requests_since(&mut cmd_rx).is_empty(),
+            "the last track cannot move down"
+        );
+        app.move_playlist_track("p1".to_owned(), 1, false);
+        let end = requests_since(&mut cmd_rx);
+        let end_id = req_id_for(&end, |req| {
+            matches!(
+                req,
+                ApiRequest::MovePlaylistItem { uuid, track_id: 2, item_id, before_item_id: None }
+                    if uuid == "p1" && item_id == "i2"
+            )
+        });
+        assert!(app.playlist_move_busy());
+        // Concurrent moves are ignored while one is in flight.
+        app.move_playlist_track("p1".to_owned(), 1, true);
+        assert!(requests_since(&mut cmd_rx).is_empty());
+        respond_ok(&mut app, end_id, ApiPayload::Unit);
+        assert!(
+            app.playlist_move_busy(),
+            "authoritative refresh keeps track mutation controls guarded"
+        );
+        let refresh = requests_since(&mut cmd_rx);
+        let refresh_id = req_id_for(
+            &refresh,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+        assert!(
+            app.playlist_move_busy(),
+            "track mutation controls stay guarded during the authoritative refresh"
+        );
+        // Authoritative order differs from the local snapshot: it must win.
+        let authoritative = vec![
+            item_track(1, "i1"),
+            item_track(3, "i3"),
+            item_track(2, "i2"),
+        ];
+        respond_ok(
+            &mut app,
+            refresh_id,
+            playlist_page(authoritative.clone(), 3, None),
+        );
+        assert!(!app.playlist_move_busy());
+        assert_eq!(
+            app.playlist_detail
+                .tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+
+        // Moving index 2 up anchors before the previous item (index 1 = i3):
+        // [1, 3, 2] moving 2 before 3 → [1, 2, 3].
+        app.move_playlist_track("p1".to_owned(), 2, true);
+        let reqs = requests_since(&mut cmd_rx);
+        let move_id = req_id_for(&reqs, |req| {
+            matches!(
+                req,
+                ApiRequest::MovePlaylistItem {
+                    uuid,
+                    track_id: 2,
+                    item_id,
+                    before_item_id: Some(before)
+                } if uuid == "p1" && item_id == "i2" && before == "i3"
+            )
+        });
+        // Definite rejection reloads the authoritative order and toasts.
+        respond_err(
+            &mut app,
+            move_id,
+            ApiError::Api {
+                status: 400,
+                message: "bad request".to_owned(),
+            },
+        );
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_move_failed)
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        let refresh_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+        respond_ok(
+            &mut app,
+            refresh_id,
+            playlist_page(authoritative.clone(), 3, None),
+        );
+        assert!(!app.playlist_move_busy());
+
+        // Unknown outcome also reloads the authoritative order + playlists.
+        app.move_playlist_track("p1".to_owned(), 1, true);
+        let reqs = requests_since(&mut cmd_rx);
+        let move_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::MovePlaylistItem { .. })
+        });
+        respond_err(
+            &mut app,
+            move_id,
+            ApiError::Api {
+                status: 429,
+                message: "rate limited".to_owned(),
+            },
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(
+            !reqs
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::MovePlaylistItem { .. }))
+        );
+        let refresh_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        let _ = (
+            p_reload.expect("unknown move reloads playlists"),
+            o_reload.expect("unknown move reloads owned ids"),
+        );
+        respond_ok(
+            &mut app,
+            refresh_id,
+            playlist_page(authoritative.clone(), 3, None),
+        );
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_unconfirmed)
+        );
+        assert!(!app.playlist_move_busy());
+    }
+
+    #[test]
+    fn set_playlist_saved_updates_state_and_reloads_on_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(&mut app, vec![], &[]);
+        app.open_playlist(
+            "p2".to_owned(),
+            PlaylistKind::Tidal,
+            "Tidal List".to_owned(),
+        );
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p2", "Tidal List")),
+        );
+        respond_ok(&mut app, tracks, playlist_page(vec![], 0, None));
+        assert!(!app.playlist_detail.saved);
+        assert!(!app.playlist_detail.owned);
+
+        // Save Ok: updates detail.saved, toasts and forces a library reload.
+        app.set_playlist_saved("p2".to_owned(), true);
+        let reqs = requests_since(&mut cmd_rx);
+        let save_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::SetPlaylistSaved { uuid, saved: true } if uuid == "p2"),
+        );
+        assert!(matches!(
+            app.pending.get(&save_id),
+            Some(PendingKind::SetPlaylistSaved { uuid, saved: true }) if uuid == "p2"
+        ));
+        respond_ok(&mut app, save_id, ApiPayload::Unit);
+        assert!(app.playlist_detail.saved);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_saved_toast)
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        let p_reload = p_reload.expect("save Ok reloads playlists");
+        let o_reload = o_reload.expect("save Ok reloads owned ids");
+        respond_ok(
+            &mut app,
+            p_reload,
+            ApiPayload::Playlists(vec![playlist_meta("p2", "Tidal List")]),
+        );
+        respond_ok(
+            &mut app,
+            o_reload,
+            ApiPayload::OwnedPlaylistIds(HashSet::new()),
+        );
+        assert!(app.library.playlists.iter().any(|p| p.uuid == "p2"));
+        assert!(app.playlist_detail.saved);
+
+        // Unsave Ok: updates detail.saved, removes locally, reloads.
+        app.set_playlist_saved("p2".to_owned(), false);
+        let reqs = requests_since(&mut cmd_rx);
+        let save_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::SetPlaylistSaved { uuid, saved: false } if uuid == "p2"),
+        );
+        respond_ok(&mut app, save_id, ApiPayload::Unit);
+        assert!(!app.playlist_detail.saved);
+        assert!(!app.library.playlists.iter().any(|p| p.uuid == "p2"));
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_unsaved_toast)
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        let p_reload = p_reload.expect("unsave Ok reloads playlists");
+        let o_reload = o_reload.expect("unsave Ok reloads owned ids");
+        respond_ok(&mut app, p_reload, ApiPayload::Playlists(vec![]));
+        respond_ok(
+            &mut app,
+            o_reload,
+            ApiPayload::OwnedPlaylistIds(HashSet::new()),
+        );
+
+        // Definite rejection: toast, saved state unchanged, no reload.
+        app.set_playlist_saved("p2".to_owned(), true);
+        let reqs = requests_since(&mut cmd_rx);
+        let save_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::SetPlaylistSaved { .. })
+        });
+        respond_err(
+            &mut app,
+            save_id,
+            ApiError::Api {
+                status: 400,
+                message: "bad request".to_owned(),
+            },
+        );
+        assert!(!app.playlist_detail.saved);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_save_failed)
+        );
+        assert!(requests_since(&mut cmd_rx).is_empty());
+
+        // Unknown outcome: reload library playlists; saved stays until the
+        // authoritative collection settles it.
+        app.set_playlist_saved("p2".to_owned(), true);
+        let reqs = requests_since(&mut cmd_rx);
+        let save_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::SetPlaylistSaved { .. })
+        });
+        respond_err(&mut app, save_id, ApiError::Transport("timeout".to_owned()));
+        assert!(
+            !app.playlist_detail.saved,
+            "unknown save is not blindly applied"
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        let p_reload = p_reload.expect("unknown save reloads playlists");
+        let o_reload = o_reload.expect("unknown save reloads owned ids");
+        respond_ok(
+            &mut app,
+            p_reload,
+            ApiPayload::Playlists(vec![playlist_meta("p2", "Tidal List")]),
+        );
+        respond_ok(
+            &mut app,
+            o_reload,
+            ApiPayload::OwnedPlaylistIds(HashSet::new()),
+        );
+        assert!(
+            app.playlist_detail.saved,
+            "authoritative collection membership updates saved"
+        );
+    }
+
+    #[test]
+    fn playlist_mutation_dispatch_failures_settle_without_stuck_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let TestEnv {
+            mut app,
+            api_cmds,
+            api_tx,
+            ..
+        } = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        // Close the worker request channel by dropping every receiver.
+        drop(api_cmds);
+        drop(api_tx);
+
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        assert!(
+            !app.playlist_detail.loading,
+            "no stuck spinner on dispatch failure"
+        );
+        assert_eq!(
+            app.playlist_detail.error.as_deref(),
+            Some(strings.playlist_load_failed)
+        );
+        assert!(app.pending.is_empty());
+
+        app.playlist_picker.open = true;
+        app.playlist_picker.track_id = Some(5);
+        app.create_playlist("New".to_owned(), Some(5));
+        assert!(!app.playlist_picker.open);
+        assert!(!app.playlist_picker.busy);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_create_failed)
+        );
+
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        app.set_playlist_saved("p1".to_owned(), true);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_save_failed)
+        );
+        app.rename_playlist("p1".to_owned(), "Renamed".to_owned());
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_rename_failed)
+        );
+        app.delete_playlist("p1".to_owned());
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_delete_failed)
+        );
+        app.add_track_to_playlist("p1".to_owned(), 8);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_add_failed)
+        );
+        assert!(!app.playlist_picker.busy);
+        app.remove_track_from_playlist("p1".to_owned(), &item_track(3, "i3"));
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_remove_failed)
+        );
+        app.playlist_detail.tracks = vec![item_track(1, "i1"), item_track(2, "i2")];
+        app.move_playlist_track("p1".to_owned(), 0, false);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_move_failed)
+        );
+        assert!(app.pending.is_empty());
+        assert!(!app.playlist_move_busy());
+    }
+
+    #[test]
+    fn session_end_and_worker_disconnect_clear_playlists_and_picker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let _ = requests_since(&mut cmd_rx);
+        app.pending_add_to_playlist = Some(4);
+        app.playlist_picker.open = true;
+        app.playlist_picker.track_id = Some(4);
+        app.playlist_picker.busy = true;
+        app.open_rename_playlist_dialog("p1", "Mine");
+        app.open_delete_playlist_dialog("p1", "Mine");
+        app.sign_out();
+        assert_playlist_detail_cleared(&app.playlist_detail);
+        assert_eq!(app.playlist_picker, PlaylistPickerState::default());
+        assert!(app.playlist_dialogs.rename.is_none());
+        assert!(app.playlist_dialogs.delete.is_none());
+        assert!(app.pending_add_to_playlist.is_none());
+        assert!(app.pending.is_empty());
+
+        // Session expiry clears the same state (no cross-account playlist leak).
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        let _ = cmd_rx2;
+        fill_playlists_library(&mut app2, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app2.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        app2.playlist_picker.open = true;
+        app2.pending_add_to_playlist = Some(6);
+        app2.open_create_playlist_dialog();
+        app2.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 1,
+            detail: "invalid_grant".into(),
+        });
+        assert_playlist_detail_cleared(&app2.playlist_detail);
+        assert_eq!(app2.playlist_picker, PlaylistPickerState::default());
+        assert!(!app2.playlist_dialogs.create_open);
+        assert!(app2.pending_add_to_playlist.is_none());
+        assert!(app2.pending.is_empty());
+
+        // Worker disconnect settles loading/busy states with a retryable error.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut env3 = test_playback_env(&dir3, signed_in_config());
+        fill_playlists_library(&mut env3.app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        env3.app
+            .open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        env3.app.playlist_picker.open = true;
+        env3.app.playlist_picker.busy = true;
+        env3.app.playlist_picker_request = Some(999);
+        let _ = env3.app.try_send(
+            ApiRequest::MovePlaylistItem {
+                uuid: "p1".to_owned(),
+                track_id: 1,
+                item_id: "i1".to_owned(),
+                before_item_id: None,
+            },
+            PendingKind::MovePlaylistItem {
+                uuid: "p1".to_owned(),
+                track_id: 1,
+                item_id: "i1".to_owned(),
+                before_item_id: None,
+            },
+        );
+        drop(env3.api_tx);
+        env3.app.drain_api_events();
+        assert!(!env3.app.playlist_detail.loading);
+        assert_eq!(
+            env3.app.playlist_detail.error.as_deref(),
+            Some(i18n::strings(env3.app.lang).playlist_load_failed)
+        );
+        assert!(!env3.app.playlist_move_busy());
+        assert!(!env3.app.playlist_picker.busy);
+        assert!(env3.app.pending.is_empty());
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 16 review fix round 1: playlist snapshot fencing + navigation
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn rename_ok_discards_pre_rename_playlist_snapshot_and_followup_reload_applies_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+
+        // A Playlists load is already in flight (issued before the rename).
+        app.load_library_tab(LibraryTab::Playlists);
+        let old = requests_since(&mut cmd_rx);
+        let old_meta = req_id_for(&old, |req| matches!(req, ApiRequest::UserPlaylists));
+        let old_owned = req_id_for(&old, |req| matches!(req, ApiRequest::OwnedPlaylistIds));
+        assert!(app.library.loading[LibraryTab::Playlists.index()]);
+
+        // Open an owned playlist while that load is pending: no duplicate
+        // membership requests, only Playlist metadata + first tracks page.
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        assert_eq!(
+            open.len(),
+            2,
+            "unexpected requests while membership loads: {open:?}"
+        );
+        let detail_meta = req_id_for(
+            &open,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p1"),
+        );
+        let detail_tracks = req_id_for(
+            &open,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p1"),
+        );
+        respond_ok(
+            &mut app,
+            detail_meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        respond_ok(&mut app, detail_tracks, playlist_page(vec![], 0, None));
+
+        // Rename succeeds while the pre-rename snapshots are still in flight.
+        app.rename_playlist("p1".to_owned(), "New Name".to_owned());
+        let rename_req = requests_since(&mut cmd_rx);
+        let rename_id = req_id_for(
+            &rename_req,
+            |req| matches!(req, ApiRequest::RenamePlaylist { uuid, name } if uuid == "p1" && name == "New Name"),
+        );
+        respond_ok(&mut app, rename_id, ApiPayload::Unit);
+        assert_eq!(app.playlist_detail.title, "New Name");
+        assert!(
+            matches!(&app.view, View::Playlist { title, .. } if title == "New Name"),
+            "rename Ok must update the view title: {:?}",
+            app.view
+        );
+
+        // Pre-rename UserPlaylists snapshot: discarded, never applied/synced.
+        respond_ok(
+            &mut app,
+            old_meta,
+            ApiPayload::Playlists(vec![playlist_meta("p1", "Old Name")]),
+        );
+        assert!(
+            app.library.playlists.is_empty(),
+            "stale pre-rename snapshot must be discarded"
+        );
+        assert_eq!(app.playlist_detail.title, "New Name");
+        assert!(matches!(&app.view, View::Playlist { title, .. } if title == "New Name"));
+        assert!(
+            app.library.loading[LibraryTab::Playlists.index()],
+            "load keeps waiting for the owned ids part"
+        );
+        let after_meta = requests_since(&mut cmd_rx);
+        let (pending_meta, pending_owned) = playlist_membership_requests(&after_meta);
+        assert!(
+            pending_meta.is_none() && pending_owned.is_none(),
+            "no follow-up membership reload may start while the old owned ids request is pending: {after_meta:?}"
+        );
+
+        // Pre-rename OwnedPlaylistIds snapshot: also discarded; finish must
+        // schedule a fresh follow-up load and keep the rename intact.
+        respond_ok(
+            &mut app,
+            old_owned,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["p1".to_owned()])),
+        );
+        assert_eq!(
+            app.playlist_detail.title, "New Name",
+            "discarded snapshot must not sync over the renamed detail"
+        );
+        assert!(
+            matches!(&app.view, View::Playlist { title, .. } if title == "New Name"),
+            "discarded snapshot must not overwrite the view title: {:?}",
+            app.view
+        );
+        assert!(app.library.playlists.is_empty());
+        assert!(
+            app.library.loading[LibraryTab::Playlists.index()],
+            "discarded load must immediately start a follow-up reload"
+        );
+        assert!(
+            !app.library.loaded[LibraryTab::Playlists.index()],
+            "a never-applied load must not be marked loaded"
+        );
+        let follow_up = requests_since(&mut cmd_rx);
+        let (fresh_meta, fresh_owned) = playlist_membership_requests(&follow_up);
+        let fresh_meta = fresh_meta.expect("follow-up must request user playlists");
+        let fresh_owned = fresh_owned.expect("follow-up must request owned ids");
+
+        // Fresh authoritative snapshot applies normally.
+        respond_ok(
+            &mut app,
+            fresh_meta,
+            ApiPayload::Playlists(vec![playlist_meta("p1", "New Name")]),
+        );
+        assert!(app.library.loading[LibraryTab::Playlists.index()]);
+        respond_ok(
+            &mut app,
+            fresh_owned,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["p1".to_owned()])),
+        );
+        assert!(!app.library.loading[LibraryTab::Playlists.index()]);
+        assert!(app.library.loaded[LibraryTab::Playlists.index()]);
+        assert!(app.library.errors[LibraryTab::Playlists.index()].is_none());
+        assert_eq!(app.library.playlists.len(), 1);
+        assert_eq!(app.library.playlists[0].title, "New Name");
+        assert_eq!(app.playlist_detail.title, "New Name");
+        assert!(app.playlist_detail.owned);
+        assert!(matches!(&app.view, View::Playlist { title, .. } if title == "New Name"));
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_renamed)
+        );
+    }
+
+    #[test]
+    fn delete_unconfirmed_discards_pre_delete_snapshot_and_reconciles_only_on_fresh_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+
+        // Forced reload issued before the delete (stale pre-delete snapshots).
+        app.retry_library_tab(LibraryTab::Playlists);
+        let old = requests_since(&mut cmd_rx);
+        let old_meta = req_id_for(&old, |req| matches!(req, ApiRequest::UserPlaylists));
+        let old_owned = req_id_for(&old, |req| matches!(req, ApiRequest::OwnedPlaylistIds));
+
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let detail_meta = req_id_for(
+            &open,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p1"),
+        );
+        let detail_tracks = req_id_for(
+            &open,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p1"),
+        );
+        respond_ok(
+            &mut app,
+            detail_meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        respond_ok(&mut app, detail_tracks, playlist_page(vec![], 0, None));
+
+        // Delete outcome unknown: flag set and authoritative reload requested
+        // (which defers behind the in-flight pre-delete load).
+        app.delete_playlist("p1".to_owned());
+        let delete_req = requests_since(&mut cmd_rx);
+        let delete_id = req_id_for(
+            &delete_req,
+            |req| matches!(req, ApiRequest::DeletePlaylist { uuid } if uuid == "p1"),
+        );
+        respond_err(
+            &mut app,
+            delete_id,
+            ApiError::Transport("timeout".to_owned()),
+        );
+        assert!(app.playlist_delete_unconfirmed.contains("p1"));
+        assert!(matches!(&app.view, View::Playlist { uuid, .. } if uuid == "p1"));
+        let _ = requests_since(&mut cmd_rx); // detail metadata/tracks refresh requests
+
+        // Stale pre-delete snapshot still contains p1: discarded, must not
+        // clear the unconfirmed delete flag or reconcile.
+        respond_ok(
+            &mut app,
+            old_meta,
+            ApiPayload::Playlists(vec![playlist_meta("p1", "Mine")]),
+        );
+        assert!(
+            app.playlist_delete_unconfirmed.contains("p1"),
+            "stale snapshot must not clear delete reconciliation"
+        );
+        assert!(matches!(&app.view, View::Playlist { uuid, .. } if uuid == "p1"));
+        assert!(app.library.loading[LibraryTab::Playlists.index()]);
+
+        respond_ok(
+            &mut app,
+            old_owned,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["p1".to_owned()])),
+        );
+        assert!(
+            app.playlist_delete_unconfirmed.contains("p1"),
+            "discarded owned snapshot must not reconcile the delete"
+        );
+        assert!(
+            matches!(&app.view, View::Playlist { uuid, .. } if uuid == "p1"),
+            "deleted playlist stays visible until an authoritative reload confirms absence"
+        );
+        assert!(
+            app.library.loading[LibraryTab::Playlists.index()],
+            "discarded load must schedule a fresh reload"
+        );
+        let follow_up = requests_since(&mut cmd_rx);
+        let (fresh_meta, fresh_owned) = playlist_membership_requests(&follow_up);
+        let fresh_meta = fresh_meta.expect("follow-up must request user playlists");
+        let fresh_owned = fresh_owned.expect("follow-up must request owned ids");
+
+        // Fresh authoritative reload omits p1 → deletion confirmed.
+        respond_ok(&mut app, fresh_meta, ApiPayload::Playlists(vec![]));
+        assert!(app.playlist_delete_unconfirmed.contains("p1"));
+        respond_ok(
+            &mut app,
+            fresh_owned,
+            ApiPayload::OwnedPlaylistIds(HashSet::new()),
+        );
+        assert!(app.playlist_delete_unconfirmed.is_empty());
+        assert!(!app.library.loading[LibraryTab::Playlists.index()]);
+        assert!(app.library.loaded[LibraryTab::Playlists.index()]);
+        assert_eq!(app.view, View::Playlists);
+        assert_playlist_detail_cleared(&app.playlist_detail);
+        assert!(app.library.playlists.is_empty());
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_deleted)
+        );
+    }
+
+    #[test]
+    fn save_ok_discards_stale_metadata_and_owned_snapshots_then_applies_fresh_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        fill_playlists_library(&mut app, vec![], &[]);
+
+        app.open_playlist(
+            "p2".to_owned(),
+            PlaylistKind::Tidal,
+            "Tidal List".to_owned(),
+        );
+        let open = requests_since(&mut cmd_rx);
+        let detail_meta = req_id_for(
+            &open,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p2"),
+        );
+        let detail_tracks = req_id_for(
+            &open,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p2"),
+        );
+        respond_ok(
+            &mut app,
+            detail_meta,
+            ApiPayload::Playlist(playlist_meta("p2", "Tidal List")),
+        );
+        respond_ok(&mut app, detail_tracks, playlist_page(vec![], 0, None));
+        assert!(!app.playlist_detail.saved);
+
+        // Pre-save library reload in flight (both snapshots omit p2).
+        app.retry_library_tab(LibraryTab::Playlists);
+        let old = requests_since(&mut cmd_rx);
+        let old_meta = req_id_for(&old, |req| matches!(req, ApiRequest::UserPlaylists));
+        let old_owned = req_id_for(&old, |req| matches!(req, ApiRequest::OwnedPlaylistIds));
+
+        app.set_playlist_saved("p2".to_owned(), true);
+        let save_req = requests_since(&mut cmd_rx);
+        let save_id = req_id_for(
+            &save_req,
+            |req| matches!(req, ApiRequest::SetPlaylistSaved { uuid, saved: true } if uuid == "p2"),
+        );
+        respond_ok(&mut app, save_id, ApiPayload::Unit);
+        assert!(app.playlist_detail.saved);
+        assert!(
+            requests_since(&mut cmd_rx).is_empty(),
+            "save reload defers behind the in-flight pre-save load"
+        );
+
+        // Stale pre-save snapshots arrive: must be discarded, keeping saved.
+        respond_ok(&mut app, old_meta, ApiPayload::Playlists(vec![]));
+        assert!(
+            app.playlist_detail.saved,
+            "discarded metadata snapshot must not overwrite saved state"
+        );
+        assert!(app.library.loading[LibraryTab::Playlists.index()]);
+        respond_ok(
+            &mut app,
+            old_owned,
+            ApiPayload::OwnedPlaylistIds(HashSet::new()),
+        );
+        assert!(
+            app.playlist_detail.saved,
+            "discarded owned snapshot must not sync saved back to false"
+        );
+        assert!(
+            app.library.loading[LibraryTab::Playlists.index()],
+            "discarded load must immediately start a fresh follow-up reload"
+        );
+        let follow_up = requests_since(&mut cmd_rx);
+        let (fresh_meta, fresh_owned) = playlist_membership_requests(&follow_up);
+        let fresh_meta = fresh_meta.expect("follow-up must request user playlists");
+        let fresh_owned = fresh_owned.expect("follow-up must request owned ids");
+
+        respond_ok(
+            &mut app,
+            fresh_meta,
+            ApiPayload::Playlists(vec![playlist_meta("p2", "Tidal List")]),
+        );
+        assert!(app.library.loading[LibraryTab::Playlists.index()]);
+        respond_ok(
+            &mut app,
+            fresh_owned,
+            ApiPayload::OwnedPlaylistIds(HashSet::new()),
+        );
+        assert!(!app.library.loading[LibraryTab::Playlists.index()]);
+        assert!(app.library.loaded[LibraryTab::Playlists.index()]);
+        assert!(app.playlist_detail.saved);
+        assert!(app.library.playlists.iter().any(|p| p.uuid == "p2"));
+    }
+
+    #[test]
+    fn delete_ok_preserves_unrelated_history_and_removes_deleted_playlist_entries() {
+        // Case 1: opened from Home → delete ends at Playlists; Back returns Home.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        mark_home_loaded(&mut app);
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let _ = requests_since(&mut cmd_rx);
+        assert_eq!(app.nav_stack, vec![View::Home]);
+        app.delete_playlist("p1".to_owned());
+        let reqs = requests_since(&mut cmd_rx);
+        let delete_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::DeletePlaylist { uuid } if uuid == "p1"),
+        );
+        respond_ok(&mut app, delete_id, ApiPayload::Unit);
+        assert_eq!(app.view, View::Playlists);
+        assert_eq!(
+            app.nav_stack,
+            vec![View::Home],
+            "deleting a playlist must not wipe unrelated history"
+        );
+        assert_playlist_detail_cleared(&app.playlist_detail);
+        assert!(app.library.playlists.is_empty() && app.library.owned_ids.is_empty());
+        let reqs = requests_since(&mut cmd_rx);
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        let _ = (
+            p_reload.expect("delete reloads playlists"),
+            o_reload.expect("delete reloads owned ids"),
+        );
+        app.back();
+        assert_eq!(app.view, View::Home, "Back must return to Home");
+
+        // Case 2: Home → Playlists → detail; delete pops the stale Playlists
+        // entry instead of duplicating it, and Back still returns Home.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        mark_home_loaded(&mut app2);
+        fill_playlists_library(&mut app2, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app2.open_view(View::Playlists);
+        assert_eq!(app2.view, View::Playlists);
+        assert_eq!(app2.nav_stack, vec![View::Home]);
+        app2.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let _ = requests_since(&mut cmd_rx2);
+        assert_eq!(app2.nav_stack, vec![View::Home, View::Playlists]);
+        app2.delete_playlist("p1".to_owned());
+        let reqs = requests_since(&mut cmd_rx2);
+        let delete_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::DeletePlaylist { uuid } if uuid == "p1"),
+        );
+        respond_ok(&mut app2, delete_id, ApiPayload::Unit);
+        assert_eq!(app2.view, View::Playlists);
+        assert_eq!(
+            app2.nav_stack,
+            vec![View::Home],
+            "the trailing Playlists entry is popped, not duplicated"
+        );
+        app2.back();
+        assert_eq!(app2.view, View::Home);
+
+        // Case 3: opened from Library → Playlists; unrelated Library history stays.
+        let dir3 = tempfile::tempdir().unwrap();
+        let (mut app3, mut cmd_rx3) = test_app_with_config(&dir3, signed_in_config());
+        mark_home_loaded(&mut app3);
+        fill_playlists_library(&mut app3, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app3.open_library_tab(LibraryTab::Tracks);
+        let _ = requests_since(&mut cmd_rx3);
+        app3.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let _ = requests_since(&mut cmd_rx3);
+        assert_eq!(
+            app3.nav_stack,
+            vec![View::Home, View::Library(LibraryTab::Tracks)]
+        );
+        app3.delete_playlist("p1".to_owned());
+        let reqs = requests_since(&mut cmd_rx3);
+        let delete_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::DeletePlaylist { uuid } if uuid == "p1"),
+        );
+        respond_ok(&mut app3, delete_id, ApiPayload::Unit);
+        assert_eq!(app3.view, View::Playlists);
+        assert_eq!(
+            app3.nav_stack,
+            vec![View::Home, View::Library(LibraryTab::Tracks)]
+        );
+        app3.back();
+        assert_eq!(app3.view, View::Library(LibraryTab::Tracks));
+
+        // Case 4: deleting from another view (context menu) keeps the view and
+        // strips only the deleted playlist from history.
+        let dir4 = tempfile::tempdir().unwrap();
+        let (mut app4, mut cmd_rx4) = test_app_with_config(&dir4, signed_in_config());
+        fill_playlists_library(
+            &mut app4,
+            vec![playlist_meta("p1", "Mine"), playlist_meta("p2", "Other")],
+            &["p1", "p2"],
+        );
+        app4.view = View::Settings;
+        app4.nav_stack = vec![
+            View::Home,
+            View::Playlist {
+                uuid: "p1".to_owned(),
+                kind: PlaylistKind::Yours,
+                title: "Mine".to_owned(),
+            },
+        ];
+        app4.delete_playlist("p1".to_owned());
+        let reqs = requests_since(&mut cmd_rx4);
+        let delete_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::DeletePlaylist { uuid } if uuid == "p1"),
+        );
+        respond_ok(&mut app4, delete_id, ApiPayload::Unit);
+        assert_eq!(app4.view, View::Settings);
+        assert_eq!(app4.nav_stack, vec![View::Home]);
+        assert!(!app4.library.playlists.iter().any(|p| p.uuid == "p1"));
+        assert!(app4.library.playlists.iter().any(|p| p.uuid == "p2"));
+    }
+
+    #[test]
+    fn playlist_mutation_guards_refuse_mix_and_non_owned_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(
+            &mut app,
+            vec![
+                Playlist {
+                    uuid: "mix-1".to_owned(),
+                    title: "Daily Mix".to_owned(),
+                    playlist_type: Some("MIX".to_owned()),
+                    ..Playlist::default()
+                },
+                playlist_meta("tidal-1", "Tidal List"),
+                playlist_meta("owned-1", "Mine"),
+            ],
+            &["owned-1"],
+        );
+
+        for (uuid, label) in [("mix-1", "mix"), ("tidal-1", "non-owned")] {
+            app.rename_playlist(uuid.to_owned(), "Nope".to_owned());
+            assert_eq!(
+                app.toasts.items.last().map(|t| t.text.as_str()),
+                Some(strings.playlist_rename_failed),
+                "rename must refuse {label}"
+            );
+            app.delete_playlist(uuid.to_owned());
+            assert_eq!(
+                app.toasts.items.last().map(|t| t.text.as_str()),
+                Some(strings.playlist_delete_failed),
+                "delete must refuse {label}"
+            );
+        }
+        app.set_playlist_saved("mix-1".to_owned(), true);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_save_failed)
+        );
+        app.set_playlist_saved("owned-1".to_owned(), true);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_save_failed)
+        );
+        assert!(
+            requests_since(&mut cmd_rx).is_empty(),
+            "refused mutations must not reach the API"
+        );
+    }
+
+    #[test]
+    fn open_playlist_same_uuid_with_new_title_reloads_without_duplicate_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Title A".to_owned());
+        let _ = requests_since(&mut cmd_rx);
+        assert_eq!(app.nav_stack, vec![View::Home]);
+
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Title B".to_owned());
+        assert_eq!(
+            app.nav_stack,
+            vec![View::Home],
+            "reopening the same playlist with another title must not push its own view"
+        );
+        assert!(matches!(&app.view, View::Playlist { title, .. } if title == "Title B"));
+        assert_eq!(app.playlist_detail.title, "Title B");
+        assert!(app.playlist_detail.loading);
+        let reqs = requests_since(&mut cmd_rx);
+        assert_eq!(reqs.len(), 2, "unexpected requests: {reqs:?}");
+        assert!(reqs.iter().all(|(_, req)| matches!(
+            req,
+            ApiRequest::Playlist { .. } | ApiRequest::PlaylistTracks { .. }
+        )));
+    }
+
+    #[test]
+    fn search_owned_snapshot_after_playlist_mutation_is_discarded_and_fresh_reload_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        app.open_view(View::Search);
+        let preloads = drain_search_preloads(&mut cmd_rx);
+        let search_owned = req_id_for(&preloads, |req| matches!(req, ApiRequest::OwnedPlaylistIds));
+        assert!(matches!(
+            app.pending.get(&search_owned),
+            Some(PendingKind::SearchOwnedPlaylistIds)
+        ));
+
+        // A playlist mutation moves the Playlists revision while the Search
+        // ownership request is still in flight.
+        app.set_playlist_saved("p2".to_owned(), true);
+        let save_reqs = requests_since(&mut cmd_rx);
+        let _save_id = req_id_for(&save_reqs, |req| {
+            matches!(req, ApiRequest::SetPlaylistSaved { .. })
+        });
+
+        // Stale ownership snapshot: discarded, never publishes, schedules a
+        // fresh library Playlists reload.
+        respond_ok(
+            &mut app,
+            search_owned,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["stale-owned".to_owned()])),
+        );
+        assert!(
+            !app.library.owned_ids_loaded,
+            "stale Search ownership snapshot must not become authoritative"
+        );
+        assert!(app.library.owned_ids.is_empty());
+        assert!(app.search_ownership_failed());
+        let follow_up = requests_since(&mut cmd_rx);
+        let (meta, owned) = playlist_membership_requests(&follow_up);
+        let meta = meta.expect("follow-up must request user playlists");
+        let owned = owned.expect("follow-up must request owned ids");
+        assert!(app.library.loading[LibraryTab::Playlists.index()]);
+
+        // Fresh reload applies cleanly and clears the temporary failure state.
+        respond_ok(&mut app, meta, ApiPayload::Playlists(vec![]));
+        respond_ok(
+            &mut app,
+            owned,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["fresh-owned".to_owned()])),
+        );
+        assert!(!app.library.loading[LibraryTab::Playlists.index()]);
+        assert!(app.library.loaded[LibraryTab::Playlists.index()]);
+        assert!(app.library.owned_ids_loaded);
+        assert!(app.library.owned_ids.contains("fresh-owned"));
+        assert!(!app.library.owned_ids.contains("stale-owned"));
+        assert!(!app.search_ownership_failed());
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 16 CodeRabbit PR #13 findings
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn playlist_detail_keeps_metadata_error_when_tracks_or_more_pages_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(&mut app, vec![], &[]);
+
+        // Order 1: metadata fails first, then tracks (with a next page) and
+        // load-more succeed: the metadata error and Retry must persist.
+        app.open_playlist("p1".to_owned(), PlaylistKind::User, "Road Trip".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(
+            &open,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p1"),
+        );
+        let tracks = req_id_for(
+            &open,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p1"),
+        );
+        respond_err(
+            &mut app,
+            meta,
+            ApiError::Transport("meta timeout".to_owned()),
+        );
+        assert_eq!(
+            app.playlist_detail.error.as_deref(),
+            Some(strings.playlist_load_failed)
+        );
+        assert!(app.playlist_detail.loading);
+        respond_ok(
+            &mut app,
+            tracks,
+            playlist_page(vec![item_track(1, "i1")], 2, Some("/next")),
+        );
+        assert!(!app.playlist_detail.loading);
+        assert_eq!(
+            app.playlist_detail.error.as_deref(),
+            Some(strings.playlist_load_failed),
+            "tracks success must not clear the metadata failure"
+        );
+        app.load_more_playlist_tracks();
+        let more = requests_since(&mut cmd_rx);
+        let more_id = req_id_for(
+            &more,
+            |req| matches!(req, ApiRequest::PlaylistTracks { next: Some(next), .. } if next == "/next"),
+        );
+        assert_eq!(
+            app.playlist_detail.error.as_deref(),
+            Some(strings.playlist_load_failed),
+            "starting load-more must keep the metadata failure visible"
+        );
+        respond_ok(
+            &mut app,
+            more_id,
+            playlist_page(vec![item_track(2, "i2")], 2, None),
+        );
+        assert_eq!(app.playlist_detail.tracks.len(), 2);
+        assert_eq!(
+            app.playlist_detail.error.as_deref(),
+            Some(strings.playlist_load_failed),
+            "load-more success must not clear the metadata failure"
+        );
+
+        // Retry reloads both sources; both succeeding clears the error.
+        app.open_playlist("p1".to_owned(), PlaylistKind::User, "Road Trip".to_owned());
+        let retry = requests_since(&mut cmd_rx);
+        let meta2 = req_id_for(
+            &retry,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p1"),
+        );
+        let tracks2 = req_id_for(
+            &retry,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p1"),
+        );
+        assert!(app.playlist_detail.error.is_none());
+        assert!(app.playlist_detail.loading);
+        respond_ok(
+            &mut app,
+            meta2,
+            ApiPayload::Playlist(playlist_meta("p1", "Road Trip")),
+        );
+        assert!(
+            app.playlist_detail.error.is_none(),
+            "retry cleared the previous error while the tracks page is in flight"
+        );
+        respond_ok(
+            &mut app,
+            tracks2,
+            playlist_page(vec![item_track(1, "i1")], 1, None),
+        );
+        assert!(!app.playlist_detail.loading);
+        assert!(app.playlist_detail.error.is_none());
+
+        // Order 2: tracks fail first, then metadata succeeds; error persists
+        // until a fully successful retry.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        fill_playlists_library(&mut app2, vec![], &[]);
+        app2.open_playlist("p2".to_owned(), PlaylistKind::User, "List".to_owned());
+        let open = requests_since(&mut cmd_rx2);
+        let meta = req_id_for(
+            &open,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p2"),
+        );
+        let tracks = req_id_for(
+            &open,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p2"),
+        );
+        respond_err(
+            &mut app2,
+            tracks,
+            ApiError::Transport("tracks timeout".to_owned()),
+        );
+        assert!(!app2.playlist_detail.loading);
+        assert_eq!(
+            app2.playlist_detail.error.as_deref(),
+            Some(strings.playlist_tracks_load_failed)
+        );
+        respond_ok(
+            &mut app2,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p2", "List")),
+        );
+        assert_eq!(
+            app2.playlist_detail.error.as_deref(),
+            Some(strings.playlist_tracks_load_failed),
+            "metadata success must not clear the tracks failure"
+        );
+
+        app2.open_playlist("p2".to_owned(), PlaylistKind::User, "List".to_owned());
+        let retry = requests_since(&mut cmd_rx2);
+        let meta2 = req_id_for(
+            &retry,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p2"),
+        );
+        let tracks2 = req_id_for(
+            &retry,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p2"),
+        );
+        respond_ok(
+            &mut app2,
+            meta2,
+            ApiPayload::Playlist(playlist_meta("p2", "List")),
+        );
+        assert!(app2.playlist_detail.loading);
+        assert!(app2.playlist_detail.error.is_none());
+        respond_ok(&mut app2, tracks2, playlist_page(vec![], 0, None));
+        assert!(!app2.playlist_detail.loading);
+        assert!(app2.playlist_detail.error.is_none());
+    }
+
+    #[test]
+    fn create_and_add_preserves_picker_reopened_for_another_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        fill_playlists_library(&mut app, vec![], &[]);
+
+        app.pending_add_to_playlist = Some(1);
+        app.consume_pending_add_to_playlist();
+        assert!(app.playlist_picker.open);
+        assert_eq!(app.playlist_picker.track_id, Some(1));
+        app.playlist_picker.new_name = "List A".to_owned();
+        app.create_playlist("List A".to_owned(), Some(1));
+        assert!(!app.playlist_picker.open);
+        assert!(app.playlist_picker.busy);
+        assert!(app.playlist_picker.track_id.is_none());
+        let reqs = requests_since(&mut cmd_rx);
+        let create_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::CreatePlaylist { name } if name == "List A"),
+        );
+
+        // Reopen the picker for track B while A's creation is still pending.
+        app.pending_add_to_playlist = Some(2);
+        app.consume_pending_add_to_playlist();
+        assert!(app.playlist_picker.open);
+        assert_eq!(app.playlist_picker.track_id, Some(2));
+        assert!(app.playlist_picker.busy);
+        app.playlist_picker.new_name = "Draft B".to_owned();
+
+        // A's creation succeeds: B's reopened picker stays intact while A is
+        // added to the new playlist and busy stays bound to A's chain.
+        respond_ok(
+            &mut app,
+            create_id,
+            ApiPayload::Playlist(playlist_meta("new-1", "List A")),
+        );
+        assert!(
+            app.playlist_picker.open,
+            "A's creation must not hide B's reopened picker"
+        );
+        assert_eq!(app.playlist_picker.track_id, Some(2));
+        assert_eq!(app.playlist_picker.new_name, "Draft B");
+        assert!(app.playlist_picker.busy);
+        let reqs = requests_since(&mut cmd_rx);
+        let add_a = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::AddToPlaylist { uuid, track_id: 1 } if uuid == "new-1"),
+        );
+        assert!(
+            !reqs.iter().any(|(_, req)| match req {
+                ApiRequest::AddToPlaylist { track_id: 2, .. } => true,
+                ApiRequest::CreatePlaylist { name } => name == "Draft B",
+                _ => false,
+            }),
+            "B must not be submitted automatically: {reqs:?}"
+        );
+
+        // A's add settles: busy clears and B's picker is usable with track B.
+        respond_ok(
+            &mut app,
+            add_a,
+            ApiPayload::AddOutcome(AddOutcome::Added {
+                item_id: "item-a".to_owned(),
+            }),
+        );
+        assert!(!app.playlist_picker.busy);
+        assert!(app.playlist_picker.open);
+        assert_eq!(app.playlist_picker.track_id, Some(2));
+        assert_eq!(app.playlist_picker.new_name, "Draft B");
+
+        // B now submits normally.
+        app.add_track_to_playlist("p1".to_owned(), 2);
+        assert!(!app.playlist_picker.open);
+        assert!(app.playlist_picker.busy);
+        let reqs = requests_since(&mut cmd_rx);
+        let add_b = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::AddToPlaylist { uuid, track_id: 2 } if uuid == "p1"),
+        );
+        assert!(matches!(
+            app.pending.get(&add_b),
+            Some(PendingKind::AddToPlaylist { track_id: 2, .. })
+        ));
+
+        // Uncertain creation path: B's reopened picker and draft survive and
+        // busy settles so B can act immediately.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        fill_playlists_library(&mut app2, vec![], &[]);
+        app2.pending_add_to_playlist = Some(3);
+        app2.consume_pending_add_to_playlist();
+        app2.create_playlist("List C".to_owned(), Some(3));
+        let reqs = requests_since(&mut cmd_rx2);
+        let create_c = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::CreatePlaylist { name } if name == "List C"),
+        );
+        app2.pending_add_to_playlist = Some(4);
+        app2.consume_pending_add_to_playlist();
+        app2.playlist_picker.new_name = "Draft D".to_owned();
+        respond_err(
+            &mut app2,
+            create_c,
+            ApiError::Transport("timeout".to_owned()),
+        );
+        assert!(
+            app2.playlist_picker.open,
+            "uncertain creation must not hide B's reopened picker"
+        );
+        assert_eq!(app2.playlist_picker.track_id, Some(4));
+        assert_eq!(app2.playlist_picker.new_name, "Draft D");
+        assert!(!app2.playlist_picker.busy);
+        let reqs = requests_since(&mut cmd_rx2);
+        assert!(
+            !reqs
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::AddToPlaylist { .. })),
+            "uncertain create must not add A: {reqs:?}"
+        );
+        // B can immediately submit after the uncertain chain settled.
+        app2.add_track_to_playlist("p1".to_owned(), 4);
+        assert!(!app2.playlist_picker.open);
+        let reqs = requests_since(&mut cmd_rx2);
+        assert!(reqs.iter().any(|(_, req)| matches!(
+            req,
+            ApiRequest::AddToPlaylist { uuid, track_id: 4 } if uuid == "p1"
+        )));
+    }
+
+    #[test]
+    fn rename_ok_invalidates_pending_metadata_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Old")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Old".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let old_meta = req_id_for(
+            &open,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p1"),
+        );
+        let old_tracks = req_id_for(
+            &open,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p1"),
+        );
+
+        // Tracks load before the original metadata response arrives.
+        respond_ok(
+            &mut app,
+            old_tracks,
+            playlist_page(vec![item_track(1, "i1")], 1, None),
+        );
+        assert_eq!(app.playlist_detail.tracks.len(), 1);
+        assert_eq!(app.playlist_detail.title, "Old");
+
+        // Put a Playlist(p1) entry into nav history so its title is checked too.
+        app.open_view(View::Playlists);
+        assert!(matches!(
+            app.nav_stack.last(),
+            Some(View::Playlist { uuid, title, .. }) if uuid == "p1" && title == "Old"
+        ));
+
+        app.rename_playlist("p1".to_owned(), "New".to_owned());
+        let rename_reqs = requests_since(&mut cmd_rx);
+        let rename_id = req_id_for(
+            &rename_reqs,
+            |req| matches!(req, ApiRequest::RenamePlaylist { uuid, name } if uuid == "p1" && name == "New"),
+        );
+        respond_ok(&mut app, rename_id, ApiPayload::Unit);
+        assert_eq!(app.playlist_detail.title, "New");
+        assert!(matches!(
+            app.nav_stack.last(),
+            Some(View::Playlist { title, .. }) if title == "New"
+        ));
+
+        // Rename Ok replaces the pending metadata request so non-title fields
+        // are still fetched fresh.
+        let after_rename = requests_since(&mut cmd_rx);
+        let replacement_meta = req_id_for(
+            &after_rename,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p1"),
+        );
+        assert_ne!(replacement_meta, old_meta);
+
+        // Delayed pre-rename metadata arrives after rename Ok: must be ignored
+        // entirely (old title, description and cover must not apply).
+        respond_ok(
+            &mut app,
+            old_meta,
+            ApiPayload::Playlist(Playlist {
+                uuid: "p1".to_owned(),
+                title: "Old".to_owned(),
+                description: Some("Old desc".to_owned()),
+                cover: Some("old-cover".to_owned()),
+                ..playlist_meta("p1", "Old")
+            }),
+        );
+        assert_eq!(
+            app.playlist_detail.title, "New",
+            "pre-rename metadata must not restore the old title"
+        );
+        assert!(app.playlist_detail.description.is_none());
+        assert!(app.playlist_detail.cover.is_none());
+        assert!(matches!(
+            app.nav_stack.last(),
+            Some(View::Playlist { title, .. }) if title == "New"
+        ));
+        assert_eq!(app.library.playlists[0].title, "New");
+
+        // The replacement metadata response applies the fresh description,
+        // cover and title.
+        respond_ok(
+            &mut app,
+            replacement_meta,
+            ApiPayload::Playlist(Playlist {
+                uuid: "p1".to_owned(),
+                title: "New".to_owned(),
+                number_of_tracks: Some(1),
+                description: Some("Fresh desc".to_owned()),
+                cover: Some("fresh-cover".to_owned()),
+                ..Playlist::default()
+            }),
+        );
+        assert_eq!(app.playlist_detail.title, "New");
+        assert_eq!(
+            app.playlist_detail.description.as_deref(),
+            Some("Fresh desc")
+        );
+        assert_eq!(app.playlist_detail.cover.as_deref(), Some("fresh-cover"));
+        assert_eq!(app.playlist_detail.tracks.len(), 1);
+
+        // A fresh metadata request after the rename still applies.
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "New".to_owned());
+        let reopen = requests_since(&mut cmd_rx);
+        let new_meta = req_id_for(
+            &reopen,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p1"),
+        );
+        respond_ok(
+            &mut app,
+            new_meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Newest")),
+        );
+        assert_eq!(app.playlist_detail.title, "Newest");
+
+        // Dispatch failure of the replacement metadata request surfaces a
+        // retryable error and still ignores the old pre-rename response.
+        let dir2 = tempfile::tempdir().unwrap();
+        let TestEnv {
+            mut app,
+            mut api_cmds,
+            api_tx,
+            ..
+        } = test_playback_env(&dir2, signed_in_config());
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Old")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Old".to_owned());
+        let open2 = requests_since(&mut api_cmds);
+        let old_meta2 = req_id_for(
+            &open2,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p1"),
+        );
+        let tracks2 = req_id_for(
+            &open2,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p1"),
+        );
+        respond_ok(
+            &mut app,
+            tracks2,
+            playlist_page(vec![item_track(1, "i1")], 1, None),
+        );
+        app.rename_playlist("p1".to_owned(), "New".to_owned());
+        let rename_reqs2 = requests_since(&mut api_cmds);
+        let rename_id2 = req_id_for(
+            &rename_reqs2,
+            |req| matches!(req, ApiRequest::RenamePlaylist { uuid, name } if uuid == "p1" && name == "New"),
+        );
+        drop(api_cmds);
+        drop(api_tx);
+        respond_ok(&mut app, rename_id2, ApiPayload::Unit);
+        assert_eq!(app.playlist_detail.title, "New");
+        assert_eq!(
+            app.playlist_detail.error.as_deref(),
+            Some(strings.playlist_load_failed),
+            "failed replacement metadata dispatch must surface a retryable error"
+        );
+        respond_ok(
+            &mut app,
+            old_meta2,
+            ApiPayload::Playlist(Playlist {
+                uuid: "p1".to_owned(),
+                title: "Old".to_owned(),
+                description: Some("Old desc".to_owned()),
+                cover: Some("old-cover".to_owned()),
+                ..playlist_meta("p1", "Old")
+            }),
+        );
+        assert_eq!(app.playlist_detail.title, "New");
+        assert!(app.playlist_detail.description.is_none());
+        assert!(app.playlist_detail.cover.is_none());
+    }
+
+    #[test]
+    fn set_playlist_saved_refuses_second_request_while_same_playlist_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        fill_playlists_library(&mut app, vec![], &[]);
+        app.open_playlist(
+            "p2".to_owned(),
+            PlaylistKind::Tidal,
+            "Tidal List".to_owned(),
+        );
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p2", "Tidal List")),
+        );
+        respond_ok(&mut app, tracks, playlist_page(vec![], 0, None));
+
+        app.set_playlist_saved("p2".to_owned(), true);
+        let reqs = requests_since(&mut cmd_rx);
+        let save_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::SetPlaylistSaved { uuid, saved: true } if uuid == "p2"),
+        );
+
+        // A second Save or a quick Unsave while the first request is pending
+        // must not reach the network (avoids reordered POST/DELETE).
+        app.set_playlist_saved("p2".to_owned(), true);
+        app.set_playlist_saved("p2".to_owned(), false);
+        assert!(
+            requests_since(&mut cmd_rx).is_empty(),
+            "second save/unsave for the pending playlist must be ignored"
+        );
+        assert_eq!(
+            app.pending
+                .values()
+                .filter(|kind| matches!(
+                    kind,
+                    PendingKind::SetPlaylistSaved { uuid, .. } if uuid == "p2"
+                ))
+                .count(),
+            1
+        );
+
+        // Another playlist is independent and still allowed.
+        app.set_playlist_saved("p3".to_owned(), true);
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(reqs.iter().any(|(_, req)| matches!(
+            req,
+            ApiRequest::SetPlaylistSaved { uuid, saved: true } if uuid == "p3"
+        )));
+
+        // After p2 settles, a new save/unsave for p2 is accepted again.
+        respond_ok(&mut app, save_id, ApiPayload::Unit);
+        assert!(app.playlist_detail.saved);
+        let _ = requests_since(&mut cmd_rx); // membership reload from Save Ok
+        app.set_playlist_saved("p2".to_owned(), false);
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(reqs.iter().any(|(_, req)| matches!(
+            req,
+            ApiRequest::SetPlaylistSaved { uuid, saved: false } if uuid == "p2"
+        )));
+    }
+
+    #[test]
+    fn remove_track_removes_only_exact_item_id_and_never_falls_back_to_track_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        respond_ok(
+            &mut app,
+            tracks,
+            playlist_page(
+                vec![
+                    item_track(5, "dup-1"),
+                    item_track(5, "dup-2"),
+                    item_track(6, "i6"),
+                ],
+                3,
+                None,
+            ),
+        );
+
+        // Removing the second occurrence must keep the first occurrence of the
+        // same track id and decrement the total once.
+        app.remove_track_from_playlist("p1".to_owned(), &item_track(5, "dup-2"));
+        let reqs = requests_since(&mut cmd_rx);
+        let remove_id = req_id_for(&reqs, |req| {
+            matches!(
+                req,
+                ApiRequest::RemoveFromPlaylist { track_id: 5, item_id, .. } if item_id == "dup-2"
+            )
+        });
+        respond_ok(&mut app, remove_id, ApiPayload::Unit);
+        assert_eq!(
+            app.playlist_detail
+                .tracks
+                .iter()
+                .map(|t| t.playlist_item_id.as_deref().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            vec!["dup-1", "i6"]
+        );
+        assert_eq!(app.playlist_detail.total, 2);
+        let reqs = requests_since(&mut cmd_rx);
+        let refresh = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+        respond_ok(
+            &mut app,
+            refresh,
+            playlist_page(vec![item_track(5, "dup-1"), item_track(6, "i6")], 2, None),
+        );
+
+        // Removing an item id absent from the loaded page must never fall back
+        // to track id (which would hide the remaining dup-1 occurrence).
+        app.remove_track_from_playlist("p1".to_owned(), &item_track(5, "not-on-page"));
+        let reqs = requests_since(&mut cmd_rx);
+        let remove_absent = req_id_for(&reqs, |req| {
+            matches!(
+                req,
+                ApiRequest::RemoveFromPlaylist { track_id: 5, item_id, .. } if item_id == "not-on-page"
+            )
+        });
+        respond_ok(&mut app, remove_absent, ApiPayload::Unit);
+        assert_eq!(
+            app.playlist_detail
+                .tracks
+                .iter()
+                .map(|t| t.playlist_item_id.as_deref().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            vec!["dup-1", "i6"],
+            "absent item id must not remove/hide another occurrence"
+        );
+        assert!(
+            app.playlist_detail.total >= app.playlist_detail.tracks.len() as u32,
+            "total must never drop below the retained rows"
+        );
+        assert_eq!(app.playlist_detail.total, 2);
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(reqs.iter().any(|(_, req)| matches!(
+            req,
+            ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"
+        )));
+    }
+
+    #[test]
+    fn remove_track_absent_target_keeps_consistent_total_until_refresh_reconciles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        respond_ok(
+            &mut app,
+            tracks,
+            playlist_page(vec![item_track(5, "dup-1"), item_track(6, "i6")], 2, None),
+        );
+
+        // Confirmed removal of an item not present in the loaded rows: no row
+        // is removed and total stays >= retained rows; the authoritative
+        // refresh supplies the real total/rows.
+        app.remove_track_from_playlist("p1".to_owned(), &item_track(5, "absent"));
+        let reqs = requests_since(&mut cmd_rx);
+        let remove_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::RemoveFromPlaylist { item_id, .. } if item_id == "absent"),
+        );
+        respond_ok(&mut app, remove_id, ApiPayload::Unit);
+        assert_eq!(app.playlist_detail.tracks.len(), 2);
+        assert_eq!(
+            app.playlist_detail.total, 2,
+            "absent target must not shrink total below the retained rows"
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        let refresh = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+        // Authoritative refresh reconciles rows and total.
+        respond_ok(
+            &mut app,
+            refresh,
+            playlist_page(vec![item_track(6, "i6")], 1, None),
+        );
+        assert_eq!(
+            app.playlist_detail
+                .tracks
+                .iter()
+                .map(|t| t.playlist_item_id.as_deref().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            vec!["i6"]
+        );
+        assert_eq!(app.playlist_detail.total, 1);
+        assert!(!app.playlist_tracks_is_stale("p1"));
+    }
+
+    #[test]
+    fn pre_removal_tracks_response_is_discarded_and_authoritative_reload_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let _meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+
+        // A removal starts while the initial tracks request is still pending.
+        app.remove_track_from_playlist("p1".to_owned(), &item_track(1, "i1"));
+        let reqs = requests_since(&mut cmd_rx);
+        let remove_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::RemoveFromPlaylist { track_id: 1, item_id, .. } if item_id == "i1"),
+        );
+
+        // Pre-removal tracks response arrives for the active initial request:
+        // the moved revision marks it stale, so it is discarded and a fresh
+        // authoritative reload is scheduled.
+        respond_ok(
+            &mut app,
+            tracks,
+            playlist_page(vec![item_track(1, "i1"), item_track(2, "i2")], 2, None),
+        );
+        assert!(
+            app.playlist_detail.tracks.is_empty(),
+            "pre-removal tracks response must be discarded"
+        );
+        assert!(app.playlist_detail.loading);
+        let reqs = requests_since(&mut cmd_rx);
+        let refresh1 = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+
+        // Removal Ok bumps the revision again and supersedes that refresh with
+        // a post-removal authoritative reload.
+        respond_ok(&mut app, remove_id, ApiPayload::Unit);
+        let reqs = requests_since(&mut cmd_rx);
+        let refresh2 = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+        assert_ne!(refresh1, refresh2);
+
+        // The superseded reload landing late cannot restore the removed row.
+        respond_ok(
+            &mut app,
+            refresh1,
+            playlist_page(vec![item_track(1, "i1"), item_track(2, "i2")], 2, None),
+        );
+        assert!(app.playlist_detail.tracks.is_empty());
+
+        respond_ok(
+            &mut app,
+            refresh2,
+            playlist_page(vec![item_track(2, "i2")], 1, None),
+        );
+        assert!(!app.playlist_detail.loading);
+        assert!(app.playlist_detail.error.is_none());
+        assert_eq!(
+            app.playlist_detail
+                .tracks
+                .iter()
+                .map(|t| t.playlist_item_id.as_deref().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            vec!["i2"]
+        );
+        assert_eq!(app.playlist_detail.total, 1);
+    }
+
+    #[test]
+    fn multiple_unconfirmed_deletes_reconcile_independently_on_fresh_snapshot() {
+        // Case 1: two uncertain deletes; fresh snapshot lacks both → both
+        // confirmed and both nav entries removed.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        fill_playlists_library(
+            &mut app,
+            vec![
+                playlist_meta("p1", "One"),
+                playlist_meta("p2", "Two"),
+                playlist_meta("p3", "Three"),
+            ],
+            &["p1", "p2", "p3"],
+        );
+        app.view = View::Settings;
+        app.nav_stack = vec![
+            View::Home,
+            View::Playlist {
+                uuid: "p1".to_owned(),
+                kind: PlaylistKind::Yours,
+                title: "One".to_owned(),
+            },
+            View::Playlist {
+                uuid: "p2".to_owned(),
+                kind: PlaylistKind::Yours,
+                title: "Two".to_owned(),
+            },
+            View::Playlist {
+                uuid: "p3".to_owned(),
+                kind: PlaylistKind::Yours,
+                title: "Three".to_owned(),
+            },
+        ];
+        app.delete_playlist("p1".to_owned());
+        let reqs = requests_since(&mut cmd_rx);
+        let del1 = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::DeletePlaylist { uuid } if uuid == "p1"),
+        );
+        respond_err(&mut app, del1, ApiError::Transport("timeout".to_owned()));
+        let reqs = requests_since(&mut cmd_rx);
+        let (meta1, owned1) = playlist_membership_requests(&reqs);
+        let meta1 = meta1.expect("first uncertain delete reloads playlists");
+        let owned1 = owned1.expect("first uncertain delete reloads owned ids");
+
+        app.delete_playlist("p2".to_owned());
+        let reqs = requests_since(&mut cmd_rx);
+        let del2 = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::DeletePlaylist { uuid } if uuid == "p2"),
+        );
+        respond_err(&mut app, del2, ApiError::Transport("timeout".to_owned()));
+        assert!(
+            requests_since(&mut cmd_rx).is_empty(),
+            "second uncertain delete defers its reload behind the in-flight one"
+        );
+
+        // Pre-delete snapshots are stale (revision moved) and discarded.
+        respond_ok(
+            &mut app,
+            meta1,
+            ApiPayload::Playlists(vec![
+                playlist_meta("p1", "One"),
+                playlist_meta("p2", "Two"),
+                playlist_meta("p3", "Three"),
+            ]),
+        );
+        respond_ok(
+            &mut app,
+            owned1,
+            ApiPayload::OwnedPlaylistIds(
+                ["p1".to_owned(), "p2".to_owned(), "p3".to_owned()]
+                    .into_iter()
+                    .collect(),
+            ),
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        let (meta2, owned2) = playlist_membership_requests(&reqs);
+        let meta2 = meta2.expect("discarded load starts follow-up reload");
+        let owned2 = owned2.expect("discarded load starts follow-up owned reload");
+
+        // Fresh authoritative snapshot lacks p1 and p2: confirm both.
+        respond_ok(
+            &mut app,
+            meta2,
+            ApiPayload::Playlists(vec![playlist_meta("p3", "Three")]),
+        );
+        respond_ok(
+            &mut app,
+            owned2,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["p3".to_owned()])),
+        );
+        assert_eq!(app.view, View::Settings);
+        assert_eq!(
+            app.nav_stack,
+            vec![
+                View::Home,
+                View::Playlist {
+                    uuid: "p3".to_owned(),
+                    kind: PlaylistKind::Yours,
+                    title: "Three".to_owned(),
+                },
+            ],
+            "both confirmed deleted playlists must be removed from history"
+        );
+        assert_eq!(
+            app.library
+                .playlists
+                .iter()
+                .map(|p| p.uuid.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p3"]
+        );
+        assert!(app.library.owned_ids.contains("p3"));
+        assert!(!app.library.owned_ids.contains("p1") && !app.library.owned_ids.contains("p2"));
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(i18n::strings(app.lang).playlist_deleted)
+        );
+
+        // Case 2: fresh snapshot still contains p2 → only p1 confirmed; p2's
+        // uncertainty clears while p2 stays in library and history.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        fill_playlists_library(
+            &mut app2,
+            vec![playlist_meta("p1", "One"), playlist_meta("p2", "Two")],
+            &["p1", "p2"],
+        );
+        app2.view = View::Settings;
+        app2.nav_stack = vec![
+            View::Home,
+            View::Playlist {
+                uuid: "p1".to_owned(),
+                kind: PlaylistKind::Yours,
+                title: "One".to_owned(),
+            },
+            View::Playlist {
+                uuid: "p2".to_owned(),
+                kind: PlaylistKind::Yours,
+                title: "Two".to_owned(),
+            },
+        ];
+        app2.delete_playlist("p1".to_owned());
+        let reqs = requests_since(&mut cmd_rx2);
+        let del1 = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::DeletePlaylist { uuid } if uuid == "p1"),
+        );
+        respond_err(&mut app2, del1, ApiError::Transport("timeout".to_owned()));
+        let reqs = requests_since(&mut cmd_rx2);
+        let (meta1, owned1) = playlist_membership_requests(&reqs);
+        let meta1 = meta1.expect("reload requests playlists");
+        let owned1 = owned1.expect("reload requests owned ids");
+        app2.delete_playlist("p2".to_owned());
+        let reqs = requests_since(&mut cmd_rx2);
+        let del2 = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::DeletePlaylist { uuid } if uuid == "p2"),
+        );
+        respond_err(&mut app2, del2, ApiError::Transport("timeout".to_owned()));
+        assert!(requests_since(&mut cmd_rx2).is_empty());
+        respond_ok(
+            &mut app2,
+            meta1,
+            ApiPayload::Playlists(vec![playlist_meta("p1", "One"), playlist_meta("p2", "Two")]),
+        );
+        respond_ok(
+            &mut app2,
+            owned1,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["p1".to_owned(), "p2".to_owned()])),
+        );
+        let reqs = requests_since(&mut cmd_rx2);
+        let (meta2, owned2) = playlist_membership_requests(&reqs);
+        let meta2 = meta2.expect("follow-up reload requests playlists");
+        let owned2 = owned2.expect("follow-up reload requests owned ids");
+        respond_ok(
+            &mut app2,
+            meta2,
+            ApiPayload::Playlists(vec![playlist_meta("p2", "Two")]),
+        );
+        respond_ok(
+            &mut app2,
+            owned2,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["p2".to_owned()])),
+        );
+        assert_eq!(app2.view, View::Settings);
+        assert!(
+            !app2
+                .nav_stack
+                .iter()
+                .any(|view| matches!(view, View::Playlist { uuid, .. } if uuid == "p1")),
+            "confirmed deleted p1 must leave history"
+        );
+        assert!(
+            app2.nav_stack
+                .iter()
+                .any(|view| matches!(view, View::Playlist { uuid, .. } if uuid == "p2")),
+            "still-existing p2 must stay in history"
+        );
+        assert!(!app2.library.playlists.iter().any(|p| p.uuid == "p1"));
+        assert!(app2.library.playlists.iter().any(|p| p.uuid == "p2"));
+        assert!(app2.library.owned_ids.contains("p2") && !app2.library.owned_ids.contains("p1"));
+    }
+
+    #[test]
+    fn move_playlist_track_refuses_boundary_down_while_next_page_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        respond_ok(
+            &mut app,
+            tracks,
+            playlist_page(
+                vec![item_track(1, "i1"), item_track(2, "i2")],
+                3,
+                Some("/next"),
+            ),
+        );
+
+        // Two loaded tracks from a longer playlist: moving the first one down
+        // would need the unseen anchor at index 2 → refused without a request.
+        app.move_playlist_track("p1".to_owned(), 0, false);
+        assert!(
+            requests_since(&mut cmd_rx).is_empty(),
+            "boundary Down while next is Some must not send a move"
+        );
+        assert!(!app.playlist_move_busy());
+
+        // Once the playlist is known complete, the same move targets the end.
+        app.playlist_detail.next = None;
+        app.move_playlist_track("p1".to_owned(), 0, false);
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(reqs.iter().any(|(_, req)| matches!(
+            req,
+            ApiRequest::MovePlaylistItem { uuid, track_id: 1, item_id, before_item_id: None }
+                if uuid == "p1" && item_id == "i1"
+        )));
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 16 CodeRabbit PR #13 fix round 2 (bounded final)
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn move_ok_marks_tracks_stale_until_authoritative_refresh_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        respond_ok(
+            &mut app,
+            tracks,
+            playlist_page(vec![item_track(1, "i1"), item_track(2, "i2")], 2, None),
+        );
+        assert!(!app.playlist_tracks_is_stale("p1"));
+
+        app.move_playlist_track("p1".to_owned(), 1, true);
+        let reqs = requests_since(&mut cmd_rx);
+        let move_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::MovePlaylistItem { .. })
+        });
+        respond_ok(&mut app, move_id, ApiPayload::Unit);
+        assert!(
+            app.playlist_tracks_is_stale("p1"),
+            "confirmed move must block the retained pre-move snapshot"
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        let refresh1 = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+        assert!(app.playlist_tracks_is_stale("p1"));
+
+        // Failed authoritative refresh keeps the snapshot blocked/stale.
+        respond_err(
+            &mut app,
+            refresh1,
+            ApiError::Transport("timeout".to_owned()),
+        );
+        assert!(
+            app.playlist_tracks_is_stale("p1"),
+            "refresh failure must not clear the stale block"
+        );
+        assert!(!app.playlist_detail.loading);
+        assert!(!app.playlist_detail.loading_more);
+        assert_eq!(
+            app.playlist_detail.error.as_deref(),
+            Some(strings.playlist_tracks_load_failed)
+        );
+        assert_eq!(app.playlist_detail.tracks.len(), 2);
+
+        // Retry (open_playlist) keeps the stale block until the first page
+        // succeeds, then clears it and applies the authoritative order.
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let retry = requests_since(&mut cmd_rx);
+        let meta2 = req_id_for(
+            &retry,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p1"),
+        );
+        let tracks2 = req_id_for(
+            &retry,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p1"),
+        );
+        assert!(
+            app.playlist_tracks_is_stale("p1"),
+            "reopen/retry must not clear stale before authoritative success"
+        );
+        respond_ok(
+            &mut app,
+            meta2,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        assert!(app.playlist_tracks_is_stale("p1"));
+        respond_ok(
+            &mut app,
+            tracks2,
+            playlist_page(vec![item_track(2, "i2"), item_track(1, "i1")], 2, None),
+        );
+        assert!(
+            !app.playlist_tracks_is_stale("p1"),
+            "authoritative refresh success clears the stale block"
+        );
+        assert!(app.playlist_detail.error.is_none());
+        assert_eq!(
+            app.playlist_detail
+                .tracks
+                .iter()
+                .map(|t| t.playlist_item_id.as_deref().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            vec!["i2", "i1"]
+        );
+    }
+
+    #[test]
+    fn move_ok_after_reopen_still_schedules_authoritative_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        fill_playlists_library(&mut app, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        respond_ok(
+            &mut app,
+            tracks,
+            playlist_page(
+                vec![
+                    item_track(1, "i1"),
+                    item_track(2, "i2"),
+                    item_track(3, "i3"),
+                ],
+                3,
+                None,
+            ),
+        );
+
+        // Start a move, then leave/reopen the same playlist before the move
+        // response arrives.
+        app.move_playlist_track("p1".to_owned(), 2, true);
+        let reqs = requests_since(&mut cmd_rx);
+        let move_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::MovePlaylistItem { .. })
+        });
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let reopen = requests_since(&mut cmd_rx);
+        let _reopen_meta = req_id_for(
+            &reopen,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p1"),
+        );
+        let reopen_tracks = req_id_for(
+            &reopen,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p1"),
+        );
+        assert!(
+            app.playlist_move_busy(),
+            "pending move must survive reopening detail"
+        );
+        assert!(
+            app.playlist_tracks_is_stale("p1"),
+            "reopened view stays blocked while the move outcome is pending"
+        );
+
+        // The reopened pre-move read lands (visible, still blocked).
+        respond_ok(
+            &mut app,
+            reopen_tracks,
+            playlist_page(
+                vec![
+                    item_track(1, "i1"),
+                    item_track(2, "i2"),
+                    item_track(3, "i3"),
+                ],
+                3,
+                None,
+            ),
+        );
+        assert_eq!(
+            app.playlist_detail
+                .tracks
+                .iter()
+                .map(|t| t.playlist_item_id.as_deref().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            vec!["i1", "i2", "i3"]
+        );
+        assert!(app.playlist_tracks_is_stale("p1"));
+
+        // Later move Ok still bumps the revision and schedules an authoritative
+        // refresh for the reopened view.
+        respond_ok(&mut app, move_id, ApiPayload::Unit);
+        assert!(app.playlist_tracks_is_stale("p1"));
+        assert!(
+            app.playlist_move_busy(),
+            "authoritative refresh keeps the view guarded while pending"
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        let refresh = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+        respond_ok(
+            &mut app,
+            refresh,
+            playlist_page(
+                vec![
+                    item_track(1, "i1"),
+                    item_track(3, "i3"),
+                    item_track(2, "i2"),
+                ],
+                3,
+                None,
+            ),
+        );
+        assert!(!app.playlist_move_busy());
+        assert_eq!(
+            app.playlist_detail
+                .tracks
+                .iter()
+                .map(|t| t.playlist_item_id.as_deref().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            vec!["i1", "i3", "i2"]
+        );
+        assert!(!app.playlist_tracks_is_stale("p1"));
+        assert!(app.playlist_detail.error.is_none());
+
+        // Unknown move error after reopen also forces the authoritative reload.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
+        fill_playlists_library(&mut app2, vec![playlist_meta("p1", "Mine")], &["p1"]);
+        app2.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let open = requests_since(&mut cmd_rx2);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app2,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "Mine")),
+        );
+        respond_ok(
+            &mut app2,
+            tracks,
+            playlist_page(vec![item_track(1, "i1"), item_track(2, "i2")], 2, None),
+        );
+        app2.move_playlist_track("p1".to_owned(), 1, true);
+        let reqs = requests_since(&mut cmd_rx2);
+        let move_id = req_id_for(&reqs, |req| {
+            matches!(req, ApiRequest::MovePlaylistItem { .. })
+        });
+        app2.open_playlist("p1".to_owned(), PlaylistKind::Yours, "Mine".to_owned());
+        let reopen = requests_since(&mut cmd_rx2);
+        let _reopen_meta = req_id_for(
+            &reopen,
+            |req| matches!(req, ApiRequest::Playlist { uuid } if uuid == "p1"),
+        );
+        let reopen_tracks = req_id_for(
+            &reopen,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p1"),
+        );
+        respond_ok(
+            &mut app2,
+            reopen_tracks,
+            playlist_page(vec![item_track(1, "i1"), item_track(2, "i2")], 2, None),
+        );
+        respond_err(
+            &mut app2,
+            move_id,
+            ApiError::Transport("timeout".to_owned()),
+        );
+        assert!(app2.playlist_tracks_is_stale("p1"));
+        let reqs = requests_since(&mut cmd_rx2);
+        let refresh = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "p1"),
+        );
+        let (p_reload, o_reload) = playlist_membership_requests(&reqs);
+        let _ = (
+            p_reload.expect("unknown move reloads playlists"),
+            o_reload.expect("unknown move reloads owned ids"),
+        );
+        respond_ok(
+            &mut app2,
+            refresh,
+            playlist_page(vec![item_track(2, "i2"), item_track(1, "i1")], 2, None),
+        );
+        assert_eq!(
+            app2.playlist_detail
+                .tracks
+                .iter()
+                .map(|t| t.playlist_item_id.as_deref().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            vec!["i2", "i1"]
+        );
+        assert!(!app2.playlist_tracks_is_stale("p1"));
+    }
+
+    #[test]
+    fn worker_disconnect_marks_pending_delete_uncertain_and_reload_reconciles() {
+        // Case 1: later authoritative reload lacks the UUID → confirmed
+        // deletion cleans detail/navigation.
+        let dir = tempfile::tempdir().unwrap();
+        let TestEnv {
+            mut app,
+            mut api_cmds,
+            api_tx,
+            ..
+        } = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(app.lang);
+        fill_playlists_library(
+            &mut app,
+            vec![playlist_meta("p1", "One"), playlist_meta("p2", "Two")],
+            &["p1", "p2"],
+        );
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "One".to_owned());
+        let open = requests_since(&mut api_cmds);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "One")),
+        );
+        respond_ok(
+            &mut app,
+            tracks,
+            playlist_page(vec![item_track(1, "i1"), item_track(2, "i2")], 2, None),
+        );
+        app.delete_playlist("p1".to_owned());
+        let reqs = requests_since(&mut api_cmds);
+        let _delete_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::DeletePlaylist { uuid } if uuid == "p1"),
+        );
+
+        drop(api_tx);
+        app.drain_api_events();
+        assert!(
+            app.playlist_delete_unconfirmed.contains("p1"),
+            "pending delete must become uncertain on worker disconnect"
+        );
+        assert!(
+            app.playlist_tracks_is_stale("p1"),
+            "uncertain delete blocks stale detail playback/queue actions"
+        );
+        assert!(
+            app.playlist_detail.error.is_some(),
+            "detail surfaces a retryable uncertainty"
+        );
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_unconfirmed)
+        );
+        assert!(app.pending.is_empty());
+
+        app.retry_library_tab(LibraryTab::Playlists);
+        let reqs = requests_since(&mut api_cmds);
+        let (meta2, owned2) = playlist_membership_requests(&reqs);
+        let meta2 = meta2.expect("retry reload requests playlists");
+        let owned2 = owned2.expect("retry reload requests owned ids");
+        respond_ok(
+            &mut app,
+            meta2,
+            ApiPayload::Playlists(vec![playlist_meta("p2", "Two")]),
+        );
+        respond_ok(
+            &mut app,
+            owned2,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["p2".to_owned()])),
+        );
+        assert!(app.playlist_delete_unconfirmed.is_empty());
+        assert_eq!(app.view, View::Playlists);
+        assert_playlist_detail_cleared(&app.playlist_detail);
+        assert_eq!(
+            app.library
+                .playlists
+                .iter()
+                .map(|p| p.uuid.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p2"]
+        );
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(strings.playlist_deleted)
+        );
+
+        // Case 2: later authoritative reload still contains the UUID → the
+        // uncertainty resolves while detail/library/playback remain usable.
+        let dir2 = tempfile::tempdir().unwrap();
+        let TestEnv {
+            mut app,
+            mut api_cmds,
+            api_tx,
+            ..
+        } = test_playback_env(&dir2, signed_in_config());
+        fill_playlists_library(
+            &mut app,
+            vec![playlist_meta("p1", "One"), playlist_meta("p2", "Two")],
+            &["p1", "p2"],
+        );
+        app.open_playlist("p1".to_owned(), PlaylistKind::Yours, "One".to_owned());
+        let open = requests_since(&mut api_cmds);
+        let meta = req_id_for(&open, |req| matches!(req, ApiRequest::Playlist { .. }));
+        let tracks = req_id_for(&open, |req| {
+            matches!(req, ApiRequest::PlaylistTracks { .. })
+        });
+        respond_ok(
+            &mut app,
+            meta,
+            ApiPayload::Playlist(playlist_meta("p1", "One")),
+        );
+        respond_ok(
+            &mut app,
+            tracks,
+            playlist_page(vec![item_track(1, "i1")], 1, None),
+        );
+        app.delete_playlist("p1".to_owned());
+        let reqs = requests_since(&mut api_cmds);
+        let _delete_id = req_id_for(
+            &reqs,
+            |req| matches!(req, ApiRequest::DeletePlaylist { uuid } if uuid == "p1"),
+        );
+        drop(api_tx);
+        app.drain_api_events();
+        assert!(app.playlist_delete_unconfirmed.contains("p1"));
+        assert!(app.playlist_detail.error.is_some());
+        app.retry_library_tab(LibraryTab::Playlists);
+        let reqs = requests_since(&mut api_cmds);
+        let (meta2, owned2) = playlist_membership_requests(&reqs);
+        let meta2 = meta2.expect("retry reload requests playlists");
+        let owned2 = owned2.expect("retry reload requests owned ids");
+        respond_ok(
+            &mut app,
+            meta2,
+            ApiPayload::Playlists(vec![playlist_meta("p1", "One"), playlist_meta("p2", "Two")]),
+        );
+        respond_ok(
+            &mut app,
+            owned2,
+            ApiPayload::OwnedPlaylistIds(HashSet::from(["p1".to_owned(), "p2".to_owned()])),
+        );
+        assert!(app.playlist_delete_unconfirmed.is_empty());
+        assert!(matches!(&app.view, View::Playlist { uuid, .. } if uuid == "p1"));
+        assert!(app.library.playlists.iter().any(|p| p.uuid == "p1"));
+        assert!(
+            app.playlist_detail.error.is_none(),
+            "confirmed still-existing playlist clears the uncertainty error"
+        );
+        assert!(
+            !app.playlist_tracks_is_stale("p1"),
+            "confirmed still-existing playlist is usable again"
         );
     }
 }

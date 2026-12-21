@@ -498,6 +498,14 @@ fn content(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         crate::ui::detail::show_artist(ui, app, id, &name);
         return;
     }
+    if matches!(app.view, View::Playlists) {
+        crate::ui::playlists::show(ui, app);
+        return;
+    }
+    if let View::Playlist { uuid, kind, title } = app.view.clone() {
+        crate::ui::playlists::show_detail(ui, app, uuid, kind, title);
+        return;
+    }
     let title = view_title(&app.view, s);
     placeholder_content(ui, &title);
 }
@@ -1105,5 +1113,80 @@ mod tests {
                 "artist route missing {expected:?}: {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn signed_in_playlists_and_playlist_detail_routes_render_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app(&dir, LoginUiState::Idle);
+        app.config.access_token = Some("access".into());
+        app.config.refresh_token = Some("refresh".into());
+        app.config.expires_at = Some("2030-01-01T00:00:00Z".into());
+        app.session_generation = Some(1);
+        app.session_active = true;
+        app.library.loaded[LibraryTab::Playlists.index()] = true;
+        app.library.owned_ids_loaded = true;
+        app.library.owned_ids.insert("owned".into());
+        app.library.playlists = vec![crate::api::Playlist {
+            uuid: "owned".into(),
+            title: "Owned List".into(),
+            number_of_tracks: Some(1),
+            playlist_type: Some("USER".into()),
+            ..Default::default()
+        }];
+        app.view = View::Playlists;
+
+        let ctx = egui::Context::default();
+        let render = |app: &mut App| -> Vec<String> {
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+                ..Default::default()
+            };
+            // First frame registers any new Area; the second paints it.
+            let sizing = ctx.run_ui(input(), |ui| crate::ui::show(ui, app));
+            sizing.drop_without_applying_deltas();
+            let output = ctx.run_ui(input(), |ui| crate::ui::show(ui, app));
+            let texts = rendered_texts(&output);
+            output.drop_without_applying_deltas();
+            texts
+        };
+
+        let texts = render(&mut app);
+        for expected in ["Playlists", "New playlist", "Owned List", "Owned"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "Playlists route missing {expected:?}: {texts:?}"
+            );
+        }
+
+        app.view = View::Playlist {
+            uuid: "owned".into(),
+            kind: PlaylistKind::Yours,
+            title: "Owned List".into(),
+        };
+        app.playlist_detail = crate::app::PlaylistDetailState {
+            uuid: "owned".into(),
+            kind: Some(PlaylistKind::Yours),
+            title: "Owned List".into(),
+            total: 1,
+            tracks: vec![crate::api::Track {
+                id: 1,
+                title: "Row Song".into(),
+                duration: 125,
+                playlist_item_id: Some("item-1".into()),
+                ..Default::default()
+            }],
+            owned: true,
+            saved: true,
+            ..Default::default()
+        };
+        let texts = render(&mut app);
+        for expected in ["Owned List", "Row Song", "Play", "Shuffle", "↑", "↓", "✕"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "Playlist detail route missing {expected:?}: {texts:?}"
+            );
+        }
+        assert!(!texts.iter().any(|text| text == "New playlist"));
     }
 }
