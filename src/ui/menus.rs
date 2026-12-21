@@ -85,7 +85,7 @@ pub fn track_context_menu(ui: &mut egui::Ui, app: &mut App, track: &Track) {
         ui.close();
     }
     if menu_item(ui, s.add_to_playlist, true) {
-        // Consumed by the playlist picker landing in Task 16.
+        // Consumed at frame start by the add-to-playlist picker modal.
         app.pending_add_to_playlist = Some(track.id);
         ui.close();
     }
@@ -184,10 +184,12 @@ pub fn album_context_menu(ui: &mut egui::Ui, app: &mut App, album: &Album) {
     }
 }
 
-/// Playlist context menu: opening works today. Playback, save/remove and the
-/// owned-playlist Rename/Delete actions are disabled placeholders wired by the
-/// playlist editor in Task 16 (`PlaylistTracks`, `SetPlaylistSaved`,
-/// `RenamePlaylist`, `DeletePlaylist`).
+/// Playlist context menu: Open (starts the detail load), Save/Unsave for
+/// non-owned standard playlists (disabled until collection membership is
+/// known), Rename/Delete for owned playlists (they open the confirmation
+/// dialogs rendered by `ui::playlists::show_dialogs`) and Copy Tidal link for
+/// non-mix playlists. Play/Shuffle live in the detail header because they need
+/// the loaded track list; Mix playlists only offer Open.
 pub fn playlist_context_menu(
     ui: &mut egui::Ui,
     app: &mut App,
@@ -200,33 +202,45 @@ pub fn playlist_context_menu(
     let can_open = !(matches!(app.view, View::Search) && !app.library.owned_ids_loaded);
     if menu_item(ui, s.open, can_open) {
         if can_open {
-            app.open_view(View::Playlist {
-                uuid: playlist.uuid.clone(),
-                kind,
-                title: playlist.title.clone(),
-            });
+            app.open_playlist(playlist.uuid.clone(), kind, playlist.title.clone());
         }
         ui.close();
     }
-    // Task 16 hooks: loading `PlaylistTracks` and starting playback belongs to
-    // the playlist view/editor so the queue receives the complete track list.
-    let _ = menu_item(ui, s.play, false);
-    let _ = menu_item(ui, s.shuffle, false);
-    if kind != PlaylistKind::Yours {
-        // Task 16 hook: `SetPlaylistSaved` needs the playlist-saved membership
-        // that the playlist view/editor owns.
-        let toggle_label = if kind == PlaylistKind::User {
-            s.unlike
-        } else {
-            s.save
-        };
-        let _ = menu_item(ui, toggle_label, false);
+    let owned = kind == PlaylistKind::Yours || app.library.owned_ids.contains(&playlist.uuid);
+    if kind == PlaylistKind::Mix {
+        return;
+    }
+    if !owned {
+        let saved = app
+            .library
+            .playlists
+            .iter()
+            .any(|candidate| candidate.uuid == playlist.uuid);
+        let known = app.playlist_saved_known(&playlist.uuid);
+        let label = if saved { s.unsave } else { s.save };
+        if menu_item(ui, label, known) {
+            app.set_playlist_saved(playlist.uuid.clone(), !saved);
+            ui.close();
+        }
     } else {
         ui.separator();
-        // Task 16 hooks: owned-playlist editing (`RenamePlaylist` /
-        // `DeletePlaylist` with confirmation) lands with the playlist editor.
-        let _ = menu_item(ui, s.playlist_rename, false);
-        let _ = menu_item(ui, s.playlist_delete, false);
+        if menu_item(ui, s.rename, true) {
+            app.open_rename_playlist_dialog(&playlist.uuid, &playlist.title);
+            ui.close();
+        }
+        if menu_item(ui, s.delete, true) {
+            app.open_delete_playlist_dialog(&playlist.uuid, &playlist.title);
+            ui.close();
+        }
+    }
+    ui.separator();
+    if menu_item(ui, s.copy_link, true) {
+        ui.ctx().copy_text(format!(
+            "https://tidal.com/browse/playlist/{}",
+            playlist.uuid
+        ));
+        app.toast(ToastLevel::Info, s.link_copied);
+        ui.close();
     }
 }
 
@@ -807,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn playlist_menu_opens_and_keeps_task_16_editor_hooks_disabled() {
+    fn playlist_menu_opens_saves_renames_deletes_and_copies_link() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut cmd_rx, _tx) = test_app(&dir);
         let ctx = egui::Context::default();
@@ -817,12 +831,15 @@ mod tests {
             playlist_type: Some("TIDAL".to_owned()),
             ..Playlist::default()
         };
+        app.library.owned_ids_loaded = true;
+        app.library.loaded[3] = true;
+        app.library.loaded[0] = true;
 
         let output = run_menu_frame(&ctx, screen_input(), &mut app, |ui, app| {
             playlist_context_menu(ui, app, &tidal, PlaylistKind::Tidal);
         });
         let texts = rendered_texts(&output);
-        for expected in ["Open", "Play", "Shuffle", "Save"] {
+        for expected in ["Open", "Save", "Copy Tidal link"] {
             assert!(
                 texts.iter().any(|text| text == expected),
                 "missing playlist item {expected:?} in {texts:?}"
@@ -830,19 +847,62 @@ mod tests {
         }
         assert!(!texts.iter().any(|text| text == "Rename"));
         assert!(!texts.iter().any(|text| text == "Delete"));
+        assert!(!texts.iter().any(|text| text == "Play"));
+        assert!(!texts.iter().any(|text| text == "Shuffle"));
         output.drop_without_applying_deltas();
 
-        // Disabled Task 16 hooks (Play / Shuffle / Save) are inert.
-        for label in ["Play", "Shuffle", "Save"] {
-            let output = click_label(&ctx, &mut app, label, |ui, app| {
-                playlist_context_menu(ui, app, &tidal, PlaylistKind::Tidal);
-            });
-            output.drop_without_applying_deltas();
-            assert_eq!(app.view, View::Home, "{label} must not navigate");
-            assert!(cmd_rx.try_recv().is_err(), "{label} must not send requests");
-        }
+        // Save dispatches SetPlaylistSaved for the non-owned playlist.
+        let output = click_label(&ctx, &mut app, "Save", |ui, app| {
+            playlist_context_menu(ui, app, &tidal, PlaylistKind::Tidal);
+        });
+        output.drop_without_applying_deltas();
+        let (_id, req) = next_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetPlaylistSaved {
+                uuid,
+                saved: true
+            } if uuid == "tidal-list"
+        ));
+        assert_eq!(app.view, View::Home);
 
-        // Open navigates to the playlist view with the supplied kind.
+        // When the playlist is in the collection the menu offers Unsave.
+        app.library.playlists.push(tidal.clone());
+        let output = run_menu_frame(&ctx, screen_input(), &mut app, |ui, app| {
+            playlist_context_menu(ui, app, &tidal, PlaylistKind::Tidal);
+        });
+        let texts = rendered_texts(&output);
+        assert!(texts.iter().any(|text| text == "Unsave"), "{texts:?}");
+        output.drop_without_applying_deltas();
+        let output = click_label(&ctx, &mut app, "Unsave", |ui, app| {
+            playlist_context_menu(ui, app, &tidal, PlaylistKind::Tidal);
+        });
+        output.drop_without_applying_deltas();
+        let (_id, req) = next_request(&mut cmd_rx);
+        assert!(matches!(
+            req,
+            ApiRequest::SetPlaylistSaved {
+                uuid,
+                saved: false
+            } if uuid == "tidal-list"
+        ));
+
+        // Copy link copies the Tidal playlist URL and shows the info toast.
+        let output = click_label(&ctx, &mut app, "Copy Tidal link", |ui, app| {
+            playlist_context_menu(ui, app, &tidal, PlaylistKind::Tidal);
+        });
+        assert!(output.platform_output.commands.iter().any(|cmd| matches!(
+            cmd,
+            egui::OutputCommand::CopyText(url)
+                if url == "https://tidal.com/browse/playlist/tidal-list"
+        )));
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Info, "Link copied"))
+        );
+
+        // Open starts the playlist detail load (membership is already loaded).
         let output = click_label(&ctx, &mut app, "Open", |ui, app| {
             playlist_context_menu(ui, app, &tidal, PlaylistKind::Tidal);
         });
@@ -855,9 +915,21 @@ mod tests {
                 title: "Tidal List".to_owned()
             }
         );
+        assert_eq!(app.playlist_detail.uuid, "tidal-list");
+        let queued = requests_since(&mut cmd_rx);
+        assert!(queued.iter().any(|(_, req)| matches!(
+            req,
+            ApiRequest::Playlist { uuid } if uuid == "tidal-list"
+        )));
+        assert!(queued.iter().any(|(_, req)| matches!(
+            req,
+            ApiRequest::PlaylistTracks { uuid, next: None } if uuid == "tidal-list"
+        )));
 
-        // Owned playlists expose disabled Rename/Delete and no Save/Remove.
+        // Owned playlists expose Rename/Delete (which open confirmation
+        // dialogs) and Copy link, but no Save.
         app.view = View::Home;
+        app.library.owned_ids.insert("owned".to_owned());
         let owned = Playlist {
             uuid: "owned".to_owned(),
             title: "Mine".to_owned(),
@@ -868,7 +940,7 @@ mod tests {
             playlist_context_menu(ui, app, &owned, PlaylistKind::Yours);
         });
         let texts = rendered_texts(&output);
-        for expected in ["Open", "Play", "Shuffle", "Rename", "Delete"] {
+        for expected in ["Open", "Rename", "Delete", "Copy Tidal link"] {
             assert!(
                 texts.iter().any(|text| text == expected),
                 "missing owned playlist item {expected:?} in {texts:?}"
@@ -876,12 +948,54 @@ mod tests {
         }
         assert!(!texts.iter().any(|text| text == "Save"));
         output.drop_without_applying_deltas();
+        let output = click_label(&ctx, &mut app, "Rename", |ui, app| {
+            playlist_context_menu(ui, app, &owned, PlaylistKind::Yours);
+        });
+        output.drop_without_applying_deltas();
+        let dialog = app
+            .playlist_dialogs
+            .rename
+            .clone()
+            .expect("Rename must open the dialog");
+        assert_eq!(dialog.uuid, "owned");
+        assert_eq!(dialog.name, "Mine");
+        app.close_rename_playlist_dialog();
         let output = click_label(&ctx, &mut app, "Delete", |ui, app| {
             playlist_context_menu(ui, app, &owned, PlaylistKind::Yours);
         });
         output.drop_without_applying_deltas();
+        let dialog = app
+            .playlist_dialogs
+            .delete
+            .clone()
+            .expect("Delete must open the confirmation dialog");
+        assert_eq!(dialog.uuid, "owned");
         assert_eq!(app.view, View::Home);
-        assert!(cmd_rx.try_recv().is_err());
+        assert!(
+            requests_since(&mut cmd_rx).is_empty(),
+            "opening the rename/delete dialogs must not dispatch mutations yet"
+        );
+
+        // Mix playlists only offer Open (no Save/Rename/Delete/Copy link).
+        let mix = Playlist {
+            uuid: "mix-1".to_owned(),
+            title: "Mix".to_owned(),
+            playlist_type: Some("MIX".to_owned()),
+            ..Playlist::default()
+        };
+        app.view = View::Home;
+        let output = run_menu_frame(&ctx, screen_input(), &mut app, |ui, app| {
+            playlist_context_menu(ui, app, &mix, PlaylistKind::Mix);
+        });
+        let texts = rendered_texts(&output);
+        assert!(texts.iter().any(|text| text == "Open"), "{texts:?}");
+        for hidden in ["Save", "Rename", "Delete", "Copy Tidal link"] {
+            assert!(
+                !texts.iter().any(|text| text == hidden),
+                "Mix menu must not offer {hidden:?}: {texts:?}"
+            );
+        }
+        output.drop_without_applying_deltas();
 
         // In Search, Open stays disabled until playlist ownership is known.
         app.view = View::Search;
