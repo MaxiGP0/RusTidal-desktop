@@ -856,7 +856,7 @@ mod tests {
             playlist_context_menu(ui, app, &tidal, PlaylistKind::Tidal);
         });
         output.drop_without_applying_deltas();
-        let (_id, req) = next_request(&mut cmd_rx);
+        let (save_id, req) = next_request(&mut cmd_rx);
         assert!(matches!(
             req,
             ApiRequest::SetPlaylistSaved {
@@ -865,6 +865,14 @@ mod tests {
             } if uuid == "tidal-list"
         ));
         assert_eq!(app.view, View::Home);
+        // Settle the save so the per-playlist pending guard allows the
+        // opposite action next; Save Ok also starts a membership reload.
+        app.handle_api_event(ApiEvent::Response {
+            id: save_id,
+            session_generation: 1,
+            result: Ok(ApiPayload::Unit),
+        });
+        let _ = requests_since(&mut cmd_rx);
 
         // When the playlist is in the collection the menu offers Unsave.
         app.library.playlists.push(tidal.clone());

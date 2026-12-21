@@ -161,6 +161,7 @@ pub struct Strings {
     pub owned: &'static str,
     pub mix: &'static str,
     pub add_all_queue: &'static str,
+    pub add_all_queue_incomplete_hint: &'static str,
     pub move_up: &'static str,
     pub move_down: &'static str,
     pub remove_track: &'static str,
@@ -354,6 +355,7 @@ pub static STRINGS_ES: Strings = Strings {
     owned: "Propias",
     mix: "Mix",
     add_all_queue: "Añadir todo a la cola",
+    add_all_queue_incomplete_hint: "Carga todas las páginas antes de añadir la playlist a la cola.",
     move_up: "Subir",
     move_down: "Bajar",
     remove_track: "Quitar de la playlist",
@@ -375,7 +377,7 @@ pub static STRINGS_ES: Strings = Strings {
     playlist_rename_failed: "No se pudo renombrar la playlist.",
     playlist_deleted: "Playlist borrada",
     playlist_delete_failed: "No se pudo borrar la playlist.",
-    playlist_unconfirmed: "No se pudo confirmar el cambio; se recargaron tus playlists.",
+    playlist_unconfirmed: "No se pudo confirmar el cambio; vuelve a intentarlo.",
     playlist_add_failed: "No se pudo añadir la pista.",
     playlist_remove_failed: "No se pudo quitar la pista.",
     playlist_remove_missing_item: "No se puede quitar esta pista (falta el identificador).",
@@ -525,13 +527,14 @@ pub static STRINGS_EN: Strings = Strings {
     owned: "Owned",
     mix: "Mix",
     add_all_queue: "Add all to queue",
+    add_all_queue_incomplete_hint: "Load all pages before adding the playlist to the queue.",
     move_up: "Move up",
     move_down: "Move down",
     remove_track: "Remove from playlist",
     picker_title: "Add to playlist",
     picker_new_playlist: "New playlist…",
     picker_create_add: "Create & add",
-    picker_empty: "You don't have any playlists yet.",
+    picker_empty: "You don't own any playlists yet.",
     playlist_added: "Added to playlist",
     playlist_skipped: "Tidal skipped the track ({reason})",
     playlist_empty: "This playlist has no tracks.",
@@ -546,7 +549,7 @@ pub static STRINGS_EN: Strings = Strings {
     playlist_rename_failed: "Could not rename the playlist.",
     playlist_deleted: "Playlist deleted",
     playlist_delete_failed: "Could not delete the playlist.",
-    playlist_unconfirmed: "The change could not be confirmed; your playlists were reloaded.",
+    playlist_unconfirmed: "The change could not be confirmed; please try again.",
     playlist_add_failed: "Could not add the track.",
     playlist_remove_failed: "Could not remove the track.",
     playlist_remove_missing_item: "This track can't be removed (missing item id).",
@@ -729,6 +732,7 @@ mod tests {
             owned,
             mix,
             add_all_queue,
+            add_all_queue_incomplete_hint,
             move_up,
             move_down,
             remove_track,
@@ -902,6 +906,10 @@ mod tests {
             ("owned", owned),
             ("mix", mix),
             ("add_all_queue", add_all_queue),
+            (
+                "add_all_queue_incomplete_hint",
+                add_all_queue_incomplete_hint,
+            ),
             ("move_up", move_up),
             ("move_down", move_down),
             ("remove_track", remove_track),
@@ -939,7 +947,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 168, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 169, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
@@ -995,6 +1003,30 @@ mod tests {
             es["login_reconnect_failed"].contains("conexión")
                 && en["login_reconnect_failed"].contains("connection")
         );
+    }
+
+    #[test]
+    fn playlist_unconfirmed_warns_without_claiming_reload_and_picker_empty_names_ownership() {
+        let es = strings(Language::Es);
+        let en = strings(Language::En);
+        assert!(
+            !en.playlist_unconfirmed
+                .to_ascii_lowercase()
+                .contains("reloaded"),
+            "unconfirmed message must not claim the reload completed: {}",
+            en.playlist_unconfirmed
+        );
+        assert!(
+            !es.playlist_unconfirmed
+                .to_ascii_lowercase()
+                .contains("recarg"),
+            "unconfirmed message must not claim the reload completed: {}",
+            es.playlist_unconfirmed
+        );
+        assert!(es.playlist_unconfirmed.contains("confirmar"));
+        assert!(en.playlist_unconfirmed.contains("confirmed"));
+        assert_eq!(en.picker_empty, "You don't own any playlists yet.");
+        assert!(es.picker_empty.contains("propias"));
     }
 
     #[test]

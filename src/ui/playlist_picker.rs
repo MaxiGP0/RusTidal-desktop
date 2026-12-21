@@ -580,10 +580,7 @@ mod tests {
         let output = run_picker_frame(&ctx, screen_input(vec![]), &mut app_empty);
         let texts = rendered_texts(&output);
         output.drop_without_applying_deltas();
-        assert!(
-            has(&texts, "You don't have any playlists yet."),
-            "{texts:?}"
-        );
+        assert!(has(&texts, "You don't own any playlists yet."), "{texts:?}");
 
         // Failed membership load shows the error + Retry; Retry re-dispatches.
         let dir_err = tempfile::tempdir().unwrap();

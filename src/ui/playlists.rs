@@ -35,6 +35,12 @@ const TRACK_CONTROL_GAP: f32 = 4.0;
 ///   the moved track is second-to-last;
 /// - out-of-range/no-op moves (up at index 0, down at the last track) and
 ///   missing required item ids return `None`.
+///
+/// `before == None` means "move to the end", so callers must only use this
+/// down move from the second-to-last row when the loaded tracks are the whole
+/// playlist (`next.is_none()`); with a continuation page the anchor at
+/// `index + 2` is simply not loaded yet (the UI disables that button and
+/// `App::move_playlist_track` refuses it defensively).
 pub fn move_targets(tracks: &[Track], index: usize, up: bool) -> Option<(String, Option<String>)> {
     let item_id = tracks.get(index)?.playlist_item_id.clone()?;
     if up {
@@ -447,7 +453,15 @@ fn detail_overflow_menu(
     s: &'static Strings,
 ) {
     let has_tracks = !state.tracks.is_empty();
-    if menu_item(ui, s.add_all_queue, has_tracks) {
+    let pagination_complete = state.next.is_none() && !state.loading_more;
+    let add_all_enabled = has_tracks && pagination_complete;
+    let add_all = ui.add_enabled(add_all_enabled, egui::Button::new(s.add_all_queue));
+    let add_all = if !add_all_enabled && has_tracks {
+        add_all.on_hover_text(s.add_all_queue_incomplete_hint)
+    } else {
+        add_all
+    };
+    if add_all.clicked() {
         let tracks = app.playlist_detail.tracks.clone();
         app.enqueue_tracks(&tracks);
         app.toast(
@@ -565,7 +579,10 @@ fn tracks_section(
                     if button(ui, "↑", !move_busy && index > 0, s.move_up) {
                         app.move_playlist_track(uuid.to_owned(), index, true);
                     }
-                    if button(ui, "↓", !move_busy && index + 1 < tracks.len(), s.move_down) {
+                    let down_enabled = !move_busy
+                        && index + 1 < tracks.len()
+                        && !(state.next.is_some() && index + 2 >= tracks.len());
+                    if button(ui, "↓", down_enabled, s.move_down) {
                         app.move_playlist_track(uuid.to_owned(), index, false);
                     }
                     if button(ui, "✕", !move_busy, s.remove_track) {
@@ -1633,5 +1650,171 @@ mod tests {
         run_frame(&ctx, esc, &mut app, &dialogs_only).drop_without_applying_deltas();
         assert!(!app.playlist_dialogs.create_open);
         assert!(requests_since(&mut cmd_rx).is_empty());
+    }
+
+    #[test]
+    fn playlist_detail_disables_down_move_at_loaded_page_boundary_while_more_pages_remain() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        let ctx = egui::Context::default();
+        loaded_library(&mut app);
+
+        // Two loaded tracks with a next page: Down on the first track is
+        // second-to-last and would need an unseen anchor → disabled.
+        let mut boundary = detail_state("p1", PlaylistKind::Yours);
+        boundary.owned = true;
+        boundary.next = Some("/next".to_owned());
+        app.playlist_detail = boundary;
+        let draw = |ui: &mut egui::Ui, app: &mut App| {
+            show_detail(
+                ui,
+                app,
+                "p1".to_owned(),
+                PlaylistKind::Yours,
+                "Road Trip".to_owned(),
+            );
+        };
+        let output = click_label(&ctx, &mut app, "↓", &draw);
+        output.drop_without_applying_deltas();
+        assert!(
+            requests_since(&mut cmd_rx).is_empty(),
+            "boundary Down must be disabled while a next page remains"
+        );
+
+        // With three loaded tracks and next Some, row 0's anchor (index 2) is
+        // loaded, so its Down still dispatches with the real anchor.
+        let mut three = detail_state("p1", PlaylistKind::Yours);
+        three.owned = true;
+        three.next = Some("/next".to_owned());
+        three.total = 4;
+        three.tracks = vec![
+            detail_track(1, "First Song", Some("item-1")),
+            detail_track(2, "Second Song", Some("item-2")),
+            detail_track(3, "Third Song", Some("item-3")),
+        ];
+        app.playlist_detail = three;
+        let output = click_label(&ctx, &mut app, "↓", &draw);
+        output.drop_without_applying_deltas();
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(
+            reqs.iter().any(|(_, req)| matches!(
+                req,
+                ApiRequest::MovePlaylistItem {
+                    uuid,
+                    track_id: 1,
+                    item_id,
+                    before_item_id: Some(before)
+                } if uuid == "p1" && item_id == "item-1" && before == "item-3"
+            )),
+            "non-boundary Down must still work: {reqs:?}"
+        );
+
+        // Confirmed complete list (next None): the two-track boundary Down is
+        // enabled and targets the end (before_item_id = None).
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, mut cmd_rx2) = test_app(&dir2);
+        let ctx2 = egui::Context::default();
+        loaded_library(&mut app2);
+        let mut complete = detail_state("p1", PlaylistKind::Yours);
+        complete.owned = true;
+        complete.next = None;
+        app2.playlist_detail = complete;
+        let draw2 = |ui: &mut egui::Ui, app: &mut App| {
+            show_detail(
+                ui,
+                app,
+                "p1".to_owned(),
+                PlaylistKind::Yours,
+                "Road Trip".to_owned(),
+            );
+        };
+        let output = click_label(&ctx2, &mut app2, "↓", &draw2);
+        output.drop_without_applying_deltas();
+        let reqs = requests_since(&mut cmd_rx2);
+        assert!(
+            reqs.iter().any(|(_, req)| matches!(
+                req,
+                ApiRequest::MovePlaylistItem {
+                    uuid,
+                    track_id: 1,
+                    item_id,
+                    before_item_id: None
+                } if uuid == "p1" && item_id == "item-1"
+            )),
+            "complete-list boundary Down must target the end: {reqs:?}"
+        );
+    }
+
+    #[test]
+    fn playlist_detail_add_all_to_queue_requires_complete_pagination() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        let ctx = egui::Context::default();
+        loaded_library(&mut app);
+
+        let mut paginated = detail_state("p1", PlaylistKind::Yours);
+        paginated.owned = true;
+        paginated.next = Some("/next".to_owned());
+        app.playlist_detail = paginated;
+        let draw = |ui: &mut egui::Ui, app: &mut App| {
+            show_detail(
+                ui,
+                app,
+                "p1".to_owned(),
+                PlaylistKind::Yours,
+                "Road Trip".to_owned(),
+            );
+        };
+
+        // Open the header overflow menu and try the disabled action.
+        let output = click_label(&ctx, &mut app, "⋯", &draw);
+        output.drop_without_applying_deltas();
+        run_frame(&ctx, screen_input(vec![]), &mut app, &draw).drop_without_applying_deltas();
+        let output = click_label(&ctx, &mut app, "Add all to queue", &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.queue.len(),
+            0,
+            "Add all to queue must be disabled while a continuation page remains"
+        );
+        assert!(
+            app.toasts.items.is_empty(),
+            "disabled Add all to queue must not report success"
+        );
+        let _ = requests_since(&mut cmd_rx);
+
+        // Complete playlist: action queues every loaded track and toasts once.
+        let mut complete = detail_state("p1", PlaylistKind::Yours);
+        complete.owned = true;
+        complete.next = None;
+        complete.total = 3;
+        complete.tracks = vec![
+            detail_track(1, "First Song", Some("item-1")),
+            detail_track(2, "Second Song", Some("item-2")),
+            detail_track(3, "Third Song", Some("item-3")),
+        ];
+        app.playlist_detail = complete;
+        // Fresh frame/context click so any previous popup state is closed.
+        let ctx2 = egui::Context::default();
+        let output = click_label(&ctx2, &mut app, "⋯", &draw);
+        output.drop_without_applying_deltas();
+        run_frame(&ctx2, screen_input(vec![]), &mut app, &draw).drop_without_applying_deltas();
+        let output = click_label(&ctx2, &mut app, "Add all to queue", &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.queue.len(),
+            3,
+            "complete playlist must enqueue all loaded tracks"
+        );
+        let toast_text = i18n::strings(app.lang).toast_added_to_queue;
+        assert_eq!(
+            app.toasts
+                .items
+                .iter()
+                .filter(|t| t.text == toast_text)
+                .count(),
+            1,
+            "Add all to queue must toast once for the complete playlist"
+        );
     }
 }
