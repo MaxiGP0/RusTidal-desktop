@@ -611,4 +611,93 @@ mod tests {
         assert!(app_err.library.loading[LibraryTab::Playlists.index()]);
         assert_eq!(app_err.view, View::Home);
     }
+
+    #[test]
+    fn picker_cancel_closes_while_previous_request_busy_and_clears_stale_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        let ctx = egui::Context::default();
+        loaded_library(&mut app, vec![playlist("p1", "My List", "USER")], &["p1"]);
+
+        app.pending_add_to_playlist = Some(7);
+        run_picker_frame(&ctx, screen_input(vec![]), &mut app).drop_without_applying_deltas();
+        app.playlist_picker.new_name = "Fresh".to_owned();
+        let output = click_label(&ctx, &mut app, "Create & add");
+        output.drop_without_applying_deltas();
+        assert!(!app.playlist_picker.open);
+        assert!(app.playlist_picker.busy);
+        let reqs = requests_since(&mut cmd_rx);
+        let create_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::CreatePlaylist { name } if name == "Fresh" => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected CreatePlaylist, got {reqs:?}"));
+
+        // Reopen for another track while the previous create is still in
+        // flight: the draft is cleared, rows/create disabled, Cancel still works.
+        app.pending_add_to_playlist = Some(8);
+        run_picker_frame(&ctx, screen_input(vec![]), &mut app).drop_without_applying_deltas();
+        assert!(app.playlist_picker.open);
+        assert_eq!(app.playlist_picker.track_id, Some(8));
+        assert!(app.playlist_picker.busy);
+        let output = click_label(&ctx, &mut app, "Cancel");
+        output.drop_without_applying_deltas();
+        assert!(
+            !app.playlist_picker.open,
+            "Cancel must close a reopened picker even while a previous request is busy"
+        );
+        assert!(
+            app.playlist_picker.busy,
+            "busy stays bound to the in-flight request until it settles"
+        );
+        assert_eq!(app.playlist_picker.track_id, None);
+
+        // Old request settles: busy clears and the picker stays closed.
+        respond_err(
+            &mut app,
+            create_id,
+            ApiError::Api {
+                status: 400,
+                message: "bad request".to_owned(),
+            },
+        );
+        assert!(!app.playlist_picker.busy);
+        assert!(!app.playlist_picker.open);
+
+        // Idle open + Cancel clears track_id; a later direct add for that same
+        // track id no longer infers a picker flow.
+        app.pending_add_to_playlist = Some(9);
+        run_picker_frame(&ctx, screen_input(vec![]), &mut app).drop_without_applying_deltas();
+        assert_eq!(app.playlist_picker.track_id, Some(9));
+        assert!(!app.playlist_picker.busy);
+        let output = click_label(&ctx, &mut app, "Cancel");
+        output.drop_without_applying_deltas();
+        assert!(!app.playlist_picker.open);
+        assert!(!app.playlist_picker.busy);
+        assert_eq!(app.playlist_picker.track_id, None);
+
+        app.add_track_to_playlist("p1".to_owned(), 9);
+        assert!(
+            !app.playlist_picker.busy,
+            "a direct add must not set picker busy after the picker was closed"
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        let add_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::AddToPlaylist { uuid, track_id: 9 } if uuid == "p1" => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected direct AddToPlaylist, got {reqs:?}"));
+        respond_ok(
+            &mut app,
+            add_id,
+            ApiPayload::AddOutcome(crate::api::AddOutcome::Added {
+                item_id: "item-1".to_owned(),
+            }),
+        );
+        assert!(!app.playlist_picker.busy);
+    }
 }

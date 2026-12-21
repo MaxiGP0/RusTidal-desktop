@@ -21,29 +21,33 @@ const TRACK_CONTROL_GAP: f32 = 4.0;
 /// Computes the `(item_id, before_item_id)` pair sent to
 /// `MovePlaylistItem` for moving `tracks[index]` one step up or down.
 ///
-/// The moved track must carry its `playlist_item_id`; anchor tracks must carry
-/// one too. `before_item_id == None` means "move to the end" on the API.
+/// Tidal's `positionBefore` places the moved item immediately before the
+/// anchor item (`before_item_id == None` means "move to the end"). Every item
+/// involved (the moved track and any consulted anchor) must carry its
+/// `playlist_item_id`.
 ///
-/// Semantics (per Task 16 brief):
-/// - moving up: `before` is the item id at `index - 2`, or `None` when that
-///   index does not exist (`index < 2`);
-/// - moving down: `before` is the item id at `index + 1`, or `None` when that
-///   index is past the end (move to end);
-/// - `index == 0` cannot move up and returns `None`.
+/// One-step reorder semantics (corrected per review/plan-owner decision from
+/// the erroneous Task 16 brief formula):
+/// - moving up (`up == true`, `index > 0`): `before` is the item id of the
+///   previous track (`index - 1`), placing the moved track before it;
+/// - moving down (`up == false`, `index + 1 < len`): `before` is the item id of
+///   the track two positions ahead (`index + 2`), or `None` (move to end) when
+///   the moved track is second-to-last;
+/// - out-of-range/no-op moves (up at index 0, down at the last track) and
+///   missing required item ids return `None`.
 pub fn move_targets(tracks: &[Track], index: usize, up: bool) -> Option<(String, Option<String>)> {
-    let track = tracks.get(index)?;
-    let item_id = track.playlist_item_id.clone()?;
+    let item_id = tracks.get(index)?.playlist_item_id.clone()?;
     if up {
         if index == 0 {
             return None;
         }
-        let before = match index.checked_sub(2) {
-            Some(anchor) => Some(tracks.get(anchor)?.playlist_item_id.clone()?),
-            None => None,
-        };
-        Some((item_id, before))
+        let before = tracks.get(index - 1)?.playlist_item_id.clone()?;
+        Some((item_id, Some(before)))
     } else {
-        let before = match tracks.get(index + 1) {
+        if index + 1 >= tracks.len() {
+            return None;
+        }
+        let before = match tracks.get(index + 2) {
             Some(anchor) => Some(anchor.playlist_item_id.clone()?),
             None => None,
         };
@@ -748,13 +752,12 @@ fn show_rename_dialog(ctx: &egui::Context, app: &mut App) {
     });
     if submit {
         if let Some(dialog) = app.playlist_dialogs.rename.clone() {
-            if dialog.name.trim().is_empty() {
-                // Keep the dialog open so the name can be fixed.
-                app.rename_playlist(dialog.uuid, dialog.name);
-            } else {
-                app.rename_playlist(dialog.uuid, dialog.name);
+            let valid = !dialog.name.trim().is_empty();
+            app.rename_playlist(dialog.uuid, dialog.name);
+            if valid {
                 app.close_rename_playlist_dialog();
             }
+            // Empty drafts keep the dialog open after the validation toast.
         }
     } else if cancel || modal.should_close() {
         app.close_rename_playlist_dialog();
@@ -1054,21 +1057,25 @@ mod tests {
 
     #[test]
     fn move_before_item_id_is_previous_item_when_moving_up_and_none_semantics() {
+        // Tidal `positionBefore` semantics: place the moved item immediately
+        // before the anchor item (`None` = move to the end).
+        // [A, B, C, D]
         let tracks = sample_tracks();
 
-        // Moving up: before is the item id at index-2, or None when absent.
-        assert_eq!(
-            move_targets(&tracks, 3, true),
-            Some(("item-d".to_owned(), Some("item-b".to_owned())))
-        );
+        // Moving up: anchor is the previous item (index - 1).
+        // Move C (idx 2) before B → [A, C, B, D].
         assert_eq!(
             move_targets(&tracks, 2, true),
-            Some(("item-c".to_owned(), Some("item-a".to_owned())))
+            Some(("item-c".to_owned(), Some("item-b".to_owned())))
         );
+        // Move B (idx 1) before A → [B, A, C, D].
         assert_eq!(
             move_targets(&tracks, 1, true),
-            Some(("item-b".to_owned(), None)),
-            "index 1 has no index-2 anchor: before is None"
+            Some(("item-b".to_owned(), Some("item-a".to_owned())))
+        );
+        assert_eq!(
+            move_targets(&tracks, 3, true),
+            Some(("item-d".to_owned(), Some("item-c".to_owned())))
         );
         assert_eq!(
             move_targets(&tracks, 0, true),
@@ -1076,44 +1083,103 @@ mod tests {
             "the first track cannot move up"
         );
 
-        // Moving down: before is the item id at index+1, or None (end) when
-        // that index is out of range.
+        // Moving down: anchor is the item after the next one (index + 2), or
+        // None (move to end) when the moved track is second-to-last.
+        // Move A (idx 0) before C → [B, A, C, D].
         assert_eq!(
             move_targets(&tracks, 0, false),
-            Some(("item-a".to_owned(), Some("item-b".to_owned())))
+            Some(("item-a".to_owned(), Some("item-c".to_owned())))
         );
+        // Move B (idx 1) before D → [A, C, B, D].
+        assert_eq!(
+            move_targets(&tracks, 1, false),
+            Some(("item-b".to_owned(), Some("item-d".to_owned())))
+        );
+        // Move C (idx 2) to the end → [A, B, D, C].
         assert_eq!(
             move_targets(&tracks, 2, false),
-            Some(("item-c".to_owned(), Some("item-d".to_owned())))
+            Some(("item-c".to_owned(), None))
         );
         assert_eq!(
             move_targets(&tracks, 3, false),
-            Some(("item-d".to_owned(), None)),
-            "the last track moving down targets the end"
+            None,
+            "the last track cannot move down"
         );
 
-        // Out-of-range index and missing item ids yield no move.
+        // Three-item list [A, B, C]: A down before C; B down to the end.
+        let three = &tracks[..3];
+        assert_eq!(
+            move_targets(three, 0, false),
+            Some(("item-a".to_owned(), Some("item-c".to_owned())))
+        );
+        assert_eq!(
+            move_targets(three, 1, false),
+            Some(("item-b".to_owned(), None))
+        );
+        assert_eq!(move_targets(three, 2, false), None);
+        assert_eq!(
+            move_targets(three, 1, true),
+            Some(("item-b".to_owned(), Some("item-a".to_owned())))
+        );
+
+        // Two-item list [A, B].
+        let two = &tracks[..2];
+        assert_eq!(
+            move_targets(two, 0, false),
+            Some(("item-a".to_owned(), None))
+        );
+        assert_eq!(
+            move_targets(two, 1, true),
+            Some(("item-b".to_owned(), Some("item-a".to_owned())))
+        );
+        assert_eq!(move_targets(two, 1, false), None);
+        assert_eq!(move_targets(two, 0, true), None);
+
+        // Out-of-range indexes and missing item ids yield no move.
         assert_eq!(move_targets(&tracks, 4, true), None);
         assert_eq!(move_targets(&tracks, 4, false), None);
         assert_eq!(move_targets(&[], 0, true), None);
+        assert_eq!(move_targets(&[], 0, false), None);
 
         let mut missing_moved = sample_tracks();
         missing_moved[2].playlist_item_id = None;
         assert_eq!(move_targets(&missing_moved, 2, true), None);
         assert_eq!(move_targets(&missing_moved, 2, false), None);
 
-        let mut missing_anchor_up = sample_tracks();
-        missing_anchor_up[0].playlist_item_id = None;
-        assert_eq!(move_targets(&missing_anchor_up, 2, true), None);
+        let mut missing_up_anchor = sample_tracks();
+        missing_up_anchor[2].playlist_item_id = None;
         assert_eq!(
-            move_targets(&missing_anchor_up, 1, true),
-            Some(("item-b".to_owned(), None)),
-            "no anchor is consulted when before is None"
+            move_targets(&missing_up_anchor, 3, true),
+            None,
+            "moving D before C needs C's item id"
+        );
+        assert_eq!(
+            move_targets(&missing_up_anchor, 2, true),
+            None,
+            "the moved track needs its own item id"
+        );
+        assert_eq!(
+            move_targets(&missing_up_anchor, 1, true),
+            Some(("item-b".to_owned(), Some("item-a".to_owned()))),
+            "other moves are unaffected by a missing item id"
         );
 
-        let mut missing_anchor_down = sample_tracks();
-        missing_anchor_down[3].playlist_item_id = None;
-        assert_eq!(move_targets(&missing_anchor_down, 2, false), None);
+        let mut missing_down_anchor = sample_tracks();
+        missing_down_anchor[3].playlist_item_id = None;
+        assert_eq!(
+            move_targets(&missing_down_anchor, 1, false),
+            None,
+            "moving B down before D needs D's item id"
+        );
+        assert_eq!(
+            move_targets(&missing_down_anchor, 2, false),
+            Some(("item-c".to_owned(), None)),
+            "moving C to the end needs no anchor item id"
+        );
+        assert_eq!(
+            move_targets(&missing_down_anchor, 0, false),
+            Some(("item-a".to_owned(), Some("item-c".to_owned())))
+        );
     }
 
     #[test]
@@ -1257,7 +1323,6 @@ mod tests {
         let ctx = egui::Context::default();
         loaded_library(&mut app);
         app.library.playlists = vec![library_playlist("p1", "Road Trip", "USER", Some(2))];
-        app.library.owned_ids = HashSet::from(["p1".to_owned()]);
 
         // Non-owned playlist: Save/Unsave offered, no per-track edit controls.
         app.playlist_detail = detail_state("p1", PlaylistKind::User);
@@ -1353,14 +1418,15 @@ mod tests {
             ApiRequest::RemoveFromPlaylist { uuid, track_id: 1, item_id } if uuid == "p1" && item_id == "item-1"
         )));
 
-        // Move down on the first row uses move_targets (index+1 anchor item-2).
+        // Move down on the first row of two is second-to-last → before None
+        // (positionBefore omitted = move to the end).
         let output = click_label(&ctx, &mut app, "↓", &draw_owned);
         output.drop_without_applying_deltas();
         let reqs = requests_since(&mut cmd_rx);
         assert!(reqs.iter().any(|(_, req)| matches!(
             req,
-            ApiRequest::MovePlaylistItem { uuid, track_id: 1, item_id, before_item_id: Some(before) }
-                if uuid == "p1" && item_id == "item-1" && before == "item-2"
+            ApiRequest::MovePlaylistItem { uuid, track_id: 1, item_id, before_item_id: None }
+                if uuid == "p1" && item_id == "item-1"
         )));
 
         // Header overflow menu exposes add-all-to-queue, copy link and owned editing.
@@ -1497,6 +1563,7 @@ mod tests {
         let ctx = egui::Context::default();
         let dialogs_only = |_: &mut egui::Ui, _: &mut App| {};
         loaded_library(&mut app);
+        app.library.owned_ids = HashSet::from(["p1".to_owned()]);
 
         // Rename dialog shows the draft and dispatches the trimmed name.
         app.open_rename_playlist_dialog("p1", "Old Name");
