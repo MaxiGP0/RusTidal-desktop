@@ -8,6 +8,7 @@ mod config;
 mod covers;
 mod i18n;
 mod library;
+mod lyrics;
 mod player;
 mod queue;
 mod search;

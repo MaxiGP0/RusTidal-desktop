@@ -18,8 +18,9 @@ use crate::config::{
 };
 use crate::covers::CoverCache;
 use crate::i18n::{self, Language, LanguagePref};
+use crate::lyrics::{self, ParsedLyrics};
 use crate::player::{self, PlaySource, PlayerCmd, PlayerEvent, PlayerHandle};
-use crate::queue::{NextAction, PeekNext, Queue, QueueTrack};
+use crate::queue::{NextAction, PeekNext, Queue, QueueTrack, RemoveResult};
 use crate::search::{SEARCH_MIN_CHARS, SearchState, TabState};
 use crate::session::{self, SessionFile};
 use crate::ui;
@@ -345,6 +346,10 @@ pub enum PendingKind {
     PrefetchNext {
         track_id: u64,
     },
+    /// `Lyrics` for the now-playing track (`request_lyrics_for_current`).
+    Lyrics {
+        track_id: u64,
+    },
     FavoriteTracks,
     FavoriteAlbums,
     FavoriteArtists,
@@ -545,6 +550,40 @@ fn mutation_outcome_unknown(err: &ApiError) -> bool {
         ApiError::Unauthorized(_) => false,
         ApiError::Api { status, message } => {
             *status == 429 || *status >= 500 || message.contains("outcome unknown")
+        }
+    }
+}
+
+/// State machine for the right-panel lyrics tab, scoped to one track id.
+#[derive(Clone, Debug, Default)]
+pub enum LyricsState {
+    #[default]
+    Empty,
+    Loading {
+        track_id: u64,
+    },
+    Loaded {
+        track_id: u64,
+        lyrics: ParsedLyrics,
+    },
+    NotFound {
+        track_id: u64,
+    },
+    Error {
+        track_id: u64,
+        message: String,
+    },
+}
+
+impl LyricsState {
+    /// Track the state belongs to, or `None` for [`LyricsState::Empty`].
+    fn track_id(&self) -> Option<u64> {
+        match self {
+            LyricsState::Empty => None,
+            LyricsState::Loading { track_id }
+            | LyricsState::Loaded { track_id, .. }
+            | LyricsState::NotFound { track_id }
+            | LyricsState::Error { track_id, .. } => Some(*track_id),
         }
     }
 }
@@ -769,6 +808,10 @@ pub struct App {
     pub queue: Queue,
     /// Playback controller state rendered by the now-playing bar.
     pub playback: PlaybackUi,
+    /// Lyrics state for the current track (right-panel lyrics tab).
+    pub lyrics: LyricsState,
+    /// In-flight `Lyrics` request: (request id, track id).
+    lyrics_request: Option<(RequestId, u64)>,
     player: PlayerHandle,
     player_rx: tokio::sync::mpsc::UnboundedReceiver<PlayerEvent>,
     /// True when queue/playback changed since the last session autosave.
@@ -1052,7 +1095,7 @@ impl App {
             player::spawn_player(paths.cache_dir.join("cache"), cc.egui_ctx.clone());
         let _ = player.cmds.send(PlayerCmd::SetVolume(config.prefs.volume));
 
-        Self {
+        let mut app = Self {
             paths,
             covers,
             config,
@@ -1087,6 +1130,8 @@ impl App {
             clock: system_clock(),
             queue: initial.queue,
             playback: initial.playback,
+            lyrics: LyricsState::Empty,
+            lyrics_request: None,
             player,
             player_rx,
             session_dirty: false,
@@ -1133,7 +1178,9 @@ impl App {
             library_load_rev: [0; 4],
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
-        }
+        };
+        app.request_lyrics_for_current();
+        app
     }
 
     /// Test-only constructor so UI modules can render an `App` without an
@@ -1161,7 +1208,7 @@ impl App {
         };
         let covers = CoverCache::new_for_tests(paths.covers_dir(), egui::Context::default());
         let (player, _player_cmds, _player_tx, player_rx) = PlayerHandle::test_pair();
-        Self {
+        let mut app = Self {
             paths,
             covers,
             config,
@@ -1196,6 +1243,8 @@ impl App {
             clock: system_clock(),
             queue: initial.queue,
             playback: initial.playback,
+            lyrics: LyricsState::Empty,
+            lyrics_request: None,
             player,
             player_rx,
             session_dirty: false,
@@ -1242,7 +1291,9 @@ impl App {
             library_load_rev: [0; 4],
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
-        }
+        };
+        app.request_lyrics_for_current();
+        app
     }
 
     #[cfg(test)]
@@ -1318,6 +1369,7 @@ impl App {
         self.settle_detail_on_worker_disconnect();
         self.settle_home_on_worker_disconnect();
         self.settle_playlists_on_worker_disconnect();
+        self.settle_lyrics_on_worker_disconnect();
         if !self.session_reconnecting {
             return;
         }
@@ -1690,6 +1742,22 @@ impl App {
     fn abandon_dropped_response(&mut self, id: RequestId, kind: &Option<PendingKind>) {
         self.abandon_playback_request(id);
         self.abandon_playlist_request(id, kind);
+        if let Some(PendingKind::Lyrics { track_id }) = kind
+            && self.lyrics_request == Some((id, *track_id))
+        {
+            // The accepted session/generation can no longer deliver this
+            // response: release the in-flight marker and leave Loading with a
+            // short localized error (never a stale Loading spinner).
+            self.lyrics_request = None;
+            if matches!(self.lyrics, LyricsState::Loading { track_id: loading } if loading == *track_id)
+            {
+                let message = i18n::strings(self.lang).lyrics_error.to_owned();
+                self.lyrics = LyricsState::Error {
+                    track_id: *track_id,
+                    message,
+                };
+            }
+        }
         let section = match kind {
             Some(PendingKind::DailyMixes) => HomeSection::Daily,
             Some(PendingKind::DiscoveryMixes) => HomeSection::Discovery,
@@ -5271,6 +5339,13 @@ impl App {
                 self.playback.prefetch_request == Some((id, *track_id))
                     && self.playback.prefetch_attempt == self.playback.attempt
             }
+            // Only the active lyrics request for the still-current track
+            // reflects connectivity; stale track/request responses must not
+            // flip or clear the offline state.
+            Some(PendingKind::Lyrics { track_id }) => {
+                self.lyrics_request == Some((id, *track_id))
+                    && self.current_playback_track_id() == Some(*track_id)
+            }
             Some(PendingKind::UserPlaylists) => {
                 self.playlists_meta_request == Some(id)
                     && self.library_mutation_rev[LibraryTab::Playlists.index()]
@@ -5666,6 +5741,9 @@ impl App {
         self.send_player(PlayerCmd::ClearNext);
         let volume = self.playback.volume;
         let attempt = self.playback.attempt.wrapping_add(1);
+        self.clear_lyrics_state();
+        self.pending
+            .retain(|_, kind| !matches!(kind, PendingKind::Lyrics { .. }));
         self.queue = Queue::new(self.config.prefs.shuffle, self.config.prefs.repeat);
         self.playback = PlaybackUi {
             volume,
@@ -5731,6 +5809,7 @@ impl App {
                     self.playback = playback;
                     self.session_dirty = false;
                     self.last_session_save = Instant::now();
+                    self.request_lyrics_for_current();
                 }
             }
             session::LoadOutcome::Busy => {
@@ -5761,6 +5840,104 @@ impl App {
             0.0
         };
         crate::ui::now_playing::interpolated_position(p.position_base, elapsed, playing, p.duration)
+    }
+
+    /// Track id currently shown by the playback bar (falling back to the queue
+    /// cursor before the first resolve is dispatched).
+    fn current_playback_track_id(&self) -> Option<u64> {
+        self.playback
+            .track
+            .as_ref()
+            .map(|track| track.id)
+            .or_else(|| self.queue.current().map(|track| track.id))
+    }
+
+    /// Requests lyrics for the current queue entry when its state is not
+    /// already known for that track id. No current entry clears the lyrics
+    /// state. A closed worker channel settles immediately into a localized
+    /// error instead of leaving the panel Loading forever.
+    pub fn request_lyrics_for_current(&mut self) {
+        let Some(track_id) = self.queue.current().map(|track| track.id) else {
+            self.clear_lyrics_state();
+            return;
+        };
+        if self.lyrics.track_id() == Some(track_id) {
+            return;
+        }
+        self.lyrics = LyricsState::Loading { track_id };
+        match self.try_send(
+            ApiRequest::Lyrics { track_id },
+            PendingKind::Lyrics { track_id },
+        ) {
+            Some(request_id) => self.lyrics_request = Some((request_id, track_id)),
+            None => {
+                self.lyrics_request = None;
+                let message = i18n::strings(self.lang).lyrics_error.to_owned();
+                self.lyrics = LyricsState::Error { track_id, message };
+            }
+        }
+    }
+
+    /// Applies a `Lyrics` response only when it belongs to the active request
+    /// and the still-current track. Empty synced+plain payloads become
+    /// `NotFound`; failures and unexpected payloads become a localized short
+    /// error (no toast, no token logging).
+    fn handle_lyrics_response(
+        &mut self,
+        id: RequestId,
+        track_id: u64,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        if self.lyrics_request != Some((id, track_id)) {
+            return;
+        }
+        self.lyrics_request = None;
+        if self.current_playback_track_id() != Some(track_id)
+            || !matches!(self.lyrics, LyricsState::Loading { track_id: loading } if loading == track_id)
+        {
+            return;
+        }
+        match result {
+            Ok(ApiPayload::Lyrics(resp)) => {
+                let parsed = lyrics::parse_lyrics(&resp);
+                if parsed.synced.is_empty() && parsed.plain.is_none() {
+                    self.lyrics = LyricsState::NotFound { track_id };
+                } else {
+                    self.lyrics = LyricsState::Loaded {
+                        track_id,
+                        lyrics: parsed,
+                    };
+                }
+            }
+            Ok(_) => {
+                tracing::warn!("respuesta inesperada al cargar las letras");
+                let message = i18n::strings(self.lang).lyrics_error.to_owned();
+                self.lyrics = LyricsState::Error { track_id, message };
+            }
+            Err(_) => {
+                tracing::warn!("no se pudieron cargar las letras");
+                let message = i18n::strings(self.lang).lyrics_error.to_owned();
+                self.lyrics = LyricsState::Error { track_id, message };
+            }
+        }
+    }
+
+    /// Drops lyrics state and in-flight tracking (queue stopped/session end).
+    fn clear_lyrics_state(&mut self) {
+        self.lyrics = LyricsState::Empty;
+        self.lyrics_request = None;
+    }
+
+    /// Worker disappeared: settle a pending lyrics load into the short error
+    /// state and release its pending entry.
+    fn settle_lyrics_on_worker_disconnect(&mut self) {
+        if let LyricsState::Loading { track_id } = self.lyrics {
+            let message = i18n::strings(self.lang).lyrics_error.to_owned();
+            self.lyrics = LyricsState::Error { track_id, message };
+        }
+        self.lyrics_request = None;
+        self.pending
+            .retain(|_, kind| !matches!(kind, PendingKind::Lyrics { .. }));
     }
 
     /// Resolves the stream for `track` (or reuses a downloaded local file) and
@@ -5804,6 +5981,7 @@ impl App {
         if let Some(path) = self.downloads_lookup(track.id) {
             self.playback.current_source = Some(PlaySource::Local(path.clone()));
             self.dispatch_play(track.id, PlaySource::Local(path));
+            self.request_lyrics_for_current();
             return;
         }
 
@@ -5815,6 +5993,7 @@ impl App {
             PendingKind::PlayNow { track_id: track.id },
         );
         self.playback.play_request = Some((req, track.id));
+        self.request_lyrics_for_current();
     }
 
     /// Replaces the queue with `tracks`, selects `start` and begins playback.
@@ -5859,6 +6038,79 @@ impl App {
         self.queue.play_next(QueueTrack::from(track));
         self.mark_session_dirty();
         self.update_prefetch();
+    }
+
+    /// Moves the entry at `order_pos` one slot earlier in playback order.
+    /// Out-of-range and first-position moves are no-ops.
+    pub fn queue_move_up(&mut self, order_pos: usize) {
+        if order_pos == 0 || order_pos >= self.queue.len() {
+            return;
+        }
+        self.queue.move_order(order_pos, order_pos - 1);
+        self.update_prefetch();
+        self.mark_session_dirty();
+    }
+
+    /// Moves the entry at `order_pos` one slot later in playback order.
+    /// Out-of-range and last-position moves are no-ops.
+    pub fn queue_move_down(&mut self, order_pos: usize) {
+        if order_pos >= self.queue.len() || order_pos + 1 >= self.queue.len() {
+            return;
+        }
+        self.queue.move_order(order_pos, order_pos + 1);
+        self.update_prefetch();
+        self.mark_session_dirty();
+    }
+
+    /// Removes the entry at `order_pos`. Removing the current entry starts the
+    /// next one (`CurrentAdvanced`) or stops playback cleanly (`CurrentStopped`,
+    /// clearing the bar and lyrics). Out-of-range positions are no-ops.
+    pub fn queue_remove(&mut self, order_pos: usize) {
+        if order_pos >= self.queue.len() {
+            return;
+        }
+        match self.queue.remove_at(order_pos) {
+            RemoveResult::Removed => {
+                self.update_prefetch();
+                self.mark_session_dirty();
+            }
+            RemoveResult::CurrentAdvanced(track) => {
+                // start_track retires the old lifecycle, resolves the new
+                // current stream and requests its lyrics.
+                self.start_track(track);
+            }
+            RemoveResult::CurrentStopped => {
+                // Empties the now-playing state, sends Stop + ClearNext and
+                // clears lyrics because the queue has no current entry.
+                self.stop_playback_internal();
+                self.update_prefetch();
+                if session_owner(&self.config).is_some() {
+                    // Persist the emptied queue even though `mark_session_dirty`
+                    // guards on non-empty queue/playback content.
+                    self.session_dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Makes the entry at `order_pos` current and starts it; out-of-range
+    /// positions are a no-op.
+    pub fn queue_jump(&mut self, order_pos: usize) {
+        if let Some(track) = self.queue.jump_to(order_pos) {
+            self.start_track(track);
+        }
+    }
+
+    /// Drops every upcoming entry while keeping history and the current track
+    /// playing; refreshes the prefetch (which clears mpv's queued next entry).
+    /// No-op when there is nothing upcoming.
+    pub fn queue_clear_upcoming(&mut self) {
+        if self.queue.upcoming().is_empty() {
+            return;
+        }
+        self.queue.clear_upcoming();
+        self.update_prefetch();
+        self.mark_session_dirty();
     }
 
     /// Toggles pause on the active mpv session. On a restored (paused, not yet
@@ -6558,6 +6810,7 @@ impl App {
         }
         self.mark_session_dirty();
         self.update_prefetch();
+        self.request_lyrics_for_current();
     }
 
     fn handle_play_now_response(
@@ -6747,6 +7000,7 @@ impl App {
             self.playback.position_at = None;
             self.dispatch_play(track.id, source);
             self.mark_session_dirty();
+            self.request_lyrics_for_current();
         } else {
             self.begin_track(track, retire_current);
         }
@@ -6773,6 +7027,7 @@ impl App {
             self.playback.quality = None;
             self.playback.current_source = None;
             self.playback.duration = 0.0;
+            self.clear_lyrics_state();
         }
         self.mark_session_dirty();
     }
@@ -7014,6 +7269,9 @@ impl App {
                     }
                     Some(PendingKind::PrefetchNext { track_id }) => {
                         self.handle_prefetch_response(id, track_id, result);
+                    }
+                    Some(PendingKind::Lyrics { track_id }) => {
+                        self.handle_lyrics_response(id, track_id, result);
                     }
                     Some(PendingKind::FavoriteTracks) => {
                         self.handle_favorite_tracks_response(result);
@@ -7754,7 +8012,7 @@ mod tests {
             80
         };
         let covers = CoverCache::new_for_tests(paths.covers_dir(), egui::Context::default());
-        let app = App {
+        let mut app = App {
             paths,
             covers,
             config,
@@ -7789,6 +8047,8 @@ mod tests {
             clock: system_clock(),
             queue: initial.queue,
             playback: initial.playback,
+            lyrics: LyricsState::Empty,
+            lyrics_request: None,
             player,
             player_rx,
             session_dirty: false,
@@ -7836,6 +8096,7 @@ mod tests {
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
         };
+        app.request_lyrics_for_current();
         TestEnv {
             app,
             api_cmds: cmd_rx,
@@ -10242,9 +10503,65 @@ mod tests {
     fn expect_api_request(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
     ) -> (RequestId, ApiRequest) {
-        match rx.try_recv() {
-            Ok(WorkerCmd::Request { id, req }) => (id, req),
-            other => panic!("expected worker request, got {other:?}"),
+        // Lyrics requests are issued automatically on every track change and
+        // are covered by dedicated lyrics tests; playback tests assert the
+        // stream-resolution requests only.
+        loop {
+            match rx.try_recv() {
+                Ok(WorkerCmd::Request { req, .. }) if matches!(req, ApiRequest::Lyrics { .. }) => {
+                    continue;
+                }
+                Ok(WorkerCmd::Request { id, req }) => return (id, req),
+                other => panic!("expected worker request, got {other:?}"),
+            }
+        }
+    }
+
+    /// Drains every queued worker request in order (including automatic
+    /// `Lyrics` requests) for tests that inspect exact request sequences.
+    fn drain_api_requests(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
+    ) -> Vec<(RequestId, ApiRequest)> {
+        let mut requests = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let WorkerCmd::Request { id, req } = cmd {
+                requests.push((id, req));
+            }
+        }
+        requests
+    }
+
+    fn lyrics_request_id(requests: &[(RequestId, ApiRequest)], track_id: u64) -> Option<RequestId> {
+        requests.iter().find_map(|(id, req)| match req {
+            ApiRequest::Lyrics {
+                track_id: requested,
+            } if *requested == track_id => Some(*id),
+            _ => None,
+        })
+    }
+
+    fn respond_lyrics(app: &mut App, id: RequestId, lyrics: Option<&str>, subtitles: Option<&str>) {
+        app.handle_api_event(ApiEvent::Response {
+            id,
+            session_generation: 1,
+            result: Ok(ApiPayload::Lyrics(crate::api::LyricsResponse {
+                lyrics: lyrics.map(str::to_owned),
+                subtitles: subtitles.map(str::to_owned),
+            })),
+        });
+    }
+
+    /// Asserts no non-lyrics worker request is queued, draining any automatic
+    /// lyrics requests so leftover state from a track change never leaks.
+    fn assert_no_playback_requests(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>) {
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                WorkerCmd::Request {
+                    req: ApiRequest::Lyrics { .. },
+                    ..
+                } => continue,
+                other => panic!("unexpected worker command: {other:?}"),
+            }
         }
     }
 
@@ -10378,7 +10695,7 @@ mod tests {
             matches!(cmds.as_slice(), [PlayerCmd::ClearNext]),
             "{cmds:?}"
         );
-        assert!(env.api_cmds.try_recv().is_err());
+        assert_no_playback_requests(&mut env.api_cmds);
     }
 
     #[test]
@@ -10521,10 +10838,7 @@ mod tests {
         assert_eq!(env.app.playback.consecutive_failures, 0);
         assert_eq!(env.app.playback.play_request, None);
         assert_eq!(env.app.queue.current().map(|t| t.id), Some(5));
-        assert!(
-            env.api_cmds.try_recv().is_err(),
-            "no request after stopping"
-        );
+        assert_no_playback_requests(&mut env.api_cmds); // no request after stopping
         let cmds = drain_player_cmds(&mut env.player_cmds);
         assert!(
             matches!(cmds.as_slice(), [PlayerCmd::Stop, PlayerCmd::ClearNext]),
@@ -10574,7 +10888,7 @@ mod tests {
             token: env.app.playback.attempt,
         });
         let _ = drain_player_cmds(&mut env.player_cmds);
-        assert!(env.api_cmds.try_recv().is_err(), "no next after last track");
+        assert_no_playback_requests(&mut env.api_cmds);
 
         // EOF at the end of the queue: stop and clear the bar.
         env.app.handle_player_event(PlayerEvent::TrackEnded);
@@ -10604,10 +10918,7 @@ mod tests {
         env.app.handle_player_event(PlayerEvent::Started {
             token: env.app.playback.attempt,
         });
-        assert!(
-            env.api_cmds.try_recv().is_err(),
-            "repeat-track does not prefetch"
-        );
+        assert_no_playback_requests(&mut env.api_cmds); // repeat-track does not prefetch
         let cmds = drain_player_cmds(&mut env.player_cmds);
         assert!(
             matches!(cmds.as_slice(), [PlayerCmd::ClearNext]),
@@ -11027,7 +11338,7 @@ mod tests {
         assert_eq!(env.app.playback.position_base, 0.0);
         assert_eq!(env.app.playback.duration, 190.0);
         assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
-        assert!(env.api_cmds.try_recv().is_err(), "no skip to C/stop");
+        assert_no_playback_requests(&mut env.api_cmds);
 
         // B resolves and plays normally.
         let stream_b = sample_stream(StreamCodec::Aac);
@@ -11132,7 +11443,7 @@ mod tests {
 
         // The Play control is a no-op on the empty/stopped bar.
         env.app.toggle_play_pause();
-        assert!(env.api_cmds.try_recv().is_err());
+        assert_no_playback_requests(&mut env.api_cmds);
         assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
         assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
     }
@@ -11984,7 +12295,7 @@ mod tests {
                 .poll_playback_watchdog_at(since + Duration::from_millis(500))
         );
         assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
-        assert!(env.api_cmds.try_recv().is_err());
+        assert_no_playback_requests(&mut env.api_cmds);
 
         // Timeout: single explicit start_track(B) fallback.
         assert!(
@@ -16286,6 +16597,11 @@ mod tests {
     ) -> Vec<(RequestId, ApiRequest)> {
         let mut out = Vec::new();
         while let Ok(WorkerCmd::Request { id, req }) = rx.try_recv() {
+            // Automatic per-track lyrics requests are covered by dedicated
+            // tests; feature tests inspect their own domain requests only.
+            if matches!(req, ApiRequest::Lyrics { .. }) {
+                continue;
+            }
             out.push((id, req));
         }
         out
@@ -23351,5 +23667,797 @@ mod tests {
             !app.playlist_tracks_is_stale("p1"),
             "confirmed still-existing playlist is usable again"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 17: right panel queue actions + synced lyrics
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn request_lyrics_for_current_sends_once_and_skips_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+
+        // No current track: state stays Empty and no request is sent.
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+        env.app.request_lyrics_for_current();
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_requests: Vec<&ApiRequest> = requests
+            .iter()
+            .map(|(_, req)| req)
+            .filter(|req| matches!(req, ApiRequest::Lyrics { .. }))
+            .collect();
+        assert_eq!(lyrics_requests.len(), 1, "{requests:?}");
+        assert!(matches!(
+            lyrics_requests[0],
+            ApiRequest::Lyrics { track_id: 1 }
+        ));
+        let lyrics_id = lyrics_request_id(&requests, 1).expect("lyrics request id");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 1 }
+        ));
+        assert_eq!(env.app.lyrics_request, Some((lyrics_id, 1)));
+        assert!(matches!(
+            env.app.pending.get(&lyrics_id),
+            Some(PendingKind::Lyrics { track_id: 1 })
+        ));
+
+        // Calling again while Loading for the same track is a no-op.
+        env.app.request_lyrics_for_current();
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+        assert_eq!(env.app.lyrics_request, Some((lyrics_id, 1)));
+
+        // Loaded for the same track also suppresses duplicate requests.
+        respond_lyrics(
+            &mut env.app,
+            lyrics_id,
+            Some("Plain words"),
+            Some("[00:01.00]Synced"),
+        );
+        match &env.app.lyrics {
+            LyricsState::Loaded { track_id, lyrics } => {
+                assert_eq!(*track_id, 1);
+                assert_eq!(lyrics.synced.len(), 1);
+                assert_eq!(lyrics.plain.as_deref(), Some("Plain words"));
+            }
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+        assert!(env.app.lyrics_request.is_none());
+        env.app.request_lyrics_for_current();
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+    }
+
+    #[test]
+    fn lyrics_responses_map_loaded_not_found_error_and_unexpected_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let strings = i18n::strings(env.app.lang);
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+        ];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 1).expect("lyrics request for track 1");
+
+        // Both fields empty -> NotFound, and the panel shows no toast.
+        respond_lyrics(&mut env.app, lyrics_id, None, None);
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::NotFound { track_id: 1 }
+        ));
+        assert!(env.app.toasts.items.is_empty());
+        assert!(env.app.lyrics_request.is_none());
+        env.app.request_lyrics_for_current();
+        assert!(
+            drain_api_requests(&mut env.api_cmds).is_empty(),
+            "NotFound for the same track is not re-requested"
+        );
+
+        // Request error -> localized Error message, no toast, no stuck request.
+        env.app.queue_jump(1);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 2).expect("lyrics request for track 2");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+        env.app.handle_api_event(ApiEvent::Response {
+            id: lyrics_id,
+            session_generation: 1,
+            result: Err(ApiError::Api {
+                status: 500,
+                message: "boom".to_owned(),
+            }),
+        });
+        match &env.app.lyrics {
+            LyricsState::Error { track_id, message } => {
+                assert_eq!(*track_id, 2);
+                assert_eq!(message, strings.lyrics_error);
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert!(env.app.toasts.items.is_empty());
+        assert!(env.app.lyrics_request.is_none());
+        // Error for the same track also suppresses duplicates.
+        env.app.request_lyrics_for_current();
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+
+        // Unexpected payload variant -> localized Error.
+        env.app.queue_jump(2);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 3).expect("lyrics request for track 3");
+        env.app.handle_api_event(ApiEvent::Response {
+            id: lyrics_id,
+            session_generation: 1,
+            result: Ok(ApiPayload::Tracks(Vec::new())),
+        });
+        match &env.app.lyrics {
+            LyricsState::Error { track_id, message } => {
+                assert_eq!(*track_id, 3);
+                assert_eq!(message, strings.lyrics_error);
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert!(env.app.toasts.items.is_empty());
+
+        // Whitespace/metadata-only payload -> NotFound.
+        env.app.queue_jump(0);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 1).expect("fresh lyrics request for track 1");
+        respond_lyrics(&mut env.app, lyrics_id, Some("  \n "), Some("[ti:Title]\n"));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::NotFound { track_id: 1 }
+        ));
+    }
+
+    #[test]
+    fn stale_lyrics_responses_old_tracks_and_generations_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let stale_id = lyrics_request_id(&requests, 1).expect("lyrics request for track 1");
+
+        // Advance while track 1 lyrics are still Loading: new request for 2.
+        env.app.next_manual();
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let current_id = lyrics_request_id(&requests, 2).expect("lyrics request for track 2");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+        assert_eq!(env.app.lyrics_request, Some((current_id, 2)));
+
+        // Delayed response for track 1 must not overwrite track 2's Loading.
+        respond_lyrics(
+            &mut env.app,
+            stale_id,
+            Some("Stale plain"),
+            Some("[00:01.00]Stale synced"),
+        );
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+        assert_eq!(env.app.lyrics_request, Some((current_id, 2)));
+
+        // Unknown request id is ignored as well.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: 9_999,
+            session_generation: 1,
+            result: Ok(ApiPayload::Lyrics(crate::api::LyricsResponse {
+                lyrics: Some("Ghost".to_owned()),
+                subtitles: None,
+            })),
+        });
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+
+        // Response tagged with another session generation is dropped without
+        // applying its payload; Loading settles instead of hanging.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: current_id,
+            session_generation: 2,
+            result: Ok(ApiPayload::Lyrics(crate::api::LyricsResponse {
+                lyrics: Some("Wrong generation".to_owned()),
+                subtitles: None,
+            })),
+        });
+        assert!(
+            !matches!(env.app.lyrics, LyricsState::Loaded { .. }),
+            "stale generation payload must never be applied: {:?}",
+            env.app.lyrics
+        );
+        assert!(env.app.lyrics_request.is_none());
+
+        // A fresh request for the same track can still succeed afterwards.
+        env.app.queue_jump(0);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 1).expect("fresh lyrics for track 1");
+        respond_lyrics(&mut env.app, lyrics_id, None, Some("[00:02.00]Track one"));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loaded { track_id: 1, .. }
+        ));
+
+        // Session end clears the state; a late old response cannot revive it.
+        env.app.sign_out();
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+        assert!(env.app.lyrics_request.is_none());
+        assert!(
+            !env.app
+                .pending
+                .values()
+                .any(|kind| matches!(kind, PendingKind::Lyrics { .. }))
+        );
+        respond_lyrics(&mut env.app, lyrics_id, Some("After sign-out"), None);
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+    }
+
+    #[test]
+    fn lyrics_dispatch_failure_sets_error_without_toast_or_stuck_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, cmd_rx) = test_app_with_config(&dir, signed_in_config());
+        drop(cmd_rx);
+        app.play_now(&[sample_track(1, 180)], 0, false);
+        match &app.lyrics {
+            LyricsState::Error { track_id, message } => {
+                assert_eq!(*track_id, 1);
+                assert_eq!(message, i18n::strings(app.lang).lyrics_error);
+            }
+            other => panic!("expected Error after dispatch failure, got {other:?}"),
+        }
+        assert!(app.lyrics_request.is_none());
+        assert!(app.toasts.items.is_empty(), "lyrics errors are inline only");
+    }
+
+    #[test]
+    fn playback_transitions_request_lyrics_on_start_gapless_adoption_and_advance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+        ];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, req)| matches!(req, ApiRequest::Lyrics { .. }))
+                .count(),
+            1,
+            "start requests lyrics exactly once: {requests:?}"
+        );
+        let resolve1 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 1, .. })
+        });
+        let lyrics1 = lyrics_request_id(&requests, 1).expect("lyrics request on start");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 1 }
+        ));
+        respond_lyrics(&mut env.app, lyrics1, None, Some("[00:01.00]One"));
+
+        respond_stream(&mut env, resolve1, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        // Started refreshes the prefetch for track 2 (no extra lyrics request
+        // for the unchanged current track 1).
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            lyrics_request_id(&requests, 1).is_none(),
+            "Started must not re-request lyrics for the same track: {requests:?}"
+        );
+        let prefetch2 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })
+        });
+        respond_stream(&mut env, prefetch2, sample_stream(StreamCodec::Aac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // Gapless adoption (TrackEnded with prefetched track 2) requests lyrics
+        // for the adopted current track.
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics2 = lyrics_request_id(&requests, 2).expect("lyrics for adopted track 2");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+        respond_lyrics(&mut env.app, lyrics2, None, Some("[00:01.00]Two"));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loaded { track_id: 2, .. }
+        ));
+        // Confirm the adopted track so its natural EOF is accepted.
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+
+        // Explicit advance without usable prefetch (start_track_natural)
+        // requests lyrics for track 3.
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(3));
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 3, .. })),
+            "{requests:?}"
+        );
+        let lyrics3 = lyrics_request_id(&requests, 3).expect("lyrics for explicit advance");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 3 }
+        ));
+        respond_lyrics(&mut env.app, lyrics3, Some("Plain three"), None);
+        match &env.app.lyrics {
+            LyricsState::Loaded { track_id, lyrics } => {
+                assert_eq!(*track_id, 3);
+                assert_eq!(lyrics.plain.as_deref(), Some("Plain three"));
+            }
+            other => panic!("expected Loaded 3, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn restored_session_requests_lyrics_for_restored_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(
+            dir.path().join("roaming").join(config::APP_DIR),
+            dir.path().join("local").join(config::APP_DIR),
+        );
+        let mut queue = Queue::new(false, RepeatMode::Off);
+        let queue_tracks: Vec<QueueTrack> = [sample_track(7, 200)]
+            .iter()
+            .map(QueueTrack::from)
+            .collect();
+        queue.play_now(&queue_tracks, 0);
+        config::save_config(&paths, &signed_in_config()).unwrap();
+        session::save_session(
+            &paths,
+            &SessionFile {
+                queue: queue.snapshot(),
+                position_secs: 15.0,
+                owner_user_id: Some(1),
+            },
+        )
+        .unwrap();
+
+        let mut env = test_playback_env(&dir, signed_in_config());
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(7));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 7 }
+        ));
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 7).expect("restore requests lyrics");
+        respond_lyrics(&mut env.app, lyrics_id, None, Some("[00:01.00]Restored"));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loaded { track_id: 7, .. }
+        ));
+        // Resuming the restored track does not duplicate the lyrics request.
+        env.app.toggle_play_pause();
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(lyrics_request_id(&requests, 7).is_none(), "{requests:?}");
+    }
+
+    #[test]
+    fn track_end_clear_and_session_end_reset_lyrics_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180)];
+        let _ = start_playing(&mut env, &tracks, 0);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 1).expect("lyrics request");
+        respond_lyrics(&mut env.app, lyrics_id, None, Some("[00:01.00]One"));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loaded { track_id: 1, .. }
+        ));
+
+        // Natural EOF at the end of the queue stops and clears lyrics.
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+        assert!(env.app.lyrics_request.is_none());
+
+        // Session expiry clears lyrics and ignores late responses.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.play_now(&[sample_track(2, 190)], 0, false);
+        let requests = drain_api_requests(&mut env2.api_cmds);
+        let lyrics_id = lyrics_request_id(&requests, 2).expect("lyrics request 2");
+        respond_lyrics(&mut env2.app, lyrics_id, None, Some("[00:01.00]Two"));
+        assert!(matches!(
+            env2.app.lyrics,
+            LyricsState::Loaded { track_id: 2, .. }
+        ));
+        env2.app.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 1,
+            detail: "invalid_grant".to_owned(),
+        });
+        assert!(matches!(env2.app.lyrics, LyricsState::Empty));
+        assert!(env2.app.lyrics_request.is_none());
+        assert!(
+            !env2
+                .app
+                .pending
+                .values()
+                .any(|kind| matches!(kind, PendingKind::Lyrics { .. }))
+        );
+        respond_lyrics(&mut env2.app, lyrics_id, Some("Late"), None);
+        assert!(matches!(env2.app.lyrics, LyricsState::Empty));
+
+        // Worker disconnect settles a pending lyrics load into Error.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut env3 = test_playback_env(&dir3, signed_in_config());
+        env3.app.play_now(&[sample_track(3, 200)], 0, false);
+        assert!(matches!(
+            env3.app.lyrics,
+            LyricsState::Loading { track_id: 3 }
+        ));
+        drop(env3.api_tx);
+        env3.app.drain_api_events();
+        assert!(matches!(
+            env3.app.lyrics,
+            LyricsState::Error { track_id: 3, .. }
+        ));
+        assert!(env3.app.lyrics_request.is_none());
+        assert!(
+            !env3
+                .app
+                .pending
+                .values()
+                .any(|kind| matches!(kind, PendingKind::Lyrics { .. }))
+        );
+    }
+
+    fn queue_order_ids(app: &App) -> Vec<u64> {
+        app.queue
+            .playback_order()
+            .iter()
+            .map(|track| track.id)
+            .collect()
+    }
+
+    #[test]
+    fn queue_move_up_and_down_bounds_order_prefetch_and_session_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+            sample_track(4, 210),
+        ];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let resolve1 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 1, .. })
+        });
+        respond_stream(&mut env, resolve1, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let prefetch2 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })
+        });
+        respond_stream(&mut env, prefetch2, sample_stream(StreamCodec::Aac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert_eq!(
+            env.app.playback.prefetched.as_ref().map(|(id, _)| *id),
+            Some(2)
+        );
+        let _ = drain_api_requests(&mut env.api_cmds);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 2, 3, 4]);
+
+        // Out-of-range and boundary moves are no-ops.
+        env.app.session_dirty = false;
+        env.app.queue_move_up(0);
+        env.app.queue_move_up(99);
+        env.app.queue_move_down(3);
+        env.app.queue_move_down(99);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 2, 3, 4]);
+        assert!(!env.app.session_dirty);
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+
+        // Moving track 2 down makes track 3 the next: prefetch is replaced.
+        env.app.queue_move_down(1);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 3, 2, 4]);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert!(env.app.session_dirty);
+        assert!(env.app.playback.prefetched.is_none());
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let prefetch3 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 3, .. })
+        });
+        assert_eq!(env.app.playback.prefetch_request, Some((prefetch3, 3)));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::ClearNext)),
+            "{cmds:?}"
+        );
+
+        // Moving it back up restores order and prefetches track 2 again.
+        env.app.session_dirty = false;
+        env.app.queue_move_up(2);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 2, 3, 4]);
+        assert!(env.app.session_dirty);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let prefetch2b = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })
+        });
+        assert_eq!(env.app.playback.prefetch_request, Some((prefetch2b, 2)));
+        // Late response for the superseded prefetch target is discarded.
+        respond_stream(&mut env, prefetch3, sample_stream(StreamCodec::Flac));
+        assert_eq!(env.app.playback.prefetch_request, Some((prefetch2b, 2)));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // Moving the current entry keeps the cursor attached to it.
+        env.app.queue_move_down(0);
+        assert_eq!(queue_order_ids(&env.app), vec![2, 1, 3, 4]);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert_eq!(env.app.queue.current_order_index(), Some(1));
+    }
+
+    #[test]
+    fn queue_remove_handles_upcoming_current_advanced_current_stopped_and_out_of_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+        ];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let resolve1 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 1, .. })
+        });
+        let lyrics1 = lyrics_request_id(&requests, 1).expect("lyrics request for track 1");
+        respond_stream(&mut env, resolve1, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let prefetch2 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })
+        });
+        respond_stream(&mut env, prefetch2, sample_stream(StreamCodec::Aac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert_eq!(
+            env.app.playback.prefetched.as_ref().map(|(id, _)| *id),
+            Some(2)
+        );
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+
+        // Out-of-range removal is a no-op.
+        env.app.session_dirty = false;
+        env.app.queue_remove(99);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 2, 3]);
+        assert!(!env.app.session_dirty);
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+
+        // Removing an upcoming entry refreshes the prefetch and dirties session.
+        env.app.queue_remove(1);
+        assert_eq!(queue_order_ids(&env.app), vec![1, 3]);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(1));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(env.app.session_dirty);
+        assert!(env.app.playback.prefetched.is_none());
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let prefetch3 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 3, .. })
+        });
+        assert_eq!(env.app.playback.prefetch_request, Some((prefetch3, 3)));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::ClearNext)),
+            "{cmds:?}"
+        );
+
+        // Removing the current entry advances to the next one and starts it.
+        let attempt_before = env.app.playback.attempt;
+        env.app.session_dirty = false;
+        env.app.queue_remove(0);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(3));
+        assert_eq!(queue_order_ids(&env.app), vec![3]);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(3));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env.app.playback.attempt, attempt_before.wrapping_add(1));
+        assert!(env.app.playback.prefetched.is_none());
+        assert!(env.app.playback.prefetch_request.is_none());
+        assert!(env.app.session_dirty);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::Stop))
+                && cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::ClearNext)),
+            "manual replacement must retire the previous lifecycle: {cmds:?}"
+        );
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 3, .. }))
+        );
+        let lyrics3 = lyrics_request_id(&requests, 3).expect("lyrics for new current");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 3 }
+        ));
+        assert_eq!(env.app.lyrics_request, Some((lyrics3, 3)));
+        // Late response for the removed track's lyrics is ignored.
+        respond_lyrics(&mut env.app, lyrics1, Some("Stale"), None);
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 3 }
+        ));
+
+        // Removing the last remaining current stops playback and clears lyrics.
+        env.app.session_dirty = false;
+        env.app.queue_remove(0);
+        assert_eq!(env.app.queue.current(), None);
+        assert!(env.app.queue.is_empty());
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert_eq!(env.app.playback.track, None);
+        assert_eq!(env.app.playback.quality, None);
+        assert_eq!(env.app.playback.duration, 0.0);
+        assert!(env.app.playback.current_source.is_none());
+        assert!(matches!(env.app.lyrics, LyricsState::Empty));
+        assert!(env.app.lyrics_request.is_none());
+        assert!(env.app.session_dirty);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::Stop))
+                && cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::ClearNext)),
+            "{cmds:?}"
+        );
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+    }
+
+    #[test]
+    fn queue_jump_starts_target_and_out_of_range_is_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+        ];
+        let _ = start_playing(&mut env, &tracks, 0);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let lyrics1 = lyrics_request_id(&requests, 1).expect("lyrics request");
+        respond_lyrics(&mut env.app, lyrics1, None, Some("[00:01.00]One"));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+
+        env.app.session_dirty = false;
+        env.app.queue_jump(99);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(!env.app.session_dirty);
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+
+        let attempt_before = env.app.playback.attempt;
+        env.app.queue_jump(2);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(3));
+        assert_eq!(env.app.queue.current_order_index(), Some(2));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(3));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env.app.playback.attempt, attempt_before.wrapping_add(1));
+        assert!(env.app.session_dirty);
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 3 }
+        ));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Stop, PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 3, .. }))
+        );
+        let lyrics3 = lyrics_request_id(&requests, 3).expect("lyrics request for jump target");
+        respond_lyrics(&mut env.app, lyrics3, Some("Plain three"), None);
+        match &env.app.lyrics {
+            LyricsState::Loaded { track_id, lyrics } => {
+                assert_eq!(*track_id, 3);
+                assert_eq!(lyrics.plain.as_deref(), Some("Plain three"));
+            }
+            other => panic!("expected Loaded 3, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn queue_clear_upcoming_clears_prefetch_and_keeps_current_playing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [
+            sample_track(1, 180),
+            sample_track(2, 190),
+            sample_track(3, 200),
+        ];
+        let _ = start_playing(&mut env, &tracks, 0);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let prefetch2 = req_id_for(&requests, |req| {
+            matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })
+        });
+        let lyrics1 = lyrics_request_id(&requests, 1).expect("lyrics request");
+        respond_lyrics(&mut env.app, lyrics1, None, Some("[00:01.00]One"));
+        respond_stream(&mut env, prefetch2, sample_stream(StreamCodec::Aac));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::SetNext { .. })),
+            "{cmds:?}"
+        );
+        assert_eq!(
+            env.app.playback.prefetched.as_ref().map(|(id, _)| *id),
+            Some(2)
+        );
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+
+        env.app.session_dirty = false;
+        env.app.queue_clear_upcoming();
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert!(env.app.queue.upcoming().is_empty());
+        assert_eq!(queue_order_ids(&env.app), vec![1]);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(1));
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loaded { track_id: 1, .. }
+        ));
+        assert!(env.app.session_dirty);
+        assert!(env.app.playback.prefetched.is_none());
+        assert!(env.app.playback.prefetch_request.is_none());
+        assert_eq!(env.app.playback.prefetch_attempt, 0);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+
+        // Nothing upcoming anymore: a second call is a pure no-op.
+        env.app.session_dirty = false;
+        env.app.queue_clear_upcoming();
+        assert!(!env.app.session_dirty);
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
     }
 }
