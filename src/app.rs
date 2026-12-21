@@ -6462,6 +6462,16 @@ impl App {
                     "session.json no se guarda: config.json en disco pertenece a otra cuenta"
                 );
             }
+            Ok(session::SaveOutcome::SkippedForeignSnapshot) => {
+                // session.json belongs to another account (retained foreign
+                // queue): never replace it with this account's empty snapshot.
+                // Settle the pending empty intent so no retry loop remains.
+                tracing::info!(
+                    "session.json conserva la cola de otra cuenta; no se guarda la cola vacía"
+                );
+                self.session_dirty = false;
+                self.session_empty_save_pending = false;
+            }
             Err(err) => tracing::warn!("no se pudo guardar la sesión: {err}"),
         }
         self.last_session_save = Instant::now();
@@ -6500,6 +6510,13 @@ impl App {
                 tracing::info!(
                     "session.json no se guarda al salir: config.json en disco pertenece a otra cuenta"
                 );
+            }
+            Ok(session::SaveOutcome::SkippedForeignSnapshot) => {
+                tracing::info!(
+                    "session.json conserva la cola de otra cuenta; no se guarda la cola vacía al salir"
+                );
+                self.session_dirty = false;
+                self.session_empty_save_pending = false;
             }
             Ok(session::SaveOutcome::SkippedBusy) => {
                 tracing::warn!("session.lock ocupado al salir; sesión sin guardar");
@@ -25253,5 +25270,176 @@ mod tests {
         assert!(disk.queue.tracks.is_empty());
         assert_eq!(disk.queue.cursor, None);
         assert_eq!(disk.position_secs, 0.0);
+    }
+
+    // ---------------------------------------------------------------------
+    // CodeRabbit PR #14 fix round 2 tests
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn empty_save_never_erases_foreign_account_retained_queue_after_profile_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        // Account A owns the profile + retained queue snapshot (2 tracks).
+        write_owner_session(&paths, Some(1), 20.0);
+
+        // Account B signs in on the same profile: A's snapshot is not restored.
+        let mut cfg_b = signed_in_config();
+        cfg_b.user_id = Some(2);
+        let mut env = test_playback_env(&dir, cfg_b.clone());
+        assert!(env.app.queue.is_empty());
+        env.app.play_now(&[sample_track(9, 100)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+
+        // Profile still points at A: the immediate empty attempt hits the
+        // config-owner fence and stays pending.
+        env.app.queue_remove(0);
+        assert!(env.app.queue.is_empty());
+        assert!(env.app.session_empty_save_pending);
+        assert!(env.app.session_dirty);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // Config profile switch completes to B while A's session.json remains.
+        write_config_for_owner(&env.app.paths, 2);
+        env.app.save_session_now();
+        let disk = session::load_session(&env.app.paths);
+        assert_eq!(
+            disk.owner_user_id,
+            Some(1),
+            "B's empty save must not erase A's retained queue"
+        );
+        assert_eq!(disk.queue.tracks.len(), 2);
+        assert_eq!(disk.position_secs, 20.0);
+        assert!(
+            !env.app.session_empty_save_pending,
+            "foreign-snapshot skip settles the empty-save intent"
+        );
+        assert!(!env.app.session_dirty);
+        assert_eq!(
+            env.app.session_autosave_delay(Duration::ZERO),
+            None,
+            "foreign-snapshot skip must not leave a retry loop"
+        );
+        // Subsequent saves remain no-ops for A's snapshot.
+        env.app.save_session_now();
+        assert_eq!(session::load_session(&env.app.paths).owner_user_id, Some(1));
+        drop(env);
+
+        // B restarting still does not restore A's queue.
+        let env_b_again = test_playback_env(&dir, cfg_b);
+        assert!(env_b_again.app.queue.is_empty());
+        assert_eq!(env_b_again.app.playback.track, None);
+        drop(env_b_again);
+
+        // A comes back: retained queue restores intact.
+        write_config_for_owner(&paths, 1);
+        let env_a = test_playback_env(&dir, signed_in_config());
+        assert_eq!(env_a.app.queue.len(), 2);
+        assert_eq!(env_a.app.queue.current().map(|t| t.id), Some(1));
+        assert_eq!(env_a.app.playback.status, PlaybackStatus::Paused);
+        assert_eq!(env_a.app.playback.position_base, 20.0);
+    }
+
+    #[test]
+    fn empty_save_exit_and_missing_file_paths_respect_foreign_snapshot_rule() {
+        // Exit flush discovers the foreign snapshot after a busy immediate
+        // attempt: A's file stays intact and B's pending/dirty settle.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        write_owner_session(&paths, Some(1), 20.0);
+        write_config_for_owner(&paths, 2);
+        let mut cfg_b = signed_in_config();
+        cfg_b.user_id = Some(2);
+        let mut env = test_playback_env(&dir, cfg_b);
+        env.app.play_now(&[sample_track(9, 100)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        let lock = session::lock_session_for_tests(&paths).unwrap();
+        env.app.queue_remove(0);
+        assert!(env.app.session_empty_save_pending);
+        assert!(env.app.session_dirty);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        drop(lock);
+
+        env.app
+            .save_session_on_exit(Instant::now() + Duration::from_secs(1));
+        assert!(!env.app.session_empty_save_pending);
+        assert!(!env.app.session_dirty);
+        assert_eq!(env.app.session_autosave_delay(Duration::ZERO), None);
+        let disk = session::load_session(&paths);
+        assert_eq!(disk.owner_user_id, Some(1));
+        assert_eq!(disk.queue.tracks.len(), 2);
+        assert_eq!(disk.position_secs, 20.0);
+        drop(env);
+
+        // Same owner with no existing session.json: armed empty write allowed.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = test_paths(&dir2);
+        write_config_for_owner(&paths2, 1);
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.play_now(&[sample_track(5, 150)], 0, false);
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        let _ = drain_api_requests(&mut env2.api_cmds);
+        env2.app.queue_remove(0);
+        assert!(!env2.app.session_empty_save_pending);
+        assert!(!env2.app.session_dirty);
+        let disk2 = session::load_session(&paths2);
+        assert_eq!(disk2.owner_user_id, Some(1));
+        assert!(disk2.queue.tracks.is_empty());
+    }
+
+    #[test]
+    fn lyrics_unauthorized_response_stays_local_and_preserves_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.play_now(&tracks, 0, false);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let stale_lyrics = lyrics_request_id(&requests, 1).expect("lyrics request 1");
+        env.app.next_manual();
+        let requests = drain_api_requests(&mut env.api_cmds);
+        let current_lyrics = lyrics_request_id(&requests, 2).expect("lyrics request 2");
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+
+        // Delayed Unauthorized for the previous track's lyrics is ignored.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: stale_lyrics,
+            session_generation: 1,
+            result: Err(ApiError::Unauthorized("stale rejected".to_owned())),
+        });
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::Loading { track_id: 2 }
+        ));
+        assert!(env.app.signed_in());
+        assert_eq!(env.app.session_generation, Some(1));
+
+        // Unauthorized for the current lyrics request becomes a local Error:
+        // session, credentials, queue and playback stay intact.
+        env.app.handle_api_event(ApiEvent::Response {
+            id: current_lyrics,
+            session_generation: 1,
+            result: Err(ApiError::Unauthorized("lyrics rejected".to_owned())),
+        });
+        match &env.app.lyrics {
+            LyricsState::Error { track_id, message } => {
+                assert_eq!(*track_id, 2);
+                assert_eq!(message, i18n::strings(env.app.lang).lyrics_error);
+            }
+            other => panic!("expected localized lyrics Error, got {other:?}"),
+        }
+        assert!(env.app.signed_in());
+        assert_eq!(env.app.session_generation, Some(1));
+        assert!(env.app.session_active);
+        assert_eq!(env.app.config.access_token.as_deref(), Some("old-access"));
+        assert_eq!(env.app.config.refresh_token.as_deref(), Some("old-refresh"));
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
+        assert!(env.app.toasts.items.is_empty());
+        assert!(env.app.lyrics_request.is_none());
     }
 }

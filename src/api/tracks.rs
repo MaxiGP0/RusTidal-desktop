@@ -204,6 +204,26 @@ impl ApiClient {
         }
     }
 
+    /// Optional-endpoint variant used by playback: keeps an auth-refresh
+    /// rejection distinct from an ordinary resource failure so a lyrics-only
+    /// 401 does not expire a still-valid session.
+    pub(crate) async fn get_track_lyrics_optional(
+        &self,
+        track_id: u64,
+    ) -> Result<LyricsResponse, OptionalApiError> {
+        let path = format!("/tracks/{track_id}/relationships/lyrics");
+        match self
+            .get_openapi_optional::<Value>(&path, &[("include", "lyrics".to_owned())])
+            .await
+        {
+            Ok(resp) => Ok(parse_lyrics(&resp)),
+            Err(OptionalApiError::Request(ApiError::Api { status: 404, .. })) => {
+                Ok(LyricsResponse::default())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Sets or clears the favorite state of a track.
     ///
     /// Outcome-unknown errors (lost/truncated response, a 3xx redirect that
