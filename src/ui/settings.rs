@@ -575,6 +575,15 @@ mod tests {
         render(ctx, app, w, h)
     }
 
+    /// Path of a real cache-owned cover file (matching the cache naming scheme)
+    /// so cache-size/clear tests exercise owned-file accounting.
+    fn owned_cover(dir: &std::path::Path, seed: &str) -> std::path::PathBuf {
+        dir.join(crate::covers::cache_file_name(
+            seed,
+            crate::covers::CoverSize::Thumb,
+        ))
+    }
+
     #[test]
     fn settings_view_renders_all_sections_signed_in_and_signed_out() {
         let dir = tempfile::tempdir().unwrap();
@@ -583,7 +592,7 @@ mod tests {
         app.config.prefs.download_dir = Some(custom_dir.clone());
         let covers_dir = app.paths.covers_dir();
         std::fs::create_dir_all(&covers_dir).unwrap();
-        std::fs::write(covers_dir.join("cover.jpg"), vec![1u8; 2048]).unwrap();
+        std::fs::write(owned_cover(&covers_dir, "signed-in"), vec![1u8; 2048]).unwrap();
         // Entering Settings computes the cached cache size once.
         app.open_view(View::Settings);
         let en = strings(Language::En);
@@ -819,7 +828,7 @@ mod tests {
         let (mut dl_cmds, _dl_events) = install_fake_download_worker(&mut app);
         let covers_dir = app.paths.covers_dir();
         std::fs::create_dir_all(&covers_dir).unwrap();
-        std::fs::write(covers_dir.join("cover.jpg"), vec![1u8; 2048]).unwrap();
+        std::fs::write(owned_cover(&covers_dir, "clear-me"), vec![1u8; 2048]).unwrap();
         // Re-enter Settings so the cached cache size reflects the new file.
         app.open_view(View::Settings);
         let ctx = egui::Context::default();
@@ -907,7 +916,8 @@ mod tests {
 
         // Helper entered Settings while the cache was empty: cached value is 0.
         assert_eq!(app.settings.cover_cache_bytes, 0);
-        std::fs::write(covers_dir.join("cover.jpg"), vec![1u8; 2048]).unwrap();
+        let cover = owned_cover(&covers_dir, "cached-cover");
+        std::fs::write(&cover, vec![1u8; 2048]).unwrap();
         // Rendering only reads the cached value; it must not re-walk the disk.
         let output = render(&ctx, &mut app, 1280.0, 1700.0);
         let texts = rendered_texts(&output);
@@ -931,7 +941,7 @@ mod tests {
 
         // Delete cache files behind the UI's back: several frames must keep
         // showing the cached value (a per-frame disk walk would show 0 B).
-        std::fs::remove_file(covers_dir.join("cover.jpg")).unwrap();
+        std::fs::remove_file(&cover).unwrap();
         assert_eq!(app.covers.cache_size_bytes(), 0);
         for _ in 0..3 {
             let output = render(&ctx, &mut app, 1280.0, 1700.0);
@@ -955,7 +965,7 @@ mod tests {
         output.drop_without_applying_deltas();
 
         // Re-entering after the cache changed on disk refreshes the value.
-        std::fs::write(covers_dir.join("other.jpg"), vec![2u8; 3072]).unwrap();
+        std::fs::write(owned_cover(&covers_dir, "refreshed-cover"), vec![2u8; 3072]).unwrap();
         app.open_view(View::Downloads);
         app.open_view(View::Settings);
         assert_eq!(app.settings.cover_cache_bytes, 3072);

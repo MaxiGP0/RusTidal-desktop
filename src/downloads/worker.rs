@@ -752,7 +752,16 @@ impl Worker {
         let track = job.track.clone();
         let multi_disc = job.multi_disc;
         let rel = track_rel_path_with_disc(&track, stream.codec, multi_disc);
-        let root = self.settings.download_dir.clone();
+        // A job that already owns a reservation keeps its original root across
+        // stream re-resolution (e.g. HTTP 403/410 + Reauth), even if
+        // `SetDownloadDir` changed the worker preference in the meantime and
+        // even when the codec/relative path changes. Only jobs without a
+        // reservation adopt the current settings root.
+        let root = job
+            .reservation
+            .as_ref()
+            .map(|res| res.root.clone())
+            .unwrap_or_else(|| self.settings.download_dir.clone());
         let desired_target = root.join(&rel);
 
         let existing_matches = self
@@ -5185,6 +5194,148 @@ mod tests {
         .await;
         assert!(!first.absolute_path().exists());
         assert!(second.absolute_path().is_file());
+        stop_worker(handle, &mut rx).await;
+    }
+
+    #[tokio::test]
+    async fn reauth_keeps_reserved_root_after_set_download_dir_for_same_and_changed_codec() {
+        let server = TestServer::start(|path, _| match path {
+            "/flac-same" | "/flac-codec" => Reply::status(403),
+            "/ok-same" => Reply::ok(b"OK-SAME"),
+            "/ok-codec" => Reply::ok(b"OK-CODEC"),
+            "/ok-new" => Reply::ok(b"OK-NEW"),
+            _ => Reply::status(404),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let dir_a = dir.path().join("music-a");
+        let dir_b = dir.path().join("music-b");
+        let (handle, mut rx) = spawn_worker(&paths, &dir_a, 2);
+        let _ = wait_startup_index(&mut rx).await;
+
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(50, "Keep Root Same"), track(51, "Keep Root Codec")],
+                album_id: None,
+            })
+            .unwrap();
+        let mut initial = BTreeMap::new();
+        while initial.len() < 2 {
+            let need = wait_need_stream(&mut rx).await;
+            initial.insert(need.track_id, need.attempt);
+        }
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 50,
+                attempt: initial[&50],
+                result: Ok(flac_stream(&[server.url("/flac-same")])),
+            })
+            .unwrap();
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 51,
+                attempt: initial[&51],
+                result: Ok(flac_stream(&[server.url("/flac-codec")])),
+            })
+            .unwrap();
+
+        // Both jobs hit 403 after reserving under dir_a and ask for a fresh
+        // stream; their reservations stay under dir_a.
+        let mut reauth = BTreeMap::new();
+        while reauth.len() < 2 {
+            let need = wait_need_stream(&mut rx).await;
+            assert_ne!(need.attempt, initial[&need.track_id]);
+            reauth.insert(need.track_id, need.attempt);
+        }
+
+        // Change the folder while both jobs wait for their re-resolved streams.
+        handle
+            .cmds
+            .send(DownloadCmd::SetDownloadDir(dir_b.clone()))
+            .unwrap();
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 50,
+                attempt: reauth[&50],
+                result: Ok(flac_stream(&[server.url("/ok-same")])),
+            })
+            .unwrap();
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 51,
+                attempt: reauth[&51],
+                result: Ok(aac_stream(&[server.url("/ok-codec")])),
+            })
+            .unwrap();
+
+        let mut completed = BTreeMap::new();
+        while completed.len() < 2 {
+            let entry = wait_completed(&mut rx).await;
+            completed.insert(entry.track_id, entry);
+        }
+        let same = &completed[&50];
+        assert_eq!(same.root, dir_a, "same-codec re-resolution keeps root A");
+        assert_eq!(
+            same.rel_path,
+            PathBuf::from("Band/Record/03 - Keep Root Same.flac")
+        );
+        assert_eq!(std::fs::read(same.absolute_path()).unwrap(), b"OK-SAME");
+        let codec = &completed[&51];
+        assert_eq!(codec.codec, StreamCodec::Aac);
+        assert_eq!(
+            codec.root, dir_a,
+            "codec change after re-resolution must stay under the reserved root"
+        );
+        assert_eq!(
+            codec.rel_path,
+            PathBuf::from("Band/Record/03 - Keep Root Codec.m4a")
+        );
+        assert_eq!(std::fs::read(codec.absolute_path()).unwrap(), b"OK-CODEC");
+        assert!(
+            !dir_b.exists(),
+            "in-flight jobs must not create anything under the new root"
+        );
+        assert!(part_files(&dir_a).is_empty());
+        assert!(!dir_a.join("Band/Record/03 - Keep Root Codec.flac").exists());
+        assert!(
+            !dir_a
+                .join("Band/Record/03 - Keep Root Codec.flac.part")
+                .exists()
+        );
+
+        // Persisted index keeps both roots under dir_a; only NEW jobs use dir_b.
+        let index = DownloadIndex::load(&paths.downloads_file()).unwrap();
+        assert_eq!(index.get(50).map(|e| e.root.clone()), Some(dir_a.clone()));
+        assert_eq!(index.get(51).map(|e| e.root.clone()), Some(dir_a.clone()));
+
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(52, "New Root Job")],
+                album_id: None,
+            })
+            .unwrap();
+        let need_new = wait_need_stream(&mut rx).await;
+        assert_eq!(need_new.track_id, 52);
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 52,
+                attempt: need_new.attempt,
+                result: Ok(flac_stream(&[server.url("/ok-new")])),
+            })
+            .unwrap();
+        let newest = wait_completed(&mut rx).await;
+        assert_eq!(newest.track_id, 52);
+        assert_eq!(newest.root, dir_b);
+        assert!(newest.absolute_path().starts_with(&dir_b));
+        assert_eq!(std::fs::read(newest.absolute_path()).unwrap(), b"OK-NEW");
+        assert!(part_files(&dir_a).is_empty() && part_files(&dir_b).is_empty());
         stop_worker(handle, &mut rx).await;
     }
 }

@@ -270,6 +270,7 @@ pub struct Strings {
     pub about_unofficial: &'static str,
     pub about_personal_use: &'static str,
     pub download_dir_changed: &'static str,
+    pub download_file_missing: &'static str,
 }
 
 /// Resolves the UI language: an explicit preference always wins; `System`
@@ -542,6 +543,7 @@ pub static STRINGS_ES: Strings = Strings {
     about_unofficial: "Cliente no oficial; no afiliado a TIDAL. Usa credenciales públicas de cliente que TIDAL podría revocar.",
     about_personal_use: "Las descargas son solo para uso personal.",
     download_dir_changed: "Carpeta de descargas actualizada. Solo las descargas nuevas usarán la nueva ubicación.",
+    download_file_missing: "El archivo descargado no está disponible. Vuelve a descargarlo o inicia sesión para reproducirlo en streaming.",
 };
 
 pub static STRINGS_EN: Strings = Strings {
@@ -792,6 +794,7 @@ pub static STRINGS_EN: Strings = Strings {
     about_unofficial: "Unofficial client; not affiliated with TIDAL. Uses public client credentials that TIDAL may revoke.",
     about_personal_use: "Downloads are for personal use only.",
     download_dir_changed: "Downloads folder updated. Only new downloads will use the new location.",
+    download_file_missing: "The downloaded file is not available. Download it again or sign in to play it via streaming.",
 };
 
 #[cfg(test)]
@@ -1075,6 +1078,7 @@ mod tests {
             about_unofficial,
             about_personal_use,
             download_dir_changed,
+            download_file_missing,
         } = *s;
         BTreeMap::from([
             ("app_name", app_name),
@@ -1336,6 +1340,7 @@ mod tests {
             ("about_unofficial", about_unofficial),
             ("about_personal_use", about_personal_use),
             ("download_dir_changed", download_dir_changed),
+            ("download_file_missing", download_file_missing),
         ])
     }
 
@@ -1343,7 +1348,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 247, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 248, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

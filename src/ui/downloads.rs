@@ -95,14 +95,15 @@ pub fn download_detail_text(entry: &DownloadEntry, s: &Strings) -> String {
 }
 
 /// Resolves the folder `Abrir carpeta` should open: the downloads folder when
-/// it exists, otherwise its closest existing parent (a freshly configured
-/// folder may not exist until the first download). `None` when neither exists.
+/// it exists, otherwise the nearest existing ancestor directory (a freshly
+/// configured or removed folder tree may leave a chain of missing components).
+/// Returns `None` only when no ancestor exists (e.g. an unresolvable relative
+/// path).
 pub fn resolve_folder_to_open(dir: &Path) -> Option<PathBuf> {
-    if dir.is_dir() {
-        return Some(dir.to_path_buf());
-    }
-    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty())?;
-    parent.is_dir().then(|| parent.to_path_buf())
+    dir.ancestors()
+        .filter(|candidate| !candidate.as_os_str().is_empty())
+        .find(|candidate| candidate.is_dir())
+        .map(Path::to_path_buf)
 }
 
 /// Runs `opener` on the resolved folder and reports whether it succeeded.
@@ -683,6 +684,16 @@ mod tests {
             Some(existing.clone())
         );
 
+        // A whole missing chain resolves to the nearest existing ancestor.
+        let deep_missing = dir.path().join("a").join("b").join("c");
+        assert_eq!(
+            resolve_folder_to_open(&deep_missing),
+            Some(dir.path().to_path_buf())
+        );
+        let partial = dir.path().join("a");
+        std::fs::create_dir_all(&partial).unwrap();
+        assert_eq!(resolve_folder_to_open(&deep_missing), Some(partial));
+
         // Relative path with a non-existing parent has nothing to open.
         assert_eq!(
             resolve_folder_to_open(Path::new("no-such-parent/child")),
@@ -1247,5 +1258,56 @@ mod tests {
             app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
             Some((ToastLevel::Info, en.download_dir_changed))
         );
+    }
+
+    #[test]
+    fn downloads_view_signed_out_missing_file_toasts_and_does_not_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut api_cmds, _api_tx) = test_app(&dir, false);
+        let (mut player_cmds, _player_tx) = app.install_test_player();
+        let (mut dl_cmds, _dl_events) = install_fake_download_worker(&mut app);
+        let root = dir.path().join("music");
+        let entry = sample_entry(
+            &root,
+            8,
+            "Vanished Song",
+            "Band One",
+            "Record A",
+            StreamCodec::Flac,
+            1024,
+            "2026-01-01T00:00:00+00:00",
+        );
+        // The indexed file disappears after publication (identity recorded).
+        std::fs::remove_file(entry.absolute_path()).unwrap();
+        app.downloads.index.insert(entry.clone());
+
+        let ctx = egui::Context::default();
+        let output = render(&ctx, &mut app, 1280.0, 900.0, false);
+        let play_pos = text_positions(&output, "Play")[0];
+        output.drop_without_applying_deltas();
+        click_at(&ctx, &mut app, play_pos, 1280.0, 900.0, false);
+
+        let en = strings(Language::En);
+        assert_eq!(
+            app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Error, en.download_file_missing))
+        );
+        assert!(app.queue.is_empty());
+        assert_eq!(app.queue.current(), None);
+        assert_eq!(app.playback.track, None);
+        assert!(app.playback.current_source.is_none());
+        assert!(app.pending.is_empty());
+        let cmds: Vec<PlayerCmd> = std::iter::from_fn(|| player_cmds.try_recv().ok()).collect();
+        assert!(
+            cmds.iter()
+                .all(|cmd| !matches!(cmd, PlayerCmd::Play { .. }))
+        );
+        let requests: Vec<WorkerCmd> = std::iter::from_fn(|| api_cmds.try_recv().ok()).collect();
+        assert!(
+            !requests
+                .iter()
+                .any(|cmd| matches!(cmd, WorkerCmd::Request { .. }))
+        );
+        assert!(dl_cmds.try_recv().is_err());
     }
 }

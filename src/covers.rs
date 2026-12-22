@@ -563,37 +563,49 @@ impl CoverCache {
         &self.dir
     }
 
-    /// Recursive sum of the sizes of all files under the cache directory.
-    /// Missing or unreadable entries contribute zero; never panics.
-    #[allow(dead_code)] // Shown by the Settings view (Task 20).
+    /// Sum of the sizes of cache-owned cover files (and recognized owned
+    /// staging temps) directly inside the cache directory. Foreign top-level
+    /// files, `.part` files and subdirectories are never counted (for example
+    /// downloaded audio when a download root overlaps the cache directory);
+    /// missing or unreadable entries contribute zero; never panics.
     pub fn cache_size_bytes(&self) -> u64 {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
         let mut total: u64 = 0;
-        let mut stack = vec![self.dir.clone()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let Ok(file_type) = entry.file_type() else {
-                    continue;
-                };
-                if file_type.is_dir() {
-                    stack.push(entry.path());
-                } else if file_type.is_file()
-                    && let Ok(meta) = entry.metadata()
-                {
-                    total = total.saturating_add(meta.len());
-                }
+            if !is_owned_cache_file_name(name) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
             }
         }
         total
     }
 
-    /// Deletes every cached file under the cache directory (including stray
-    /// subdirectories) while keeping the directory itself, forgets the egui
-    /// image state for removed cover files and clears failure cooldowns.
-    /// In-flight downloads are not cancelled and may repopulate their file
-    /// when they finish.
+    /// Removes every cache-owned cover file and recognized owned staging temp
+    /// directly inside the cache directory while keeping the directory itself,
+    /// forgets the egui image state for removed cover files and clears failure
+    /// cooldowns.
+    ///
+    /// Deletion is confined to top-level regular files whose names match the
+    /// cache's own naming scheme ([`is_owned_cache_file_name`]): subdirectories
+    /// (which may hold downloaded audio when a download root overlaps the cache
+    /// directory), unrelated files, non-cache `.jpg`, `.part` files, bare or
+    /// foreign `.tmp` files and symlinks are never touched or recursed into.
+    /// Entries that disappear concurrently are ignored; in-flight downloads are
+    /// not cancelled and may repopulate their file when they finish.
     pub fn clear(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("no se pudo crear la carpeta {}", self.dir.display()))?;
@@ -603,23 +615,23 @@ impl CoverCache {
             let entry = entry.with_context(|| {
                 format!("no se pudo leer una entrada de {}", self.dir.display())
             })?;
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_owned_cache_file_name(&name) {
+                continue;
+            }
             let path = entry.path();
             let file_type = entry
                 .file_type()
                 .with_context(|| format!("no se pudo inspeccionar {}", path.display()))?;
-            let forget_name = if file_type.is_file() {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .map(str::to_owned)
-            } else {
-                None
-            };
-            let result = if file_type.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            match result {
+            // Only top-level regular files: never recurse into directories or
+            // follow symlinks, even when a name mimics a cache file.
+            if !file_type.is_file() {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
@@ -627,7 +639,7 @@ impl CoverCache {
                         .with_context(|| format!("no se pudo borrar {}", path.display()));
                 }
             }
-            if let Some(name) = forget_name {
+            if is_cache_cover_file_name(&name) {
                 self.ctx.forget_image(&cover_bytes_uri_for_name(&name));
             }
         }
@@ -639,6 +651,60 @@ impl CoverCache {
     pub fn cover_path(&self, cover: &str, size: CoverSize) -> PathBuf {
         self.dir.join(cache_file_name(cover, size))
     }
+}
+
+/// True when `name` is a cache-owned top-level file name: either a final cover
+/// file produced by [`cache_file_name`] (`<readable>-<320|640>-<16 lowercase
+/// hex>.jpg`) or one of its staging temps (`<final>.<pid>.<seq>.tmp`, see
+/// [`temp_sibling`]). Foreign files, audio, `.part`, bare/foreign `.tmp` and
+/// directories are rejected so `clear` never deletes files the cover cache does
+/// not own.
+fn is_owned_cache_file_name(name: &str) -> bool {
+    let Some(stripped) = name.strip_suffix(".tmp") else {
+        return is_cache_cover_file_name(name);
+    };
+    let Some((prefix, seq)) = stripped.rsplit_once('.') else {
+        return false;
+    };
+    if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some((final_name, pid)) = prefix.rsplit_once('.') else {
+        return false;
+    };
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    is_cache_cover_file_name(final_name)
+}
+
+/// True when `name` matches the exact final-cover naming scheme generated by
+/// [`cache_file_name`]: `<readable>-<320|640>-<16 lowercase hex>.jpg` where
+/// `readable` is 1..=24 ASCII alphanumerics/`-`/`_` without a trailing
+/// separator.
+fn is_cache_cover_file_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".jpg") else {
+        return false;
+    };
+    let Some((rest, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    if hash.len() != 16 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    let Some((readable, px)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    if px != "320" && px != "640" {
+        return false;
+    }
+    if readable.is_empty() || readable.len() > READABLE_PREFIX_MAX || readable.ends_with(['-', '_'])
+    {
+        return false;
+    }
+    readable
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 impl Drop for CoverCache {
@@ -1611,7 +1677,10 @@ mod tests {
         assert_eq!(cache.cache_size_bytes(), 0);
 
         // Populate via the public path helper (no worker involved), including a
-        // nested stray file so the recursive size sum is exercised.
+        // nested stray file that the cache does NOT own: cache size counts only
+        // owned top-level files, and clear must leave stray subdirectories and
+        // their contents intact (Task 20 review fix: a download root may
+        // overlap the covers directory).
         let id = "11111111-2222-3333-4444-555555555555";
         let thumb = cache.cover_path(id, CoverSize::Thumb);
         let large = cache.cover_path(id, CoverSize::Large);
@@ -1620,7 +1689,7 @@ mod tests {
         let nested = cache_dir.join("nested").join("extra.bin");
         std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
         std::fs::write(&nested, vec![0u8; 7]).unwrap();
-        assert_eq!(cache.cache_size_bytes(), 357);
+        assert_eq!(cache.cache_size_bytes(), 350);
         assert_eq!(
             cache.get(id, CoverSize::Thumb),
             Some(thumb.clone()),
@@ -1631,19 +1700,96 @@ mod tests {
         assert!(cache_dir.is_dir(), "clear keeps the cache directory");
         assert!(!thumb.exists());
         assert!(!large.exists());
-        assert!(!nested.exists());
-        assert!(!nested.parent().unwrap().exists());
+        assert_eq!(
+            std::fs::read(&nested).unwrap(),
+            vec![0u8; 7],
+            "unowned nested files survive clear"
+        );
+        assert!(nested.parent().unwrap().is_dir());
         assert_eq!(cache.cache_size_bytes(), 0);
         assert_eq!(
             std::fs::read_dir(&cache_dir).unwrap().count(),
-            0,
-            "cache directory is empty after clear"
+            1,
+            "only the unowned nested directory remains after clear"
         );
 
         // Clearing an already empty cache succeeds and keeps the directory.
+        std::fs::remove_dir_all(nested.parent().unwrap()).unwrap();
         cache.clear().unwrap();
         assert!(cache_dir.is_dir());
         assert_eq!(cache.cache_size_bytes(), 0);
+    }
+
+    #[test]
+    fn clear_only_deletes_cache_owned_files_and_owned_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("covers");
+        let cache = new_test_cache(&cache_dir, egui::Context::default());
+        let id = "aaaa1111-bbbb-2222-cccc-333333333333";
+        let owned_cover = cache.cover_path(id, CoverSize::Thumb);
+        let owned_temp = cache_dir.join(format!(
+            "{}.{}.{}.tmp",
+            cache_file_name("temp-cover", CoverSize::Large),
+            4242,
+            7
+        ));
+        std::fs::write(&owned_cover, vec![1u8; 120]).unwrap();
+        std::fs::write(&owned_temp, vec![2u8; 30]).unwrap();
+
+        // Files the cover cache does not own: unrelated files, non-cache jpgs,
+        // audio/partial downloads, bare or foreign .tmp files and nested dirs.
+        let foreign_files = [
+            cache_dir.join("notes.txt"),
+            cache_dir.join("photo.jpg"),
+            cache_dir.join("song.flac"),
+            cache_dir.join("song.flac.part"),
+            cache_dir.join("bare.tmp"),
+            cache_dir.join(format!(
+                "{}.abc.0.tmp",
+                cache_file_name("foreign-pid", CoverSize::Thumb)
+            )),
+            cache_dir.join("staging.jpg.123.0.tmp"),
+            cache_dir.join(format!(
+                "{}.123.0.tmp",
+                cache_file_name("wrong-ext", CoverSize::Thumb).replace(".jpg", ".png")
+            )),
+            cache_dir.join(format!(
+                "{}.123.0.tmp",
+                cache_file_name("upper-hash", CoverSize::Thumb).replace(".jpg", ".JPG")
+            )),
+        ];
+        for (index, path) in foreign_files.iter().enumerate() {
+            std::fs::write(path, vec![10u8 + index as u8; 11]).unwrap();
+        }
+        let nested = cache_dir.join("Band").join("Record").join("01 - Song.flac");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, vec![7u8; 500]).unwrap();
+        // A directory whose name looks like an owned cover file is never recursed.
+        let dir_lookalike = cache_dir.join(cache_file_name("lookalike-dir", CoverSize::Thumb));
+        std::fs::create_dir_all(&dir_lookalike).unwrap();
+        std::fs::write(dir_lookalike.join("inside.flac"), vec![8u8; 40]).unwrap();
+
+        assert_eq!(
+            cache.cache_size_bytes(),
+            150,
+            "only the owned cover file and owned staging temp are counted"
+        );
+        cache.clear().unwrap();
+        assert!(!owned_cover.exists());
+        assert!(!owned_temp.exists());
+        for path in &foreign_files {
+            assert!(
+                path.is_file(),
+                "foreign file must survive clear: {}",
+                path.display()
+            );
+        }
+        assert_eq!(std::fs::read(&nested).unwrap(), vec![7u8; 500]);
+        assert_eq!(
+            std::fs::read(dir_lookalike.join("inside.flac")).unwrap(),
+            vec![8u8; 40]
+        );
+        assert_eq!(cache.cache_size_bytes(), 0, "no owned cache files remain");
     }
 
     #[test]

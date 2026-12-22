@@ -1905,7 +1905,17 @@ impl App {
     /// entry's own recorded root), so this works offline and signed out without
     /// any network request; if the local file is missing/replaced it falls back
     /// to the normal stream-resolution path.
+    ///
+    /// Signed out there is no fallback: a missing, replaced or legacy-proofless
+    /// local file cannot be streamed, so the user gets a localized error toast
+    /// and playback/queue state is left untouched. Signed-in callers keep the
+    /// stream-resolution fallback unchanged.
     pub fn play_download_entry(&mut self, entry: &DownloadEntry) {
+        if !self.signed_in() && self.downloads_lookup(entry.track_id).is_none() {
+            let message = i18n::strings(self.lang).download_file_missing.to_owned();
+            self.toast(ToastLevel::Error, message);
+            return;
+        }
         self.radio_intent = None;
         self.radio_confirm_attempt = None;
         let queue_track = QueueTrack {
@@ -1950,6 +1960,17 @@ impl App {
         self.settle_home_on_worker_disconnect();
         self.settle_playlists_on_worker_disconnect();
         self.settle_lyrics_on_worker_disconnect();
+        // A pending playback stream resolution can never be answered once the
+        // API worker is gone: release the request so the bar returns to Stopped
+        // and Play can retry instead of staying Loading forever.
+        if let Some((req, _track_id)) = self.playback.play_request.take() {
+            self.pending.remove(&req);
+            self.clear_awaiting_start();
+            if self.playback.status == PlaybackStatus::Loading {
+                self.playback.status = PlaybackStatus::Stopped;
+                self.playback.position_at = None;
+            }
+        }
         if !self.session_reconnecting {
             return;
         }
@@ -7130,9 +7151,31 @@ impl App {
 
     /// Persists the latest configuration through the ordered conditional
     /// writer (same path as language changes).
+    ///
+    /// While a fresh-login save is staged (`LoginUiState::Saving`), preference
+    /// edits are merged into the staged login snapshot instead of queueing a
+    /// conditional write with the pre-login config: `finish_login_success`
+    /// then persists them conditionally against the committed login binding,
+    /// so Settings changes are never discarded by login completion and no
+    /// stale snapshot races the fresh save.
     pub fn persist_prefs(&mut self) {
+        if self.merge_prefs_into_pending_login() {
+            return;
+        }
         self.renewal_desired = true;
         self.sync_session_disk();
+    }
+
+    /// Copies the live preferences into a staged fresh-login snapshot.
+    /// Returns true when a pending login save absorbed the preferences.
+    fn merge_prefs_into_pending_login(&mut self) -> bool {
+        match self.pending_login_save.as_mut() {
+            Some(pending) => {
+                pending.staged_config.prefs = self.config.prefs.clone();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Queue button in the now-playing bar: opens the queue tab, or closes the
@@ -8574,12 +8617,19 @@ impl App {
     }
 
     fn finish_login_success(&mut self) {
-        let Some(pending) = self.pending_login_save.take() else {
+        let Some(mut pending) = self.pending_login_save.take() else {
             return;
         };
         let Some(committed) = pending.committed else {
             return;
         };
+        // Ajustes stays reachable while the fresh-login save is staged and
+        // some preference mutations (e.g. volume) do not go through
+        // persist_prefs. The live config always holds the newest preferences,
+        // so merge them into the staged snapshot before comparing/adopting:
+        // login completion must never revert Settings edits, while credentials
+        // and account metadata still come from the staged login snapshot.
+        pending.staged_config.prefs = self.config.prefs.clone();
         let follow_up_needed = pending.staged_config != committed.config;
         self.config = pending.staged_config;
         // Disk holds the first committed snapshot; follow-up writes must be
@@ -28026,30 +28076,41 @@ mod tests {
         );
     }
 
+    fn test_owned_cover(dir: &std::path::Path, seed: &str) -> std::path::PathBuf {
+        dir.join(crate::covers::cache_file_name(
+            seed,
+            crate::covers::CoverSize::Thumb,
+        ))
+    }
+
     #[test]
     fn clear_cover_cache_reports_success_and_failure_toasts() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _rx) = test_app(&dir);
         let covers_dir = app.paths.covers_dir();
         std::fs::create_dir_all(&covers_dir).unwrap();
-        std::fs::write(covers_dir.join("a.jpg"), vec![1u8; 2048]).unwrap();
+        std::fs::write(test_owned_cover(&covers_dir, "a"), vec![1u8; 2048]).unwrap();
+        // Foreign files are neither counted nor deleted by the cover cache.
+        let foreign = test_owned_cover(&covers_dir, "keep").with_file_name("notes.txt");
+        std::fs::write(&foreign, b"keep").unwrap();
         assert_eq!(app.covers.cache_size_bytes(), 2048);
         app.clear_cover_cache();
         assert_eq!(app.covers.cache_size_bytes(), 0);
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"keep");
         let en = i18n::strings(Language::En);
         assert_eq!(
             app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
             Some((ToastLevel::Success, en.cache_cleared))
         );
 
-        // Failure: a file held open without delete sharing makes clear() fail
-        // and the localized error toast is shown without panicking.
+        // Failure: a cache-owned file held open without delete sharing makes
+        // clear() fail and the localized error toast is shown without panicking.
         #[cfg(windows)]
         {
             let dir2 = tempfile::tempdir().unwrap();
             let (mut app2, _rx2) = test_app(&dir2);
             let covers_dir = app2.paths.covers_dir();
-            let locked = covers_dir.join("locked.jpg");
+            let locked = test_owned_cover(&covers_dir, "locked");
             std::fs::write(&locked, b"locked").unwrap();
             let _guard = {
                 use std::os::windows::fs::OpenOptionsExt;
@@ -28165,7 +28226,7 @@ mod tests {
         let (mut app, _rx) = test_app(&dir);
         let covers_dir = app.paths.covers_dir();
         std::fs::create_dir_all(&covers_dir).unwrap();
-        std::fs::write(covers_dir.join("a.jpg"), vec![1u8; 1536]).unwrap();
+        std::fs::write(test_owned_cover(&covers_dir, "a"), vec![1u8; 1536]).unwrap();
         assert_eq!(
             app.settings.cover_cache_bytes, 0,
             "size is not computed before entering Settings"
@@ -28175,7 +28236,7 @@ mod tests {
 
         // Disk changes while already on Settings do not alter the cached value
         // until an explicit refresh/clear or a new entry.
-        std::fs::write(covers_dir.join("b.jpg"), vec![2u8; 1024]).unwrap();
+        std::fs::write(test_owned_cover(&covers_dir, "b"), vec![2u8; 1024]).unwrap();
         assert_eq!(app.settings.cover_cache_bytes, 1536);
 
         // Clearing updates the cached size to the actual (0) value.
@@ -28190,17 +28251,318 @@ mod tests {
         );
 
         // Re-entering Settings refreshes the cached size after disk changes.
-        std::fs::write(covers_dir.join("c.jpg"), vec![3u8; 2048]).unwrap();
+        std::fs::write(test_owned_cover(&covers_dir, "c"), vec![3u8; 2048]).unwrap();
         app.open_view(View::Downloads);
         assert_eq!(app.settings.cover_cache_bytes, 0);
         app.open_view(View::Settings);
         assert_eq!(app.settings.cover_cache_bytes, 2048);
 
         // `back()` also re-enters Settings and refreshes.
-        std::fs::write(covers_dir.join("d.jpg"), vec![4u8; 1024]).unwrap();
+        std::fs::write(test_owned_cover(&covers_dir, "d"), vec![4u8; 1024]).unwrap();
         app.open_view(View::Downloads);
         app.back();
         assert_eq!(app.view, View::Settings);
         assert_eq!(app.settings.cover_cache_bytes, 3072);
+    }
+
+    #[test]
+    fn settings_preferences_edited_while_login_saving_survive_login_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(&dir);
+        app.login = LoginUiState::Requesting;
+        app.login_attempt = Some(1);
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 1,
+            login_attempt: Some(1),
+            update: login_token_update("saving-access", "saving-refresh"),
+        });
+        assert_eq!(app.login, LoginUiState::Saving);
+        assert!(app.pending_login_save.is_some());
+
+        let new_dir = dir.path().join("downloads-while-saving");
+        app.set_download_dir(new_dir.clone());
+        app.set_concurrency(4);
+        app.set_quality_pref(QualityPref::High);
+        app.set_language(LanguagePref::Es);
+        // `set_volume` mutates prefs without calling persist_prefs; it must
+        // still survive when the staged login config is adopted.
+        app.set_volume(33);
+        assert!(
+            app.session_write.is_none(),
+            "editing prefs during a staged login save must not queue a stale conditional write"
+        );
+        let staged = app
+            .pending_login_save
+            .as_ref()
+            .expect("login save still staged")
+            .staged_config
+            .clone();
+        assert_eq!(staged.prefs.download_dir, Some(new_dir.clone()));
+        assert_eq!(staged.prefs.concurrent_downloads, 4);
+        assert_eq!(staged.prefs.quality_pref, QualityPref::High);
+        assert_eq!(staged.prefs.language, LanguagePref::Es);
+        assert_eq!(staged.access_token.as_deref(), Some("saving-access"));
+
+        app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: 1,
+            result: Ok(()),
+        });
+        wait_for_login_result(&mut app);
+        assert_eq!(app.login, LoginUiState::Idle);
+        assert_eq!(app.config.prefs.download_dir, Some(new_dir.clone()));
+        assert_eq!(app.config.prefs.concurrent_downloads, 4);
+        assert_eq!(app.config.prefs.quality_pref, QualityPref::High);
+        assert_eq!(app.config.prefs.language, LanguagePref::Es);
+        assert_eq!(app.lang, Language::Es);
+        assert_eq!(app.config.prefs.volume, 33);
+        // Credentials and account metadata from the login are preserved.
+        assert_eq!(app.config.access_token.as_deref(), Some("saving-access"));
+        assert_eq!(app.config.refresh_token.as_deref(), Some("saving-refresh"));
+        assert_eq!(app.config.user_id, Some(4242));
+        assert_eq!(app.config.country_code, "AR");
+        assert!(app.signed_in());
+
+        app.flush_config().unwrap();
+        let disk = config::load_config(&app.paths);
+        assert_eq!(disk, app.config);
+        assert_eq!(disk.prefs.download_dir, Some(new_dir));
+        assert_eq!(disk.prefs.concurrent_downloads, 4);
+        assert_eq!(disk.prefs.quality_pref, QualityPref::High);
+        assert_eq!(disk.prefs.language, LanguagePref::Es);
+        assert_eq!(disk.prefs.volume, 33);
+        assert_eq!(disk.access_token.as_deref(), Some("saving-access"));
+        assert_eq!(disk.refresh_token.as_deref(), Some("saving-refresh"));
+    }
+
+    #[test]
+    fn clear_cover_cache_preserves_downloads_under_overlapping_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, Config::default());
+        let covers_dir = env.app.paths.covers_dir();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        let cover_name =
+            crate::covers::cache_file_name("overlap-cover", crate::covers::CoverSize::Thumb);
+        let cover_file = covers_dir.join(&cover_name);
+        std::fs::write(&cover_file, vec![9u8; 2048]).unwrap();
+        let notes = covers_dir.join("notes.txt");
+        std::fs::write(&notes, b"keep me").unwrap();
+
+        // Variant 1: download root == covers dir (nested audio survives).
+        let entry_same = sample_download_entry(&covers_dir, 1, StreamCodec::Flac);
+        // Variant 2: download root is inside the covers dir.
+        let entry_inside =
+            sample_download_entry(&covers_dir.join("audio-root"), 2, StreamCodec::Flac);
+        // Variant 3: recorded root is an ancestor of the covers dir and its
+        // nested rel_path places the audio under covers/.
+        let mut entry_ancestor = entry_same.clone();
+        entry_ancestor.track_id = 3;
+        entry_ancestor.title = "Ancestor Root".to_owned();
+        entry_ancestor.rel_path = std::path::PathBuf::from("covers").join(&entry_same.rel_path);
+        let ancestor_path = entry_ancestor.absolute_path();
+        std::fs::create_dir_all(ancestor_path.parent().unwrap()).unwrap();
+        std::fs::write(&ancestor_path, b"ancestor-audio").unwrap();
+        entry_ancestor.file_identity = file_identity(&ancestor_path).ok().flatten();
+
+        env.app.downloads.index.insert(entry_same.clone());
+        env.app.downloads.index.insert(entry_inside.clone());
+        env.app.downloads.index.insert(entry_ancestor.clone());
+        env.app.open_view(View::Settings);
+        assert_eq!(
+            env.app.settings.cover_cache_bytes, 2048,
+            "cache size counts only the owned cover, not overlapping downloads"
+        );
+
+        env.app.clear_cover_cache();
+        assert!(!cover_file.exists(), "owned cover file is removed");
+        assert_eq!(std::fs::read(&notes).unwrap(), b"keep me");
+        for entry in [&entry_same, &entry_inside, &entry_ancestor] {
+            assert!(
+                entry.absolute_path().is_file(),
+                "downloaded audio must survive clear: {}",
+                entry.absolute_path().display()
+            );
+            assert!(
+                env.app.downloads.index.get(entry.track_id).is_some(),
+                "download index entry must survive clear"
+            );
+        }
+        assert_eq!(env.app.settings.cover_cache_bytes, 0);
+        assert_eq!(env.app.covers.cache_size_bytes(), 0);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((
+                ToastLevel::Success,
+                i18n::strings(Language::En).cache_cleared
+            ))
+        );
+
+        // Every overlapping download still plays locally (identity verified)
+        // signed out, with no API requests.
+        for entry in [&entry_same, &entry_inside, &entry_ancestor] {
+            env.app.play_download_entry(entry);
+            assert_eq!(env.app.queue.current().map(|t| t.id), Some(entry.track_id));
+            assert_eq!(
+                env.app.playback.current_source,
+                Some(PlaySource::Local(entry.absolute_path()))
+            );
+            let cmds = drain_player_cmds(&mut env.player_cmds);
+            assert!(cmds.iter().any(|cmd| matches!(
+                cmd,
+                PlayerCmd::Play {
+                    track_id,
+                    source: PlaySource::Local(path),
+                    ..
+                } if *track_id == entry.track_id && *path == entry.absolute_path()
+            )));
+        }
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+        assert!(env.app.pending.is_empty());
+    }
+
+    #[test]
+    fn play_download_entry_signed_out_missing_or_unverifiable_file_toasts_without_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, Config::default());
+        let root = dir.path().join("music");
+        let en = i18n::strings(Language::En);
+
+        // Missing file (the entry had a valid identity when published).
+        let missing = sample_download_entry(&root, 1, StreamCodec::Flac);
+        std::fs::remove_file(missing.absolute_path()).unwrap();
+        // Replaced file: different file instance at the recorded path.
+        let replaced = sample_download_entry(&root, 2, StreamCodec::Flac);
+        let backup = dir.path().join("moved-original-2.flac");
+        std::fs::rename(replaced.absolute_path(), &backup).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(replaced.absolute_path(), b"foreign replacement bytes").unwrap();
+        // Legacy entry without recorded identity proof (file still exists).
+        let mut legacy = sample_download_entry(&root, 3, StreamCodec::Flac);
+        legacy.file_identity = None;
+
+        env.app.downloads.index.insert(missing.clone());
+        env.app.downloads.index.insert(replaced.clone());
+        env.app.downloads.index.insert(legacy.clone());
+        for entry in [&missing, &replaced, &legacy] {
+            env.app.toasts.items.clear();
+            env.app.play_download_entry(entry);
+            assert_eq!(
+                env.app
+                    .toasts
+                    .items
+                    .last()
+                    .map(|t| (t.level, t.text.as_str())),
+                Some((ToastLevel::Error, en.download_file_missing)),
+                "track {} must surface the localized missing-file toast",
+                entry.track_id
+            );
+            assert!(env.app.queue.is_empty());
+            assert_eq!(env.app.queue.current(), None);
+            assert_eq!(env.app.playback.track, None);
+            assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+            assert_eq!(env.app.playback.play_request, None);
+            assert!(env.app.playback.current_source.is_none());
+            assert!(env.app.pending.is_empty());
+            assert!(
+                drain_player_cmds(&mut env.player_cmds).is_empty(),
+                "no player command may be sent for an unavailable download"
+            );
+            assert!(
+                drain_api_requests(&mut env.api_cmds).is_empty(),
+                "signed-out unavailable download must not ask the API"
+            );
+        }
+
+        // A valid identity-verified local file still plays offline signed out.
+        let valid = sample_download_entry(&root, 4, StreamCodec::Flac);
+        env.app.downloads.index.insert(valid.clone());
+        env.app.play_download_entry(&valid);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(4));
+        assert_eq!(
+            env.app.playback.current_source,
+            Some(PlaySource::Local(valid.absolute_path()))
+        );
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Play { track_id: 4, .. }))
+        );
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+    }
+
+    #[test]
+    fn play_download_entry_signed_in_missing_file_falls_back_to_stream_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let root = dir.path().join("music");
+        let entry = sample_download_entry(&root, 5, StreamCodec::Flac);
+        std::fs::remove_file(entry.absolute_path()).unwrap();
+        env.app.downloads.index.insert(entry.clone());
+
+        env.app.play_download_entry(&entry);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(5));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(5));
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 5, .. })),
+            "signed-in missing download must fall back to ResolveStream: {requests:?}"
+        );
+        assert!(matches!(env.app.playback.play_request, Some((_, 5))));
+        assert!(
+            env.app
+                .pending
+                .values()
+                .any(|kind| matches!(kind, PendingKind::PlayNow { track_id: 5 })),
+            "signed-in fallback registers PlayNow"
+        );
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter()
+                .all(|cmd| !matches!(cmd, PlayerCmd::Play { .. })),
+            "no local Play may be dispatched before the stream resolves"
+        );
+        assert!(
+            !env.app
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.text == i18n::strings(Language::En).download_file_missing),
+            "signed-in fallback must not show the signed-out missing-file toast"
+        );
+    }
+
+    #[test]
+    fn api_worker_disconnect_settles_pending_play_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.play_now(&[sample_track(9, 180)], 0, false);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert!(env.app.playback.play_request.is_some());
+        assert!(
+            env.app
+                .pending
+                .values()
+                .any(|kind| matches!(kind, PendingKind::PlayNow { track_id: 9 }))
+        );
+
+        // The API worker exits while the ResolveStream request is in flight.
+        drop(env.api_tx);
+        env.app.drain_api_events();
+
+        assert_eq!(env.app.playback.play_request, None);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert_eq!(env.app.playback.position_at, None);
+        assert!(
+            !env.app
+                .pending
+                .values()
+                .any(|kind| matches!(kind, PendingKind::PlayNow { .. })),
+            "stale PlayNow pending entry must be released on disconnect"
+        );
     }
 }
