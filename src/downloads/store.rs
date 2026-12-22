@@ -15,33 +15,47 @@
 //!    `<downloads.json>.worker.lock` and is the single-writer boundary that
 //!    prevents lost snapshots and cross-instance quarantine/save races.
 //! 2. Load the index with [`DownloadIndex::load`]: `Ok(index)` proceeds;
-//!    `Err(DownloadLoadError::Busy)` / `Err(DownloadLoadError::Io(_))` must be
-//!    surfaced/retried **without** saving an empty default, pruning or
-//!    quarantining. Only bytes successfully read and confirmed invalid are
-//!    quarantined to `.corrupt` and replaced in memory by an empty index.
+//!    `Err(DownloadLoadError::Busy)` / `Err(DownloadLoadError::Io(_))` /
+//!    `Err(DownloadLoadError::Quarantine)` must be surfaced/retried **without**
+//!    saving an empty default, pruning or overwriting the on-disk file. Only
+//!    bytes successfully read and confirmed invalid are quarantined to
+//!    `.corrupt`; `Ok(empty)` is returned only after the quarantine rename
+//!    succeeded (a failed quarantine returns `Err(Quarantine)` and preserves
+//!    the corrupt bytes for recovery).
 //! 3. Reconcile with [`DownloadIndex::prune_missing`] (entries whose metadata
 //!    lookup fails for reasons other than `NotFound` are retained, so a
-//!    temporarily unavailable root never loses history) and remove staging
-//!    leftovers with [`DownloadsLock::cleanup_orphan_parts`].
-//! 4. Reserve each job's staging/final paths with [`reserve_target_path`]
-//!    (never [`unique_target_path`], which is not exclusive): write/tag the
-//!    returned `.part` file, verify it, then rename it onto `target`; cancel
-//!    removes only `part`.
-//! 5. Persist every index mutation with `index.save(&paths.downloads_file())`.
+//!    temporarily unavailable root never loses history).
+//! 4. After acquiring/holding the ownership lock and before accepting jobs,
+//!    call [`DownloadsLock::cleanup_orphan_parts`]. Cleanup is journal-driven:
+//!    it only removes staging files recorded in the profile reservation
+//!    journal ([`parts_journal_path`]) whose file identity still matches the
+//!    reservation proof. Unregistered files, old `.flac.part`/`.m4a.part`
+//!    files, `.part` paths derived from index entries and replaced/unprovable
+//!    files are never scanned or deleted.
+//! 5. Reserve each job's staging/final paths with
+//!    [`DownloadsLock::reserve_target_path`] (never [`unique_target_path`],
+//!    which is not exclusive). The reservation atomically creates the `.part`
+//!    file, rechecks the final destination after acquiring it, records
+//!    ownership proof (token + file identity) in the journal before returning,
+//!    and removes the part again if any step fails. Write/tag the returned
+//!    `.part`, verify it, then rename it onto `target`; cancel removes only
+//!    `part`. Stale journal entries for completed/cancelled parts are
+//!    forgotten by the next cleanup without touching the final file.
+//! 6. Persist every index mutation with `index.save(&paths.downloads_file())`.
 //!    A short-lived operation lock (`<downloads.json>.lock`) serializes each
-//!    load/quarantine and each unique-temp+rename save; lock order is always
-//!    ownership lock first (long-lived), operation lock second (short-lived).
-//!    Operation locks are nonblocking: contention returns `Busy`, never an
-//!    empty default or an overwrite.
+//!    load/quarantine, each unique-temp+rename save, and each journal update;
+//!    lock order is always ownership lock first (long-lived), operation lock
+//!    second (short-lived). Load/save operation locks are nonblocking:
+//!    contention returns `Busy`, never an empty default or an overwrite.
 #![allow(dead_code)] // Consumed by the download worker and UI (Task 19).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions, TryLockError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use anyhow::Context as _;
 use lofty::config::WriteOptions;
@@ -91,14 +105,8 @@ pub struct DownloadIndex {
 pub const MAX_COMPONENT_CHARS: usize = 80;
 
 /// Maximum collision suffix attempts tried by [`unique_target_path`] and
-/// [`reserve_target_path`] before giving up.
+/// [`DownloadsLock::reserve_target_path`] before giving up.
 pub const MAX_COLLISION_ATTEMPTS: u64 = 10_000;
-
-/// Age beyond which an untracked `.flac.part`/`.m4a.part` file found by the
-/// recursive cleanup scan is considered abandoned (24 hours). Tracked index
-/// entry `.part` files are removed regardless of age; fresh untracked files
-/// are preserved to protect other applications and live writers.
-pub const ORPHAN_PART_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Failure while opening or acquiring a downloads lock.
 #[derive(Debug)]
@@ -129,9 +137,9 @@ impl std::error::Error for DownloadsLockError {
     }
 }
 
-/// Failure while loading the downloads index. Distinguishes contention and
-/// read errors from a corrupt index so callers never replace a valid index
-/// with an empty default.
+/// Failure while loading the downloads index. Distinguishes contention, read
+/// errors and failed quarantine from a corrupt index that was successfully
+/// moved aside, so callers never replace an index they did not preserve.
 #[derive(Debug)]
 pub enum DownloadLoadError {
     /// Another operation holds the short-lived index lock; retry later.
@@ -139,6 +147,10 @@ pub enum DownloadLoadError {
     /// The index or its operation lock could not be opened or read. Nothing on
     /// disk is modified and callers must not save an empty default.
     Io(std::io::Error),
+    /// Invalid index bytes were read, but moving the corrupt file aside failed.
+    /// The corrupt file is preserved untouched and callers must not save over
+    /// it.
+    Quarantine,
 }
 
 impl std::fmt::Display for DownloadLoadError {
@@ -146,6 +158,9 @@ impl std::fmt::Display for DownloadLoadError {
         match self {
             Self::Busy => f.write_str("índice de descargas ocupado por otra operación"),
             Self::Io(err) => write!(f, "no se pudo leer el índice de descargas: {err}"),
+            Self::Quarantine => f.write_str(
+                "no se pudo cuarentenar el índice de descargas corrupto; se conserva intacto",
+            ),
         }
     }
 }
@@ -154,7 +169,7 @@ impl std::error::Error for DownloadLoadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Busy => None,
+            Self::Busy | Self::Quarantine => None,
         }
     }
 }
@@ -179,8 +194,10 @@ impl DownloadIndex {
     /// - lock contended => `Err(Busy)`, nothing read, quarantined or defaulted;
     /// - lock/read I/O failure => `Err(Io)`, the existing file is never moved
     ///   or replaced by an empty default;
-    /// - bytes read but invalid JSON/schema => sanitized warning +
-    ///   `config::quarantine(path)` + `Ok(empty)`.
+    /// - bytes read but invalid JSON/schema => sanitized warning + quarantine
+    ///   via `config::quarantine(path)`: `Ok(empty)` only when the corrupt file
+    ///   was successfully moved aside, otherwise `Err(Quarantine)` with the
+    ///   corrupt bytes preserved at `path`.
     pub fn load(path: &Path) -> Result<Self, DownloadLoadError> {
         Self::load_with(path, |p| std::fs::read(p))
     }
@@ -233,8 +250,15 @@ impl DownloadIndex {
                     ),
                     "índice de descargas corrupto; se cuarentena"
                 );
-                let _ = crate::config::quarantine(path);
-                Ok(Self::default())
+                match crate::config::quarantine(path) {
+                    Some(_) => Ok(Self::default()),
+                    None => {
+                        tracing::warn!(
+                            "no se pudo cuarentenar downloads.json corrupto; se conserva intacto"
+                        );
+                        Err(DownloadLoadError::Quarantine)
+                    }
+                }
             }
         }
     }
@@ -247,7 +271,7 @@ impl DownloadIndex {
             .context("no se pudo serializar el índice de descargas")?;
         bytes.push(b'\n');
         let _lock = IndexOpLock::try_acquire(path).map_err(anyhow::Error::new)?;
-        publish_index_file(path, &bytes)
+        publish_bytes_atomic(path, &bytes, "save")
     }
 
     pub fn get(&self, track_id: u64) -> Option<&DownloadEntry> {
@@ -318,7 +342,7 @@ fn classify_prune_result(result: std::io::Result<Metadata>) -> PruneDecision {
 }
 
 /// `<index_path>.lock`: short-lived operation lock serializing index
-/// read/quarantine recovery and save commits.
+/// read/quarantine recovery, save commits and reservation-journal updates.
 pub fn operation_lock_path(index_path: &Path) -> PathBuf {
     sibling_with_suffix(index_path, ".lock")
 }
@@ -327,6 +351,13 @@ pub fn operation_lock_path(index_path: &Path) -> PathBuf {
 /// single download worker ([`DownloadsLock`]).
 pub fn worker_lock_path(index_path: &Path) -> PathBuf {
     sibling_with_suffix(index_path, ".worker.lock")
+}
+
+/// `<index_path>.parts.json`: Tidal-owned reservation journal recording every
+/// staging `.part` created by [`DownloadsLock::reserve_target_path`] together
+/// with its ownership proof. Cleanup deletes only files provably recorded here.
+pub fn parts_journal_path(index_path: &Path) -> PathBuf {
+    sibling_with_suffix(index_path, ".parts.json")
 }
 
 fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -359,6 +390,43 @@ fn open_and_try_lock(lock_path: &Path) -> Result<File, DownloadsLockError> {
     }
 }
 
+/// Opens `lock_path` and takes an exclusive OS file lock, waiting until it is
+/// available. Used only for short reservation-journal updates/cleanup while
+/// the caller already holds the ownership lock; load/save remain nonblocking.
+fn open_and_lock_blocking(lock_path: &Path) -> Result<File, DownloadsLockError> {
+    ensure_parent_dir(lock_path).map_err(DownloadsLockError::Io)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(DownloadsLockError::Io)?;
+    file.lock().map_err(DownloadsLockError::Io)?;
+    Ok(file)
+}
+
+/// Ownership record for one staging `.part` reserved by
+/// [`DownloadsLock::reserve_target_path`]. `identity` is the OS file identity
+/// of the file object created at reservation time and is the proof cleanup
+/// requires before deleting anything.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PartReservation {
+    token: String,
+    track_id: u64,
+    target: PathBuf,
+    part: PathBuf,
+    identity: u64,
+}
+
+/// Tidal-owned reservation journal: the only authority
+/// [`DownloadsLock::cleanup_orphan_parts`] uses to delete abandoned staging
+/// files.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ReservationJournal {
+    reservations: BTreeMap<String, PartReservation>,
+}
+
 /// Exclusive profile-wide ownership of the downloads store for one worker's
 /// lifetime.
 ///
@@ -367,9 +435,10 @@ fn open_and_try_lock(lock_path: &Path) -> Result<File, DownloadsLockError> {
 /// worker accepts jobs (Task 19). A second worker/instance gets
 /// [`DownloadsLockError::Busy`] and must not reconcile or write this profile's
 /// index. Lock order: this ownership lock first (long-lived), then the
-/// short-lived operation lock acquired internally by load/save.
+/// short-lived operation lock acquired internally by load/save/reserve/cleanup.
 pub struct DownloadsLock {
     file: File,
+    index_path: PathBuf,
 }
 
 impl DownloadsLock {
@@ -377,25 +446,263 @@ impl DownloadsLock {
     /// profile.
     pub fn try_acquire(index_path: &Path) -> Result<Self, DownloadsLockError> {
         let file = open_and_try_lock(&worker_lock_path(index_path))?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            index_path: index_path.to_path_buf(),
+        })
     }
 
-    /// Removes orphan staging files for this owned profile.
+    /// Exclusively reserves a final destination and its `.part` staging path
+    /// for one download job, recording durable ownership in the profile
+    /// journal before returning.
     ///
-    /// - `<entry.absolute_path()>.part` for every index entry is removed
-    ///   unconditionally: it is the store's own tracked staging path.
-    /// - Files ending in `.flac.part`/`.m4a.part` (ASCII case-insensitive)
-    ///   found by walking `current_dir` and every entry root are removed only
-    ///   when their modification time is at least [`ORPHAN_PART_MIN_AGE`] old,
-    ///   so fresh files from other applications or live writers survive;
-    ///   future timestamps and directories named like part files are never
-    ///   removed as files.
-    /// - Symlinks/junctions are skipped, missing dirs and races ignored, and
-    ///   unrelated `.part` files are untouched.
+    /// Candidates follow the same suffix sequence as [`unique_target_path`]:
+    /// `root.join(rel)`, then ` (<track_id>)`, ` (<track_id>-2)`, ...
+    /// (bounded by [`MAX_COLLISION_ATTEMPTS`]). A candidate is accepted only
+    /// after:
+    /// 1. the final destination is confirmed absent (`metadata` `NotFound`;
+    ///    other inspection errors abort the reservation);
+    /// 2. its `.part` path is created exclusively with `create_new` (parent
+    ///    folders created; an existing `.part` blocks the slot);
+    /// 3. the final destination is **rechecked after acquiring** the staging
+    ///    file. If another job published to it in between (vacating its own
+    ///    staging name), this job's own `.part` is removed and the next suffix
+    ///    is tried; inspection errors remove the part and abort;
+    /// 4. the file identity is read from the open handle and a journal entry
+    ///    `{token, track_id, target, part, identity}` is persisted atomically
+    ///    under the operation lock. If recording fails, the part is removed
+    ///    and the error returned.
+    ///
+    /// On success the returned empty `part` file exists and belongs to the
+    /// caller until renamed onto `target`; cancel removes only `part`.
+    /// Invalid relative paths, exhausted suffixes and I/O errors return `Err`;
+    /// an occupied candidate is never returned.
+    pub fn reserve_target_path(
+        &self,
+        root: &Path,
+        rel: &Path,
+        track_id: u64,
+    ) -> anyhow::Result<(PathBuf, PathBuf)> {
+        self.reserve_target_path_with(
+            root,
+            rel,
+            track_id,
+            MAX_COLLISION_ATTEMPTS,
+            create_reserved_part,
+        )
+    }
+
+    /// Test seam: bounded attempts + injectable exclusive part creation.
+    fn reserve_target_path_with(
+        &self,
+        root: &Path,
+        rel: &Path,
+        track_id: u64,
+        max_attempts: u64,
+        create_new: impl FnMut(&Path) -> std::io::Result<File>,
+    ) -> anyhow::Result<(PathBuf, PathBuf)> {
+        self.reserve_target_path_hooked(
+            root,
+            rel,
+            track_id,
+            max_attempts,
+            create_new,
+            |path| std::fs::metadata(path),
+            |_, _| {},
+        )
+    }
+
+    /// Test seam with injectable metadata inspection and a post-acquire hook
+    /// (used to simulate another job publishing to `target` between the
+    /// initial check and the post-acquire recheck).
+    fn reserve_target_path_hooked(
+        &self,
+        root: &Path,
+        rel: &Path,
+        track_id: u64,
+        max_attempts: u64,
+        mut create_new: impl FnMut(&Path) -> std::io::Result<File>,
+        mut inspect: impl FnMut(&Path) -> std::io::Result<Metadata>,
+        mut after_acquire: impl FnMut(&Path, &Path),
+    ) -> anyhow::Result<(PathBuf, PathBuf)> {
+        let base = root.join(rel);
+        if rel.file_name().is_none() || rel.file_stem().is_none() {
+            anyhow::bail!(
+                "nombre de archivo inválido para reservar descarga: {}",
+                rel.display()
+            );
+        }
+        let max_attempts = max_attempts.max(1);
+        for slot in 1..=max_attempts {
+            let target = if slot == 1 {
+                base.clone()
+            } else {
+                with_name_suffix(root, rel, &collision_suffix(track_id, slot - 1))
+            };
+            // Initial check: only confirmed absence lets us try this slot.
+            match inspect(&target) {
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("no se pudo comprobar {}", target.display())));
+                }
+            }
+            let part = part_path(&target);
+            // Exclusive reservation of the staging pathname.
+            let file = match create_new(&part) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("no se pudo reservar {}", part.display())));
+                }
+            };
+            let Some(identity) = file_identity_of(&file) else {
+                drop(file);
+                let _ = std::fs::remove_file(&part);
+                anyhow::bail!("no se pudo obtener la identidad de {}", part.display());
+            };
+            drop(file);
+            after_acquire(&target, &part);
+            // Recheck after acquisition: another job may have published its
+            // file to `target` between the initial check and our `create_new`
+            // (its staging pathname vanished with the rename, so our
+            // `create_new` succeeded on the same base candidate). Never return
+            // an occupied destination: release our own part and try the next
+            // suffix, or propagate inspection errors after releasing it.
+            match inspect(&target) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    if let Err(remove_err) = std::fs::remove_file(&part) {
+                        return Err(anyhow::Error::new(remove_err).context(format!(
+                            "el destino {} se ocupó durante la reserva y no se pudo liberar {}",
+                            target.display(),
+                            part.display()
+                        )));
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&part);
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("no se pudo comprobar {}", target.display())));
+                }
+            }
+            // Record durable ownership proof (journal token + file identity)
+            // before handing the staging file to the caller. If recording
+            // fails, release the part and return the error.
+            let reservation = PartReservation {
+                token: next_reservation_token(),
+                track_id,
+                target: target.clone(),
+                part: part.clone(),
+                identity,
+            };
+            if let Err(err) = self.record_reservation(&reservation) {
+                let _ = std::fs::remove_file(&part);
+                return Err(err.context(format!(
+                    "no se pudo registrar la reserva de {}",
+                    part.display()
+                )));
+            }
+            return Ok((target, part));
+        }
+        anyhow::bail!(
+            "no se encontró un destino libre para {} tras {} intentos",
+            base.display(),
+            max_attempts
+        )
+    }
+
+    fn record_reservation(&self, reservation: &PartReservation) -> anyhow::Result<()> {
+        let journal_path = parts_journal_path(&self.index_path);
+        let _lock = IndexOpLock::acquire_blocking(&self.index_path)
+            .map_err(anyhow::Error::new)
+            .context("no se pudo bloquear el journal de reservas")?;
+        let mut journal = read_journal_for_update(&journal_path)?;
+        journal
+            .reservations
+            .insert(reservation.token.clone(), reservation.clone());
+        write_journal_locked(&journal_path, &journal)
+    }
+
+    /// Removes abandoned staging `.part` files that this downloads store can
+    /// prove it created and owns through the reservation journal
+    /// ([`parts_journal_path`]).
+    ///
+    /// Only files matching a journal reservation whose current OS file
+    /// identity still equals the recorded identity are deleted; the entry is
+    /// then dropped. Entries whose part is confirmed missing (completed rename
+    /// or cancel) are forgotten without touching the final target. Replaced or
+    /// unprovable files, inconsistent/tampered entries and entries whose
+    /// metadata/identity cannot be read are retained untouched. Corrupt
+    /// journal files are quarantined best-effort and never cause deletions;
+    /// unregistered files (including old `.flac.part`/`.m4a.part` files and
+    /// `.part` paths derived from index entries) are never scanned or removed.
     ///
     /// Call only while holding this ownership guard, before accepting jobs.
-    pub fn cleanup_orphan_parts(&self, index: &DownloadIndex, current_dir: &Path) -> Vec<PathBuf> {
-        cleanup_orphan_parts_impl(index, current_dir)
+    /// Returns the removed paths sorted and deduplicated.
+    pub fn cleanup_orphan_parts(&self) -> Vec<PathBuf> {
+        let journal_path = parts_journal_path(&self.index_path);
+        let Ok(_lock) = IndexOpLock::acquire_blocking(&self.index_path) else {
+            return Vec::new();
+        };
+        let mut journal = read_journal_for_cleanup(&journal_path);
+        let original_len = journal.reservations.len();
+        let mut removed = Vec::new();
+        let mut drop_tokens = Vec::new();
+        for (token, reservation) in &journal.reservations {
+            if !reservation_entry_is_consistent(token, reservation) {
+                continue; // tampered/inconsistent entry: never delete
+            }
+            match std::fs::metadata(&reservation.part) {
+                Ok(meta) if meta.is_file() => {
+                    let identity = match file_identity_at(&reservation.part) {
+                        Ok(Some(identity)) => identity,
+                        Ok(None) => {
+                            // Raced away: completed/cancelled, forget entry.
+                            drop_tokens.push(token.clone());
+                            continue;
+                        }
+                        Err(_) => continue, // cannot prove now: retain
+                    };
+                    if identity != reservation.identity {
+                        // Replaced by another file: retain it and the entry.
+                        continue;
+                    }
+                    match std::fs::remove_file(&reservation.part) {
+                        Ok(()) => {
+                            removed.push(reservation.part.clone());
+                            drop_tokens.push(token.clone());
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            drop_tokens.push(token.clone());
+                        }
+                        Err(_) => {} // could not remove: retain entry
+                    }
+                }
+                Ok(_) => {} // directory/other at the part path: not ours
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // Completed (part renamed onto target) or cancelled.
+                    drop_tokens.push(token.clone());
+                }
+                Err(_) => {} // metadata unavailable: retain entry
+            }
+        }
+        for token in drop_tokens {
+            journal.reservations.remove(&token);
+        }
+        removed.sort();
+        removed.dedup();
+        if journal.reservations.len() != original_len {
+            if journal.reservations.is_empty() {
+                let _ = std::fs::remove_file(&journal_path);
+            } else {
+                let _ = write_journal_locked(&journal_path, &journal);
+            }
+        }
+        removed
     }
 }
 
@@ -405,7 +712,8 @@ impl Drop for DownloadsLock {
     }
 }
 
-/// Short-lived exclusive lock serializing one index read/quarantine or save.
+/// Short-lived exclusive lock serializing one index read/quarantine, save, or
+/// reservation-journal update.
 struct IndexOpLock {
     file: File,
 }
@@ -413,6 +721,11 @@ struct IndexOpLock {
 impl IndexOpLock {
     fn try_acquire(index_path: &Path) -> Result<Self, DownloadsLockError> {
         let file = open_and_try_lock(&operation_lock_path(index_path))?;
+        Ok(Self { file })
+    }
+
+    fn acquire_blocking(index_path: &Path) -> Result<Self, DownloadsLockError> {
+        let file = open_and_lock_blocking(&operation_lock_path(index_path))?;
         Ok(Self { file })
     }
 }
@@ -423,13 +736,193 @@ impl Drop for IndexOpLock {
     }
 }
 
+/// Identity of the open file object behind `file`, used as ownership proof for
+/// staging `.part` reservations.
+///
+/// On Windows this is the volume serial number + NTFS file index from
+/// `GetFileInformationByHandle` (stable across writes and unaffected by
+/// delete/recreate name tunneling). On Unix it is device + inode. `None` means
+/// the platform/OS call could not provide an identity; callers must then treat
+/// ownership as unproven and refuse to delete or reserve.
+#[cfg(windows)]
+fn file_identity_of(file: &File) -> Option<u64> {
+    win_file_id::identity_of(file)
+}
+
+#[cfg(windows)]
+mod win_file_id {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
+        -> i32;
+    }
+
+    pub(super) fn identity_of(file: &File) -> Option<u64> {
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: `file` owns a valid open handle for the duration of the call
+        // and `info` is a valid writable BY_HANDLE_FILE_INFORMATION buffer.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        let file_index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+        Some(file_index ^ u64::from(info.volume_serial_number).rotate_left(32))
+    }
+}
+
+#[cfg(unix)]
+fn file_identity_of(file: &File) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    Some(meta.ino().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ meta.dev().rotate_left(17))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn file_identity_of(_file: &File) -> Option<u64> {
+    None
+}
+
+/// Opens the file at `path` and returns its OS identity, `Ok(None)` when it is
+/// confirmed missing (`NotFound`), or the open error.
+fn file_identity_at(path: &Path) -> std::io::Result<Option<u64>> {
+    match File::open(path) {
+        Ok(file) => Ok(file_identity_of(&file)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn next_reservation_token() -> String {
+    let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{seq}-{nanos}", std::process::id())
+}
+
+fn reservation_entry_is_consistent(token: &str, reservation: &PartReservation) -> bool {
+    !token.is_empty()
+        && reservation.token == token
+        && reservation.target.file_name().is_some()
+        && reservation.part == part_path(&reservation.target)
+}
+
+/// Reads the journal while holding the operation lock for an update
+/// (reservation append): a missing journal is empty, a corrupt journal is
+/// quarantined first (failing the update if quarantine fails), and other read
+/// errors abort instead of overwriting existing records.
+fn read_journal_for_update(journal_path: &Path) -> anyhow::Result<ReservationJournal> {
+    let bytes = match std::fs::read(journal_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReservationJournal::default());
+        }
+        Err(err) => {
+            return Err(anyhow::Error::new(err)
+                .context(format!("no se pudo leer {}", journal_path.display())));
+        }
+    };
+    match serde_json::from_slice::<ReservationJournal>(&bytes) {
+        Ok(journal) => Ok(journal),
+        Err(err) => {
+            tracing::warn!(
+                reason = %format!(
+                    "journal de reservas inválido (clase {:?}, línea {}, columna {})",
+                    err.classify(),
+                    err.line(),
+                    err.column()
+                ),
+                "journal de partes corrupto; se cuarentena"
+            );
+            match crate::config::quarantine(journal_path) {
+                Some(_) => Ok(ReservationJournal::default()),
+                None => anyhow::bail!(
+                    "no se pudo cuarentenar el journal de reservas corrupto {}",
+                    journal_path.display()
+                ),
+            }
+        }
+    }
+}
+
+/// Reads the journal for cleanup: any missing/corrupt/unreadable journal is
+/// treated as empty (quarantining corrupt bytes best-effort), so cleanup can
+/// never delete files without a valid ownership record.
+fn read_journal_for_cleanup(journal_path: &Path) -> ReservationJournal {
+    let bytes = match std::fs::read(journal_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ReservationJournal::default();
+        }
+        Err(err) => {
+            tracing::warn!(
+                reason = ?err.kind(),
+                "no se pudo leer el journal de partes; no se elimina nada"
+            );
+            return ReservationJournal::default();
+        }
+    };
+    match serde_json::from_slice::<ReservationJournal>(&bytes) {
+        Ok(journal) => journal,
+        Err(err) => {
+            tracing::warn!(
+                reason = %format!(
+                    "journal de reservas inválido (clase {:?}, línea {}, columna {})",
+                    err.classify(),
+                    err.line(),
+                    err.column()
+                ),
+                "journal de partes corrupto; se cuarentena y no se elimina nada"
+            );
+            let _ = crate::config::quarantine(journal_path);
+            ReservationJournal::default()
+        }
+    }
+}
+
+fn write_journal_locked(journal_path: &Path, journal: &ReservationJournal) -> anyhow::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(journal)
+        .context("no se pudo serializar el journal de reservas")?;
+    bytes.push(b'\n');
+    publish_bytes_atomic(journal_path, &bytes, "journal")
+}
+
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Creates a fresh sibling temp file for `target` with a per-call unique name
 /// (`create_new`, process id + monotonic sequence, retried on collision) in
 /// the same directory. `preserve_extension` keeps the final extension (tag
 /// copies) so extension-based format sniffing still works; otherwise `.tmp` is
-/// appended (index publication). Never uses a shared fixed temp name.
+/// appended (index/journal publication). Never uses a shared fixed temp name.
 fn create_unique_temp_file(
     target: &Path,
     tag: &str,
@@ -478,8 +971,8 @@ fn create_unique_temp_file(
 
 /// Writes `bytes` to a per-write unique sibling temp, fsyncs it and atomically
 /// renames it over `target`; removes only its own temp on failure.
-fn publish_index_file(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let (tmp, mut file) = create_unique_temp_file(target, "save", false)
+fn publish_bytes_atomic(target: &Path, bytes: &[u8], tag: &str) -> anyhow::Result<()> {
+    let (tmp, mut file) = create_unique_temp_file(target, tag, false)
         .with_context(|| format!("no se pudo crear un temporal para {}", target.display()))?;
     let write_result = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
@@ -628,9 +1121,10 @@ fn with_name_suffix(root: &Path, rel: &Path, suffix: &str) -> PathBuf {
 /// ` (<track_id>)`, ` (<track_id>-2)`, ` (<track_id>-3)`, ... inserted before
 /// the extension.
 ///
-/// Pure path helper for display/tests; it does **not** create or reserve
-/// anything and returns the last candidate when the bounded search is
-/// exhausted. Concurrent downloads must use [`reserve_target_path`] instead.
+/// Pure path helper for display/tests; it does **not** create, journal or
+/// reserve anything and returns the last candidate when the bounded search is
+/// exhausted. Concurrent downloads must use
+/// [`DownloadsLock::reserve_target_path`] instead.
 pub fn unique_target_path(
     root: &Path,
     rel: &Path,
@@ -660,77 +1154,6 @@ pub fn part_path(target: &Path) -> PathBuf {
     let mut name: OsString = target.as_os_str().to_os_string();
     name.push(".part");
     PathBuf::from(name)
-}
-
-fn is_orphan_part_name(name: &OsStr) -> bool {
-    let lower = name.to_string_lossy().to_ascii_lowercase();
-    lower.ends_with(".flac.part") || lower.ends_with(".m4a.part")
-}
-
-fn is_old_untracked_part(entry: &std::fs::DirEntry) -> bool {
-    let Ok(metadata) = entry.metadata() else {
-        return false;
-    };
-    let Ok(modified) = metadata.modified() else {
-        return false;
-    };
-    SystemTime::now()
-        .duration_since(modified)
-        .is_ok_and(|age| age >= ORPHAN_PART_MIN_AGE)
-}
-
-fn remove_part_file(path: &Path, removed: &mut Vec<PathBuf>) {
-    if std::fs::remove_file(path).is_ok() {
-        removed.push(path.to_path_buf());
-    }
-}
-
-fn collect_orphan_parts(root: &Path, removed: &mut Vec<PathBuf>) {
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            // Never follow or delete symlinks/junctions (avoids cycles and
-            // touching files outside the walked folder).
-            if file_type.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if file_type.is_dir() {
-                pending.push(path);
-            } else if file_type.is_file()
-                && is_orphan_part_name(&entry.file_name())
-                && is_old_untracked_part(&entry)
-            {
-                remove_part_file(&path, removed);
-            }
-        }
-    }
-}
-
-/// Implementation of [`DownloadsLock::cleanup_orphan_parts`].
-fn cleanup_orphan_parts_impl(index: &DownloadIndex, current_dir: &Path) -> Vec<PathBuf> {
-    let mut removed = Vec::new();
-    // Tracked staging paths belong to this store: remove unconditionally.
-    for entry in index.entries.values() {
-        remove_part_file(&part_path(&entry.absolute_path()), &mut removed);
-    }
-    let mut roots = BTreeSet::new();
-    roots.insert(current_dir.to_path_buf());
-    for entry in index.entries.values() {
-        roots.insert(entry.root.clone());
-    }
-    for root in roots {
-        collect_orphan_parts(&root, &mut removed);
-    }
-    removed.sort();
-    removed.dedup();
-    removed
 }
 
 fn push_text_item(tag: &mut Tag, key: ItemKey, value: &str) {
@@ -878,88 +1301,6 @@ fn save_tags_into_file(
     Ok(())
 }
 
-/// Exclusively reserves a final destination and its `.part` staging path for
-/// one download job.
-///
-/// Same suffix sequence as [`unique_target_path`]: `root.join(rel)`, then
-/// ` (<track_id>)`, ` (<track_id>-2)`, ... (bounded by
-/// [`MAX_COLLISION_ATTEMPTS`]). A candidate is accepted only when its final
-/// path does not exist (file or directory) **and** its `.part` path can be
-/// created exclusively with `create_new` (parent folders created as needed).
-/// An existing `.part` staging file therefore blocks that slot too, so two
-/// concurrent jobs mapping to the same relative name always get distinct
-/// staging files and final targets; a candidate is never returned occupied.
-///
-/// On success the returned `part` file exists (empty) and belongs to the
-/// caller until it is renamed onto `target`; cancelling removes only `part`.
-/// Invalid relative paths, exhausted suffix attempts and I/O errors return
-/// `Err`.
-pub fn reserve_target_path(
-    root: &Path,
-    rel: &Path,
-    track_id: u64,
-) -> anyhow::Result<(PathBuf, PathBuf)> {
-    reserve_target_path_with(
-        root,
-        rel,
-        track_id,
-        MAX_COLLISION_ATTEMPTS,
-        create_reserved_part,
-    )
-}
-
-fn reserve_target_path_with(
-    root: &Path,
-    rel: &Path,
-    track_id: u64,
-    max_attempts: u64,
-    create_new: impl Fn(&Path) -> std::io::Result<File>,
-) -> anyhow::Result<(PathBuf, PathBuf)> {
-    let base = root.join(rel);
-    if rel.file_name().is_none() || rel.file_stem().is_none() {
-        anyhow::bail!(
-            "nombre de archivo inválido para reservar descarga: {}",
-            rel.display()
-        );
-    }
-    let max_attempts = max_attempts.max(1);
-    for slot in 1..=max_attempts {
-        let target = if slot == 1 {
-            base.clone()
-        } else {
-            with_name_suffix(root, rel, &collision_suffix(track_id, slot - 1))
-        };
-        // An existing final destination (file or directory) is never reused.
-        // Metadata failures other than confirmed absence abort instead of
-        // assuming the candidate is free and risking an occupied candidate.
-        match std::fs::metadata(&target) {
-            Ok(_) => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(anyhow::Error::new(err)
-                    .context(format!("no se pudo comprobar {}", target.display())));
-            }
-        }
-        let part = part_path(&target);
-        match create_new(&part) {
-            Ok(file) => {
-                drop(file);
-                return Ok((target, part));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(anyhow::Error::new(err)
-                    .context(format!("no se pudo reservar {}", part.display())));
-            }
-        }
-    }
-    anyhow::bail!(
-        "no se encontró un destino libre para {} tras {} intentos",
-        base.display(),
-        max_attempts
-    )
-}
-
 /// Creates parent folders and the exclusive empty `.part` staging file.
 fn create_reserved_part(part: &Path) -> std::io::Result<File> {
     if let Some(parent) = part.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -974,6 +1315,8 @@ mod tests {
     use crate::api::models::{Album, ArtistRef};
     use lofty::file::TaggedFile;
     use lofty::tag::Accessor as _;
+    use std::collections::BTreeSet;
+    use std::time::Duration;
 
     fn write_file(path: &Path, bytes: &[u8]) {
         if let Some(parent) = path.parent() {
@@ -1088,7 +1431,19 @@ mod tests {
     }
 
     fn old_age() -> Duration {
-        ORPHAN_PART_MIN_AGE + Duration::from_secs(60)
+        Duration::from_secs(72 * 60 * 60)
+    }
+
+    fn read_test_journal(journal_path: &Path) -> ReservationJournal {
+        match std::fs::read(journal_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ReservationJournal::default(),
+            Err(err) => panic!("journal read failed: {err}"),
+        }
+    }
+
+    fn write_test_journal(journal_path: &Path, journal: &ReservationJournal) {
+        write_file(journal_path, &serde_json::to_vec_pretty(journal).unwrap());
     }
 
     fn test_downloads_lock(index_path: &Path) -> DownloadsLock {
@@ -1533,41 +1888,61 @@ mod tests {
         let root_b = base.join("root-b");
         let current = base.join("current");
         let index_path = base.join("config").join("downloads.json");
+        let lock = test_downloads_lock(&index_path);
 
+        // Index entries alone never grant cleanup ownership over a `.part` path.
         let mut index = DownloadIndex::default();
         let entry_a = entry(1, &root_a, "Artist/Album/01 - A.flac");
         let entry_b = entry(2, &root_b, "Other/02 - B.m4a");
         let entry_raw = entry(4, &root_a, "Artist/Album/raw");
-        let entry_missing = entry(3, &base.join("missing-root"), "Ghost/03 - C.flac");
         write_file(&entry_a.absolute_path(), b"audio-a");
         write_file(&entry_b.absolute_path(), b"audio-b");
-        for e in [&entry_a, &entry_b, &entry_raw, &entry_missing] {
+        for e in [&entry_a, &entry_b, &entry_raw] {
             index.insert(e.clone());
         }
+        assert_eq!(index.entries.len(), 3);
 
-        // Indexed entries' own `.part` files (including a no-extension name).
-        let part_a = part_path(&entry_a.absolute_path());
-        let part_b = part_path(&entry_b.absolute_path());
-        let part_raw = part_path(&entry_raw.absolute_path());
-        write_file(&part_a, b"partial-a");
-        write_file(&part_b, b"partial-b");
-        write_file(&part_raw, b"partial-raw");
+        // Owned reservations created through the store API in several roots.
+        let (owned_target_a, owned_part_a) = lock
+            .reserve_target_path(&root_a, Path::new("Artist/Album/04 - Owned.flac"), 4)
+            .unwrap();
+        let (owned_target_b, owned_part_b) = lock
+            .reserve_target_path(&root_b, Path::new("Other/05 - Owned.m4a"), 5)
+            .unwrap();
+        let (owned_target_c, owned_part_c) = lock
+            .reserve_target_path(&current, Path::new("Incoming/06 - Owned.flac"), 6)
+            .unwrap();
+        std::fs::write(&owned_part_a, b"partial-a").unwrap();
+        std::fs::write(&owned_part_b, b"partial-b").unwrap();
+        std::fs::write(&owned_part_c, b"partial-c").unwrap();
+        assert!(!owned_target_a.exists());
+        assert!(!owned_target_b.exists());
+        assert!(!owned_target_c.exists());
 
-        // Orphan parts found by walking the entry roots (older than the age threshold).
-        let root_a_stale_flac = root_a.join("Artist").join("Album").join("stale.flac.part");
-        let root_a_stale_m4a = root_a.join("Artist").join("stale.m4a.part");
-        let root_a_upper = root_a.join("UPPER.FLAC.PART");
-        let root_b_stale = root_b.join("stale.flac.part");
-        for path in [
-            &root_a_stale_flac,
-            &root_a_stale_m4a,
-            &root_a_upper,
-            &root_b_stale,
-        ] {
-            write_old_file(path, b"orphan", old_age());
+        // Unregistered files matching the old recursive suffix scan, plus the
+        // indexed tracks' own derived `.part` paths, must all survive.
+        let foreign_root_a = [
+            part_path(&entry_a.absolute_path()),
+            part_path(&entry_raw.absolute_path()),
+            root_a.join("Artist").join("Album").join("stale.flac.part"),
+            root_a.join("Artist").join("stale.m4a.part"),
+            root_a.join("UPPER.FLAC.PART"),
+        ];
+        let foreign_root_b = [
+            part_path(&entry_b.absolute_path()),
+            root_b.join("stale.m4a.part"),
+        ];
+        let cur_top = current.join("download.flac.part");
+        let cur_deep = current.join("nested").join("deeper").join("song.m4a.part");
+        for path in foreign_root_a
+            .iter()
+            .chain(foreign_root_b.iter())
+            .chain([&cur_top, &cur_deep])
+        {
+            write_old_file(path, b"foreign staging", old_age());
         }
 
-        // Unrelated files under the roots must stay untouched.
+        // Unrelated files under the roots and current_dir stay untouched.
         let kept_root_a = [
             root_a.join("Artist").join("keep.wav.part"),
             root_a.join("notes.part"),
@@ -1581,13 +1956,6 @@ mod tests {
         for path in kept_root_a.iter().chain(kept_root_b.iter()) {
             write_file(path, b"keep");
         }
-
-        // Orphan parts and unrelated files under `current_dir`.
-        let cur_top = current.join("download.flac.part");
-        let cur_deep = current.join("nested").join("deeper").join("song.m4a.part");
-        write_old_file(&cur_top, b"orphan", old_age());
-        write_old_file(&cur_deep, b"orphan", old_age());
-
         let kept_current = [
             current.join("nested").join("clip.wav.part"),
             current.join("notes.part"),
@@ -1605,63 +1973,76 @@ mod tests {
         std::fs::write(&inside_dir, b"keep").unwrap();
 
         let mut expected = vec![
-            part_a.clone(),
-            part_b.clone(),
-            part_raw.clone(),
-            root_a_stale_flac.clone(),
-            root_a_stale_m4a.clone(),
-            root_a_upper.clone(),
-            root_b_stale.clone(),
-            cur_top.clone(),
-            cur_deep.clone(),
+            owned_part_a.clone(),
+            owned_part_b.clone(),
+            owned_part_c.clone(),
         ];
         expected.sort();
 
-        let lock = test_downloads_lock(&index_path);
-        let removed = lock.cleanup_orphan_parts(&index, &current);
+        let removed = lock.cleanup_orphan_parts();
         assert_eq!(removed, expected);
 
         for path in &removed {
             assert!(!path.exists(), "{} must be removed", path.display());
         }
-        for path in kept_root_a
+        assert!(!owned_target_a.exists());
+        assert!(!owned_target_b.exists());
+        assert!(!owned_target_c.exists());
+        for path in foreign_root_a
             .iter()
+            .chain(foreign_root_b.iter())
+            .chain([&cur_top, &cur_deep])
+            .chain(kept_root_a.iter())
             .chain(kept_root_b.iter())
             .chain(kept_current.iter())
         {
             assert!(path.is_file(), "{} must be kept", path.display());
         }
+        assert_eq!(std::fs::read(&cur_top).unwrap(), b"foreign staging");
         assert!(dir_like.is_dir());
         assert!(inside_dir.is_file());
+        assert!(
+            !parts_journal_path(&index_path).exists(),
+            "journal must be removed once its reservations are cleaned"
+        );
+        assert!(temp_leftovers(&base.join("config")).is_empty());
     }
 
     #[test]
     fn cleanup_orphan_parts_ignores_missing_dirs_and_directories_named_like_parts() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
-        let missing_current = base.join("does-not-exist");
         let index_path = base.join("config").join("downloads.json");
-        let mut index = DownloadIndex::default();
-        index.insert(entry(9, &base.join("absent-root"), "A/B/09 - Ghost.flac"));
         let lock = test_downloads_lock(&index_path);
-        assert!(
-            lock.cleanup_orphan_parts(&index, &missing_current)
-                .is_empty()
-        );
+
+        // No journal yet: cleanup is a no-op and needs no download dirs.
+        assert!(lock.cleanup_orphan_parts().is_empty());
 
         let current = base.join("current");
         let dir_like = current.join("folder.flac.part");
         std::fs::create_dir_all(&dir_like).unwrap();
         let nested_keep = dir_like.join("notes.txt");
         std::fs::write(&nested_keep, b"keep").unwrap();
-        let real_part = current.join("real.flac.part");
-        write_old_file(&real_part, b"part", old_age());
-
-        let removed = lock.cleanup_orphan_parts(&index, &current);
-        assert_eq!(removed, vec![real_part.clone()]);
-        assert!(!real_part.exists());
+        let foreign_part = current.join("real.flac.part");
+        write_old_file(&foreign_part, b"foreign part", old_age());
+        assert!(lock.cleanup_orphan_parts().is_empty());
         assert!(dir_like.is_dir());
         assert!(nested_keep.is_file());
+        assert!(foreign_part.is_file());
+
+        // A reservation whose part disappeared (completed rename or cancel) is
+        // forgotten without touching the final file or foreign files.
+        let root = base.join("root");
+        let (target, part) = lock
+            .reserve_target_path(&root, Path::new("A/09 - Ghost.flac"), 9)
+            .unwrap();
+        std::fs::remove_file(&part).unwrap();
+        write_file(&target, b"completed audio");
+        assert!(lock.cleanup_orphan_parts().is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), b"completed audio");
+        assert!(foreign_part.is_file());
+        assert!(!parts_journal_path(&index_path).exists());
+        assert!(temp_leftovers(&base.join("config")).is_empty());
     }
 
     #[test]
@@ -1671,62 +2052,218 @@ mod tests {
         let root = base.join("root");
         let current = base.join("current");
         let index_path = base.join("config").join("downloads.json");
+        let lock = test_downloads_lock(&index_path);
 
-        let mut index = DownloadIndex::default();
         let tracked = entry(1, &root, "Artist/Album/01 - Track.flac");
-        index.insert(tracked.clone());
-        let tracked_part = part_path(&tracked.absolute_path());
-        write_file(&tracked_part, b"fresh tracked part");
+        let (owned_target, owned_part) = lock
+            .reserve_target_path(&root, Path::new("Artist/Album/01 - Track.flac"), 1)
+            .unwrap();
+        assert_eq!(owned_target, tracked.absolute_path());
+        write_file(&owned_part, b"owned partial download");
 
-        // Untracked fresh suffix matches (recent mtime) are preserved.
+        // Unregistered files matching the old recursive suffix scan survive
+        // regardless of age, case, or location (current_dir / entry roots).
         let fresh_flac = current.join("fresh.flac.part");
         let fresh_m4a = root.join("fresh.m4a.part");
         let fresh_upper = current.join("nested").join("FRESH.FLAC.PART");
         for path in [&fresh_flac, &fresh_m4a, &fresh_upper] {
-            write_file(path, b"fresh untracked");
+            write_file(path, b"foreign fresh staging");
         }
-        // A future timestamp is never considered abandoned.
         let future = current.join("future.flac.part");
         write_file_with_mtime(
             &future,
-            b"future",
+            b"foreign future staging",
             SystemTime::now() + Duration::from_secs(3600),
         );
-
-        // Untracked matches older than ORPHAN_PART_MIN_AGE are reclaimed.
         let old_flac = current.join("old.flac.part");
         let old_m4a = root.join("old.m4a.part");
-        write_old_file(&old_flac, b"old untracked", old_age());
-        write_old_file(&old_m4a, b"old untracked", old_age());
-
-        // Unrelated .part files stay even when old.
+        write_old_file(&old_flac, b"foreign old staging", old_age());
+        write_old_file(&old_m4a, b"foreign old staging", old_age());
         let old_notes = current.join("notes.part");
         let old_wav = root.join("clip.wav.part");
         write_old_file(&old_notes, b"notes", old_age());
         write_old_file(&old_wav, b"wav", old_age());
 
-        let lock = test_downloads_lock(&index_path);
-        let mut expected = vec![tracked_part.clone(), old_flac.clone(), old_m4a.clone()];
-        expected.sort();
-        let removed = lock.cleanup_orphan_parts(&index, &current);
-        assert_eq!(removed, expected);
-
-        assert!(
-            !tracked_part.exists(),
-            "tracked entry part is owned and removed regardless of age"
-        );
-        assert!(!old_flac.exists());
-        assert!(!old_m4a.exists());
+        let removed = lock.cleanup_orphan_parts();
+        assert_eq!(removed, vec![owned_part.clone()]);
+        assert!(!owned_part.exists(), "owned reserved part must be removed");
+        assert!(!owned_target.exists());
         for kept in [
             &fresh_flac,
             &fresh_m4a,
             &fresh_upper,
             &future,
+            &old_flac,
+            &old_m4a,
             &old_notes,
             &old_wav,
         ] {
             assert!(kept.is_file(), "{} must be preserved", kept.display());
         }
+        assert!(temp_leftovers(&base.join("config")).is_empty());
+    }
+
+    #[test]
+    fn cleanup_orphan_parts_retains_replaced_parts_and_corrupt_journal_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("root");
+        let current = base.join("current");
+        let index_path = base.join("config").join("downloads.json");
+        let lock = test_downloads_lock(&index_path);
+        let journal_path = parts_journal_path(&index_path);
+        assert_eq!(
+            journal_path,
+            base.join("config").join("downloads.json.parts.json")
+        );
+
+        let (_, replaced_part) = lock
+            .reserve_target_path(&root, Path::new("A/01 - Replaced.flac"), 1)
+            .unwrap();
+        let (_, healthy_part) = lock
+            .reserve_target_path(&root, Path::new("A/02 - Healthy.flac"), 2)
+            .unwrap();
+
+        // Simulate another process replacing the reserved staging pathname.
+        std::fs::remove_file(&replaced_part).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&replaced_part, b"foreign replacement bytes").unwrap();
+
+        let removed = lock.cleanup_orphan_parts();
+        assert_eq!(removed, vec![healthy_part.clone()]);
+        assert!(!healthy_part.exists());
+        assert!(
+            replaced_part.is_file(),
+            "replaced file must be retained: ownership identity no longer matches"
+        );
+        assert_eq!(
+            std::fs::read(&replaced_part).unwrap(),
+            b"foreign replacement bytes"
+        );
+        // The unproven entry stays in the journal; no arbitrary deletion.
+        let journal = read_test_journal(&journal_path);
+        assert_eq!(journal.reservations.len(), 1);
+        assert!(
+            journal
+                .reservations
+                .values()
+                .any(|r| r.part == replaced_part && r.track_id == 1)
+        );
+
+        // Corrupt journal: quarantine it and delete nothing, even old suffix matches.
+        std::fs::write(&journal_path, b"{not a valid journal").unwrap();
+        let victim_a = current.join("victim.flac.part");
+        let victim_b = root.join("victim.m4a.part");
+        write_old_file(&victim_a, b"victim-a", old_age());
+        write_old_file(&victim_b, b"victim-b", old_age());
+        assert!(lock.cleanup_orphan_parts().is_empty());
+        assert!(replaced_part.is_file());
+        assert!(victim_a.is_file());
+        assert!(victim_b.is_file());
+        let corrupt_journal = sibling_with_suffix(&journal_path, ".corrupt");
+        assert_eq!(
+            std::fs::read(&corrupt_journal).unwrap(),
+            b"{not a valid journal"
+        );
+        assert!(!journal_path.exists());
+
+        // A fresh reservation after recovery is tracked and cleaned normally.
+        let (_, fresh_part) = lock
+            .reserve_target_path(&root, Path::new("A/03 - Fresh.flac"), 3)
+            .unwrap();
+        assert_eq!(lock.cleanup_orphan_parts(), vec![fresh_part.clone()]);
+        assert!(!fresh_part.exists());
+        assert!(victim_a.is_file());
+        assert!(victim_b.is_file());
+    }
+
+    #[test]
+    fn cleanup_orphan_parts_rejects_tampered_journal_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let current = base.join("current");
+        let index_path = base.join("config").join("downloads.json");
+        let journal_path = parts_journal_path(&index_path);
+        let lock = test_downloads_lock(&index_path);
+
+        let victim = current.join("evil.flac.part");
+        write_file(&victim, b"victim bytes");
+        let victim_identity = file_identity_at(&victim).unwrap().unwrap();
+        let victim_target = current.join("evil.flac");
+
+        // 1) Wrong identity: looks like a reservation but proof does not match.
+        // 2) Matching identity but inconsistent part/target pair.
+        // 3) Key/token mismatch.
+        let mut journal = ReservationJournal::default();
+        journal.reservations.insert(
+            "evil-identity".into(),
+            PartReservation {
+                token: "evil-identity".into(),
+                track_id: 1,
+                target: victim_target.clone(),
+                part: victim.clone(),
+                identity: victim_identity ^ 0x55AA,
+            },
+        );
+        journal.reservations.insert(
+            "evil-pair".into(),
+            PartReservation {
+                token: "evil-pair".into(),
+                track_id: 2,
+                target: current.join("other.flac"),
+                part: victim.clone(),
+                identity: victim_identity,
+            },
+        );
+        journal.reservations.insert(
+            "evil-token".into(),
+            PartReservation {
+                token: "different-token".into(),
+                track_id: 3,
+                target: victim_target.clone(),
+                part: victim.clone(),
+                identity: victim_identity,
+            },
+        );
+        write_test_journal(&journal_path, &journal);
+
+        assert!(lock.cleanup_orphan_parts().is_empty());
+        assert!(
+            victim.is_file(),
+            "tampered journal must never delete arbitrary files"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim bytes");
+        assert!(!victim_target.exists());
+        assert_eq!(read_test_journal(&journal_path).reservations.len(), 3);
+        assert!(temp_leftovers(&base.join("config")).is_empty());
+    }
+
+    #[test]
+    fn reserve_target_path_removes_part_when_journal_cannot_be_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let index_path = base.join("config").join("downloads.json");
+        let lock = test_downloads_lock(&index_path);
+        let journal_path = parts_journal_path(&index_path);
+        // Unusable journal path: a directory where the journal file should be.
+        std::fs::create_dir_all(&journal_path).unwrap();
+        let keep = journal_path.join("keep.txt");
+        std::fs::write(&keep, b"keep").unwrap();
+
+        let root = base.join("music");
+        let rel = PathBuf::from("A").join("01 - Song.flac");
+        let err = lock.reserve_target_path(&root, &rel, 5).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("registrar"),
+            "unexpected error: {err:#}"
+        );
+        let part = root.join("A").join("01 - Song.flac.part");
+        assert!(
+            !part.exists(),
+            "staging part must be removed when its reservation cannot be recorded"
+        );
+        assert!(keep.is_file());
+        assert!(temp_leftovers(&base.join("config")).is_empty());
     }
 
     #[test]
@@ -2665,13 +3202,15 @@ mod tests {
     #[test]
     fn reserve_target_path_reserves_distinct_staging_and_target_paths() {
         let dir = tempfile::tempdir().unwrap();
+        let index_path = dir.path().join("config").join("downloads.json");
+        let lock = test_downloads_lock(&index_path);
         let root = dir.path().join("music");
         let rel = PathBuf::from("Artist")
             .join("Album")
             .join("01 - Title.flac");
         let folder = root.join("Artist").join("Album");
 
-        let (target1, part1) = reserve_target_path(&root, &rel, 42).unwrap();
+        let (target1, part1) = lock.reserve_target_path(&root, &rel, 42).unwrap();
         assert_eq!(target1, folder.join("01 - Title.flac"));
         assert_eq!(part1, folder.join("01 - Title.flac.part"));
         assert!(!target1.exists());
@@ -2679,7 +3218,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&part1).unwrap().len(), 0);
 
         // Existing `.part` blocks the candidate even without a final target.
-        let (target2, part2) = reserve_target_path(&root, &rel, 42).unwrap();
+        let (target2, part2) = lock.reserve_target_path(&root, &rel, 42).unwrap();
         assert_eq!(target2, folder.join("01 - Title (42).flac"));
         assert_eq!(part2, folder.join("01 - Title (42).flac.part"));
         assert!(part2.is_file());
@@ -2688,7 +3227,7 @@ mod tests {
 
         // Existing final destination blocks its slot; occupied `.part` blocks next.
         write_file(&target1, b"published");
-        let (target3, part3) = reserve_target_path(&root, &rel, 42).unwrap();
+        let (target3, part3) = lock.reserve_target_path(&root, &rel, 42).unwrap();
         assert_eq!(target3, folder.join("01 - Title (42-2).flac"));
         assert_eq!(part3, folder.join("01 - Title (42-2).flac.part"));
         assert!(part3.is_file());
@@ -2696,43 +3235,68 @@ mod tests {
 
         // Publishing (part -> target) keeps all previously claimed names busy.
         std::fs::rename(&part3, &target3).unwrap();
-        let (target4, part4) = reserve_target_path(&root, &rel, 42).unwrap();
+        let (target4, part4) = lock.reserve_target_path(&root, &rel, 42).unwrap();
         assert_eq!(target4, folder.join("01 - Title (42-3).flac"));
         assert_eq!(part4, folder.join("01 - Title (42-3).flac.part"));
         assert!(part4.is_file());
 
         // Names without an extension still get a suffixed sibling.
         let raw_rel = PathBuf::from("raw").join("song");
-        let (raw_target, raw_part) = reserve_target_path(&root, &raw_rel, 7).unwrap();
+        let (raw_target, raw_part) = lock.reserve_target_path(&root, &raw_rel, 7).unwrap();
         assert_eq!(raw_target, root.join("raw").join("song"));
         assert_eq!(raw_part, root.join("raw").join("song.part"));
         assert!(raw_part.is_file());
-        let (raw_target2, raw_part2) = reserve_target_path(&root, &raw_rel, 7).unwrap();
+        let (raw_target2, raw_part2) = lock.reserve_target_path(&root, &raw_rel, 7).unwrap();
         assert_eq!(raw_target2, root.join("raw").join("song (7)"));
         assert_eq!(raw_part2, root.join("raw").join("song (7).part"));
         assert!(raw_part2.is_file());
+
+        // Every reservation is recorded in the profile journal with its proof.
+        let journal = read_test_journal(&parts_journal_path(&index_path));
+        assert_eq!(journal.reservations.len(), 6);
+        for (token, reservation) in &journal.reservations {
+            assert_eq!(token, &reservation.token);
+            assert_eq!(reservation.part, part_path(&reservation.target));
+        }
+        assert!(
+            journal
+                .reservations
+                .values()
+                .any(|r| r.target == target1 && r.track_id == 42)
+        );
+        assert!(
+            journal
+                .reservations
+                .values()
+                .any(|r| r.target == raw_target2 && r.track_id == 7)
+        );
     }
 
     #[test]
     fn reserve_target_path_concurrent_jobs_get_distinct_paths() {
         let dir = tempfile::tempdir().unwrap();
+        let index_path = dir.path().join("config").join("downloads.json");
+        let lock = test_downloads_lock(&index_path);
         let root = dir.path().to_path_buf().join("music");
         let rel = PathBuf::from("Same").join("01 - Collision.flac");
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let mut handles = Vec::new();
-        for _ in 0..4 {
-            let root = root.clone();
-            let rel = rel.clone();
-            let barrier = barrier.clone();
-            handles.push(std::thread::spawn(move || {
-                barrier.wait();
-                reserve_target_path(&root, &rel, 9).unwrap()
-            }));
-        }
-        let results: Vec<(PathBuf, PathBuf)> = handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .collect();
+        let results: Vec<(PathBuf, PathBuf)> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let root = &root;
+                let rel = &rel;
+                let lock = &lock;
+                let barrier = barrier.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    lock.reserve_target_path(root, rel, 9).unwrap()
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
         let targets: BTreeSet<PathBuf> = results.iter().map(|(target, _)| target.clone()).collect();
         let parts: BTreeSet<PathBuf> = results.iter().map(|(_, part)| part.clone()).collect();
         assert_eq!(targets.len(), results.len(), "targets must be distinct");
@@ -2744,41 +3308,207 @@ mod tests {
             assert_eq!(std::fs::metadata(part).unwrap().len(), 0);
             assert_eq!(part_path(target), *part);
         }
+        let journal = read_test_journal(&parts_journal_path(&index_path));
+        assert_eq!(journal.reservations.len(), 4);
     }
 
     #[test]
     fn reserve_target_path_reports_exhaustion_io_errors_and_invalid_paths() {
         let dir = tempfile::tempdir().unwrap();
+        let index_path = dir.path().join("config").join("downloads.json");
+        let lock = test_downloads_lock(&index_path);
         let root = dir.path().join("music");
         let rel = PathBuf::from("A").join("01 - Song.flac");
 
-        let err = reserve_target_path_with(&root, &rel, 5, 3, |_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "occupied",
-            ))
-        })
-        .unwrap_err();
+        let err = lock
+            .reserve_target_path_with(&root, &rel, 5, 3, |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "occupied",
+                ))
+            })
+            .unwrap_err();
         assert!(
             err.to_string().contains("no se encontró un destino libre"),
             "unexpected error: {err}"
         );
 
-        let err = reserve_target_path_with(&root, &rel, 5, MAX_COLLISION_ATTEMPTS, |part| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("denied {}", part.display()),
-            ))
-        })
-        .unwrap_err();
+        let err = lock
+            .reserve_target_path_with(&root, &rel, 5, MAX_COLLISION_ATTEMPTS, |part| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("denied {}", part.display()),
+                ))
+            })
+            .unwrap_err();
         assert!(err.to_string().contains("no se pudo reservar"), "{err}");
         assert!(format!("{err:#}").contains("denied"));
 
-        assert!(reserve_target_path(&root, Path::new(""), 5).is_err());
+        assert!(lock.reserve_target_path(&root, Path::new(""), 5).is_err());
 
         let blocked_root = dir.path().join("blocked-root");
         std::fs::write(&blocked_root, b"file").unwrap();
-        assert!(reserve_target_path_with(&blocked_root, &rel, 5, 1, create_reserved_part).is_err());
+        assert!(
+            lock.reserve_target_path_with(&blocked_root, &rel, 5, 1, create_reserved_part)
+                .is_err()
+        );
         assert_eq!(std::fs::read(&blocked_root).unwrap(), b"file");
+        assert!(!parts_journal_path(&index_path).exists());
+    }
+
+    #[test]
+    fn reserve_target_path_rechecks_final_after_acquiring_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_path = dir.path().join("config").join("downloads.json");
+        let lock = test_downloads_lock(&index_path);
+        let root = dir.path().join("music");
+        let rel = PathBuf::from("Artist")
+            .join("Album")
+            .join("01 - Title.flac");
+        let folder = root.join("Artist").join("Album");
+        let base_target = folder.join("01 - Title.flac");
+        let base_part = folder.join("01 - Title.flac.part");
+
+        let hook_calls: std::cell::RefCell<Vec<(PathBuf, PathBuf)>> =
+            std::cell::RefCell::new(Vec::new());
+        let (target, part) = lock
+            .reserve_target_path_hooked(
+                &root,
+                &rel,
+                42,
+                MAX_COLLISION_ATTEMPTS,
+                create_reserved_part,
+                |path| std::fs::metadata(path),
+                |seen_target, seen_part| {
+                    let first_call = {
+                        let mut calls = hook_calls.borrow_mut();
+                        calls.push((seen_target.to_path_buf(), seen_part.to_path_buf()));
+                        calls.len() == 1
+                    };
+                    if first_call {
+                        // Another job publishes its completed download between
+                        // our initial check and the post-acquire recheck. Its
+                        // `.part` vanished via rename, which is why our
+                        // `create_new` on the same base staging path succeeded.
+                        std::fs::write(seen_target, b"other job completed audio").unwrap();
+                    }
+                },
+            )
+            .unwrap();
+
+        assert_eq!(target, folder.join("01 - Title (42).flac"));
+        assert_eq!(part, folder.join("01 - Title (42).flac.part"));
+        let calls = hook_calls.into_inner();
+        assert_eq!(
+            calls.len(),
+            2,
+            "base candidate and suffixed candidate tried"
+        );
+        assert_eq!(calls[0], (base_target.clone(), base_part.clone()));
+        assert_eq!(calls[1], (target.clone(), part.clone()));
+
+        assert!(
+            !base_part.exists(),
+            "the losing reservation's own staging part must be removed"
+        );
+        assert_eq!(
+            std::fs::read(&base_target).unwrap(),
+            b"other job completed audio",
+            "the other job's published final file must not be replaced"
+        );
+        assert!(part.is_file());
+        assert!(!target.exists());
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 0);
+
+        let journal = read_test_journal(&parts_journal_path(&index_path));
+        assert_eq!(journal.reservations.len(), 1);
+        let entry = journal.reservations.values().next().unwrap();
+        assert_eq!(entry.target, target);
+        assert_eq!(entry.part, part);
+        assert_eq!(entry.track_id, 42);
+    }
+
+    #[test]
+    fn reserve_target_path_post_acquire_inspection_error_removes_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_path = dir.path().join("config").join("downloads.json");
+        let lock = test_downloads_lock(&index_path);
+        let root = dir.path().join("music");
+        let rel = PathBuf::from("Artist")
+            .join("Album")
+            .join("01 - Title.flac");
+        let base_part = root
+            .join("Artist")
+            .join("Album")
+            .join("01 - Title.flac.part");
+        let base_target = root.join("Artist").join("Album").join("01 - Title.flac");
+
+        let inspections = std::cell::Cell::new(0usize);
+        let err = lock
+            .reserve_target_path_hooked(
+                &root,
+                &rel,
+                7,
+                4,
+                create_reserved_part,
+                |_path| {
+                    let call = inspections.get();
+                    inspections.set(call + 1);
+                    if call == 0 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "absent initially",
+                        ))
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "inspection denied after acquire",
+                        ))
+                    }
+                },
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert_eq!(inspections.get(), 2);
+        assert!(err.to_string().contains("no se pudo comprobar"), "{err}");
+        assert!(format!("{err:#}").contains("inspection denied after acquire"));
+        assert!(
+            !base_part.exists(),
+            "owned part must be removed when the post-acquire inspection fails"
+        );
+        assert!(!base_target.exists());
+        assert!(
+            !parts_journal_path(&index_path).exists(),
+            "failed reservation must not be journaled"
+        );
+    }
+
+    #[test]
+    fn load_returns_error_when_quarantine_fails_and_preserves_corrupt_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_path = dir.path().join("downloads.json");
+        let corrupt_path = dir.path().join("downloads.json.corrupt");
+        let payload = b"{corrupt bytes that must survive";
+        std::fs::write(&index_path, payload).unwrap();
+        // Unusable quarantine destination: a directory with content.
+        std::fs::create_dir_all(&corrupt_path).unwrap();
+        let keep = corrupt_path.join("keep.txt");
+        std::fs::write(&keep, b"keep").unwrap();
+
+        for _ in 0..2 {
+            let err = DownloadIndex::load(&index_path).unwrap_err();
+            assert!(
+                matches!(err, DownloadLoadError::Quarantine),
+                "expected Quarantine error, got {err:?}"
+            );
+            assert_eq!(
+                std::fs::read(&index_path).unwrap(),
+                payload,
+                "corrupt index bytes must remain intact when quarantine fails"
+            );
+            assert!(corrupt_path.is_dir());
+            assert!(keep.is_file());
+        }
+        assert!(temp_leftovers(dir.path()).is_empty());
     }
 }
