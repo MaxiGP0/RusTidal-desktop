@@ -65,7 +65,7 @@ const UNEXPECTED_CLOSE_MESSAGE: &str = "mpv closed unexpectedly";
 /// Origen de una pista: stream de TIDAL (URLs directas o FLAC multiparte) o
 /// archivo local (descargas / reproducción local).
 #[allow(dead_code)] // Lo construye el controlador de reproducción (Task 10).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PlaySource {
     Stream(StreamInfo),
     Local(PathBuf),

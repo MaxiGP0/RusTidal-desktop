@@ -336,6 +336,15 @@ pub enum LoginUiState {
     Failed(String),
 }
 
+/// Pending confirmation before deleting an indexed download from the track
+/// menu. The destructive worker command is only dispatched after the user
+/// confirms in the modal; Cancel/Esc clears it without side effects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadRemovalConfirm {
+    pub track_id: u64,
+    pub title: String,
+}
+
 /// State of the downloads subsystem in the UI: the worker-maintained index,
 /// active/terminal jobs, the worker command handle, list filter text and the
 /// worker event receiver/error (Task 19; the Downloads view consumes this in
@@ -358,6 +367,8 @@ pub struct DownloadsUiState {
     /// True once the worker reported `Unavailable` (or its channel closed
     /// unexpectedly); downloads are read-only/unavailable until restart.
     pub unavailable: bool,
+    /// Confirmation dialog state for removing a downloaded track.
+    pub pending_removal: Option<DownloadRemovalConfirm>,
 }
 
 /// Maps an in-flight request id to the view that issued it. Later tasks add
@@ -377,9 +388,12 @@ pub enum PendingKind {
     PrefetchNext {
         track_id: u64,
     },
-    /// `ResolveStream` requested by the download worker (`DownloadEvent::NeedStream`).
+    /// `ResolveStream` requested by the download worker (`DownloadEvent::NeedStream`);
+    /// `attempt` is echoed back on `DownloadCmd::StreamResolved` so the worker
+    /// can reject responses from a superseded job attempt.
     DownloadStream {
         track_id: u64,
+        attempt: u64,
     },
     /// `Lyrics` for the now-playing track (`request_lyrics_for_current`).
     Lyrics {
@@ -402,7 +416,7 @@ pub enum PendingKind {
         artist_id: u64,
         follow: bool,
     },
-    /// `Search` for `kind` on `query`; `append` is true for `Cargar más`
+    /// `Search` for `kind` on `query`; `append` is true for `Cargar mÃ¡s`
     /// continuation pages and false for a fresh first page.
     Search {
         kind: SearchKind,
@@ -645,6 +659,13 @@ pub struct PlaybackUi {
     pub duration: f64,
     pub volume: u8,
     pub prefetched: Option<(u64, StreamInfo)>,
+    /// Exact source submitted with the last accepted `SetNext` (stream URL set
+    /// or local downloaded path), paired with the quality snapshot stored in
+    /// `prefetched`. Gapless EOF / media-error adoption uses this snapshot
+    /// verbatim instead of re-reading the current downloads index, so a
+    /// download completing or being removed before adoption never rewrites
+    /// what mpv actually has queued.
+    pub prefetched_source: Option<PlaySource>,
     pub current_source: Option<PlaySource>,
     pub resume_at: Option<f64>,
     pub consecutive_failures: u8,
@@ -683,6 +704,7 @@ impl Default for PlaybackUi {
             duration: 0.0,
             volume: 0,
             prefetched: None,
+            prefetched_source: None,
             current_source: None,
             resume_at: None,
             consecutive_failures: 0,
@@ -714,7 +736,7 @@ pub fn on_stream_failure(queue: &mut Queue, consecutive_failures: &mut u8) -> Ne
 /// Synthetic stream descriptor for a downloaded track: `urls` is intentionally
 /// empty because the playback source is always `PlaySource::Local` resolved
 /// from the entry's own root. Keeps the existing quality badge formatting
-/// (`FLAC 24-bit · 96 kHz` / `AAC 320`) working for offline playback.
+/// (`FLAC 24-bit Â· 96 kHz` / `AAC 320`) working for offline playback.
 fn synthetic_stream_info(entry: &DownloadEntry) -> StreamInfo {
     StreamInfo {
         urls: Vec::new(),
@@ -1508,7 +1530,9 @@ impl App {
                     self.toast(ToastLevel::Info, message);
                 }
             }
-            DownloadEvent::NeedStream { track_id } => self.handle_download_need_stream(track_id),
+            DownloadEvent::NeedStream { track_id, attempt } => {
+                self.handle_download_need_stream(track_id, attempt)
+            }
             DownloadEvent::Completed(entry) => {
                 self.downloads.jobs.remove(&entry.track_id);
                 let message = i18n::strings(self.lang).download_completed.to_owned();
@@ -1523,27 +1547,46 @@ impl App {
                 self.downloads.unavailable = true;
                 self.downloads.error = Some(message.clone());
                 self.downloads.handle = None;
+                self.downloads.pending_removal = None;
+                // No active job can settle without a worker.
+                for (_title, state) in self.downloads.jobs.values_mut() {
+                    if !matches!(
+                        state,
+                        DownloadJobState::Failed(_) | DownloadJobState::Cancelled
+                    ) {
+                        *state = DownloadJobState::Failed(String::new());
+                    }
+                }
                 self.toast(ToastLevel::Error, message);
             }
         }
     }
 
-    fn send_download_stream_resolved(&self, track_id: u64, result: Result<StreamInfo, ApiError>) {
+    fn send_download_stream_resolved(
+        &self,
+        track_id: u64,
+        attempt: u64,
+        result: Result<StreamInfo, ApiError>,
+    ) {
         if let Some(handle) = self.downloads.handle.as_ref() {
-            let _ = handle
-                .cmds
-                .send(DownloadCmd::StreamResolved { track_id, result });
+            let _ = handle.cmds.send(DownloadCmd::StreamResolved {
+                track_id,
+                attempt,
+                result,
+            });
         }
     }
 
     /// `DownloadEvent::NeedStream`: resolve the stream through the API worker
-    /// with `PendingKind::DownloadStream`; if the request cannot be dispatched
-    /// (signed out or closed API channel) resolve the worker with an error
-    /// immediately so the job never hangs in `Resolving`.
-    fn handle_download_need_stream(&mut self, track_id: u64) {
+    /// with `PendingKind::DownloadStream { track_id, attempt }`; if the request
+    /// cannot be dispatched (signed out or closed API channel) resolve the
+    /// worker with an error immediately so the job never hangs in `Resolving`.
+    /// Every response/error/cleanup path echoes the same `attempt`.
+    fn handle_download_need_stream(&mut self, track_id: u64, attempt: u64) {
         if !self.signed_in() {
             self.send_download_stream_resolved(
                 track_id,
+                attempt,
                 Err(ApiError::Unauthorized("session ended".to_owned())),
             );
             return;
@@ -1553,11 +1596,12 @@ impl App {
             quality: self.config.prefs.quality_pref,
         };
         if self
-            .try_send(req, PendingKind::DownloadStream { track_id })
+            .try_send(req, PendingKind::DownloadStream { track_id, attempt })
             .is_none()
         {
             self.send_download_stream_resolved(
                 track_id,
+                attempt,
                 Err(ApiError::Transport("API worker unavailable".to_owned())),
             );
         }
@@ -1566,6 +1610,7 @@ impl App {
     fn handle_download_stream_response(
         &mut self,
         track_id: u64,
+        attempt: u64,
         result: Result<ApiPayload, ApiError>,
     ) {
         let resolved = match result {
@@ -1575,24 +1620,25 @@ impl App {
             )),
             Err(err) => Err(err),
         };
-        self.send_download_stream_resolved(track_id, resolved);
+        self.send_download_stream_resolved(track_id, attempt, resolved);
     }
 
     /// Resolves every in-flight download stream request with `Unauthorized`
     /// before pending requests are cleared on sign-out/session expiry, so the
     /// worker's jobs fail cleanly instead of waiting forever in `Resolving`.
     fn fail_pending_download_streams(&mut self) {
-        let track_ids: Vec<u64> = self
+        let pending_streams: Vec<(u64, u64)> = self
             .pending
             .values()
             .filter_map(|kind| match kind {
-                PendingKind::DownloadStream { track_id } => Some(*track_id),
+                PendingKind::DownloadStream { track_id, attempt } => Some((*track_id, *attempt)),
                 _ => None,
             })
             .collect();
-        for track_id in track_ids {
+        for (track_id, attempt) in pending_streams {
             self.send_download_stream_resolved(
                 track_id,
+                attempt,
                 Err(ApiError::Unauthorized("session ended".to_owned())),
             );
         }
@@ -1601,19 +1647,20 @@ impl App {
     /// API worker disappeared: pending download stream requests can never be
     /// answered, so release them and resolve the worker with a transport error.
     fn settle_download_streams_on_worker_disconnect(&mut self) {
-        let track_ids: Vec<u64> = self
+        let pending_streams: Vec<(u64, u64)> = self
             .pending
             .values()
             .filter_map(|kind| match kind {
-                PendingKind::DownloadStream { track_id } => Some(*track_id),
+                PendingKind::DownloadStream { track_id, attempt } => Some((*track_id, *attempt)),
                 _ => None,
             })
             .collect();
         self.pending
             .retain(|_, kind| !matches!(kind, PendingKind::DownloadStream { .. }));
-        for track_id in track_ids {
+        for (track_id, attempt) in pending_streams {
             self.send_download_stream_resolved(
                 track_id,
+                attempt,
                 Err(ApiError::Transport("API worker unavailable".to_owned())),
             );
         }
@@ -1719,6 +1766,31 @@ impl App {
     /// below the entry root, and index entry).
     pub fn remove_download(&mut self, track_id: u64) {
         let _ = self.send_download_cmd(DownloadCmd::Remove { track_id });
+    }
+
+    /// Opens the confirmation modal for removing an indexed download from the
+    /// track menu. No worker command is dispatched until
+    /// [`App::confirm_remove_download`] runs.
+    pub fn request_remove_download(&mut self, track_id: u64, title: impl Into<String>) {
+        self.downloads.pending_removal = Some(DownloadRemovalConfirm {
+            track_id,
+            title: title.into(),
+        });
+    }
+
+    /// Confirms the pending download removal: clears the dialog and dispatches
+    /// the destructive worker `Remove` command.
+    pub fn confirm_remove_download(&mut self) {
+        let Some(pending) = self.downloads.pending_removal.take() else {
+            return;
+        };
+        self.remove_download(pending.track_id);
+    }
+
+    /// Dismisses the pending download removal confirmation (Cancel / Esc /
+    /// outside click) without dispatching any command.
+    pub fn cancel_remove_download(&mut self) {
+        self.downloads.pending_removal = None;
     }
 
     /// Asks the worker to cancel a queued/in-flight download.
@@ -2134,11 +2206,12 @@ impl App {
     fn abandon_dropped_response(&mut self, id: RequestId, kind: &Option<PendingKind>) {
         self.abandon_playback_request(id);
         self.abandon_playlist_request(id, kind);
-        if let Some(PendingKind::DownloadStream { track_id }) = kind {
+        if let Some(PendingKind::DownloadStream { track_id, attempt }) = kind {
             // The session/generation gate dropped the response: release the
             // worker's job instead of leaving it waiting in Resolving.
             self.send_download_stream_resolved(
                 *track_id,
+                *attempt,
                 Err(ApiError::Transport("stream request dropped".to_owned())),
             );
         }
@@ -2387,11 +2460,11 @@ impl App {
                 self.album_detail.error = None;
             }
             Ok(_) => {
-                tracing::warn!("respuesta inesperada al cargar el detalle del álbum");
+                tracing::warn!("respuesta inesperada al cargar el detalle del Ã¡lbum");
                 self.album_detail.error = Some(failed);
             }
             Err(err) => {
-                tracing::warn!(reason = %err, "no se pudo cargar el detalle del álbum");
+                tracing::warn!(reason = %err, "no se pudo cargar el detalle del Ã¡lbum");
                 self.album_detail.error = Some(failed);
             }
         }
@@ -2433,11 +2506,11 @@ impl App {
                 self.album_detail.tracks_error = None;
             }
             Ok(_) => {
-                tracing::warn!("respuesta inesperada al cargar las pistas del álbum");
+                tracing::warn!("respuesta inesperada al cargar las pistas del Ã¡lbum");
                 self.album_detail.tracks_error = Some(failed);
             }
             Err(err) => {
-                tracing::warn!(reason = %err, "no se pudieron cargar las pistas del álbum");
+                tracing::warn!(reason = %err, "no se pudieron cargar las pistas del Ã¡lbum");
                 self.album_detail.tracks_error = Some(failed);
             }
         }
@@ -2691,11 +2764,11 @@ impl App {
                 self.artist_detail.set_albums_for_kind(kind, albums);
             }
             Ok(_) => {
-                tracing::warn!("respuesta inesperada al cargar los álbumes del artista");
+                tracing::warn!("respuesta inesperada al cargar los Ã¡lbumes del artista");
                 self.set_artist_error(artist_id);
             }
             Err(err) => {
-                tracing::warn!(reason = %err, "no se pudieron cargar los álbumes del artista");
+                tracing::warn!(reason = %err, "no se pudieron cargar los Ã¡lbumes del artista");
                 self.set_artist_error(artist_id);
             }
         }
@@ -2720,9 +2793,9 @@ impl App {
             Ok(ApiPayload::Bio(text)) => {
                 self.artist_detail.bio = (!text.trim().is_empty()).then_some(text);
             }
-            Ok(_) => tracing::warn!("respuesta inesperada al cargar la biografía del artista"),
+            Ok(_) => tracing::warn!("respuesta inesperada al cargar la biografÃ­a del artista"),
             Err(err) => {
-                tracing::debug!(reason = %err, "no se pudo cargar la biografía del artista");
+                tracing::debug!(reason = %err, "no se pudo cargar la biografÃ­a del artista");
             }
         }
         self.finish_artist_request(artist_id, reqs);
@@ -3429,7 +3502,7 @@ impl App {
         self.playlist_tracks_request = None;
         if self.playlist_tracks_rev(&uuid) != self.playlist_tracks_load_rev {
             tracing::debug!(
-                "respuesta de pistas de playlist obsoleta tras una mutación; se descarta y se recarga"
+                "respuesta de pistas de playlist obsoleta tras una mutaciÃ³n; se descarta y se recarga"
             );
             self.refresh_open_playlist_tracks(&uuid);
             return;
@@ -3461,7 +3534,7 @@ impl App {
         self.playlist_tracks_request = None;
         if self.playlist_tracks_rev(&mix_id) != self.playlist_tracks_load_rev {
             tracing::debug!(
-                "respuesta de pistas de mix obsoleta tras una mutación; se descarta y se recarga"
+                "respuesta de pistas de mix obsoleta tras una mutaciÃ³n; se descarta y se recarga"
             );
             self.refresh_open_playlist_tracks(&mix_id);
             return;
@@ -4083,7 +4156,7 @@ impl App {
             Err(err) if mutation_outcome_unknown(&err) => {
                 tracing::warn!(
                     reason = %err,
-                    "resultado incierto al añadir una pista; recargando"
+                    "resultado incierto al aÃ±adir una pista; recargando"
                 );
                 self.handle_add_to_playlist_unknown(&uuid);
             }
@@ -4789,7 +4862,7 @@ impl App {
     ///   either clear (latest desired == snapshot) or send one follow-up
     ///   request (latest desired != snapshot) while keeping the desired UI,
     ///   bounded by [`MAX_FAVORITE_RECONCILE_ATTEMPTS`] consecutive automatic
-    ///   retries — beyond the cap the entity settles to the snapshot and a
+    ///   retries â€” beyond the cap the entity settles to the snapshot and a
     ///   terminal error is returned and toasted;
     /// - entities with an in-flight request keep their confirmed baseline,
     ///   in-flight/queued state and optimistic overlay;
@@ -4917,7 +4990,7 @@ impl App {
             Ok(ApiPayload::FavoriteTracks(FavoriteTracks { tracks, member_ids })) => {
                 if self.favorites_snapshot_is_stale(LibraryTab::Tracks) {
                     tracing::debug!(
-                        "instantánea de pistas favoritas obsoleta; se descarta y se recarga"
+                        "instantÃ¡nea de pistas favoritas obsoleta; se descarta y se recarga"
                     );
                     self.library_reload_after[index] = true;
                 } else {
@@ -4949,7 +5022,7 @@ impl App {
             Ok(ApiPayload::FavoriteAlbums(FavoriteAlbums { albums, member_ids })) => {
                 if self.favorites_snapshot_is_stale(LibraryTab::Albums) {
                     tracing::debug!(
-                        "instantánea de álbumes favoritos obsoleta; se descarta y se recarga"
+                        "instantÃ¡nea de Ã¡lbumes favoritos obsoleta; se descarta y se recarga"
                     );
                     self.library_reload_after[index] = true;
                 } else {
@@ -4962,12 +5035,12 @@ impl App {
                 }
             }
             Ok(_) => {
-                tracing::warn!("respuesta inesperada al cargar álbumes favoritos");
+                tracing::warn!("respuesta inesperada al cargar Ã¡lbumes favoritos");
                 self.library.errors[index] =
                     Some(i18n::strings(self.lang).library_load_failed.to_owned());
             }
             Err(err) => {
-                tracing::warn!(reason = %err, "no se pudieron cargar los álbumes favoritos");
+                tracing::warn!(reason = %err, "no se pudieron cargar los Ã¡lbumes favoritos");
                 self.library.errors[index] =
                     Some(i18n::strings(self.lang).library_load_failed.to_owned());
             }
@@ -4984,7 +5057,7 @@ impl App {
             })) => {
                 if self.favorites_snapshot_is_stale(LibraryTab::Artists) {
                     tracing::debug!(
-                        "instantánea de artistas seguidos obsoleta; se descarta y se recarga"
+                        "instantÃ¡nea de artistas seguidos obsoleta; se descarta y se recarga"
                     );
                     self.library_reload_after[index] = true;
                 } else {
@@ -5025,7 +5098,7 @@ impl App {
         match result {
             Ok(ApiPayload::Playlists(_)) if stale_rev => {
                 tracing::debug!(
-                    "instantánea de playlists obsoleta tras una mutación; se descarta y se recarga"
+                    "instantÃ¡nea de playlists obsoleta tras una mutaciÃ³n; se descarta y se recarga"
                 );
                 self.playlists_load_discarded = true;
                 self.library_reload_after[index] = true;
@@ -5090,7 +5163,7 @@ impl App {
         let stale_rev = self.library_mutation_rev[index] != self.owned_ids_load_rev;
         if stale_rev {
             tracing::debug!(
-                "instantánea de playlists propias obsoleta tras una mutación; se descarta y se recarga"
+                "instantÃ¡nea de playlists propias obsoleta tras una mutaciÃ³n; se descarta y se recarga"
             );
             self.playlists_load_discarded = true;
             self.library_reload_after[index] = true;
@@ -5172,7 +5245,7 @@ impl App {
             Err(err) if mutation_outcome_unknown(&err) => {
                 tracing::warn!(
                     reason = %err,
-                    "resultado incierto al actualizar un favorito; recargando la colección"
+                    "resultado incierto al actualizar un favorito; recargando la colecciÃ³n"
                 );
                 self.on_favorite_mutation_unknown(entity, desired);
             }
@@ -5387,7 +5460,7 @@ impl App {
             // A playlist mutation happened after this ownership request was
             // issued: discard the snapshot/error and refresh authoritatively.
             tracing::debug!(
-                "instantánea de propiedad de playlists obsoleta tras una mutación; se descarta y se recarga"
+                "instantÃ¡nea de propiedad de playlists obsoleta tras una mutaciÃ³n; se descarta y se recarga"
             );
             if !self.library.owned_ids_loaded {
                 self.search_owned_ids_failed = true;
@@ -5909,7 +5982,7 @@ impl App {
     #[allow(dead_code)] // Kept for explicit settings actions in later tasks.
     pub fn save_config(&mut self) {
         if let Err(err) = config::save_config(&self.paths, &self.config) {
-            tracing::error!("no se pudo guardar la configuración: {err}");
+            tracing::error!("no se pudo guardar la configuraciÃ³n: {err}");
         }
     }
 
@@ -6034,7 +6107,7 @@ impl App {
         self.staged_clear_binding = None;
         self.clear_desired = Some(ClearPurpose::SignOut);
         if let Err(err) = self.api.sign_out() {
-            tracing::warn!("worker de API no disponible al cerrar sesión: {err}");
+            tracing::warn!("worker de API no disponible al cerrar sesiÃ³n: {err}");
         }
         self.sync_session_disk();
         self.replace_view(View::Home);
@@ -6050,7 +6123,7 @@ impl App {
         match self.player.cmds.send(cmd) {
             Ok(()) => true,
             Err(_) => {
-                tracing::warn!("el worker de reproducción no está disponible");
+                tracing::warn!("el worker de reproducciÃ³n no estÃ¡ disponible");
                 false
             }
         }
@@ -6109,9 +6182,34 @@ impl App {
     }
 
     /// Local-download playback hook (Task 19): returns the downloaded entry
-    /// for `track_id` when available.
+    /// for `track_id` only while its file is still available as a regular file
+    /// on disk (resolved against the entry's own recorded root). A file that
+    /// disappeared after startup is not a local candidate, so callers fall back
+    /// to the existing stream-resolution path; non-`NotFound` metadata errors
+    /// are treated the same way (never assume availability) and logged without
+    /// paths or secrets.
     fn downloads_lookup(&self, track_id: u64) -> Option<DownloadEntry> {
-        self.downloads.index.get(track_id).cloned()
+        let entry = self.downloads.index.get(track_id)?.clone();
+        let path = entry.absolute_path();
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => Some(entry),
+            Ok(_) => {
+                tracing::warn!(
+                    track_id,
+                    "la descarga indexada no es un archivo regular; se usarÃ¡ el stream"
+                );
+                None
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                tracing::warn!(
+                    reason = ?err.kind(),
+                    track_id,
+                    "no se pudo comprobar el archivo descargado; se usarÃ¡ el stream"
+                );
+                None
+            }
+        }
     }
 
     /// Marks the session snapshot dirty only when there is something to persist
@@ -6127,6 +6225,7 @@ impl App {
     /// Drops all prefetch bookkeeping (queued next entry and in-flight resolve).
     fn clear_prefetch(&mut self) {
         self.playback.prefetched = None;
+        self.playback.prefetched_source = None;
         self.playback.prefetch_request = None;
         self.playback.prefetch_attempt = 0;
         self.playback.prefetched_attempt = 0;
@@ -6716,6 +6815,8 @@ impl App {
                 // API ResolveStream and no PrefetchNext pending entry. When mpv
                 // is not ready yet (still loading), EOF resolves it explicitly
                 // through `begin_track`, which also finds the local entry.
+                // A missing local file is not a candidate here (`lookup` checks
+                // availability), so it falls through to network prefetch.
                 if let Some(entry) = self.downloads_lookup(track.id) {
                     let mpv_ready = !self.playback.awaiting_start
                         && self.playback.current_source.is_some()
@@ -6726,12 +6827,14 @@ impl App {
                     if mpv_ready {
                         let token = self.playback.attempt.wrapping_add(1);
                         let synthetic = synthetic_stream_info(&entry);
+                        let source = PlaySource::Local(entry.absolute_path());
                         self.send_player(PlayerCmd::SetNext {
                             track_id: track.id,
-                            source: PlaySource::Local(entry.absolute_path()),
+                            source: source.clone(),
                             token,
                         });
                         self.playback.prefetched = Some((track.id, synthetic));
+                        self.playback.prefetched_source = Some(source);
                         self.playback.prefetched_attempt = self.playback.attempt;
                     }
                     return;
@@ -6877,7 +6980,7 @@ impl App {
             }
             Ok(session::SaveOutcome::SkippedBusy) => {
                 // Keep dirty: the next autosave interval retries.
-                tracing::debug!("session.lock ocupado; se reintentará el autosave");
+                tracing::debug!("session.lock ocupado; se reintentarÃ¡ el autosave");
             }
             Ok(session::SaveOutcome::SkippedOwnerMismatch) => {
                 // config.json on disk belongs to another account: never overwrite.
@@ -6890,12 +6993,12 @@ impl App {
                 // queue): never replace it with this account's empty snapshot.
                 // Settle the pending empty intent so no retry loop remains.
                 tracing::info!(
-                    "session.json conserva la cola de otra cuenta; no se guarda la cola vacía"
+                    "session.json conserva la cola de otra cuenta; no se guarda la cola vacÃ­a"
                 );
                 self.session_dirty = false;
                 self.session_empty_save_pending = false;
             }
-            Err(err) => tracing::warn!("no se pudo guardar la sesión: {err}"),
+            Err(err) => tracing::warn!("no se pudo guardar la sesiÃ³n: {err}"),
         }
         self.last_session_save = Instant::now();
     }
@@ -6936,16 +7039,16 @@ impl App {
             }
             Ok(session::SaveOutcome::SkippedForeignSnapshot) => {
                 tracing::info!(
-                    "session.json conserva la cola de otra cuenta; no se guarda la cola vacía al salir"
+                    "session.json conserva la cola de otra cuenta; no se guarda la cola vacÃ­a al salir"
                 );
                 self.session_dirty = false;
                 self.session_empty_save_pending = false;
             }
             Ok(session::SaveOutcome::SkippedBusy) => {
-                tracing::warn!("session.lock ocupado al salir; sesión sin guardar");
+                tracing::warn!("session.lock ocupado al salir; sesiÃ³n sin guardar");
             }
             Err(err) => {
-                tracing::error!(reason = %err, "no se pudo guardar la sesión al salir");
+                tracing::error!(reason = %err, "no se pudo guardar la sesiÃ³n al salir");
             }
         }
         self.last_session_save = Instant::now();
@@ -6996,7 +7099,7 @@ impl App {
             // watchdog. Preserve a pending resume point across the retry so its
             // Started still seeks to the saved position.
             self.playback.watchdog_retried = true;
-            tracing::warn!("Started no confirmado a tiempo; reintentando Play explícito");
+            tracing::warn!("Started no confirmado a tiempo; reintentando Play explÃ­cito");
             let resume = self.playback.resume_at;
             if let Some(track) = self
                 .playback
@@ -7158,7 +7261,7 @@ impl App {
                 if !self.playback_lifecycle_active() {
                     return;
                 }
-                tracing::warn!("mpv informó un error de reproducción");
+                tracing::warn!("mpv informÃ³ un error de reproducciÃ³n");
                 self.radio_confirm_attempt = None;
                 let current = self.current_position();
                 self.playback.position_base = current;
@@ -7172,7 +7275,7 @@ impl App {
                 if !self.playback_lifecycle_active() {
                     return;
                 }
-                tracing::warn!("mpv no está disponible");
+                tracing::warn!("mpv no estÃ¡ disponible");
                 self.radio_confirm_attempt = None;
                 let current = self.current_position();
                 self.playback.position_base = current;
@@ -7186,7 +7289,7 @@ impl App {
                 self.mark_session_dirty();
             }
             PlayerEvent::NextFailed(reason) => {
-                tracing::warn!(reason = %reason, "mpv rechazó la pista precargada");
+                tracing::warn!(reason = %reason, "mpv rechazÃ³ la pista precargada");
                 // If the rejected append belongs to a gaplessly adopted track
                 // that never confirmed `Started`, recover by resolving it
                 // explicitly instead of leaving a phantom Playing state.
@@ -7311,16 +7414,17 @@ impl App {
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
         self.playback.watchdog_retried = false;
         self.playback.track = Some(track.clone());
-        // A downloaded prefetched track carries a synthetic StreamInfo (empty
-        // URLs); adopt it as a local source resolved through its own entry.
-        let (quality, source) = match self.downloads_lookup(track.id) {
-            Some(entry) => (
-                synthetic_stream_info(&entry),
-                PlaySource::Local(entry.absolute_path()),
-            ),
-            None => (stream.clone(), PlaySource::Stream(stream)),
-        };
-        self.playback.quality = Some(quality);
+        // Adopt the exact source+quality snapshot that was submitted to mpv
+        // with `SetNext`. Never re-read the downloads index here: a download
+        // completing or being removed after mpv queued the entry must not
+        // rewrite what is actually playing (and a local source stays the
+        // original path even if the index entry disappeared meanwhile).
+        let source = self
+            .playback
+            .prefetched_source
+            .clone()
+            .unwrap_or_else(|| PlaySource::Stream(stream.clone()));
+        self.playback.quality = Some(stream);
         self.playback.current_source = Some(source);
         self.playback.position_base = 0.0;
         self.playback.position_at = Some(Instant::now());
@@ -7409,7 +7513,8 @@ impl App {
                         source: PlaySource::Stream(stream.clone()),
                         token,
                     });
-                    self.playback.prefetched = Some((track_id, stream));
+                    self.playback.prefetched = Some((track_id, stream.clone()));
+                    self.playback.prefetched_source = Some(PlaySource::Stream(stream));
                     self.playback.prefetched_attempt = self.playback.attempt;
                 }
             }
@@ -7417,6 +7522,7 @@ impl App {
             Err(_) => {
                 // Non-fatal: EOF resolves the next track explicitly.
                 self.playback.prefetched = None;
+                self.playback.prefetched_source = None;
                 self.playback.prefetched_attempt = 0;
             }
         }
@@ -7725,7 +7831,7 @@ impl App {
             } => {
                 if self.session_generation == Some(session_generation) {
                     let safe_detail = Self::redact_detail_for_log(&self.config, &detail);
-                    tracing::warn!(reason = %safe_detail, "sesión expirada");
+                    tracing::warn!(reason = %safe_detail, "sesiÃ³n expirada");
                     let unsaved_empty_removal = self.session_empty_save_pending;
                     self.config.clear_auth();
                     self.session_generation = None;
@@ -7807,8 +7913,8 @@ impl App {
                     Some(PendingKind::PrefetchNext { track_id }) => {
                         self.handle_prefetch_response(id, track_id, result);
                     }
-                    Some(PendingKind::DownloadStream { track_id }) => {
-                        self.handle_download_stream_response(track_id, result);
+                    Some(PendingKind::DownloadStream { track_id, attempt }) => {
+                        self.handle_download_stream_response(track_id, attempt, result);
                     }
                     Some(PendingKind::Lyrics { track_id }) => {
                         self.handle_lyrics_response(id, track_id, result);
@@ -8065,7 +8171,7 @@ impl App {
                         }
                     }
                     Err(detail) => {
-                        tracing::error!(reason = %detail, "no se pudo guardar la configuración");
+                        tracing::error!(reason = %detail, "no se pudo guardar la configuraciÃ³n");
                         self.persistence_error = Some(StorageError {
                             kind: StorageErrorKind::Save,
                             detail,
@@ -8129,7 +8235,7 @@ impl App {
                         }
                     }
                     Err(detail) => {
-                        tracing::error!(reason = %detail, "no se pudo limpiar la sesión en disco");
+                        tracing::error!(reason = %detail, "no se pudo limpiar la sesiÃ³n en disco");
                         self.persistence_error = Some(StorageError {
                             kind: StorageErrorKind::Clear,
                             detail: detail.clone(),
@@ -8269,7 +8375,7 @@ impl App {
         let safe_detail = Self::redact_detail_for_log(&self.config, detail);
         tracing::warn!(
             reason = %safe_detail,
-            "sesión expirada durante el guardado del inicio de sesión"
+            "sesiÃ³n expirada durante el guardado del inicio de sesiÃ³n"
         );
         let Some(pending) = self.pending_login_save.take() else {
             return;
@@ -8315,7 +8421,7 @@ impl App {
     /// tracked (`session_write`/`clear_desired`) so its own outcome is processed
     /// and reported alongside the login failure.
     fn fail_login_persistence(&mut self, attempt_id: u64, err: String) {
-        tracing::error!(reason = %err, "no se pudo persistir la sesión autorizada");
+        tracing::error!(reason = %err, "no se pudo persistir la sesiÃ³n autorizada");
         if self.login_attempt == Some(attempt_id) {
             self.login_attempt = None;
         }
@@ -8338,7 +8444,7 @@ impl App {
         self.renewal_desired = false;
         if let Err(signout_err) = self.api.sign_out() {
             tracing::warn!(
-                "worker de API no disponible al descartar la sesión no persistida: {signout_err}"
+                "worker de API no disponible al descartar la sesiÃ³n no persistida: {signout_err}"
             );
         }
         self.login = LoginUiState::Failed(i18n::strings(self.lang).login_save_failed.to_owned());
@@ -8349,7 +8455,7 @@ impl App {
     ///    handoffs and invalidates the generation before cancelling tasks), so
     ///    an unacknowledged shutdown is reported because a renewal may be
     ///    missing;
-    /// 2. drain all queued worker→App events, so in-flight token renewals are
+    /// 2. drain all queued workerâ†’App events, so in-flight token renewals are
     ///    merged and their resulting config writes are enqueued;
     /// 3. flush the ConfigWriter barrier under one overall deadline (propagated
     ///    to the writer's profile-lock wait and its Drop cleanup): commands that
@@ -8372,7 +8478,7 @@ impl App {
             // still arrive after the final drain only if the worker had not run
             // its Shutdown branch when this budget expired.
             tracing::error!(
-                "el worker de API no confirmó el cierre; puede faltar una renovación de sesión"
+                "el worker de API no confirmÃ³ el cierre; puede faltar una renovaciÃ³n de sesiÃ³n"
             );
         }
         let mut reported_error = false;
@@ -8388,7 +8494,7 @@ impl App {
             self.poll_persistence();
             self.poll_login_persistence();
             if let Err(err) = flush_result {
-                tracing::error!(reason = %err, "no se pudo persistir la configuración al salir");
+                tracing::error!(reason = %err, "no se pudo persistir la configuraciÃ³n al salir");
                 reported_error = true;
             }
             let login_done = self
@@ -8404,7 +8510,7 @@ impl App {
             }
         }
         if !reported_error && let Err(err) = self.config_writer.flush_until(deadline) {
-            tracing::error!(reason = %err, "no se pudo persistir la configuración al salir");
+            tracing::error!(reason = %err, "no se pudo persistir la configuraciÃ³n al salir");
         }
         // Drain any acknowledgement that landed just before the deadline.
         self.poll_persistence();
@@ -11979,7 +12085,7 @@ mod tests {
         let _ = drain_player_cmds(&mut env.player_cmds);
         let (req, _) = expect_api_request(&mut env.api_cmds);
 
-        // Failure on the only track exhausts the queue (cursor cleared) → the
+        // Failure on the only track exhausts the queue (cursor cleared) â†’ the
         // normal stop cleanup must clear the now-playing state entirely.
         respond_error(&mut env, req);
         assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
@@ -13709,7 +13815,7 @@ mod tests {
             id,
             ApiError::Api {
                 status: 503,
-                message: "set_favorite_album: outcome unknown — refresh favorites/albums before retrying: unavailable".to_owned(),
+                message: "set_favorite_album: outcome unknown â€” refresh favorites/albums before retrying: unavailable".to_owned(),
             },
         );
         assert!(
@@ -14657,7 +14763,7 @@ mod tests {
 
     #[test]
     fn stale_reload_after_mutation_success_is_discarded_and_rerun() {
-        // Part 1: tracks — M succeeds first, then stale reload R returns the
+        // Part 1: tracks â€” M succeeds first, then stale reload R returns the
         // snapshot captured before M. It must be discarded and replaced.
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
@@ -14788,7 +14894,7 @@ mod tests {
         assert!(app2.library.loaded[0] && !app2.library.loading[0]);
         assert!(cmd_rx2.try_recv().is_err());
 
-        // Part 3: artists — stale snapshot after follow success discarded.
+        // Part 3: artists â€” stale snapshot after follow success discarded.
         let dir3 = tempfile::tempdir().unwrap();
         let (mut app3, mut cmd_rx3) = test_app_with_config(&dir3, signed_in_config());
         let artist = |id: u64, name: &str| crate::api::Artist {
@@ -21096,7 +21202,7 @@ mod tests {
             "picker stays busy until the add settles"
         );
 
-        // Add settles with Added → toast and busy false.
+        // Add settles with Added â†’ toast and busy false.
         respond_ok(
             &mut app,
             add_id,
@@ -21419,7 +21525,7 @@ mod tests {
             &reqs,
             |req| matches!(req, ApiRequest::PlaylistTracks { uuid, .. } if uuid == "p2"),
         );
-        // Still present in the authoritative reload → deletion was not applied.
+        // Still present in the authoritative reload â†’ deletion was not applied.
         assert_eq!(
             app2.view,
             View::Playlist {
@@ -21499,7 +21605,7 @@ mod tests {
             Some(PendingKind::AddToPlaylist { uuid, track_id: 9 }) if uuid == "p1"
         ));
 
-        // Added → success toast, busy cleared, open detail refreshed.
+        // Added â†’ success toast, busy cleared, open detail refreshed.
         respond_ok(
             &mut app,
             add_id,
@@ -21527,7 +21633,7 @@ mod tests {
         );
         assert_eq!(app.playlist_detail.tracks.len(), 2);
 
-        // Skipped(reason) → localized toast carrying the reason, no refresh.
+        // Skipped(reason) â†’ localized toast carrying the reason, no refresh.
         app.add_track_to_playlist("p1".to_owned(), 10);
         let reqs = requests_since(&mut cmd_rx);
         let add_id = req_id_for(&reqs, |req| {
@@ -21550,7 +21656,7 @@ mod tests {
         assert!(requests_since(&mut cmd_rx).is_empty());
         assert!(!app.playlist_picker.busy);
 
-        // Definite rejection → error toast.
+        // Definite rejection â†’ error toast.
         app.add_track_to_playlist("p1".to_owned(), 11);
         let reqs = requests_since(&mut cmd_rx);
         let add_id = req_id_for(&reqs, |req| {
@@ -21570,7 +21676,7 @@ mod tests {
         );
         assert!(requests_since(&mut cmd_rx).is_empty());
 
-        // Outcome-unknown → reload authoritative detail tracks AND playlists,
+        // Outcome-unknown â†’ reload authoritative detail tracks AND playlists,
         // never auto-retrying the add.
         app.add_track_to_playlist("p1".to_owned(), 12);
         let reqs = requests_since(&mut cmd_rx);
@@ -21652,7 +21758,7 @@ mod tests {
             ),
         );
 
-        // Missing playlist_item_id → localized toast, no request.
+        // Missing playlist_item_id â†’ localized toast, no request.
         let no_item = sample_track(1, 180);
         app.remove_track_from_playlist("p1".to_owned(), &no_item);
         assert!(requests_since(&mut cmd_rx).is_empty());
@@ -21688,7 +21794,7 @@ mod tests {
             Some(strings.playlist_track_removed)
         );
 
-        // Definite rejection → toast, list unchanged.
+        // Definite rejection â†’ toast, list unchanged.
         app.remove_track_from_playlist("p1".to_owned(), &item_track(1, "i1"));
         let reqs = requests_since(&mut cmd_rx);
         let remove_id = req_id_for(&reqs, |req| {
@@ -21708,7 +21814,7 @@ mod tests {
             Some(strings.playlist_remove_failed)
         );
 
-        // Unknown outcome → authoritative tracks and playlists reload, no auto retry.
+        // Unknown outcome â†’ authoritative tracks and playlists reload, no auto retry.
         app.remove_track_from_playlist("p1".to_owned(), &item_track(1, "i1"));
         let reqs = requests_since(&mut cmd_rx);
         let remove_id = req_id_for(&reqs, |req| {
@@ -21767,7 +21873,7 @@ mod tests {
         respond_ok(&mut app, tracks, playlist_page(original, 3, None));
 
         // First track cannot move up; last track cannot move down. Moving the
-        // second track down targets the end (index+2 out of range → None).
+        // second track down targets the end (index+2 out of range â†’ None).
         app.move_playlist_track("p1".to_owned(), 0, true);
         assert!(requests_since(&mut cmd_rx).is_empty());
         app.move_playlist_track("p1".to_owned(), 2, false);
@@ -21824,7 +21930,7 @@ mod tests {
         );
 
         // Moving index 2 up anchors before the previous item (index 1 = i3):
-        // [1, 3, 2] moving 2 before 3 → [1, 2, 3].
+        // [1, 3, 2] moving 2 before 3 â†’ [1, 2, 3].
         app.move_playlist_track("p1".to_owned(), 2, true);
         let reqs = requests_since(&mut cmd_rx);
         let move_id = req_id_for(&reqs, |req| {
@@ -22407,7 +22513,7 @@ mod tests {
         let fresh_meta = fresh_meta.expect("follow-up must request user playlists");
         let fresh_owned = fresh_owned.expect("follow-up must request owned ids");
 
-        // Fresh authoritative reload omits p1 → deletion confirmed.
+        // Fresh authoritative reload omits p1 â†’ deletion confirmed.
         respond_ok(&mut app, fresh_meta, ApiPayload::Playlists(vec![]));
         assert!(app.playlist_delete_unconfirmed.contains("p1"));
         respond_ok(
@@ -22518,7 +22624,7 @@ mod tests {
 
     #[test]
     fn delete_ok_preserves_unrelated_history_and_removes_deleted_playlist_entries() {
-        // Case 1: opened from Home → delete ends at Playlists; Back returns Home.
+        // Case 1: opened from Home â†’ delete ends at Playlists; Back returns Home.
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
         mark_home_loaded(&mut app);
@@ -22550,7 +22656,7 @@ mod tests {
         app.back();
         assert_eq!(app.view, View::Home, "Back must return to Home");
 
-        // Case 2: Home → Playlists → detail; delete pops the stale Playlists
+        // Case 2: Home â†’ Playlists â†’ detail; delete pops the stale Playlists
         // entry instead of duplicating it, and Back still returns Home.
         let dir2 = tempfile::tempdir().unwrap();
         let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
@@ -22578,7 +22684,7 @@ mod tests {
         app2.back();
         assert_eq!(app2.view, View::Home);
 
-        // Case 3: opened from Library → Playlists; unrelated Library history stays.
+        // Case 3: opened from Library â†’ Playlists; unrelated Library history stays.
         let dir3 = tempfile::tempdir().unwrap();
         let (mut app3, mut cmd_rx3) = test_app_with_config(&dir3, signed_in_config());
         mark_home_loaded(&mut app3);
@@ -23521,7 +23627,7 @@ mod tests {
 
     #[test]
     fn multiple_unconfirmed_deletes_reconcile_independently_on_fresh_snapshot() {
-        // Case 1: two uncertain deletes; fresh snapshot lacks both → both
+        // Case 1: two uncertain deletes; fresh snapshot lacks both â†’ both
         // confirmed and both nav entries removed.
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut cmd_rx) = test_app_with_config(&dir, signed_in_config());
@@ -23640,7 +23746,7 @@ mod tests {
             Some(i18n::strings(app.lang).playlist_deleted)
         );
 
-        // Case 2: fresh snapshot still contains p2 → only p1 confirmed; p2's
+        // Case 2: fresh snapshot still contains p2 â†’ only p1 confirmed; p2's
         // uncertainty clears while p2 stays in library and history.
         let dir2 = tempfile::tempdir().unwrap();
         let (mut app2, mut cmd_rx2) = test_app_with_config(&dir2, signed_in_config());
@@ -23752,7 +23858,7 @@ mod tests {
         );
 
         // Two loaded tracks from a longer playlist: moving the first one down
-        // would need the unseen anchor at index 2 → refused without a request.
+        // would need the unseen anchor at index 2 â†’ refused without a request.
         app.move_playlist_track("p1".to_owned(), 0, false);
         assert!(
             requests_since(&mut cmd_rx).is_empty(),
@@ -24068,7 +24174,7 @@ mod tests {
 
     #[test]
     fn worker_disconnect_marks_pending_delete_uncertain_and_reload_reconciles() {
-        // Case 1: later authoritative reload lacks the UUID → confirmed
+        // Case 1: later authoritative reload lacks the UUID â†’ confirmed
         // deletion cleans detail/navigation.
         let dir = tempfile::tempdir().unwrap();
         let TestEnv {
@@ -24157,7 +24263,7 @@ mod tests {
             Some(strings.playlist_deleted)
         );
 
-        // Case 2: later authoritative reload still contains the UUID → the
+        // Case 2: later authoritative reload still contains the UUID â†’ the
         // uncertainty resolves while detail/library/playback remain usable.
         let dir2 = tempfile::tempdir().unwrap();
         let TestEnv {
@@ -26043,7 +26149,10 @@ mod tests {
         let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
 
         dl_events
-            .send(DownloadEvent::NeedStream { track_id: 5 })
+            .send(DownloadEvent::NeedStream {
+                track_id: 5,
+                attempt: 11,
+            })
             .unwrap();
         env.app.poll_download_events();
         let (id, req) = expect_api_request(&mut env.api_cmds);
@@ -26056,13 +26165,17 @@ mod tests {
         ));
         assert!(matches!(
             env.app.pending.get(&id),
-            Some(PendingKind::DownloadStream { track_id: 5 })
+            Some(PendingKind::DownloadStream {
+                track_id: 5,
+                attempt: 11
+            })
         ));
         let stream = sample_stream(StreamCodec::Flac);
         respond_stream(&mut env, id, stream.clone());
         match dl_cmds.try_recv().expect("StreamResolved Ok") {
             DownloadCmd::StreamResolved {
                 track_id: 5,
+                attempt: 11,
                 result: Ok(got),
             } => assert_eq!(got, stream),
             other => panic!("expected StreamResolved Ok, got {other:?}"),
@@ -26070,7 +26183,10 @@ mod tests {
 
         // API error is forwarded as-is.
         dl_events
-            .send(DownloadEvent::NeedStream { track_id: 6 })
+            .send(DownloadEvent::NeedStream {
+                track_id: 6,
+                attempt: 12,
+            })
             .unwrap();
         env.app.poll_download_events();
         let (id6, req6) = expect_api_request(&mut env.api_cmds);
@@ -26089,6 +26205,7 @@ mod tests {
         match dl_cmds.try_recv().expect("StreamResolved Err") {
             DownloadCmd::StreamResolved {
                 track_id: 6,
+                attempt: 12,
                 result: Err(ApiError::Api { status: 429, .. }),
             } => {}
             other => panic!("expected forwarded ApiError, got {other:?}"),
@@ -26096,7 +26213,10 @@ mod tests {
 
         // Unexpected payload becomes a transport error.
         dl_events
-            .send(DownloadEvent::NeedStream { track_id: 7 })
+            .send(DownloadEvent::NeedStream {
+                track_id: 7,
+                attempt: 13,
+            })
             .unwrap();
         env.app.poll_download_events();
         let (id7, _) = expect_api_request(&mut env.api_cmds);
@@ -26111,6 +26231,7 @@ mod tests {
         {
             DownloadCmd::StreamResolved {
                 track_id: 7,
+                attempt: 13,
                 result: Err(ApiError::Transport(_)),
             } => {}
             other => panic!("expected Transport error, got {other:?}"),
@@ -26125,7 +26246,10 @@ mod tests {
         let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
         drop(env.api_cmds);
         dl_events
-            .send(DownloadEvent::NeedStream { track_id: 8 })
+            .send(DownloadEvent::NeedStream {
+                track_id: 8,
+                attempt: 21,
+            })
             .unwrap();
         env.app.poll_download_events();
         match dl_cmds
@@ -26134,6 +26258,7 @@ mod tests {
         {
             DownloadCmd::StreamResolved {
                 track_id: 8,
+                attempt: 21,
                 result: Err(ApiError::Transport(_)),
             } => {}
             other => panic!("expected Transport error, got {other:?}"),
@@ -26148,7 +26273,10 @@ mod tests {
         let mut env = test_playback_env(&dir, signed_in_config());
         let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
         dl_events
-            .send(DownloadEvent::NeedStream { track_id: 9 })
+            .send(DownloadEvent::NeedStream {
+                track_id: 9,
+                attempt: 31,
+            })
             .unwrap();
         env.app.poll_download_events();
         let (id, _) = expect_api_request(&mut env.api_cmds);
@@ -26163,6 +26291,7 @@ mod tests {
         {
             DownloadCmd::StreamResolved {
                 track_id: 9,
+                attempt: 31,
                 result: Err(ApiError::Transport(_)),
             } => {}
             other => panic!("expected Transport error, got {other:?}"),
@@ -26171,7 +26300,10 @@ mod tests {
 
         // Signed-out gate (tokens cleared while the request was in flight).
         dl_events
-            .send(DownloadEvent::NeedStream { track_id: 10 })
+            .send(DownloadEvent::NeedStream {
+                track_id: 10,
+                attempt: 32,
+            })
             .unwrap();
         env.app.poll_download_events();
         let (id10, _) = expect_api_request(&mut env.api_cmds);
@@ -26187,6 +26319,7 @@ mod tests {
         {
             DownloadCmd::StreamResolved {
                 track_id: 10,
+                attempt: 32,
                 result: Err(ApiError::Transport(_)),
             } => {}
             other => panic!("expected Transport error, got {other:?}"),
@@ -26197,7 +26330,10 @@ mod tests {
         let mut env = test_playback_env(&dir, signed_in_config());
         let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
         dl_events
-            .send(DownloadEvent::NeedStream { track_id: 11 })
+            .send(DownloadEvent::NeedStream {
+                track_id: 11,
+                attempt: 33,
+            })
             .unwrap();
         env.app.poll_download_events();
         let (id11, _) = expect_api_request(&mut env.api_cmds);
@@ -26210,6 +26346,7 @@ mod tests {
         {
             DownloadCmd::StreamResolved {
                 track_id: 11,
+                attempt: 33,
                 result: Err(ApiError::Transport(_)),
             } => {}
             other => panic!("expected Transport error, got {other:?}"),
@@ -26229,7 +26366,10 @@ mod tests {
             .jobs
             .insert(3, ("Song 3".to_owned(), DownloadJobState::Queued));
         dl_events
-            .send(DownloadEvent::NeedStream { track_id: 3 })
+            .send(DownloadEvent::NeedStream {
+                track_id: 3,
+                attempt: 41,
+            })
             .unwrap();
         env.app.poll_download_events();
         let _ = expect_api_request(&mut env.api_cmds);
@@ -26240,6 +26380,7 @@ mod tests {
         {
             DownloadCmd::StreamResolved {
                 track_id: 3,
+                attempt: 41,
                 result: Err(ApiError::Unauthorized(_)),
             } => {}
             other => panic!("expected Unauthorized, got {other:?}"),
@@ -26269,7 +26410,10 @@ mod tests {
             .jobs
             .insert(4, ("Song 4".to_owned(), DownloadJobState::Resolving));
         dl_events
-            .send(DownloadEvent::NeedStream { track_id: 4 })
+            .send(DownloadEvent::NeedStream {
+                track_id: 4,
+                attempt: 42,
+            })
             .unwrap();
         env.app.poll_download_events();
         let _ = expect_api_request(&mut env.api_cmds);
@@ -26283,6 +26427,7 @@ mod tests {
         {
             DownloadCmd::StreamResolved {
                 track_id: 4,
+                attempt: 42,
                 result: Err(ApiError::Unauthorized(_)),
             } => {}
             other => panic!("expected Unauthorized, got {other:?}"),
@@ -26698,5 +26843,382 @@ mod tests {
                 .all(|(_, req)| matches!(req, ApiRequest::Lyrics { .. })),
             "gapless adoption of a local track must not resolve a stream: {requests:?}"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 19 fix round 1: availability check, prefetch snapshot, attempts,
+    // removal confirmation.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn download_stream_responses_echo_their_own_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
+
+        // Two resolution requests for the same track (e.g. a cancelled job and
+        // its replacement) are tracked independently by (request id, attempt).
+        dl_events
+            .send(DownloadEvent::NeedStream {
+                track_id: 5,
+                attempt: 1,
+            })
+            .unwrap();
+        env.app.poll_download_events();
+        let (id1, _) = expect_api_request(&mut env.api_cmds);
+        dl_events
+            .send(DownloadEvent::NeedStream {
+                track_id: 5,
+                attempt: 2,
+            })
+            .unwrap();
+        env.app.poll_download_events();
+        let (id2, _) = expect_api_request(&mut env.api_cmds);
+        assert_ne!(id1, id2);
+        assert!(matches!(
+            env.app.pending.get(&id1),
+            Some(PendingKind::DownloadStream {
+                track_id: 5,
+                attempt: 1
+            })
+        ));
+        assert!(matches!(
+            env.app.pending.get(&id2),
+            Some(PendingKind::DownloadStream {
+                track_id: 5,
+                attempt: 2
+            })
+        ));
+
+        let stream = sample_stream(StreamCodec::Flac);
+        respond_stream(&mut env, id1, stream.clone());
+        match dl_cmds.try_recv().expect("attempt 1 StreamResolved") {
+            DownloadCmd::StreamResolved {
+                track_id: 5,
+                attempt: 1,
+                result: Ok(got),
+            } => assert_eq!(got, stream),
+            other => panic!("expected attempt 1 Ok, got {other:?}"),
+        }
+        env.app.handle_api_event(ApiEvent::Response {
+            id: id2,
+            session_generation: 1,
+            result: Err(ApiError::Unauthorized("rejected".to_owned())),
+        });
+        match dl_cmds.try_recv().expect("attempt 2 StreamResolved") {
+            DownloadCmd::StreamResolved {
+                track_id: 5,
+                attempt: 2,
+                result: Err(ApiError::Unauthorized(_)),
+            } => {}
+            other => panic!("expected attempt 2 Unauthorized, got {other:?}"),
+        }
+        assert!(env.app.pending.is_empty());
+    }
+
+    #[test]
+    fn missing_local_file_falls_back_to_stream_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let root = dir.path().join("music");
+        let entry = sample_download_entry(&root, 1, StreamCodec::Flac);
+        write_download_file(&entry);
+        env.app.downloads.index.insert(entry.clone());
+        // File disappears at runtime after startup: the index entry stays, but
+        // it is no longer a local playback candidate.
+        std::fs::remove_file(entry.absolute_path()).unwrap();
+
+        env.app.play_now(&[sample_track(1, 180)], 0, false);
+        assert!(
+            env.app.playback.current_source.is_none(),
+            "missing local file must not become the playback source"
+        );
+        assert_eq!(env.app.playback.quality, None);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        let (id, req) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(req, ApiRequest::ResolveStream { track_id: 1, .. }));
+        assert_eq!(env.app.playback.play_request, Some((id, 1)));
+        assert!(matches!(
+            env.app.pending.get(&id),
+            Some(PendingKind::PlayNow { track_id: 1 })
+        ));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter()
+                .all(|cmd| !matches!(cmd, PlayerCmd::Play { .. })),
+            "missing local file must not be played locally: {cmds:?}"
+        );
+
+        // The normal stream response path starts playback and keeps the index
+        // entry untouched (reconciliation/prune owns the stale entry).
+        let stream = sample_stream(StreamCodec::Aac);
+        respond_stream(&mut env, id, stream.clone());
+        assert_eq!(env.app.playback.quality, Some(stream.clone()));
+        assert!(
+            matches!(&env.app.playback.current_source, Some(PlaySource::Stream(s)) if *s == stream)
+        );
+        assert!(env.app.downloads.index.get(1).is_some());
+    }
+
+    #[test]
+    fn missing_local_next_falls_back_to_network_prefetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let root = dir.path().join("music");
+        let e1 = sample_download_entry(&root, 1, StreamCodec::Flac);
+        let e2 = sample_download_entry(&root, 2, StreamCodec::Flac);
+        write_download_file(&e1);
+        write_download_file(&e2);
+        env.app.downloads.index.insert(e1);
+        env.app.downloads.index.insert(e2.clone());
+        // Track 2 disappears after startup; track 1 stays locally playable.
+        std::fs::remove_file(e2.absolute_path()).unwrap();
+
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.play_now(&tracks, 0, false);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    PlayerCmd::Stop,
+                    PlayerCmd::ClearNext,
+                    PlayerCmd::Play {
+                        source: PlaySource::Local(_),
+                        ..
+                    }
+                ]
+            ),
+            "track 1 is still local: {cmds:?}"
+        );
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+
+        // Next track is missing locally: existing ResolveStream prefetch path.
+        let (prefetch_id, req) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(req, ApiRequest::ResolveStream { track_id: 2, .. }));
+        assert_eq!(env.app.playback.prefetch_request, Some((prefetch_id, 2)));
+        assert_eq!(env.app.playback.prefetched, None);
+        assert_eq!(env.app.playback.prefetched_source, None);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::ClearNext]),
+            "no local SetNext may be queued for a missing file: {cmds:?}"
+        );
+
+        let stream = sample_stream(StreamCodec::Aac);
+        respond_stream(&mut env, prefetch_id, stream.clone());
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [PlayerCmd::SetNext {
+                    track_id: 2,
+                    source: PlaySource::Stream(_),
+                    ..
+                }]
+            ),
+            "{cmds:?}"
+        );
+        assert_eq!(env.app.playback.prefetched, Some((2, stream)));
+        assert!(matches!(
+            env.app.playback.prefetched_source,
+            Some(PlaySource::Stream(_))
+        ));
+    }
+
+    #[test]
+    fn prefetch_remote_snapshot_survives_download_completion_before_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.play_now(&tracks, 0, false);
+        let (play_id, _) = expect_api_request(&mut env.api_cmds);
+        respond_stream(&mut env, play_id, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        let (prefetch_id, req) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(req, ApiRequest::ResolveStream { track_id: 2, .. }));
+        let aac = sample_stream(StreamCodec::Aac);
+        respond_stream(&mut env, prefetch_id, aac.clone());
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    PlayerCmd::ClearNext,
+                    PlayerCmd::SetNext {
+                        track_id: 2,
+                        source: PlaySource::Stream(_),
+                        ..
+                    }
+                ]
+            ),
+            "{cmds:?}"
+        );
+        assert_eq!(env.app.playback.prefetched, Some((2, aac.clone())));
+        assert!(
+            matches!(&env.app.playback.prefetched_source, Some(PlaySource::Stream(s)) if *s == aac)
+        );
+
+        // Track 2 finishes downloading as FLAC while mpv already has the AAC
+        // stream queued: gapless adoption must keep the queued stream snapshot.
+        let root = dir.path().join("music");
+        let downloaded = sample_download_entry(&root, 2, StreamCodec::Flac);
+        write_download_file(&downloaded);
+        env.app.downloads.index.insert(downloaded);
+
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
+        assert!(
+            matches!(&env.app.playback.current_source, Some(PlaySource::Stream(s)) if *s == aac),
+            "adopted source must be the queued AAC stream, not the new FLAC download: {:?}",
+            env.app.playback.current_source
+        );
+        assert_eq!(env.app.playback.quality, Some(aac.clone()));
+
+        // Replay reuses the actual adopted source/quality, never the new local file.
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.replay_current_inner(true);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    PlayerCmd::Stop,
+                    PlayerCmd::ClearNext,
+                    PlayerCmd::Play {
+                        track_id: 2,
+                        source: PlaySource::Stream(s),
+                        ..
+                    }
+                ] if *s == aac
+            ),
+            "replay must reuse the adopted stream: {cmds:?}"
+        );
+        assert_eq!(env.app.playback.quality, Some(aac));
+    }
+
+    #[test]
+    fn prefetch_local_snapshot_survives_entry_removal_before_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let root = dir.path().join("music");
+        let e1 = sample_download_entry(&root, 1, StreamCodec::Flac);
+        let e2 = sample_download_entry(&root, 2, StreamCodec::Aac);
+        write_download_file(&e1);
+        write_download_file(&e2);
+        env.app.downloads.index.insert(e1);
+        env.app.downloads.index.insert(e2.clone());
+
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.play_now(&tracks, 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        let _ = drain_api_requests(&mut env.api_cmds);
+        let synthetic2 = synthetic_quality_for(StreamCodec::Aac, None, Some(44_100));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    PlayerCmd::ClearNext,
+                    PlayerCmd::SetNext {
+                        track_id: 2,
+                        source: PlaySource::Local(path),
+                        ..
+                    }
+                ] if *path == e2.absolute_path()
+            ),
+            "{cmds:?}"
+        );
+        assert_eq!(env.app.playback.prefetched, Some((2, synthetic2.clone())));
+        assert!(
+            matches!(&env.app.playback.prefetched_source, Some(PlaySource::Local(path)) if *path == e2.absolute_path())
+        );
+
+        // The download is removed (index entry + file) before EOF while mpv
+        // still has the original local path queued: adoption must keep that
+        // snapshot instead of fabricating an empty-URL stream source.
+        env.app.downloads.index.remove(2);
+        std::fs::remove_file(e2.absolute_path()).unwrap();
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert!(
+            matches!(&env.app.playback.current_source, Some(PlaySource::Local(path)) if *path == e2.absolute_path()),
+            "adopted source must stay the original local path: {:?}",
+            env.app.playback.current_source
+        );
+        assert_eq!(env.app.playback.quality, Some(synthetic2.clone()));
+
+        // Replay reuses the adopted local source and quality snapshot.
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.replay_current_inner(true);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    PlayerCmd::Stop,
+                    PlayerCmd::ClearNext,
+                    PlayerCmd::Play {
+                        track_id: 2,
+                        source: PlaySource::Local(path),
+                        ..
+                    }
+                ] if *path == e2.absolute_path()
+            ),
+            "{cmds:?}"
+        );
+        assert_eq!(env.app.playback.quality, Some(synthetic2));
+    }
+
+    #[test]
+    fn remove_download_confirmation_only_dispatches_on_confirm() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (mut dl_cmds, _dl_events) = install_fake_download_worker(&mut env.app);
+
+        env.app.request_remove_download(9, "Song 9");
+        let pending = env
+            .app
+            .downloads
+            .pending_removal
+            .clone()
+            .expect("pending removal confirmation");
+        assert_eq!(pending.track_id, 9);
+        assert_eq!(pending.title, "Song 9");
+        assert!(
+            dl_cmds.try_recv().is_err(),
+            "opening the confirmation must not dispatch Remove"
+        );
+
+        env.app.cancel_remove_download();
+        assert!(env.app.downloads.pending_removal.is_none());
+        assert!(
+            dl_cmds.try_recv().is_err(),
+            "cancelling the confirmation must not dispatch Remove"
+        );
+
+        env.app.request_remove_download(9, "Song 9");
+        env.app.confirm_remove_download();
+        assert!(env.app.downloads.pending_removal.is_none());
+        assert!(matches!(
+            dl_cmds.try_recv(),
+            Ok(DownloadCmd::Remove { track_id: 9 })
+        ));
+
+        // Confirming with nothing pending is a harmless no-op.
+        env.app.confirm_remove_download();
+        assert!(dl_cmds.try_recv().is_err());
     }
 }

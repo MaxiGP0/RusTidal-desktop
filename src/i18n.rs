@@ -215,6 +215,7 @@ pub struct Strings {
     pub download_cancelled: &'static str,
     pub downloads_unavailable: &'static str,
     pub download_playlist_incomplete_hint: &'static str,
+    pub remove_download_confirm: &'static str,
 }
 
 /// Resolves the UI language: an explicit preference always wins; `System`
@@ -432,6 +433,7 @@ pub static STRINGS_ES: Strings = Strings {
     download_cancelled: "Descarga cancelada",
     downloads_unavailable: "Las descargas no están disponibles. Puede que otra instancia esté usando este perfil.",
     download_playlist_incomplete_hint: "Carga todas las páginas y espera la actualización antes de descargar la playlist.",
+    remove_download_confirm: "¿Quitar la descarga de «{title}»? Se eliminará el archivo descargado.",
 };
 
 pub static STRINGS_EN: Strings = Strings {
@@ -627,6 +629,7 @@ pub static STRINGS_EN: Strings = Strings {
     download_cancelled: "Download cancelled",
     downloads_unavailable: "Downloads are unavailable. Another instance may be using this profile.",
     download_playlist_incomplete_hint: "Load all pages and wait for the refresh before downloading the playlist.",
+    remove_download_confirm: "Remove the download “{title}”? The downloaded file will be deleted.",
 };
 
 #[cfg(test)]
@@ -855,6 +858,7 @@ mod tests {
             download_cancelled,
             downloads_unavailable,
             download_playlist_incomplete_hint,
+            remove_download_confirm,
         } = *s;
         BTreeMap::from([
             ("app_name", app_name),
@@ -1061,6 +1065,7 @@ mod tests {
                 "download_playlist_incomplete_hint",
                 download_playlist_incomplete_hint,
             ),
+            ("remove_download_confirm", remove_download_confirm),
         ])
     }
 
@@ -1068,7 +1073,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 192, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 193, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

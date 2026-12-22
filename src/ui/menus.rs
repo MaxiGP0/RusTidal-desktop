@@ -92,7 +92,9 @@ pub fn track_context_menu(ui: &mut egui::Ui, app: &mut App, track: &Track) {
     }
     if is_downloaded {
         if menu_item(ui, s.remove_download, true) {
-            app.remove_download(track.id);
+            // Destructive: opens the confirmation modal; the worker Remove
+            // command is dispatched only from `App::confirm_remove_download`.
+            app.request_remove_download(track.id, track.title.clone());
             ui.close();
         }
     } else if menu_item(ui, s.download, true) {
@@ -286,6 +288,64 @@ pub fn album_overflow_button(ui: &mut egui::Ui, app: &mut App, album: &Album) {
         )
         .on_hover_text(s.more_actions);
     egui::Popup::menu(&response).show(|ui| album_context_menu(ui, app, album));
+}
+
+/// Renders the download-removal confirmation modal when open. Called once per
+/// frame from `ui::show`. Confirming dispatches the destructive worker
+/// `Remove` command; Cancel, Escape and outside clicks dismiss it without
+/// sending anything.
+pub fn show_remove_download_confirm(ctx: &egui::Context, app: &mut App) {
+    let Some(pending) = app.downloads.pending_removal.clone() else {
+        return;
+    };
+    let s = i18n::strings(app.lang);
+    let mut confirm = false;
+    let mut cancel = false;
+    let modal =
+        egui::Modal::new(egui::Id::unique("download_remove_confirm_modal")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(
+                RichText::new(s.remove_download)
+                    .font(theme::semibold(18.0))
+                    .color(theme::TEXT),
+            );
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(s.remove_download_confirm.replace("{title}", &pending.title))
+                        .font(theme::regular(13.5))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .wrap(),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let confirm_button = egui::Button::new(
+                    RichText::new(s.remove_download)
+                        .font(theme::semibold(13.5))
+                        .color(theme::TEXT),
+                )
+                .fill(theme::ERROR)
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_SM));
+                if ui.add(confirm_button).clicked() {
+                    confirm = true;
+                }
+                let cancel_button = egui::Button::new(
+                    RichText::new(s.common_cancel)
+                        .font(theme::regular(13.5))
+                        .color(theme::TEXT),
+                )
+                .fill(theme::SURFACE_ELEVATED);
+                if ui.add(cancel_button).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if confirm {
+        app.confirm_remove_download();
+    } else if cancel || modal.should_close() {
+        app.cancel_remove_download();
+    }
 }
 
 #[cfg(test)]
@@ -1130,10 +1190,157 @@ mod tests {
             track_context_menu(ui, app, &track);
         });
         output.drop_without_applying_deltas();
+        // Destructive removal requires confirmation: the menu only opens the
+        // confirmation state and dispatches nothing yet.
+        let pending = app
+            .downloads
+            .pending_removal
+            .clone()
+            .expect("Remove download must open the confirmation");
+        assert_eq!(pending.track_id, 5);
+        assert_eq!(pending.title, "Lanterns");
+        assert!(
+            dl_rx.try_recv().is_err(),
+            "Remove command must not be sent before confirmation"
+        );
+    }
+
+    #[test]
+    fn remove_download_confirmation_modal_confirm_cancel_and_escape() {
+        use crate::downloads::worker::DownloadCmd;
+        use eframe::egui::{Event, Key, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx, _tx) = test_app(&dir);
+        let mut dl_rx = install_fake_download_worker(&mut app);
+        app.downloads
+            .index
+            .insert(sample_download_entry(dir.path(), 5));
+        app.request_remove_download(5, "Lanterns");
+        let ctx = egui::Context::default();
+        let run_modal =
+            |ctx: &egui::Context, input: egui::RawInput, app: &mut App| -> egui::FullOutput {
+                ctx.run_ui(input, |ui| {
+                    show_remove_download_confirm(ui.ctx(), app);
+                })
+            };
+        let click_modal = |ctx: &egui::Context, app: &mut App, label: &str| -> egui::FullOutput {
+            let output = run_modal(ctx, screen_input(), app);
+            // Use the last matching text: the modal heading and its confirm
+            // button share the localized "Remove download" copy, and the
+            // button is painted after the heading.
+            fn last_text_center(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+                fn walk(shape: &Shape, needle: &str, out: &mut Option<Pos2>) {
+                    match shape {
+                        Shape::Text(text) => {
+                            if text.galley.text() == needle {
+                                *out = Some(text.pos + text.galley.size() / 2.0);
+                            }
+                        }
+                        Shape::Vec(shapes) => {
+                            for shape in shapes {
+                                walk(shape, needle, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut found = None;
+                for clipped in &output.shapes {
+                    walk(&clipped.shape, needle, &mut found);
+                }
+                found
+            }
+            let pos = last_text_center(&output, label)
+                .unwrap_or_else(|| panic!("modal label {label:?} not rendered"));
+            output.drop_without_applying_deltas();
+            let press = egui::RawInput {
+                events: vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::default(),
+                    },
+                ],
+                ..screen_input()
+            };
+            run_modal(ctx, press, app).drop_without_applying_deltas();
+            let release = egui::RawInput {
+                events: vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::default(),
+                }],
+                ..screen_input()
+            };
+            run_modal(ctx, release, app)
+        };
+
+        // A newly created modal Area is invisible on its first frame: prime it.
+        run_modal(&ctx, screen_input(), &mut app).drop_without_applying_deltas();
+        let output = run_modal(&ctx, screen_input(), &mut app);
+        let texts = rendered_texts(&output);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Lanterns") && text.contains("Remove the download")),
+            "confirmation copy with the track title expected: {texts:?}"
+        );
+        for expected in ["Remove download", "Cancel"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        output.drop_without_applying_deltas();
+        assert!(
+            dl_rx.try_recv().is_err(),
+            "modal must not dispatch Remove before confirming"
+        );
+
+        // Cancel dismisses the modal without dispatching Remove.
+        let output = click_modal(&ctx, &mut app, "Cancel");
+        output.drop_without_applying_deltas();
+        assert!(app.downloads.pending_removal.is_none());
+        assert!(dl_rx.try_recv().is_err(), "Cancel must not dispatch Remove");
+
+        // Escape dismisses the modal without dispatching Remove.
+        app.request_remove_download(5, "Lanterns");
+        run_modal(&ctx, screen_input(), &mut app).drop_without_applying_deltas();
+        run_modal(&ctx, screen_input(), &mut app).drop_without_applying_deltas();
+        let escape = egui::RawInput {
+            events: vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::default(),
+            }],
+            ..screen_input()
+        };
+        let output = run_modal(&ctx, escape, &mut app);
+        output.drop_without_applying_deltas();
+        assert!(
+            app.downloads.pending_removal.is_none(),
+            "Escape must dismiss the confirmation"
+        );
+        assert!(dl_rx.try_recv().is_err(), "Escape must not dispatch Remove");
+
+        // Confirm clears the modal and dispatches exactly one Remove command.
+        app.request_remove_download(5, "Lanterns");
+        run_modal(&ctx, screen_input(), &mut app).drop_without_applying_deltas();
+        run_modal(&ctx, screen_input(), &mut app).drop_without_applying_deltas();
+        let output = click_modal(&ctx, &mut app, "Remove download");
+        output.drop_without_applying_deltas();
+        assert!(app.downloads.pending_removal.is_none());
         assert!(matches!(
             dl_rx.try_recv(),
             Ok(DownloadCmd::Remove { track_id: 5 })
         ));
+        assert!(dl_rx.try_recv().is_err());
     }
 
     #[test]

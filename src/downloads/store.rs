@@ -47,6 +47,18 @@
 //!    lock order is always ownership lock first (long-lived), operation lock
 //!    second (short-lived). Load/save operation locks are nonblocking:
 //!    contention returns `Busy`, never an empty default or an overwrite.
+//! 7. When the worker replaces a reserved `.part` in place after tagging
+//!    (`write_tags` swaps in a temporary copy, changing the file identity), it
+//!    must call [`DownloadsLock::refresh_reserved_part`] so the journal records
+//!    the replacement file identity before publication. Cleanup's identity proof
+//!    is unchanged: only paths already carrying a consistent reservation can be
+//!    refreshed; foreign/unreserved files cannot. Combined with publication
+//!    ordering (Task 19 fix round 1), the worker saves the index entry pointing
+//!    at the final target **before** renaming the journal-owned `.part` onto it:
+//!    a crash before the rename leaves a journal-proven part plus an indexed
+//!    entry whose target is missing, so startup cleanup removes the part and
+//!    `prune_missing` drops the entry; a crash after the rename leaves the
+//!    indexed target in place and cleanup only forgets the stale journal entry.
 #![allow(dead_code)] // Consumed by the download worker and UI (Task 19).
 
 use std::collections::BTreeMap;
@@ -624,6 +636,58 @@ impl DownloadsLock {
         journal
             .reservations
             .insert(reservation.token.clone(), reservation.clone());
+        write_journal_locked(&journal_path, &journal)
+    }
+
+    /// Re-records the ownership proof for a staging `.part` that the owning
+    /// worker replaced in place (for example after `write_tags` swaps in a
+    /// tagged temporary copy), so crash recovery can still prove ownership.
+    ///
+    /// Under the operation lock, every consistent reservation whose `part`
+    /// equals `part` is updated to the current OS file identity of `part` and
+    /// the journal is published atomically. The identity check in
+    /// [`DownloadsLock::cleanup_orphan_parts`] is not weakened: only paths that
+    /// already have a consistent journal reservation can be refreshed, the
+    /// current path must exist as a regular file with a readable OS identity,
+    /// and unreserved/foreign/missing/non-file paths are refused without
+    /// modifying the journal. A missing journal yields `Err` (nothing to prove).
+    pub fn refresh_reserved_part(&self, part: &Path) -> anyhow::Result<()> {
+        let journal_path = parts_journal_path(&self.index_path);
+        let _lock = IndexOpLock::acquire_blocking(&self.index_path)
+            .map_err(anyhow::Error::new)
+            .context("no se pudo bloquear el journal de reservas")?;
+        let mut journal = read_journal_for_update(&journal_path)?;
+        if journal.reservations.is_empty() {
+            anyhow::bail!(
+                "no hay una reserva registrada para la parte {}",
+                part.display()
+            );
+        }
+        let metadata = std::fs::metadata(part)
+            .with_context(|| format!("no se pudo comprobar la parte {}", part.display()))?;
+        if !metadata.is_file() {
+            anyhow::bail!(
+                "la parte reservada no es un archivo regular: {}",
+                part.display()
+            );
+        }
+        let identity = match file_identity_at(part)? {
+            Some(identity) => identity,
+            None => anyhow::bail!("la parte reservada ya no existe: {}", part.display()),
+        };
+        let mut matched = 0usize;
+        for (token, reservation) in journal.reservations.iter_mut() {
+            if reservation_entry_is_consistent(token, reservation) && reservation.part == part {
+                reservation.identity = identity;
+                matched += 1;
+            }
+        }
+        if matched == 0 {
+            anyhow::bail!(
+                "no hay una reserva consistente registrada para la parte {}",
+                part.display()
+            );
+        }
         write_journal_locked(&journal_path, &journal)
     }
 
@@ -3510,5 +3574,109 @@ mod tests {
             assert!(keep.is_file());
         }
         assert!(temp_leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn refresh_reserved_part_transfers_ownership_after_tag_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("root");
+        let index_path = base.join("config").join("downloads.json");
+        let journal_path = parts_journal_path(&index_path);
+        let lock = test_downloads_lock(&index_path);
+        let (target, part) = lock
+            .reserve_target_path(&root, Path::new("A/01 - Tagged.flac"), 9)
+            .unwrap();
+        write_file(&part, b"audio-before-tag");
+        let original_identity = file_identity_at(&part).unwrap().unwrap();
+
+        // Simulate `write_tags`: a unique sibling copy replaces `part` via
+        // rename, so the on-disk file identity changes.
+        let temp = part.with_file_name("01 - Tagged.flac.tag-replacement.flac");
+        write_file(&temp, b"tagged-audio");
+        std::fs::rename(&temp, &part).unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), b"tagged-audio");
+        let replaced_identity = file_identity_at(&part).unwrap().unwrap();
+        assert_ne!(
+            original_identity, replaced_identity,
+            "test setup requires a replacement file identity"
+        );
+
+        // Existing contract: without a refreshed proof, cleanup retains the
+        // replaced file and its journal entry untouched.
+        assert!(lock.cleanup_orphan_parts().is_empty());
+        assert!(part.is_file());
+        assert_eq!(read_test_journal(&journal_path).reservations.len(), 1);
+
+        // Refresh records the replacement identity for the existing reservation.
+        lock.refresh_reserved_part(&part).unwrap();
+        let journal = read_test_journal(&journal_path);
+        assert_eq!(journal.reservations.len(), 1);
+        let reservation = journal.reservations.values().next().unwrap();
+        assert_eq!(reservation.part, part);
+        assert_eq!(reservation.target, target);
+        assert_eq!(reservation.track_id, 9);
+        assert_eq!(reservation.identity, replaced_identity);
+        assert_eq!(
+            &reservation.token,
+            journal.reservations.keys().next().unwrap(),
+            "reservation token/key consistency is preserved"
+        );
+
+        // Crash before publication: drop the ownership lock (simulated crash)
+        // and reacquire it; startup cleanup removes the refreshed staging file.
+        drop(lock);
+        let lock = test_downloads_lock(&index_path);
+        assert_eq!(lock.cleanup_orphan_parts(), vec![part.clone()]);
+        assert!(!part.exists());
+        assert!(!target.exists(), "cleanup never touches the final target");
+        assert!(
+            !journal_path.exists(),
+            "journal entry dropped with the part"
+        );
+    }
+
+    #[test]
+    fn refresh_reserved_part_refuses_unreserved_foreign_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("root");
+        let index_path = base.join("config").join("downloads.json");
+        let journal_path = parts_journal_path(&index_path);
+        let lock = test_downloads_lock(&index_path);
+
+        // No journal at all: nothing can be refreshed and nothing is created.
+        let foreign = root.join("foreign.flac.part");
+        write_file(&foreign, b"foreign");
+        assert!(lock.refresh_reserved_part(&foreign).is_err());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+        assert!(!journal_path.exists());
+        assert!(!parts_journal_path(&index_path).exists());
+
+        let (target, part) = lock
+            .reserve_target_path(&root, Path::new("A/01 - Owned.flac"), 4)
+            .unwrap();
+        let before = std::fs::read(&journal_path).unwrap();
+
+        // Foreign .part, the final target, another unrelated .part and a
+        // missing path are all refused without changing the journal or files.
+        assert!(lock.refresh_reserved_part(&foreign).is_err());
+        assert!(lock.refresh_reserved_part(&target).is_err());
+        let other_part = root.join("A").join("other.flac.part");
+        write_file(&other_part, b"other");
+        assert!(lock.refresh_reserved_part(&other_part).is_err());
+        let missing = root.join("A").join("missing.flac.part");
+        assert!(lock.refresh_reserved_part(&missing).is_err());
+        assert_eq!(std::fs::read(&journal_path).unwrap(), before);
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&other_part).unwrap(), b"other");
+        assert_eq!(std::fs::read(&part).unwrap().len(), 0);
+
+        // A directory at the reserved part path is not an owned regular file.
+        std::fs::remove_file(&part).unwrap();
+        std::fs::create_dir_all(&part).unwrap();
+        assert!(lock.refresh_reserved_part(&part).is_err());
+        assert_eq!(std::fs::read(&journal_path).unwrap(), before);
+        assert!(part.is_dir());
     }
 }

@@ -17,13 +17,33 @@
 //!    driven), `index.prune_missing()`, save if pruned, then emits a full
 //!    `Index` snapshot even when unchanged so the App learns existing entries.
 //! 4. Each job reserves its staging/final paths through
-//!    `lock.reserve_target_path(root, rel, track_id)`; the `.part` is written
-//!    and tagged, then atomically renamed onto the reserved target. Cancel
-//!    deletes only the job's own `.part`; published files are never touched by
+//!    `lock.reserve_target_path(root, rel, track_id)`; the `.part` is written,
+//!    tagged on a blocking thread and its journal ownership proof is refreshed
+//!    (`refresh_reserved_part`) when tagging replaces the staging file, then
+//!    renamed onto the reserved target. Cancel never deletes a `.part` while
+//!    the old task can still write it: cancellation is cooperative and the
+//!    staging file stays reserved until the task reports `Ended` (tasks clean
+//!    their own staging file). Published files are never touched by
 //!    cancel/failure/shutdown cleanup.
 //! 5. Every index mutation is persisted with `index.save(&paths.downloads_file())`
 //!    (briefly retrying `Busy`); `Completed`/`Removed` are emitted only after
-//!    the save succeeded.
+//!    the save succeeded. Publication is write-ahead: the index entry pointing
+//!    at the final target is saved while the journal-owned `.part` still
+//!    exists, then the `.part` is renamed onto the target. A crash between the
+//!    two steps leaves a journal-proven part plus an entry whose target is
+//!    missing, which startup reconciliation cleans (`cleanup_orphan_parts` then
+//!    `prune_missing`); a crash after the rename leaves the indexed target and
+//!    only a stale journal entry. If the rename fails after the write-ahead
+//!    save, the previous index is saved back and the job fails.
+//! 6. Stream resolution is matched by an `attempt` token carried through
+//!    `NeedStream { track_id, attempt }`, `PendingKind::DownloadStream`, and
+//!    `StreamResolved { track_id, attempt, result }`; a fresh attempt is issued
+//!    for every job start, resolve retry and reauth, so responses from a
+//!    cancelled/replaced job or older attempt are ignored.
+//! 7. Cover bodies are streamed with a hard byte bound even when the response
+//!    omits `Content-Length`; tagging/file work runs via `spawn_blocking` so
+//!    the async worker loop stays responsive, and cancellation waits for the
+//!    blocking write to stop before releasing the staging pathname.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -34,6 +54,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::api::models::{DeliveredQuality, StreamCodec, cover_art_url};
@@ -55,6 +76,10 @@ pub enum DownloadCmd {
     },
     StreamResolved {
         track_id: u64,
+        /// Attempt token copied verbatim from the matching
+        /// [`DownloadEvent::NeedStream`]; responses for any other attempt are
+        /// ignored.
+        attempt: u64,
         result: Result<StreamInfo, ApiError>,
     },
     Cancel {
@@ -87,9 +112,10 @@ pub enum DownloadEvent {
         state: DownloadJobState,
     },
     /// Worker asks the App to resolve the stream for `track_id`; the job waits
-    /// for a matching [`DownloadCmd::StreamResolved`].
+    /// for a [`DownloadCmd::StreamResolved`] carrying the same `attempt`.
     NeedStream {
         track_id: u64,
+        attempt: u64,
     },
     /// Full index snapshot after startup reconciliation or any mutation.
     Index(DownloadIndex),
@@ -146,16 +172,17 @@ const INDEX_SAVE_ATTEMPTS: u32 = 10;
 const INDEX_SAVE_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 // Sanitized job failure messages (no URLs, tokens or secrets).
-const MSG_UNAUTHORIZED: &str = "sesión expirada";
+const MSG_UNAUTHORIZED: &str = "sesiÃ³n expirada";
 const MSG_RESOLVE_FAILED: &str = "no se pudo resolver el audio";
-const MSG_STREAM_EXPIRED: &str = "el enlace de descarga expiró";
+const MSG_STREAM_EXPIRED: &str = "el enlace de descarga expirÃ³";
 const MSG_FETCH_FAILED: &str = "no se pudo descargar el archivo";
 const MSG_RESERVE_FAILED: &str = "no se pudo reservar el archivo";
 const MSG_PUBLISH_FAILED: &str = "no se pudo publicar el archivo";
-const MSG_SAVE_FAILED: &str = "no se pudo guardar el índice";
+const MSG_SAVE_FAILED: &str = "no se pudo guardar el Ã­ndice";
 const MSG_DELETE_FAILED: &str = "no se pudo eliminar el archivo";
+const MSG_TAG_OWNERSHIP_FAILED: &str = "no se pudo conservar la propiedad del archivo";
 const MSG_LOCK_UNAVAILABLE: &str = "bloqueo de descargas ocupado o no disponible";
-const MSG_LOAD_UNAVAILABLE: &str = "no se pudo cargar el índice de descargas";
+const MSG_LOAD_UNAVAILABLE: &str = "no se pudo cargar el Ã­ndice de descargas";
 
 /// Spawns the download worker thread. See the module docs for the store
 /// contract and the `initial_index` semantics.
@@ -246,6 +273,48 @@ struct Reservation {
     rel: PathBuf,
 }
 
+/// Cooperative cancellation shared by the worker loop and one download task:
+/// an `AtomicBool` checked synchronously inside the blocking tag closure plus a
+/// `watch` channel that wakes async waits (`send`/`chunk`/backoff/cover) so the
+/// task can stop and clean up its own staging file without `JoinHandle::abort`
+/// (aborting a task does not stop an in-flight `spawn_blocking` call).
+#[derive(Clone)]
+struct CancelHandle {
+    flag: Arc<AtomicBool>,
+    tx: watch::Sender<bool>,
+}
+
+impl CancelHandle {
+    fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            tx,
+        }
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(true);
+    }
+
+    fn flag(&self) -> Arc<AtomicBool> {
+        self.flag.clone()
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+}
+
+/// A cancelled job whose task has not finished yet: its staging file stays
+/// reserved (and untouched) until the task ends, so a replacement download can
+/// never claim the same `.part` pathname while the old task still writes it.
+struct RetiringTask {
+    handle: Option<JoinHandle<()>>,
+    part: Option<PathBuf>,
+}
+
 struct Job {
     track: Track,
     title: String,
@@ -253,16 +322,21 @@ struct Job {
     multi_disc: bool,
     state: DownloadJobState,
     waiting_stream: bool,
+    /// Attempt token of the current `NeedStream`/`StreamResolved` handshake.
+    /// Renewed for every fresh handshake (job start, resolve retry, reauth) so
+    /// late responses from an earlier attempt are ignored.
+    attempt: u64,
     /// True once an HTTP 403/410 already triggered a stream re-resolution.
     re_resolved: bool,
     resolve_failures: u8,
     /// Token of the current task (download attempt / retry timer).
     task_token: u64,
     handle: Option<JoinHandle<()>>,
-    /// Cooperative cancellation flag shared with the current task so a task
-    /// finishing a synchronous tag write after `Cancel` removes its own
-    /// recreated staging file instead of leaving an orphan `.part`.
-    task_cancel: Option<Arc<AtomicBool>>,
+    /// Cooperative cancellation shared with the current task.
+    task_cancel: Option<CancelHandle>,
+    /// Set by the task wrapper once `run_download_task` returned (no more
+    /// staging-file operations after this point).
+    task_done: Option<Arc<AtomicBool>>,
     reservation: Option<Reservation>,
     codec: Option<StreamCodec>,
     delivered: DeliveredQuality,
@@ -295,6 +369,16 @@ enum TaskUpdate {
     Ready {
         track_id: u64,
         token: u64,
+        bytes: u64,
+    },
+    /// Sent by the task wrapper after `run_download_task` finished (for every
+    /// outcome); removes a retiring cancelled job. `part_removed` tells whether
+    /// the task already deleted its own staging file: if so the worker must
+    /// NOT delete the pathname again (a newer reservation might already own
+    /// it), otherwise the old part is still on disk and is removed here.
+    Ended {
+        token: u64,
+        part_removed: bool,
     },
 }
 
@@ -305,8 +389,11 @@ struct Worker {
     index: DownloadIndex,
     jobs: BTreeMap<u64, Job>,
     queue: VecDeque<u64>,
-    /// Ownership guard held for the worker's whole lifetime.
-    lock: DownloadsLock,
+    /// Cancelled jobs whose tasks are still winding down (staging files held).
+    retiring: BTreeMap<u64, RetiringTask>,
+    /// Ownership guard held for the worker's whole lifetime (shared with the
+    /// blocking tagging closure for journal ownership refresh).
+    lock: Arc<DownloadsLock>,
     client: reqwest::Client,
     events: UnboundedSender<DownloadEvent>,
     ctx: egui::Context,
@@ -324,10 +411,10 @@ async fn run_worker(
 ) {
     let index_path = paths.downloads_file();
     // 1. Ownership lock FIRST, held for the worker's whole lifetime.
-    let lock = match DownloadsLock::try_acquire(&index_path) {
+    let lock = Arc::new(match DownloadsLock::try_acquire(&index_path) {
         Ok(lock) => lock,
         Err(DownloadsLockError::Busy) => {
-            tracing::warn!("bloqueo de descargas ocupado por otra instancia u operación");
+            tracing::warn!("bloqueo de descargas ocupado por otra instancia u operaciÃ³n");
             emit_unavailable(&events, &ctx, MSG_LOCK_UNAVAILABLE);
             return;
         }
@@ -336,32 +423,35 @@ async fn run_worker(
             emit_unavailable(&events, &ctx, MSG_LOCK_UNAVAILABLE);
             return;
         }
-    };
+    });
     // 2. Load under the ownership lock; never prune/save/clean on error.
     let mut index = match DownloadIndex::load(&index_path) {
         Ok(index) => index,
         Err(DownloadLoadError::Busy) => {
-            tracing::warn!("índice de descargas ocupado por otra operación; no se modifica");
+            tracing::warn!("Ã­ndice de descargas ocupado por otra operaciÃ³n; no se modifica");
             emit_unavailable(&events, &ctx, MSG_LOAD_UNAVAILABLE);
             return;
         }
         Err(DownloadLoadError::Io(err)) => {
-            tracing::warn!(reason = ?err.kind(), "no se pudo leer el índice de descargas");
+            tracing::warn!(reason = ?err.kind(), "no se pudo leer el Ã­ndice de descargas");
             emit_unavailable(&events, &ctx, MSG_LOAD_UNAVAILABLE);
             return;
         }
         Err(DownloadLoadError::Quarantine) => {
-            tracing::warn!("no se pudo cuarentenar el índice de descargas corrupto");
+            tracing::warn!("no se pudo cuarentenar el Ã­ndice de descargas corrupto");
             emit_unavailable(&events, &ctx, MSG_LOAD_UNAVAILABLE);
             return;
         }
     };
-    // 3. Reconcile: journal-driven orphan cleanup, then prune missing entries.
+    // 3. Reconcile: journal-driven orphan cleanup FIRST (removes journal-proven
+    //    staging files, including tagged parts whose index entry was committed
+    //    before a crash and never renamed), then prune entries whose final
+    //    target is missing/concluded absent, then persist the pruned index.
     let cleaned = lock.cleanup_orphan_parts();
     if !cleaned.is_empty() {
         tracing::info!(
             count = cleaned.len(),
-            "partes de descarga huérfanas eliminadas al iniciar"
+            "partes de descarga huÃ©rfanas eliminadas al iniciar"
         );
     }
     let pruned = index.prune_missing();
@@ -371,7 +461,7 @@ async fn run_worker(
             "entradas de descarga ausentes depuradas al iniciar"
         );
         if let Err(err) = save_index_with_retry(&index, &index_path).await {
-            tracing::warn!(reason = %sanitize_reason(&err), "no se pudo guardar el índice depurado");
+            tracing::warn!(reason = %sanitize_reason(&err), "no se pudo guardar el Ã­ndice depurado");
         }
     }
 
@@ -402,6 +492,7 @@ async fn run_worker(
         index,
         jobs: BTreeMap::new(),
         queue: VecDeque::new(),
+        retiring: BTreeMap::new(),
         lock,
         client,
         events,
@@ -472,8 +563,12 @@ impl Worker {
     async fn handle_cmd(&mut self, cmd: DownloadCmd) -> bool {
         match cmd {
             DownloadCmd::EnqueueTracks { tracks, album_id } => self.enqueue(tracks, album_id),
-            DownloadCmd::StreamResolved { track_id, result } => {
-                self.on_stream_resolved(track_id, result);
+            DownloadCmd::StreamResolved {
+                track_id,
+                attempt,
+                result,
+            } => {
+                self.on_stream_resolved(track_id, attempt, result);
             }
             DownloadCmd::Cancel { track_id } => self.cancel(track_id),
             DownloadCmd::Remove { track_id } => self.remove(track_id).await,
@@ -504,11 +599,13 @@ impl Worker {
                     multi_disc,
                     state: DownloadJobState::Queued,
                     waiting_stream: false,
+                    attempt: 0,
                     re_resolved: false,
                     resolve_failures: 0,
                     task_token: token,
                     handle: None,
                     task_cancel: None,
+                    task_done: None,
                     reservation: None,
                     codec: None,
                     delivered: DeliveredQuality::default(),
@@ -529,6 +626,7 @@ impl Worker {
             let Some(track_id) = self.queue.pop_front() else {
                 break;
             };
+            let attempt = self.next_token();
             let Some(job) = self.jobs.get_mut(&track_id) else {
                 continue;
             };
@@ -536,22 +634,29 @@ impl Worker {
                 continue;
             }
             // Fresh start: reset per-job retry state (a Reauth keeps its own
-            // state because the job never returns to Queued).
+            // state because the job never returns to Queued) and allocate a new
+            // handshake attempt token.
             job.state = DownloadJobState::Resolving;
             job.waiting_stream = true;
             job.re_resolved = false;
             job.resolve_failures = 0;
+            job.attempt = attempt;
             let title = job.title.clone();
             self.emit(DownloadEvent::Job {
                 track_id,
                 title,
                 state: DownloadJobState::Resolving,
             });
-            self.emit(DownloadEvent::NeedStream { track_id });
+            self.emit(DownloadEvent::NeedStream { track_id, attempt });
         }
     }
 
-    fn on_stream_resolved(&mut self, track_id: u64, result: Result<StreamInfo, ApiError>) {
+    fn on_stream_resolved(
+        &mut self,
+        track_id: u64,
+        attempt: u64,
+        result: Result<StreamInfo, ApiError>,
+    ) {
         enum Decision {
             Unauthorized,
             Retry { token: u64 },
@@ -563,7 +668,11 @@ impl Worker {
                 // Unknown track, cancelled job or stale duplicate response.
                 return;
             };
-            if job.state != DownloadJobState::Resolving || !job.waiting_stream {
+            if job.state != DownloadJobState::Resolving
+                || !job.waiting_stream
+                || job.attempt != attempt
+            {
+                // Response for an older/superseded attempt (or not awaited).
                 return;
             }
             job.waiting_stream = false;
@@ -657,14 +766,27 @@ impl Worker {
         let tx = self.task_tx.clone();
         let task_track = track;
         let codec = stream.codec;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let task_cancel = cancel.clone();
+        let cancel_handle = CancelHandle::new();
+        let task_flag = cancel_handle.flag();
+        let task_rx = cancel_handle.subscribe();
+        let task_lock = self.lock.clone();
+        let task_done = Arc::new(AtomicBool::new(false));
+        let done_flag = task_done.clone();
+        let ended_tx = tx.clone();
         let handle = tokio::spawn(async move {
-            run_download_task(track_id, token, task_track, urls, part, cancel, client, tx).await;
+            let part_removed = run_download_task(
+                track_id, token, task_track, urls, part, task_flag, task_rx, task_lock, client, tx,
+            )
+            .await;
+            done_flag.store(true, Ordering::SeqCst);
+            let _ = ended_tx.send(TaskUpdate::Ended {
+                token,
+                part_removed,
+            });
         });
 
         let Some(job) = self.jobs.get_mut(&track_id) else {
-            handle.abort();
+            cancel_handle.cancel();
             return;
         };
         job.task_token = token;
@@ -675,7 +797,8 @@ impl Worker {
             total: None,
         };
         job.handle = Some(handle);
-        job.task_cancel = Some(task_cancel);
+        job.task_cancel = Some(cancel_handle);
+        job.task_done = Some(task_done);
         let title = job.title.clone();
         self.emit(DownloadEvent::Job {
             track_id,
@@ -727,6 +850,7 @@ impl Worker {
                 });
             }
             TaskUpdate::RetryResolve { track_id, token } => {
+                let attempt = self.next_token();
                 let Some(job) = self.jobs.get_mut(&track_id) else {
                     return;
                 };
@@ -737,29 +861,43 @@ impl Worker {
                     return;
                 }
                 job.waiting_stream = true;
-                self.emit(DownloadEvent::NeedStream { track_id });
+                job.attempt = attempt;
+                self.emit(DownloadEvent::NeedStream { track_id, attempt });
             }
             TaskUpdate::Reauth { track_id, token } => {
-                let Some(job) = self.jobs.get_mut(&track_id) else {
-                    return;
+                let decision = {
+                    let Some(job) = self.jobs.get_mut(&track_id) else {
+                        return;
+                    };
+                    if job.task_token != token {
+                        return;
+                    }
+                    job.handle = None;
+                    job.task_cancel = None;
+                    job.task_done = None;
+                    if job.re_resolved {
+                        Err(())
+                    } else {
+                        job.re_resolved = true;
+                        job.state = DownloadJobState::Resolving;
+                        job.waiting_stream = true;
+                        Ok(job.title.clone())
+                    }
                 };
-                if job.task_token != token {
-                    return;
-                }
-                job.handle = None;
-                if job.re_resolved {
-                    self.fail_job(track_id, MSG_STREAM_EXPIRED);
-                } else {
-                    job.re_resolved = true;
-                    job.state = DownloadJobState::Resolving;
-                    job.waiting_stream = true;
-                    let title = job.title.clone();
-                    self.emit(DownloadEvent::Job {
-                        track_id,
-                        title,
-                        state: DownloadJobState::Resolving,
-                    });
-                    self.emit(DownloadEvent::NeedStream { track_id });
+                match decision {
+                    Err(()) => self.fail_job(track_id, MSG_STREAM_EXPIRED),
+                    Ok(title) => {
+                        let attempt = self.next_token();
+                        if let Some(job) = self.jobs.get_mut(&track_id) {
+                            job.attempt = attempt;
+                        }
+                        self.emit(DownloadEvent::Job {
+                            track_id,
+                            title,
+                            state: DownloadJobState::Resolving,
+                        });
+                        self.emit(DownloadEvent::NeedStream { track_id, attempt });
+                    }
                 }
             }
             TaskUpdate::Failed {
@@ -775,12 +913,28 @@ impl Worker {
                     self.fail_job(track_id, message);
                 }
             }
-            TaskUpdate::Ready { track_id, token } => {
+            TaskUpdate::Ready {
+                track_id,
+                token,
+                bytes,
+            } => {
                 let matches = self.jobs.get(&track_id).is_some_and(|job| {
                     job.task_token == token && job.state == DownloadJobState::Tagging
                 });
                 if matches {
-                    self.publish(track_id).await;
+                    self.publish(track_id, bytes).await;
+                }
+            }
+            TaskUpdate::Ended {
+                token,
+                part_removed,
+            } => {
+                if let Some(retiring) = self.retiring.remove(&token) {
+                    if !part_removed {
+                        if let Some(part) = retiring.part {
+                            let _ = std::fs::remove_file(&part);
+                        }
+                    }
                 }
             }
         }
@@ -791,10 +945,7 @@ impl Worker {
             return;
         };
         if let Some(cancel) = &job.task_cancel {
-            cancel.store(true, Ordering::SeqCst);
-        }
-        if let Some(handle) = job.handle {
-            handle.abort();
+            cancel.cancel();
         }
         if let Some(res) = &job.reservation {
             let _ = std::fs::remove_file(&res.part);
@@ -813,13 +964,33 @@ impl Worker {
             return;
         };
         if let Some(cancel) = &job.task_cancel {
-            cancel.store(true, Ordering::SeqCst);
+            cancel.cancel();
         }
+        let part = job.reservation.as_ref().map(|res| res.part.clone());
+        // The staging file must never be deleted while the old task can still
+        // write it: if the task is still running, defer cleanup until its
+        // `TaskUpdate::Ended` arrives. The file staying on disk also keeps the
+        // slot busy, so a re-enqueued job reserves a distinct suffixed part.
+        let task_finished = job
+            .task_done
+            .as_ref()
+            .is_none_or(|done| done.load(Ordering::SeqCst));
         if let Some(handle) = job.handle {
-            handle.abort();
-        }
-        if let Some(res) = &job.reservation {
-            let _ = std::fs::remove_file(&res.part);
+            if task_finished {
+                if let Some(part) = &part {
+                    let _ = std::fs::remove_file(part);
+                }
+            } else {
+                self.retiring.insert(
+                    job.task_token,
+                    RetiringTask {
+                        handle: Some(handle),
+                        part,
+                    },
+                );
+            }
+        } else if let Some(part) = &part {
+            let _ = std::fs::remove_file(part);
         }
         self.queue.retain(|id| *id != track_id);
         self.emit(DownloadEvent::Job {
@@ -832,7 +1003,7 @@ impl Worker {
 
     async fn remove(&mut self, track_id: u64) {
         let Some(entry) = self.index.get(track_id).cloned() else {
-            tracing::debug!(track_id, "Remove para una pista fuera del índice");
+            tracing::debug!(track_id, "Remove para una pista fuera del Ã­ndice");
             return;
         };
         let path = entry.absolute_path();
@@ -863,7 +1034,7 @@ impl Worker {
                 self.emit(DownloadEvent::Index(snapshot));
             }
             Err(err) => {
-                tracing::warn!(reason = %sanitize_reason(&err), "no se pudo guardar el índice tras quitar la descarga");
+                tracing::warn!(reason = %sanitize_reason(&err), "no se pudo guardar el Ã­ndice tras quitar la descarga");
                 // The file is already gone; drop the stale in-memory entry too
                 // so the track can be downloaded again, but do not claim the
                 // removal was persisted (`Removed` is not emitted). The next
@@ -880,7 +1051,20 @@ impl Worker {
         }
     }
 
-    async fn publish(&mut self, track_id: u64) {
+    /// Publishes a tagged staging file with a crash-recoverable ordering:
+    ///
+    /// 1. Commit the index entry pointing at the reserved final target while
+    ///    the journal-owned `.part` still exists (write-ahead record).
+    /// 2. Rename `part` onto `target`.
+    /// 3. Emit `Completed` + `Index` only after both steps succeeded.
+    ///
+    /// A crash between (1) and (2) leaves a journal-proven tagged `.part` and
+    /// an indexed entry whose target is missing: startup cleanup removes the
+    /// part and `prune_missing` drops the entry. A crash after (2) leaves the
+    /// indexed target and only a stale journal entry (forgotten without
+    /// touching the final file). If the rename fails after (1), the previous
+    /// index is saved back, the staged part is removed and the job fails.
+    async fn publish(&mut self, track_id: u64, reported_bytes: u64) {
         let Some(job) = self.jobs.get(&track_id) else {
             return;
         };
@@ -896,12 +1080,9 @@ impl Worker {
         let album_id = job.album_id;
         let delivered = job.delivered;
 
-        if let Err(err) = std::fs::rename(&res.part, &res.target) {
-            tracing::warn!(reason = ?err.kind(), "no se pudo publicar el archivo descargado");
-            self.fail_job(track_id, MSG_PUBLISH_FAILED);
-            return;
-        }
-        let bytes = std::fs::metadata(&res.target).map(|m| m.len()).unwrap_or(0);
+        let bytes = std::fs::metadata(&res.part)
+            .map(|meta| meta.len())
+            .unwrap_or(reported_bytes);
         let rel_path = res
             .target
             .strip_prefix(&self.settings.download_dir)
@@ -924,58 +1105,82 @@ impl Worker {
             downloaded_at: Utc::now().to_rfc3339(),
         };
 
+        let previous_index = self.index.clone();
         let mut candidate = self.index.clone();
         candidate.insert(entry.clone());
-        match save_index_with_retry(&candidate, &self.paths.downloads_file()).await {
-            Ok(()) => {
-                self.index = candidate;
-                let Some(job) = self.jobs.remove(&track_id) else {
-                    return;
-                };
-                if let Some(handle) = job.handle {
-                    handle.abort();
-                }
-                self.queue.retain(|id| *id != track_id);
-                self.emit(DownloadEvent::Completed(entry));
-                let snapshot = self.index.clone();
-                self.emit(DownloadEvent::Index(snapshot));
-                self.schedule();
-            }
-            Err(err) => {
-                tracing::warn!(reason = %sanitize_reason(&err), "no se pudo guardar el índice tras completar la descarga");
-                // Never leave an unindexed final file behind: remove the file
-                // we just published and fail the job with the old index intact.
-                let _ = std::fs::remove_file(&res.target);
-                remove_empty_parents(&res.target, &self.settings.download_dir);
-                self.fail_job(track_id, MSG_SAVE_FAILED);
-                let snapshot = self.index.clone();
-                self.emit(DownloadEvent::Index(snapshot));
-            }
+        // 1. Write-ahead index commit while the journal-owned `.part` exists.
+        if let Err(err) = save_index_with_retry(&candidate, &self.paths.downloads_file()).await {
+            tracing::warn!(reason = %sanitize_reason(&err), "no se pudo guardar el Ã­ndice tras completar la descarga");
+            self.fail_job(track_id, MSG_SAVE_FAILED);
+            let snapshot = self.index.clone();
+            self.emit(DownloadEvent::Index(snapshot));
+            return;
         }
+        self.index = candidate;
+
+        // 2. Publish the tagged staging file onto its reserved target.
+        if let Err(err) = std::fs::rename(&res.part, &res.target) {
+            tracing::warn!(reason = ?err.kind(), "no se pudo publicar el archivo descargado");
+            let restore =
+                save_index_with_retry(&previous_index, &self.paths.downloads_file()).await;
+            if let Err(err) = &restore {
+                tracing::warn!(reason = %sanitize_reason(err), "no se pudo restaurar el Ã­ndice tras fallar la publicaciÃ³n");
+            }
+            self.index = previous_index;
+            self.fail_job(track_id, MSG_PUBLISH_FAILED);
+            let snapshot = self.index.clone();
+            self.emit(DownloadEvent::Index(snapshot));
+            return;
+        }
+
+        // 3. Both the index entry and the final target are durable.
+        let Some(job) = self.jobs.remove(&track_id) else {
+            return;
+        };
+        drop(job.handle);
+        self.queue.retain(|id| *id != track_id);
+        self.emit(DownloadEvent::Completed(entry));
+        let snapshot = self.index.clone();
+        self.emit(DownloadEvent::Index(snapshot));
+        self.schedule();
     }
 
     async fn shutdown_tasks(&mut self) {
         let jobs: Vec<Job> = std::mem::take(&mut self.jobs).into_values().collect();
         let mut handles = Vec::new();
+        let mut parts = Vec::new();
         for job in jobs {
             if let Some(cancel) = &job.task_cancel {
-                cancel.store(true, Ordering::SeqCst);
+                cancel.cancel();
             }
             if let Some(handle) = job.handle {
-                handle.abort();
                 handles.push(handle);
             }
             if let Some(res) = job.reservation {
-                let _ = std::fs::remove_file(&res.part);
+                parts.push(res.part);
             }
         }
-        // Wait for aborted tasks to observe cancellation (a task finishing a
-        // synchronous tag write removes its own recreated `.part` before
-        // returning) so no staging file survives the shutdown.
+        let retiring: Vec<RetiringTask> =
+            std::mem::take(&mut self.retiring).into_values().collect();
+        for task in retiring {
+            if let Some(part) = task.part {
+                parts.push(part);
+            }
+            if let Some(handle) = task.handle {
+                handles.push(handle);
+            }
+        }
+        // Cooperative cancellation finishes at the next await / after the
+        // current blocking tag write returns; waiting for every handle while
+        // the ownership lock is held guarantees no late write can recreate a
+        // staging file after cleanup below.
         for handle in handles {
             let _ = handle.await;
         }
         self.queue.clear();
+        for part in parts {
+            let _ = std::fs::remove_file(&part);
+        }
         // Forget journal entries for the removed staging files; only
         // journal-proven parts can be deleted, published files are untouched.
         let _ = self.lock.cleanup_orphan_parts();
@@ -1009,35 +1214,82 @@ enum FetchOnce {
     Ok,
     Expired,
     Failed,
+    Cancelled,
 }
 
 enum FetchOutcome {
     Ok,
     StreamExpired,
     Failed(&'static str),
+    Cancelled,
+}
+
+fn is_cancelled(flag: &AtomicBool) -> bool {
+    flag.load(Ordering::SeqCst)
+}
+
+/// Resolves once the cancellation flag is set (or the cancel sender is gone).
+async fn cancel_notified(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() {
+            return;
+        }
+        if *rx.borrow() {
+            return;
+        }
+    }
 }
 
 /// Best-effort cover download: bounded by timeout and maximum size, never
 /// logs the URL (CDN URLs may carry query credentials).
 async fn fetch_cover(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
-    let future = async {
-        let resp = client.get(url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        if resp
-            .content_length()
-            .is_some_and(|len| len > MAX_COVER_BYTES as u64)
-        {
-            return None;
-        }
-        let bytes = resp.bytes().await.ok()?;
-        (bytes.len() <= MAX_COVER_BYTES).then(|| bytes.to_vec())
-    };
+    let future = fetch_cover_with_limit(client, url, MAX_COVER_BYTES);
     tokio::time::timeout(COVER_FETCH_TIMEOUT, future)
         .await
         .ok()
         .flatten()
+}
+
+/// Streams the cover body, refusing bodies that declare or accumulate more
+/// than `limit` bytes before they can be buffered beyond that bound (responses
+/// without `Content-Length` are enforced chunk by chunk).
+async fn fetch_cover_with_limit(
+    client: &reqwest::Client,
+    url: &str,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    let mut resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp.content_length().is_some_and(|len| len > limit as u64) {
+        return None;
+    }
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > limit {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    Some(body)
+}
+
+#[derive(Clone, Copy)]
+enum TagOutcome {
+    Tagged,
+    Untagged,
+    Cancelled,
+    RefreshFailed,
 }
 
 async fn run_download_task(
@@ -1046,58 +1298,152 @@ async fn run_download_task(
     track: Track,
     urls: Vec<String>,
     part: PathBuf,
-    cancel: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    mut cancel_rx: watch::Receiver<bool>,
+    lock: Arc<DownloadsLock>,
     client: reqwest::Client,
     tx: UnboundedSender<TaskUpdate>,
-) {
-    let cancelled = || cancel.load(Ordering::SeqCst);
-    if cancelled() {
-        let _ = std::fs::remove_file(&part);
-        return;
+) -> bool {
+    let cleanup = |part: &Path| {
+        let _ = std::fs::remove_file(part);
+    };
+    if is_cancelled(&cancel_flag) {
+        cleanup(&part);
+        return true;
     }
-    match fetch_urls(track_id, token, &urls, &part, &client, &tx).await {
+    let outcome = fetch_urls(
+        track_id,
+        token,
+        &urls,
+        &part,
+        &client,
+        &tx,
+        &cancel_flag,
+        &mut cancel_rx,
+    )
+    .await;
+    match outcome {
+        FetchOutcome::Cancelled => {
+            cleanup(&part);
+            return true;
+        }
         FetchOutcome::StreamExpired => {
-            if !cancelled() {
+            if !is_cancelled(&cancel_flag) {
                 let _ = tx.send(TaskUpdate::Reauth { track_id, token });
             }
+            return false;
         }
         FetchOutcome::Failed(message) => {
-            if !cancelled() {
+            if !is_cancelled(&cancel_flag) {
                 let _ = tx.send(TaskUpdate::Failed {
                     track_id,
                     token,
                     message,
                 });
             }
+            return false;
         }
-        FetchOutcome::Ok => {
-            if cancelled() {
-                let _ = std::fs::remove_file(&part);
-                return;
-            }
-            let _ = tx.send(TaskUpdate::Tagging { track_id, token });
-            let cover = match track.cover() {
-                Some(cover) => fetch_cover(&client, &cover_art_url(cover, 640)).await,
-                None => None,
+        FetchOutcome::Ok => {}
+    }
+    if is_cancelled(&cancel_flag) {
+        cleanup(&part);
+        return true;
+    }
+    let _ = tx.send(TaskUpdate::Tagging { track_id, token });
+
+    // Best-effort cover fetch, woken promptly by cancellation.
+    let cover = match track.cover() {
+        Some(cover) => {
+            let url = cover_art_url(cover, 640);
+            let fetched = tokio::select! {
+                fetched = fetch_cover(&client, &url) => fetched,
+                _ = cancel_notified(&mut cancel_rx) => None,
             };
-            if cancelled() {
-                let _ = std::fs::remove_file(&part);
-                return;
+            if is_cancelled(&cancel_flag) {
+                cleanup(&part);
+                return true;
             }
-            if let Err(err) = write_tags(&part, &track, cover.as_deref()) {
+            fetched
+        }
+        None => None,
+    };
+    if is_cancelled(&cancel_flag) {
+        cleanup(&part);
+        return true;
+    }
+
+    // Move the blocking file work (`write_tags` copy/sync/rewrite + journal
+    // ownership refresh) off the async executor. The task awaits the blocking
+    // join handle instead of aborting it, so cancellation is honored only
+    // after the write really stopped and this task removes its own staging
+    // file before reporting `Ended`.
+    let tag_part = part.clone();
+    let tag_track = track.clone();
+    let tag_lock = lock;
+    let tag_flag = cancel_flag.clone();
+    let tag_task = tokio::task::spawn_blocking(move || -> TagOutcome {
+        #[cfg(test)]
+        wait_for_tag_gate(track_id);
+        if is_cancelled(&tag_flag) {
+            return TagOutcome::Cancelled;
+        }
+        match write_tags(&tag_part, &tag_track, cover.as_deref()) {
+            Ok(()) => {
+                // `write_tags` replaced the staging file with a fresh copy:
+                // transfer the journal ownership proof to the replacement so
+                // crash recovery can still clean it.
+                if let Err(err) = tag_lock.refresh_reserved_part(&tag_part) {
+                    tracing::warn!(
+                        reason = %sanitize_reason(&err),
+                        "no se pudo conservar la propiedad de la parte etiquetada"
+                    );
+                    return TagOutcome::RefreshFailed;
+                }
+                TagOutcome::Tagged
+            }
+            Err(err) => {
                 tracing::warn!(
                     reason = %sanitize_reason(&err),
                     "no se pudieron escribir las etiquetas; se conserva el audio descargado"
                 );
+                TagOutcome::Untagged
             }
-            // A synchronous `write_tags` (temp copy + rename over `part`) can
-            // finish after Cancel removed the original staging file. Remove the
-            // recreated part and never hand a cancelled job to publication.
-            if cancelled() {
-                let _ = std::fs::remove_file(&part);
-                return;
-            }
-            let _ = tx.send(TaskUpdate::Ready { track_id, token });
+        }
+    });
+    let tag_outcome = match tag_task.await {
+        Ok(outcome) => outcome,
+        Err(_) => TagOutcome::RefreshFailed,
+    };
+    if is_cancelled(&cancel_flag) {
+        cleanup(&part);
+        return true;
+    }
+    match tag_outcome {
+        TagOutcome::Cancelled => {
+            cleanup(&part);
+            true
+        }
+        TagOutcome::RefreshFailed => {
+            // The journal may still hold the pre-tag identity. Leave the part
+            // in place so `fail_job` (or the retiring `Ended` cleanup if a
+            // Cancel won the race) removes this exact reservation path; never
+            // pre-clean it here or a newer reservation at the same path could
+            // be deleted by the failure handler.
+            let _ = tx.send(TaskUpdate::Failed {
+                track_id,
+                token,
+                message: MSG_TAG_OWNERSHIP_FAILED,
+            });
+            false
+        }
+        TagOutcome::Tagged | TagOutcome::Untagged => {
+            let bytes = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+            let _ = tx.send(TaskUpdate::Ready {
+                track_id,
+                token,
+                bytes,
+            });
+            false
         }
     }
 }
@@ -1106,6 +1452,8 @@ async fn run_download_task(
 /// (non-2xx other than 403/410, transport/stream errors) retry up to
 /// [`MAX_FETCH_RETRIES`] times with [`RETRY_BACKOFF`]; 403/410 returns
 /// [`FetchOutcome::StreamExpired`] immediately so the worker re-resolves.
+/// Network waits are cancellable via the job's cancel channel.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_urls(
     track_id: u64,
     token: u64,
@@ -1113,25 +1461,48 @@ async fn fetch_urls(
     part: &Path,
     client: &reqwest::Client,
     tx: &UnboundedSender<TaskUpdate>,
+    cancel_flag: &AtomicBool,
+    cancel_rx: &mut watch::Receiver<bool>,
 ) -> FetchOutcome {
     let mut attempt: u8 = 0;
     loop {
-        match fetch_once(track_id, token, urls, part, client, tx).await {
+        if is_cancelled(cancel_flag) {
+            return FetchOutcome::Cancelled;
+        }
+        match fetch_once(
+            track_id,
+            token,
+            urls,
+            part,
+            client,
+            tx,
+            cancel_flag,
+            cancel_rx,
+        )
+        .await
+        {
             FetchOnce::Ok => return FetchOutcome::Ok,
             FetchOnce::Expired => return FetchOutcome::StreamExpired,
+            FetchOnce::Cancelled => return FetchOutcome::Cancelled,
             FetchOnce::Failed => {
                 if attempt >= MAX_FETCH_RETRIES {
                     return FetchOutcome::Failed(MSG_FETCH_FAILED);
                 }
                 attempt += 1;
                 // Truncate before retrying so the next attempt starts clean.
-                let _ = tokio::fs::File::create(part).await;
-                tokio::time::sleep(RETRY_BACKOFF).await;
+                if !is_cancelled(cancel_flag) {
+                    let _ = tokio::fs::File::create(part).await;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(RETRY_BACKOFF) => {}
+                    _ = cancel_notified(cancel_rx) => return FetchOutcome::Cancelled,
+                }
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_once(
     track_id: u64,
     token: u64,
@@ -1139,18 +1510,32 @@ async fn fetch_once(
     part: &Path,
     client: &reqwest::Client,
     tx: &UnboundedSender<TaskUpdate>,
+    cancel_flag: &AtomicBool,
+    cancel_rx: &mut watch::Receiver<bool>,
 ) -> FetchOnce {
+    if is_cancelled(cancel_flag) {
+        return FetchOnce::Cancelled;
+    }
     let mut file = match tokio::fs::File::create(part).await {
         Ok(file) => file,
         Err(_) => return FetchOnce::Failed,
     };
+    if is_cancelled(cancel_flag) {
+        return FetchOnce::Cancelled;
+    }
     let mut received: u64 = 0;
     let mut lengths: Vec<Option<u64>> = Vec::with_capacity(urls.len());
     let mut last_progress = Instant::now();
     for url in urls {
-        let mut resp = match client.get(url.as_str()).send().await {
-            Ok(resp) => resp,
-            Err(_) => return FetchOnce::Failed,
+        if is_cancelled(cancel_flag) {
+            return FetchOnce::Cancelled;
+        }
+        let mut resp = tokio::select! {
+            resp = client.get(url.as_str()).send() => match resp {
+                Ok(resp) => resp,
+                Err(_) => return FetchOnce::Failed,
+            },
+            _ = cancel_notified(cancel_rx) => return FetchOnce::Cancelled,
         };
         let status = resp.status();
         if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE {
@@ -1161,12 +1546,22 @@ async fn fetch_once(
         }
         lengths.push(resp.content_length());
         loop {
-            match resp.chunk().await {
+            let next = tokio::select! {
+                chunk = resp.chunk() => chunk,
+                _ = cancel_notified(cancel_rx) => return FetchOnce::Cancelled,
+            };
+            match next {
                 Ok(Some(chunk)) => {
+                    if is_cancelled(cancel_flag) {
+                        return FetchOnce::Cancelled;
+                    }
                     if file.write_all(&chunk).await.is_err() {
                         return FetchOnce::Failed;
                     }
                     received += chunk.len() as u64;
+                    if is_cancelled(cancel_flag) {
+                        return FetchOnce::Cancelled;
+                    }
                     if last_progress.elapsed() >= PROGRESS_INTERVAL {
                         let total = total_if_complete(&lengths, urls.len());
                         let _ = tx.send(TaskUpdate::Progress {
@@ -1187,6 +1582,9 @@ async fn fetch_once(
         return FetchOnce::Failed;
     }
     drop(file);
+    if is_cancelled(cancel_flag) {
+        return FetchOnce::Cancelled;
+    }
     let total = total_if_complete(&lengths, urls.len());
     let _ = tx.send(TaskUpdate::Progress {
         track_id,
@@ -1206,6 +1604,68 @@ fn total_if_complete(lengths: &[Option<u64>], expected: usize) -> Option<u64> {
         total = total.checked_add((*len)?)?;
     }
     Some(total)
+}
+
+// -------------------------------------------------------------------------
+// Test-only gate for simulating a slow blocking tag write (one-shot, keyed
+// by track id so parallel tests using other ids are never affected).
+// -------------------------------------------------------------------------
+
+#[cfg(test)]
+struct TagGate {
+    track_id: u64,
+    released: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(test)]
+static TAG_GATE: std::sync::Mutex<Option<TagGate>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn install_tag_gate(track_id: u64) -> Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> {
+    let released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    *TAG_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(TagGate {
+        track_id,
+        released: released.clone(),
+    });
+    released
+}
+
+#[cfg(test)]
+fn release_tag_gate(gate: &Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>) {
+    let (lock, cv) = &**gate;
+    *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+    cv.notify_all();
+}
+
+#[cfg(test)]
+fn clear_tag_gate() {
+    *TAG_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+#[cfg(test)]
+fn wait_for_tag_gate(track_id: u64) {
+    let gate = {
+        let mut slot = TAG_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match slot.as_ref() {
+            Some(gate) if gate.track_id == track_id => slot.take().map(|gate| gate.released),
+            _ => None,
+        }
+    };
+    if let Some(gate) = gate {
+        let (lock, cv) = &*gate;
+        let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*released {
+            released = cv
+                .wait(released)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1332,13 +1792,19 @@ mod tests {
         }
     }
 
-    async fn wait_need_stream(rx: &mut UnboundedReceiver<DownloadEvent>) -> u64 {
+    #[derive(Clone, Copy, Debug)]
+    struct NeedStream {
+        track_id: u64,
+        attempt: u64,
+    }
+
+    async fn wait_need_stream(rx: &mut UnboundedReceiver<DownloadEvent>) -> NeedStream {
         match wait_for(rx, "NeedStream", |ev| {
             matches!(ev, DownloadEvent::NeedStream { .. })
         })
         .await
         {
-            DownloadEvent::NeedStream { track_id } => track_id,
+            DownloadEvent::NeedStream { track_id, attempt } => NeedStream { track_id, attempt },
             _ => unreachable!(),
         }
     }
@@ -1467,6 +1933,18 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
+    /// Minimal FLAC container accepted by lofty 0.26 (marker + last STREAMINFO
+    /// block with zeroed fields + inert trailing audio sentinel) so tagging
+    /// succeeds and replaces the staging file with a tagged copy.
+    fn minimal_flac_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"fLaC");
+        bytes.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+        bytes.extend_from_slice(&[0u8; 34]);
+        bytes.extend_from_slice(b"FAKEAUDIO");
+        bytes
+    }
+
     // ---------------------------------------------------------------------
     // Minimal scripted loopback HTTP server
     // ---------------------------------------------------------------------
@@ -1477,6 +1955,7 @@ mod tests {
         body: Vec<u8>,
         chunk_size: usize,
         chunk_delay: Duration,
+        declared_length: bool,
     }
 
     impl Reply {
@@ -1486,6 +1965,7 @@ mod tests {
                 body: body.to_vec(),
                 chunk_size: 0,
                 chunk_delay: Duration::ZERO,
+                declared_length: true,
             }
         }
 
@@ -1495,6 +1975,7 @@ mod tests {
                 body: Vec::new(),
                 chunk_size: 0,
                 chunk_delay: Duration::ZERO,
+                declared_length: true,
             }
         }
 
@@ -1504,6 +1985,19 @@ mod tests {
                 body: body.to_vec(),
                 chunk_size,
                 chunk_delay,
+                declared_length: true,
+            }
+        }
+
+        /// Body streamed in chunks with no `Content-Length` header; the body
+        /// ends when the server closes the connection (EOF-delimited).
+        fn chunked_unknown_length(body: &[u8], chunk_size: usize, chunk_delay: Duration) -> Self {
+            Self {
+                status: 200,
+                body: body.to_vec(),
+                chunk_size,
+                chunk_delay,
+                declared_length: false,
             }
         }
     }
@@ -1570,12 +2064,14 @@ mod tests {
                         } else {
                             "ERR"
                         };
-                        let header = format!(
-                            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            reply.status,
-                            reason,
-                            reply.body.len()
+                        let mut header = format!(
+                            "HTTP/1.1 {} {}\r\nConnection: close\r\n",
+                            reply.status, reason
                         );
+                        if reply.declared_length {
+                            header.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
+                        }
+                        header.push_str("\r\n");
                         if stream.write_all(header.as_bytes()).is_err() {
                             return;
                         }
@@ -1650,12 +2146,14 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 1);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 1);
         let urls = vec![server.url("/seg1"), server.url("/seg2")];
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 1,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&urls)),
             })
             .unwrap();
@@ -1715,12 +2213,14 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 2);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 2);
         let urls = vec![server.url("/first"), server.url("/second")];
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 2,
+                attempt: need.attempt,
                 result: Ok(aac_stream(&urls)),
             })
             .unwrap();
@@ -1761,22 +2261,26 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 3);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 3);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 3,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/expired")])),
             })
             .unwrap();
 
         // The 403 asks for a fresh stream instead of failing or hammering the URL.
-        assert_eq!(wait_need_stream(&mut rx).await, 3);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 3);
         assert_eq!(server.requests_for("/expired"), 1);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 3,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/good")])),
             })
             .unwrap();
@@ -1807,11 +2311,13 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 4);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 4);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 4,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/slow")])),
             })
             .unwrap();
@@ -1836,6 +2342,12 @@ mod tests {
         })
         .await;
         assert_eq!(state, DownloadJobState::Cancelled);
+        // Cancellation is deferred until the old task observes it and removes
+        // its own staging file (never while the task could still write it).
+        wait_until("cancelled task removes its reserved .part", || {
+            !part.exists()
+        })
+        .await;
         assert!(!part.exists(), "cancel must delete the reserved .part");
         assert!(!target.exists(), "cancel must never publish the final file");
 
@@ -1968,11 +2480,13 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 7);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 7);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 7,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/a")])),
             })
             .unwrap();
@@ -1992,7 +2506,7 @@ mod tests {
                 DownloadEvent::Job { track_id, .. } => {
                     assert_ne!(track_id, 7, "completed track must not be queued again")
                 }
-                DownloadEvent::NeedStream { track_id } => {
+                DownloadEvent::NeedStream { track_id, .. } => {
                     assert_ne!(track_id, 7, "completed track must not resolve again")
                 }
                 _ => {}
@@ -2030,7 +2544,7 @@ mod tests {
                         queued_events += 1;
                         queued_titles += 1;
                     }
-                    DownloadEvent::NeedStream { track_id: 10 } => need_streams += 1,
+                    DownloadEvent::NeedStream { track_id: 10, .. } => need_streams += 1,
                     _ => {}
                 }
             }
@@ -2046,7 +2560,7 @@ mod tests {
                     state: DownloadJobState::Queued,
                     ..
                 } => queued_events += 1,
-                DownloadEvent::NeedStream { track_id: 10 } => need_streams += 1,
+                DownloadEvent::NeedStream { track_id: 10, .. } => need_streams += 1,
                 _ => {}
             }
         }
@@ -2079,11 +2593,13 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 8);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 8);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 8,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/song")])),
             })
             .unwrap();
@@ -2259,11 +2775,13 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 11);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 11);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 11,
+                attempt: need.attempt,
                 result: Err(ApiError::Unauthorized(
                     "token=SUPERSECRET refresh=ALSOSECRET".to_owned(),
                 )),
@@ -2313,12 +2831,14 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        for attempt in 0..3 {
-            assert_eq!(wait_need_stream(&mut rx).await, 12, "attempt {attempt}");
+        for round in 0..3 {
+            let need = wait_need_stream(&mut rx).await;
+            assert_eq!(need.track_id, 12, "round {round}");
             handle
                 .cmds
                 .send(DownloadCmd::StreamResolved {
                     track_id: 12,
+                    attempt: need.attempt,
                     result: Err(ApiError::Transport("offline".to_owned())),
                 })
                 .unwrap();
@@ -2365,22 +2885,26 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 13);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 13);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 13,
+                attempt: need.attempt,
                 result: Err(ApiError::Api {
                     status: 503,
                     message: "unavailable".to_owned(),
                 }),
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 13);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 13);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 13,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/ok")])),
             })
             .unwrap();
@@ -2411,19 +2935,23 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 14);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 14);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 14,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/gone")])),
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 14);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 14);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 14,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/gone")])),
             })
             .unwrap();
@@ -2469,19 +2997,23 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 15);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 15);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 15,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/flac")])),
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 15);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 15);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 15,
+                attempt: need.attempt,
                 result: Ok(aac_stream(&[server.url("/aac")])),
             })
             .unwrap();
@@ -2530,11 +3062,13 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 16);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 16);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 16,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/flaky")])),
             })
             .unwrap();
@@ -2568,11 +3102,13 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 17);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 17);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 17,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/down")])),
             })
             .unwrap();
@@ -2612,11 +3148,13 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 18);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 18);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 18,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/chunks")])),
             })
             .unwrap();
@@ -2683,7 +3221,8 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 1);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 1);
 
         // Lowering/clamping to 1 (0 -> 1) never starts more jobs.
         handle.cmds.send(DownloadCmd::SetConcurrency(0)).unwrap();
@@ -2699,14 +3238,14 @@ mod tests {
         handle.cmds.send(DownloadCmd::SetConcurrency(9)).unwrap();
         let mut started = vec![1u64];
         while started.len() < 4 {
-            let id = wait_need_stream(&mut rx).await;
-            started.push(id);
+            let next = wait_need_stream(&mut rx).await;
+            started.push(next.track_id);
         }
         assert_eq!(started, vec![1, 2, 3, 4]);
         tokio::time::sleep(Duration::from_millis(100)).await;
         while let Ok(ev) = rx.try_recv() {
             assert!(
-                !matches!(ev, DownloadEvent::NeedStream { track_id: 5 }),
+                !matches!(ev, DownloadEvent::NeedStream { track_id: 5, .. }),
                 "clamp to 4 must not start the fifth job: {ev:?}"
             );
         }
@@ -2730,13 +3269,14 @@ mod tests {
         assert!(
             drain
                 .iter()
-                .all(|ev| !matches!(ev, DownloadEvent::NeedStream { track_id: 5 })),
+                .all(|ev| !matches!(ev, DownloadEvent::NeedStream { track_id: 5, .. })),
             "job 5 must wait while job 1 occupies the single slot: {drain:?}"
         );
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 1,
+                attempt: need.attempt,
                 result: Err(ApiError::Unauthorized("session ended".to_owned())),
             })
             .unwrap();
@@ -2744,7 +3284,8 @@ mod tests {
             matches!(state, DownloadJobState::Failed(_))
         })
         .await;
-        assert_eq!(wait_need_stream(&mut rx).await, 5);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 5);
 
         stop_worker(handle, &mut rx).await;
     }
@@ -2771,11 +3312,13 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 25);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 25);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 25,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/audio")])),
             })
             .unwrap();
@@ -2815,11 +3358,13 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 19);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 19);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 19,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[server.url("/garbage")])),
             })
             .unwrap();
@@ -2857,15 +3402,19 @@ mod tests {
                 album_id: Some(77),
             })
             .unwrap();
-        let mut ids = vec![wait_need_stream(&mut rx).await];
-        ids.push(wait_need_stream(&mut rx).await);
-        ids.sort_unstable();
+        let mut needs = vec![
+            wait_need_stream(&mut rx).await,
+            wait_need_stream(&mut rx).await,
+        ];
+        needs.sort_by_key(|need| need.track_id);
+        let ids: Vec<u64> = needs.iter().map(|need| need.track_id).collect();
         assert_eq!(ids, vec![21, 22]);
-        for id in [21u64, 22] {
+        for need in needs {
             handle
                 .cmds
                 .send(DownloadCmd::StreamResolved {
-                    track_id: id,
+                    track_id: need.track_id,
+                    attempt: need.attempt,
                     result: Ok(flac_stream(&[server.url("/data")])),
                 })
                 .unwrap();
@@ -2969,11 +3518,13 @@ mod tests {
                 album_id: None,
             })
             .unwrap();
-        assert_eq!(wait_need_stream(&mut rx).await, 24);
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 24);
         handle
             .cmds
             .send(DownloadCmd::StreamResolved {
                 track_id: 24,
+                attempt: need.attempt,
                 result: Ok(flac_stream(&[_server.url("/slow")])),
             })
             .unwrap();
@@ -3021,5 +3572,733 @@ mod tests {
         assert!(closed.is_none());
         let lock = DownloadsLock::try_acquire(&paths.downloads_file());
         assert!(lock.is_ok());
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 19 fix round 1: attempt handshake, staged ownership, cover limit,
+    // journal refresh and crash-recoverable publication.
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn stale_stream_response_from_cancelled_attempt_is_ignored() {
+        let server = TestServer::start(|path, _| match path {
+            "/good" => Reply::ok(b"FRESH"),
+            "/stale" => Reply::ok(b"STALE"),
+            _ => Reply::status(404),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let _ = wait_startup_index(&mut rx).await;
+
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(30, "Retry")],
+                album_id: None,
+            })
+            .unwrap();
+        let first = wait_need_stream(&mut rx).await;
+        assert_eq!(first.track_id, 30);
+        handle
+            .cmds
+            .send(DownloadCmd::Cancel { track_id: 30 })
+            .unwrap();
+        wait_job_state(&mut rx, 30, |state| {
+            matches!(state, DownloadJobState::Cancelled)
+        })
+        .await;
+
+        // Cancel + re-enqueue the same track while the old resolution is still
+        // pending: the replacement gets a brand-new attempt token.
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(30, "Retry")],
+                album_id: None,
+            })
+            .unwrap();
+        let second = wait_need_stream(&mut rx).await;
+        assert_eq!(second.track_id, 30);
+        assert_ne!(second.attempt, first.attempt);
+
+        // Late responses for the cancelled attempt are ignored: neither the old
+        // Unauthorized nor the old stream may affect the replacement job.
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 30,
+                attempt: first.attempt,
+                result: Err(ApiError::Unauthorized("stale".to_owned())),
+            })
+            .unwrap();
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 30,
+                attempt: first.attempt,
+                result: Ok(flac_stream(&[server.url("/stale")])),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                DownloadEvent::Job {
+                    track_id: 30,
+                    state,
+                    ..
+                } => panic!("stale attempt changed the replacement job: {state:?}"),
+                DownloadEvent::NeedStream { track_id: 30, .. } => {
+                    panic!("stale attempt triggered another resolution")
+                }
+                DownloadEvent::Completed(_) | DownloadEvent::Removed { .. } => {
+                    panic!("stale attempt completed/removed the replacement: {ev:?}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(server.requests_for("/stale"), 0);
+
+        // The current attempt is still awaited and accepts the fresh stream.
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 30,
+                attempt: second.attempt,
+                result: Ok(flac_stream(&[server.url("/good")])),
+            })
+            .unwrap();
+        let entry = wait_completed(&mut rx).await;
+        assert_eq!(std::fs::read(entry.absolute_path()).unwrap(), b"FRESH");
+        stop_worker(handle, &mut rx).await;
+    }
+
+    #[tokio::test]
+    async fn resolve_retry_bumps_attempt_and_ignores_old_attempt_response() {
+        let server = TestServer::start(|path, _| match path {
+            "/ok" => Reply::ok(b"AFTER-RETRY"),
+            _ => Reply::status(404),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let _ = wait_startup_index(&mut rx).await;
+
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(31, "Attempt Retry")],
+                album_id: None,
+            })
+            .unwrap();
+        let first = wait_need_stream(&mut rx).await;
+        assert_eq!(first.track_id, 31);
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 31,
+                attempt: first.attempt,
+                result: Err(ApiError::Transport("offline".to_owned())),
+            })
+            .unwrap();
+        let second = wait_need_stream(&mut rx).await;
+        assert_eq!(second.track_id, 31);
+        assert_ne!(
+            second.attempt, first.attempt,
+            "each resolution request must carry a fresh attempt"
+        );
+
+        // A late OK for the superseded attempt must not start a download.
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 31,
+                attempt: first.attempt,
+                result: Ok(flac_stream(&[server.url("/ok")])),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    ev,
+                    DownloadEvent::Completed(_)
+                        | DownloadEvent::Job {
+                            state: DownloadJobState::Downloading { .. },
+                            ..
+                        }
+                ),
+                "stale attempt started a download: {ev:?}"
+            );
+        }
+        assert_eq!(server.requests_for("/ok"), 0);
+
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 31,
+                attempt: second.attempt,
+                result: Ok(flac_stream(&[server.url("/ok")])),
+            })
+            .unwrap();
+        let entry = wait_completed(&mut rx).await;
+        assert_eq!(
+            std::fs::read(entry.absolute_path()).unwrap(),
+            b"AFTER-RETRY"
+        );
+        stop_worker(handle, &mut rx).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_during_slow_tag_defers_cleanup_and_replacement_gets_distinct_part() {
+        let flac = minimal_flac_bytes();
+        let flac_for_server = flac.clone();
+        let server = TestServer::start(move |path, _| match path {
+            "/audio" => Reply::ok(&flac_for_server),
+            _ => Reply::status(404),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let _ = wait_startup_index(&mut rx).await;
+
+        clear_tag_gate();
+        let gate = install_tag_gate(32);
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(32, "Slow Tag")],
+                album_id: None,
+            })
+            .unwrap();
+        let first = wait_need_stream(&mut rx).await;
+        assert_eq!(first.track_id, 32);
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 32,
+                attempt: first.attempt,
+                result: Ok(flac_stream(&[server.url("/audio")])),
+            })
+            .unwrap();
+        wait_job_state(&mut rx, 32, |state| {
+            matches!(state, DownloadJobState::Tagging)
+        })
+        .await;
+        let base_part = download_dir.join("Band/Record/03 - Slow Tag.flac.part");
+        wait_until("staging part has audio before slow tag", || {
+            std::fs::metadata(&base_part).is_ok_and(|meta| meta.len() > 0)
+        })
+        .await;
+
+        // Cancel while the blocking tag write is still running: the staging
+        // file stays reserved until the old task actually stops.
+        handle
+            .cmds
+            .send(DownloadCmd::Cancel { track_id: 32 })
+            .unwrap();
+        wait_job_state(&mut rx, 32, |state| {
+            matches!(state, DownloadJobState::Cancelled)
+        })
+        .await;
+        assert!(
+            base_part.is_file(),
+            "cancel must not release/delete the part while the old task can still write it"
+        );
+
+        // Re-enqueue the same track while the old task is still blocked: the
+        // new reservation cannot claim the busy staging path and gets a suffix.
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(32, "Slow Tag")],
+                album_id: None,
+            })
+            .unwrap();
+        let second = wait_need_stream(&mut rx).await;
+        assert_eq!(second.track_id, 32);
+        assert_ne!(second.attempt, first.attempt);
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 32,
+                attempt: second.attempt,
+                result: Ok(flac_stream(&[server.url("/audio")])),
+            })
+            .unwrap();
+        let entry = wait_completed(&mut rx).await;
+        assert_eq!(
+            entry.rel_path,
+            PathBuf::from("Band/Record/03 - Slow Tag (32).flac"),
+            "replacement must reserve a distinct target/part while the old part exists"
+        );
+        let replacement_bytes = std::fs::read(entry.absolute_path()).unwrap();
+        assert!(&replacement_bytes.starts_with(b"fLaC"));
+        assert!(
+            replacement_bytes.len() > flac.len(),
+            "replacement is tagged"
+        );
+        assert!(
+            base_part.is_file(),
+            "old staging part remains owned until the old task finishes"
+        );
+
+        // Let the old blocking tag write return: the cancelled task cleans its
+        // own part and never touches the replacement's part or final file.
+        release_tag_gate(&gate);
+        wait_until("cancelled task removed its own staging part", || {
+            !base_part.exists()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            std::fs::read(entry.absolute_path()).unwrap(),
+            replacement_bytes,
+            "old task must not overwrite/delete the replacement file"
+        );
+        assert!(
+            part_files(&download_dir).is_empty(),
+            "no orphan staging files: {:?}",
+            part_files(&download_dir)
+        );
+        clear_tag_gate();
+
+        // Remove the replacement download and enqueue again once the old part
+        // is gone: the base slot is free again, and the already-ended old task
+        // must never delete the new reservation's staging file.
+        handle
+            .cmds
+            .send(DownloadCmd::Remove { track_id: 32 })
+            .unwrap();
+        wait_for(&mut rx, "Removed(32)", |ev| {
+            matches!(ev, DownloadEvent::Removed { track_id: 32 })
+        })
+        .await;
+        assert!(!entry.absolute_path().exists());
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(32, "Slow Tag")],
+                album_id: None,
+            })
+            .unwrap();
+        let third = wait_need_stream(&mut rx).await;
+        assert_eq!(third.track_id, 32);
+        assert_ne!(third.attempt, second.attempt);
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 32,
+                attempt: third.attempt,
+                result: Ok(flac_stream(&[server.url("/audio")])),
+            })
+            .unwrap();
+        let third_entry = wait_completed(&mut rx).await;
+        assert_eq!(
+            third_entry.rel_path,
+            PathBuf::from("Band/Record/03 - Slow Tag.flac"),
+            "the base slot is free again once the old cancelled part is gone"
+        );
+        let third_bytes = std::fs::read(third_entry.absolute_path()).unwrap();
+        assert!(&third_bytes.starts_with(b"fLaC"));
+        assert!(third_bytes.len() > flac.len());
+        assert!(part_files(&download_dir).is_empty());
+
+        stop_worker(handle, &mut rx).await;
+        assert_eq!(
+            std::fs::read(third_entry.absolute_path()).unwrap(),
+            third_bytes
+        );
+        assert!(!parts_journal_path(&paths.downloads_file()).exists());
+        let on_disk = DownloadIndex::load(&paths.downloads_file()).unwrap();
+        assert_eq!(on_disk.get(32), Some(&third_entry));
+    }
+
+    #[tokio::test]
+    async fn cover_fetch_enforces_limit_for_unknown_length_and_accepts_valid_chunked_body() {
+        let oversized = vec![b'x'; 4096];
+        let valid = b"VALID-COVER-BYTES".to_vec();
+        let valid_for_handler = valid.clone();
+        let server = TestServer::start(move |path, _| match path {
+            "/oversized" => Reply::chunked_unknown_length(&oversized, 512, Duration::ZERO),
+            "/valid" => Reply::chunked_unknown_length(&valid_for_handler, 4, Duration::ZERO),
+            "/declared" => Reply::ok(b"1234567890"),
+            _ => Reply::status(404),
+        });
+        let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .build()
+            .unwrap();
+
+        // Declared Content-Length above the limit is rejected before reading.
+        assert_eq!(
+            fetch_cover_with_limit(&client, &server.url("/declared"), 4).await,
+            None
+        );
+        // Unknown Content-Length: chunks are accumulated only until the limit
+        // would be crossed, then the body is dropped.
+        assert_eq!(
+            fetch_cover_with_limit(&client, &server.url("/oversized"), 1024).await,
+            None
+        );
+        // A valid unknown-length body within the limit is returned intact.
+        assert_eq!(
+            fetch_cover_with_limit(&client, &server.url("/valid"), 1024).await,
+            Some(valid.clone())
+        );
+        // The production entry point accepts the valid body under its default limit.
+        assert_eq!(
+            fetch_cover(&client, &server.url("/valid")).await,
+            Some(valid)
+        );
+    }
+
+    #[tokio::test]
+    async fn tagged_flac_publishes_and_refreshed_journal_is_cleaned_on_shutdown() {
+        let flac = minimal_flac_bytes();
+        let flac_for_server = flac.clone();
+        let server = TestServer::start(move |path, _| match path {
+            "/audio" => Reply::ok(&flac_for_server),
+            _ => Reply::status(404),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let _ = wait_startup_index(&mut rx).await;
+
+        let mut t = track(33, "Tagged");
+        t.album.as_mut().unwrap().cover = None;
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![t],
+                album_id: None,
+            })
+            .unwrap();
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 33);
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 33,
+                attempt: need.attempt,
+                result: Ok(flac_stream(&[server.url("/audio")])),
+            })
+            .unwrap();
+        let entry = wait_completed(&mut rx).await;
+        let file = entry.absolute_path();
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(&bytes[..4], b"fLaC");
+        assert!(
+            bytes.len() > flac.len(),
+            "valid FLAC is tagged (metadata added): {} vs {}",
+            bytes.len(),
+            flac.len()
+        );
+        assert!(
+            bytes.windows(9).any(|window| window == b"FAKEAUDIO"),
+            "audio payload preserved"
+        );
+        assert_eq!(entry.bytes, bytes.len() as u64);
+        // The rounded journal entry still references the (now renamed-away)
+        // staging path; only shutdown/startup cleanup forgets it.
+        assert!(parts_journal_path(&paths.downloads_file()).exists());
+
+        stop_worker(handle, &mut rx).await;
+        assert!(
+            file.is_file(),
+            "shutdown cleanup must never touch published files"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert!(!parts_journal_path(&paths.downloads_file()).exists());
+    }
+
+    #[tokio::test]
+    async fn crash_after_index_commit_before_rename_is_reconciled_on_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let index_path = paths.downloads_file();
+        let rel_str = "Band/Record/03 - Crash A.flac";
+        let rel = Path::new(rel_str);
+
+        let (target, part) = {
+            let lock = DownloadsLock::try_acquire(&index_path).unwrap();
+            let (target, part) = lock.reserve_target_path(&download_dir, rel, 40).unwrap();
+            // Tagging replaced the staging file with a fresh identity; the
+            // worker refreshed the journal proof before publication.
+            let replacement = part.with_file_name("tagged-replacement.flac");
+            write_file(&replacement, b"TAGGED-AUDIO");
+            std::fs::rename(&replacement, &part).unwrap();
+            lock.refresh_reserved_part(&part).unwrap();
+            // Write-ahead index commit happened before the crash (rename never ran).
+            let mut index = DownloadIndex::default();
+            index.insert(entry(40, &download_dir, rel_str));
+            index.save(&index_path).unwrap();
+            (target, part)
+        };
+        assert!(part.is_file() && !target.exists());
+
+        // Crash recovery on restart: cleanup removes the journal-proven tagged
+        // part and prune_missing drops the entry whose target never appeared.
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let startup = wait_startup_index(&mut rx).await;
+        assert!(
+            startup.entries.is_empty(),
+            "entry pointing at the missing target must be pruned: {:?}",
+            startup.entries.keys().collect::<Vec<_>>()
+        );
+        assert!(!part.exists(), "journal-owned tagged part must be cleaned");
+        assert!(!target.exists());
+        assert!(!parts_journal_path(&index_path).exists());
+        assert!(DownloadIndex::load(&index_path).unwrap().entries.is_empty());
+        stop_worker(handle, &mut rx).await;
+    }
+
+    #[tokio::test]
+    async fn crash_after_rename_before_event_is_recovered_as_indexed_on_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let index_path = paths.downloads_file();
+        let rel_str = "Band/Record/03 - Crash B.flac";
+        let rel = Path::new(rel_str);
+
+        let (target, part) = {
+            let lock = DownloadsLock::try_acquire(&index_path).unwrap();
+            let (target, part) = lock.reserve_target_path(&download_dir, rel, 41).unwrap();
+            let replacement = part.with_file_name("tagged-replacement.flac");
+            write_file(&replacement, b"TAGGED-AUDIO");
+            std::fs::rename(&replacement, &part).unwrap();
+            lock.refresh_reserved_part(&part).unwrap();
+            // Write-ahead commit, then the rename succeeded, then the process
+            // stopped before emitting Completed/Index to the App.
+            let mut index = DownloadIndex::default();
+            index.insert(entry(41, &download_dir, rel_str));
+            index.save(&index_path).unwrap();
+            std::fs::rename(&part, &target).unwrap();
+            (target, part)
+        };
+        assert!(target.is_file() && !part.exists());
+
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let startup = wait_startup_index(&mut rx).await;
+        assert!(
+            startup.get(41).is_some(),
+            "indexed target must survive startup reconciliation"
+        );
+        assert!(target.is_file());
+        assert_eq!(std::fs::read(&target).unwrap(), b"TAGGED-AUDIO");
+        assert!(
+            !parts_journal_path(&index_path).exists(),
+            "stale journal entry forgotten without touching the final file"
+        );
+        let on_disk = DownloadIndex::load(&index_path).unwrap();
+        assert!(on_disk.get(41).is_some());
+
+        // The recovered entry owns the target: re-enqueue is deduped.
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(41, "Crash B")],
+                album_id: None,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, DownloadEvent::NeedStream { track_id: 41, .. }),
+                "indexed recovered track must not resolve again: {ev:?}"
+            );
+        }
+        stop_worker(handle, &mut rx).await;
+        assert!(target.is_file());
+        assert_eq!(std::fs::read(&target).unwrap(), b"TAGGED-AUDIO");
+    }
+
+    #[tokio::test]
+    async fn publish_rename_failure_restores_index_and_cleans_part() {
+        let flac = minimal_flac_bytes();
+        let flac_for_server = flac.clone();
+        let server = TestServer::start(move |path, _| match path {
+            "/audio" => Reply::ok(&flac_for_server),
+            _ => Reply::status(404),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let _ = wait_startup_index(&mut rx).await;
+
+        clear_tag_gate();
+        let gate = install_tag_gate(34);
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(34, "Publish Fail")],
+                album_id: None,
+            })
+            .unwrap();
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 34);
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 34,
+                attempt: need.attempt,
+                result: Ok(flac_stream(&[server.url("/audio")])),
+            })
+            .unwrap();
+        wait_job_state(&mut rx, 34, |state| {
+            matches!(state, DownloadJobState::Tagging)
+        })
+        .await;
+        let part = download_dir.join("Band/Record/03 - Publish Fail.flac.part");
+        let target = download_dir.join("Band/Record/03 - Publish Fail.flac");
+        wait_until("staging part has audio before tag", || {
+            std::fs::metadata(&part).is_ok_and(|meta| meta.len() > 0)
+        })
+        .await;
+
+        // Make the reserved final target a non-empty directory while tagging
+        // is paused: the write-ahead index save succeeds, then the rename fails.
+        std::fs::create_dir_all(&target).unwrap();
+        write_file(&target.join("blocker.txt"), b"blocker");
+        release_tag_gate(&gate);
+        clear_tag_gate();
+
+        let state = wait_job_state(&mut rx, 34, |state| {
+            matches!(state, DownloadJobState::Failed(_))
+        })
+        .await;
+        assert!(matches!(state, DownloadJobState::Failed(_)));
+        let snapshot = match wait_for(
+            &mut rx,
+            "Index restored after rename failure",
+            |ev| matches!(ev, DownloadEvent::Index(index) if index.entries.is_empty()),
+        )
+        .await
+        {
+            DownloadEvent::Index(index) => index,
+            _ => unreachable!(),
+        };
+        assert!(snapshot.entries.is_empty());
+        assert!(
+            !part.exists(),
+            "staged part removed after the failed publication"
+        );
+        assert!(target.is_dir(), "blocking target left untouched");
+        assert_eq!(
+            std::fs::read(target.join("blocker.txt")).unwrap(),
+            b"blocker"
+        );
+        assert!(
+            DownloadIndex::load(&paths.downloads_file())
+                .unwrap()
+                .entries
+                .is_empty(),
+            "previous index must be restored on disk after the failed rename"
+        );
+        // No Completed event was emitted for the failed publication.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    ev,
+                    DownloadEvent::Completed(_) | DownloadEvent::Removed { .. }
+                ),
+                "failed publication must not emit Completed: {ev:?}"
+            );
+        }
+        stop_worker(handle, &mut rx).await;
+        assert!(!parts_journal_path(&paths.downloads_file()).exists());
+        assert!(target.is_dir());
+    }
+
+    #[tokio::test]
+    async fn tag_ownership_refresh_failure_fails_job_and_removes_part() {
+        let flac = minimal_flac_bytes();
+        let flac_for_server = flac.clone();
+        let server = TestServer::start(move |path, _| match path {
+            "/audio" => Reply::ok(&flac_for_server),
+            _ => Reply::status(404),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let _ = wait_startup_index(&mut rx).await;
+
+        clear_tag_gate();
+        let gate = install_tag_gate(35);
+        let mut t = track(35, "Refresh Fail");
+        t.album.as_mut().unwrap().cover = None;
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![t],
+                album_id: None,
+            })
+            .unwrap();
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 35);
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 35,
+                attempt: need.attempt,
+                result: Ok(flac_stream(&[server.url("/audio")])),
+            })
+            .unwrap();
+        wait_job_state(&mut rx, 35, |state| {
+            matches!(state, DownloadJobState::Tagging)
+        })
+        .await;
+        let part = download_dir.join("Band/Record/03 - Refresh Fail.flac.part");
+        let target = download_dir.join("Band/Record/03 - Refresh Fail.flac");
+        wait_until("staging part has audio before tag", || {
+            std::fs::metadata(&part).is_ok_and(|meta| meta.len() > 0)
+        })
+        .await;
+
+        // Lose the reservation journal while tagging is paused: `write_tags`
+        // replaces the part, then the ownership refresh cannot prove ownership.
+        std::fs::remove_file(parts_journal_path(&paths.downloads_file())).unwrap();
+        release_tag_gate(&gate);
+        clear_tag_gate();
+
+        let state = wait_job_state(&mut rx, 35, |state| {
+            matches!(state, DownloadJobState::Failed(_))
+        })
+        .await;
+        match state {
+            DownloadJobState::Failed(message) => assert!(!message.is_empty()),
+            _ => unreachable!(),
+        }
+        wait_until("failed job removed its unprovable part", || !part.exists()).await;
+        assert!(
+            !target.exists(),
+            "unprovable tagged file must not be published"
+        );
+        let on_disk = DownloadIndex::load(&paths.downloads_file()).unwrap_or_default();
+        assert!(on_disk.get(35).is_none());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    ev,
+                    DownloadEvent::Completed(_) | DownloadEvent::Removed { .. }
+                ),
+                "failed ownership refresh must not complete: {ev:?}"
+            );
+        }
+        stop_worker(handle, &mut rx).await;
+        assert!(!part.exists());
+        assert!(!target.exists());
     }
 }
