@@ -15,8 +15,8 @@ use crate::api::{
     spawn_api_worker, system_clock,
 };
 use crate::config::{
-    self, Config, ConfigWriter, CredentialBinding, Paths, RepeatMode, RightPanelTab, SortKey,
-    WriteOutcome,
+    self, Config, ConfigWriter, CredentialBinding, Paths, QualityPref, RepeatMode, RightPanelTab,
+    SortKey, WriteOutcome,
 };
 use crate::covers::CoverCache;
 use crate::downloads::store::{DownloadEntry, DownloadIndex, file_identity};
@@ -345,6 +345,14 @@ pub struct DownloadRemovalConfirm {
     pub title: String,
 }
 
+/// UI state of the Ajustes (Settings) view that must survive frames: the
+/// sign-out confirmation modal is only closed by Cancel/Escape/outside click or
+/// by confirming (which calls [`App::sign_out`]).
+#[derive(Default)]
+pub struct SettingsUiState {
+    pub confirm_sign_out: bool,
+}
+
 /// State of the downloads subsystem in the UI: the worker-maintained index,
 /// active/terminal jobs, the worker command handle, list filter text and the
 /// worker event receiver/error (Task 19; the Downloads view consumes this in
@@ -357,7 +365,7 @@ pub struct DownloadsUiState {
     pub jobs: BTreeMap<u64, (String, DownloadJobState)>,
     /// `Some` after `App::new` spawns the worker; cleared on fatal worker error.
     pub handle: Option<DownloadHandle>,
-    #[allow(dead_code)] // Consumed by the Downloads view filter (Task 20).
+    /// Filter text of the Downloads view's «Descargadas» list.
     pub filter: String,
     /// Worker event channel; `None` for test constructors without a worker.
     pub rx: Option<UnboundedReceiver<DownloadEvent>>,
@@ -916,6 +924,8 @@ pub struct App {
     /// Deliberately independent from session state: it survives sign-out and
     /// session expiry so offline playback keeps working.
     pub downloads: DownloadsUiState,
+    /// Ajustes (Settings) view UI state (sign-out confirmation modal).
+    pub settings: SettingsUiState,
     /// Home view mixes (daily, discovery, new releases).
     pub home: HomeState,
     /// Active in-flight request id per [`HomeSection`], in [`HomeSection::ALL`]
@@ -1254,6 +1264,7 @@ impl App {
                 rx: Some(download_rx),
                 ..DownloadsUiState::default()
             },
+            settings: SettingsUiState::default(),
             home: HomeState::default(),
             home_active: [None; 3],
             library: LibraryState::default(),
@@ -1378,6 +1389,7 @@ impl App {
             volume_before_mute,
             toasts: ToastState::default(),
             downloads: DownloadsUiState::default(),
+            settings: SettingsUiState::default(),
             home: HomeState::default(),
             home_active: [None; 3],
             library: LibraryState::default(),
@@ -1427,6 +1439,21 @@ impl App {
     #[cfg(test)]
     pub(crate) fn set_clock_for_tests(&mut self, clock: ClockFn) {
         self.clock = clock;
+    }
+
+    /// Test-only helper: swaps in a fresh fake player channel pair so headless
+    /// tests can observe dispatched `PlayerCmd`s with `App::new_for_tests`.
+    #[cfg(test)]
+    pub(crate) fn install_test_player(
+        &mut self,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<PlayerCmd>,
+        tokio::sync::mpsc::UnboundedSender<PlayerEvent>,
+    ) {
+        let (handle, cmds, tx, rx) = PlayerHandle::test_pair();
+        self.player = handle;
+        self.player_rx = rx;
+        (cmds, tx)
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -1846,19 +1873,50 @@ impl App {
     }
 
     /// Asks the worker to cancel a queued/in-flight download.
-    #[allow(dead_code)] // Wired by the Downloads view (Task 20).
     pub fn cancel_download(&mut self, track_id: u64) {
         let _ = self.send_download_cmd(DownloadCmd::Cancel { track_id });
     }
 
-    /// Adjusts the worker concurrency (clamped to 1..=4), stores the preference
-    /// and persists it.
-    #[allow(dead_code)] // Wired by the Settings view (Task 21).
-    pub fn set_download_concurrency(&mut self, value: u8) {
-        let clamped = value.clamp(1, 4);
+    /// Adjusts worker concurrency clamped to 1..=4, persists the preference
+    /// through the ordered conditional writer and forwards the clamped value
+    /// to the live download worker (surfacing a localized error toast when no
+    /// worker is available).
+    pub fn set_concurrency(&mut self, n: u8) {
+        let clamped = n.clamp(1, 4);
         self.config.prefs.concurrent_downloads = clamped;
-        let _ = self.send_download_cmd(DownloadCmd::SetConcurrency(clamped));
         self.persist_prefs();
+        let _ = self.send_download_cmd(DownloadCmd::SetConcurrency(clamped));
+    }
+
+    /// Backwards-compatible alias of [`App::set_concurrency`].
+    #[allow(dead_code)] // Kept for existing Task 19 tests/callers.
+    pub fn set_download_concurrency(&mut self, value: u8) {
+        self.set_concurrency(value);
+    }
+
+    /// Plays a downloaded entry as a single-track queue. `start_track` resolves
+    /// the local index entry (identity- and availability-checked against the
+    /// entry's own recorded root), so this works offline and signed out without
+    /// any network request; if the local file is missing/replaced it falls back
+    /// to the normal stream-resolution path.
+    pub fn play_download_entry(&mut self, entry: &DownloadEntry) {
+        self.radio_intent = None;
+        self.radio_confirm_attempt = None;
+        let queue_track = QueueTrack {
+            id: entry.track_id,
+            title: entry.title.clone(),
+            artists: entry.artists.clone(),
+            album: entry.album.clone(),
+            album_id: entry.album_id,
+            cover: entry.cover.clone(),
+            duration: entry.duration,
+            quality_badge: None,
+            playlist_item_id: None,
+        };
+        match self.queue.play_now(std::slice::from_ref(&queue_track), 0) {
+            Some(track) => self.start_track(track),
+            None => self.stop_playback_internal(),
+        }
     }
 
     /// Drains all currently queued worker events and detects a disconnected
@@ -6072,12 +6130,52 @@ impl App {
     /// Applies a language preference live and persists it through the ordered
     /// writer using a conditional save of the LATEST session state against the
     /// last persisted binding.
-    #[allow(dead_code)] // Wired to the settings view in a later task.
     pub fn set_language(&mut self, pref: LanguagePref) {
         self.config.prefs.language = pref;
         self.lang = i18n::resolve_language(pref, sys_locale::get_locale().as_deref());
-        self.renewal_desired = true;
-        self.sync_session_disk();
+        self.persist_prefs();
+    }
+
+    /// Updates the preferred stream quality used by future `ResolveStream`
+    /// requests (playback and downloads) and persists preferences through the
+    /// ordered conditional writer (never bypassing credential binding).
+    pub fn set_quality_pref(&mut self, q: QualityPref) {
+        if self.config.prefs.quality_pref == q {
+            return;
+        }
+        self.config.prefs.quality_pref = q;
+        self.persist_prefs();
+    }
+
+    /// Changes the downloads folder for NEW downloads only (no files are moved
+    /// or migrated; existing index entries keep their own recorded root).
+    /// Persists the preference and forwards the new root to the live download
+    /// worker; when the worker is missing/unavailable the localized error toast
+    /// from the command dispatch is shown instead of the info toast.
+    pub fn set_download_dir(&mut self, dir: std::path::PathBuf) {
+        self.config.prefs.download_dir = Some(dir.clone());
+        self.persist_prefs();
+        if self.send_download_cmd(DownloadCmd::SetDownloadDir(dir)) {
+            let message = i18n::strings(self.lang).download_dir_changed.to_owned();
+            self.toast(ToastLevel::Info, message);
+        }
+    }
+
+    /// Clears the on-disk cover cache (and egui image state), toasting the
+    /// localized success or error result. The Settings cache-size label updates
+    /// on the next frame because it is computed from the cache directory.
+    pub fn clear_cover_cache(&mut self) {
+        match self.covers.clear() {
+            Ok(()) => {
+                let message = i18n::strings(self.lang).cache_cleared.to_owned();
+                self.toast(ToastLevel::Success, message);
+            }
+            Err(err) => {
+                tracing::warn!(reason = %err, "no se pudo borrar la caché de portadas");
+                let message = i18n::strings(self.lang).cache_clear_failed.to_owned();
+                self.toast(ToastLevel::Error, message);
+            }
+        }
     }
 
     /// Starts a new device-flow login attempt with a fresh attempt id.
@@ -6129,7 +6227,14 @@ impl App {
     /// credentials were actually removed from disk; a newer login on disk
     /// yields `Ok(SkippedBindingMismatch)`), and failures also surface through
     /// [`App::persistence_error`].
-    #[allow(dead_code)] // Wired to the settings view in a later task.
+    ///
+    /// Clears account-scoped UI state (home, library, search, playlist/detail,
+    /// pending requests and playback for the old session) and returns to
+    /// `View::Home` (which renders Login while signed out). The downloads index,
+    /// worker handle and offline files are deliberately kept: the Descargas view
+    /// stays reachable and downloaded tracks remain playable while signed out.
+    /// Non-terminal download jobs are retired with `CancelAllPending` so no
+    /// pre-sign-out job can ever be resolved under a successor login.
     pub fn sign_out(&mut self) {
         // An explicit empty-removal snapshot still pending cannot be written
         // after sign-out (the old owner's session.json is preserved): warn the
@@ -8840,6 +8945,7 @@ mod tests {
             volume_before_mute,
             toasts: ToastState::default(),
             downloads: DownloadsUiState::default(),
+            settings: SettingsUiState::default(),
             home: HomeState::default(),
             home_active: [None; 3],
             library: LibraryState::default(),
@@ -27757,5 +27863,279 @@ mod tests {
             lyrics_request_id(&requests3, 7).is_some(),
             "unavailable downloads worker must not leave lyrics deferred: {requests3:?}"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 20: Descargas view and Ajustes handlers / settings state
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn set_quality_pref_updates_prefs_and_persists_conditionally() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app_with_config(&dir, signed_in_config());
+        config::save_config(&app.paths, &app.config).unwrap();
+        assert_eq!(
+            app.config.prefs.quality_pref,
+            crate::config::QualityPref::LosslessPreferred
+        );
+        app.set_quality_pref(crate::config::QualityPref::High);
+        assert_eq!(
+            app.config.prefs.quality_pref,
+            crate::config::QualityPref::High
+        );
+        app.flush_config().unwrap();
+        let disk = config::load_config(&app.paths);
+        assert_eq!(disk.prefs.quality_pref, crate::config::QualityPref::High);
+        assert_eq!(disk.access_token.as_deref(), Some("old-access"));
+        assert_eq!(disk.refresh_token.as_deref(), Some("old-refresh"));
+    }
+
+    #[test]
+    fn set_concurrency_clamps_persists_and_forwards_to_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        let (mut dl_cmds, _dl_events) = install_fake_download_worker(&mut env.app);
+
+        env.app.set_concurrency(0);
+        assert_eq!(env.app.config.prefs.concurrent_downloads, 1);
+        assert!(matches!(
+            dl_cmds.try_recv(),
+            Ok(DownloadCmd::SetConcurrency(1))
+        ));
+        env.app.set_concurrency(9);
+        assert_eq!(env.app.config.prefs.concurrent_downloads, 4);
+        assert!(matches!(
+            dl_cmds.try_recv(),
+            Ok(DownloadCmd::SetConcurrency(4))
+        ));
+        env.app.set_concurrency(3);
+        assert_eq!(env.app.config.prefs.concurrent_downloads, 3);
+        assert!(matches!(
+            dl_cmds.try_recv(),
+            Ok(DownloadCmd::SetConcurrency(3))
+        ));
+        env.app.flush_config().unwrap();
+        assert_eq!(
+            config::load_config(&env.app.paths)
+                .prefs
+                .concurrent_downloads,
+            3
+        );
+
+        // No worker: pref still updates/persists and the localized error toast
+        // is surfaced without panicking.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        config::save_config(&env2.app.paths, &env2.app.config).unwrap();
+        env2.app.set_concurrency(4);
+        assert_eq!(env2.app.config.prefs.concurrent_downloads, 4);
+        let en = i18n::strings(Language::En);
+        assert_eq!(
+            env2.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Error, en.downloads_unavailable))
+        );
+        env2.app.flush_config().unwrap();
+        assert_eq!(
+            config::load_config(&env2.app.paths)
+                .prefs
+                .concurrent_downloads,
+            4
+        );
+    }
+
+    #[test]
+    fn set_download_dir_persists_sends_command_and_keeps_existing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let old_root = dir.path().join("old-root");
+        env.app.config.prefs.download_dir = Some(old_root.clone());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        let (mut dl_cmds, _dl_events) = install_fake_download_worker(&mut env.app);
+        let entry = sample_download_entry(&old_root, 1, StreamCodec::Flac);
+        env.app.downloads.index.insert(entry.clone());
+
+        let new_dir = dir.path().join("nueva-carpeta");
+        env.app.set_download_dir(new_dir.clone());
+        assert_eq!(env.app.config.prefs.download_dir, Some(new_dir.clone()));
+        match dl_cmds.try_recv().expect("SetDownloadDir command") {
+            DownloadCmd::SetDownloadDir(got) => assert_eq!(got, new_dir),
+            other => panic!("expected SetDownloadDir, got {other:?}"),
+        }
+        let en = i18n::strings(Language::En);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Info, en.download_dir_changed))
+        );
+        // No migration: existing entry/file keep their recorded root, the new
+        // folder is not created until a download actually uses it.
+        assert_eq!(
+            env.app.downloads.index.get(1).map(|e| e.root.clone()),
+            Some(old_root)
+        );
+        assert!(entry.absolute_path().is_file());
+        assert!(!new_dir.exists());
+        env.app.flush_config().unwrap();
+        let disk = config::load_config(&env.app.paths);
+        assert_eq!(disk.prefs.download_dir, Some(new_dir));
+        assert_eq!(disk.access_token.as_deref(), Some("old-access"));
+        assert_eq!(disk.refresh_token.as_deref(), Some("old-refresh"));
+
+        // No worker: pref still updates and the error toast is surfaced.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        config::save_config(&env2.app.paths, &env2.app.config).unwrap();
+        let fallback = dir2.path().join("fallback");
+        env2.app.set_download_dir(fallback.clone());
+        assert_eq!(env2.app.config.prefs.download_dir, Some(fallback));
+        assert_eq!(
+            env2.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Error, en.downloads_unavailable))
+        );
+    }
+
+    #[test]
+    fn clear_cover_cache_reports_success_and_failure_toasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(&dir);
+        let covers_dir = app.paths.covers_dir();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        std::fs::write(covers_dir.join("a.jpg"), vec![1u8; 2048]).unwrap();
+        assert_eq!(app.covers.cache_size_bytes(), 2048);
+        app.clear_cover_cache();
+        assert_eq!(app.covers.cache_size_bytes(), 0);
+        let en = i18n::strings(Language::En);
+        assert_eq!(
+            app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Success, en.cache_cleared))
+        );
+
+        // Failure: a file held open without delete sharing makes clear() fail
+        // and the localized error toast is shown without panicking.
+        #[cfg(windows)]
+        {
+            let dir2 = tempfile::tempdir().unwrap();
+            let (mut app2, _rx2) = test_app(&dir2);
+            let covers_dir = app2.paths.covers_dir();
+            let locked = covers_dir.join("locked.jpg");
+            std::fs::write(&locked, b"locked").unwrap();
+            let _guard = {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0x1 | 0x2)
+                    .open(&locked)
+                    .unwrap()
+            };
+            app2.clear_cover_cache();
+            assert_eq!(
+                app2.toasts.items.last().map(|t| (t.level, t.text.as_str())),
+                Some((ToastLevel::Error, en.cache_clear_failed))
+            );
+        }
+    }
+
+    #[test]
+    fn sign_out_keeps_downloads_and_offline_playback_works_signed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        let (mut dl_cmds, _dl_events) = install_fake_download_worker(&mut env.app);
+        let root = dir.path().join("music");
+        let entry = sample_download_entry(&root, 3, StreamCodec::Flac);
+        env.app.downloads.index.insert(entry.clone());
+        env.app
+            .downloads
+            .jobs
+            .insert(4, ("Other".to_owned(), DownloadJobState::Queued));
+        env.app.request_remove_download(3, "Song 3");
+        env.app.request_lyrics_for_current();
+        env.app.view = View::Settings;
+        env.app.nav_stack = vec![View::Home];
+
+        env.app.sign_out();
+
+        assert!(!env.app.signed_in());
+        assert_eq!(env.app.login, LoginUiState::Idle);
+        assert_eq!(env.app.view, View::Home);
+        assert!(crate::ui::shell::shows_login(
+            &env.app.view,
+            env.app.session_usable()
+        ));
+        assert!(env.app.pending.is_empty());
+        assert!(env.app.nav_stack.is_empty());
+        // Downloads index, handle and offline playback state survive sign-out;
+        // only the pending removal confirmation is cleared and non-terminal jobs
+        // are retired with CancelAllPending.
+        assert!(env.app.downloads.index.get(3).is_some());
+        assert!(env.app.downloads.handle.is_some());
+        assert!(env.app.downloads.pending_removal.is_none());
+        let dl_cmds: Vec<DownloadCmd> = std::iter::from_fn(|| dl_cmds.try_recv().ok()).collect();
+        assert!(
+            dl_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, DownloadCmd::CancelAllPending)),
+            "session end retires pending download jobs: {dl_cmds:?}"
+        );
+        let api_cmds: Vec<WorkerCmd> =
+            std::iter::from_fn(|| env.api_cmds.try_recv().ok()).collect();
+        assert!(api_cmds.iter().any(|cmd| matches!(cmd, WorkerCmd::SignOut)));
+        assert!(
+            !api_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, WorkerCmd::Request { .. })),
+            "sign-out must not issue API requests: {api_cmds:?}"
+        );
+
+        // Signed out, no session: playing the downloaded entry uses the local
+        // file (its own recorded root + identity proof) with no network calls.
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.play_download_entry(&entry);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(3));
+        assert_eq!(
+            env.app.playback.current_source,
+            Some(PlaySource::Local(entry.absolute_path()))
+        );
+        let expected_quality = StreamInfo {
+            urls: Vec::new(),
+            codec: StreamCodec::Flac,
+            tier: StreamTier::Lossless,
+            delivered: DeliveredQuality {
+                bit_depth: Some(24),
+                sample_rate: Some(96_000),
+            },
+        };
+        assert_eq!(env.app.playback.quality, Some(expected_quality));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            cmds.iter().any(|cmd| matches!(
+                cmd,
+                PlayerCmd::Play {
+                    track_id: 3,
+                    source: PlaySource::Local(path),
+                    ..
+                } if *path == entry.absolute_path()
+            )),
+            "local Play must be dispatched: {cmds:?}"
+        );
+        assert!(drain_api_requests(&mut env.api_cmds).is_empty());
+        assert!(env.app.pending.is_empty());
+        assert!(matches!(
+            env.app.lyrics,
+            LyricsState::NotFound { track_id: 3 }
+        ));
     }
 }

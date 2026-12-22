@@ -594,7 +594,6 @@ impl CoverCache {
     /// image state for removed cover files and clears failure cooldowns.
     /// In-flight downloads are not cancelled and may repopulate their file
     /// when they finish.
-    #[allow(dead_code)] // "Clear cache" action in Settings (Task 20).
     pub fn clear(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("no se pudo crear la carpeta {}", self.dir.display()))?;

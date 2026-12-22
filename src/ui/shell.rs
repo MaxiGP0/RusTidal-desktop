@@ -508,6 +508,14 @@ fn content(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         crate::ui::playlists::show_detail(ui, app, uuid, kind, title);
         return;
     }
+    if matches!(app.view, View::Downloads) {
+        crate::ui::downloads::show(ui, app);
+        return;
+    }
+    if matches!(app.view, View::Settings) {
+        crate::ui::settings::show(ui, app);
+        return;
+    }
     let title = view_title(&app.view, s);
     placeholder_content(ui, &title);
 }
@@ -1126,5 +1134,124 @@ mod tests {
             );
         }
         assert!(!texts.iter().any(|text| text == "New playlist"));
+    }
+
+    #[test]
+    fn signed_out_sidebar_navigates_to_downloads_and_settings_without_login() {
+        use eframe::egui::{Event, Modifiers, PointerButton, Pos2, Shape};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app(&dir, LoginUiState::Idle);
+        assert!(!app.signed_in());
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(1280.0, 1700.0),
+            )),
+            ..Default::default()
+        };
+        let render = |app: &mut App| -> egui::FullOutput {
+            ctx.run_ui(input(), |ui| show(ui, app))
+                .drop_without_applying_deltas();
+            ctx.run_ui(input(), |ui| show(ui, app))
+        };
+        let click_text = |app: &mut App, needle: &str| {
+            let output = render(app);
+            fn walk(shape: &Shape, needle: &str, out: &mut Option<Pos2>) {
+                match shape {
+                    Shape::Text(text) => {
+                        if out.is_none() && text.galley.text() == needle {
+                            *out = Some(text.pos + text.galley.size() / 2.0);
+                        }
+                    }
+                    Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, needle, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut pos = None;
+            for clipped in &output.shapes {
+                walk(&clipped.shape, needle, &mut pos);
+            }
+            let pos = pos.unwrap_or_else(|| panic!("sidebar text {needle:?} not rendered"));
+            output.drop_without_applying_deltas();
+            let press = egui::RawInput {
+                events: vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::default(),
+                    },
+                ],
+                ..input()
+            };
+            ctx.run_ui(press, |ui| show(ui, app))
+                .drop_without_applying_deltas();
+            let release = egui::RawInput {
+                events: vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::default(),
+                }],
+                ..input()
+            };
+            ctx.run_ui(release, |ui| show(ui, app))
+                .drop_without_applying_deltas();
+        };
+
+        // Start on Home signed out: Login shows, sidebar is present.
+        let texts = rendered_texts(&render(&mut app));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Sign in with your Tidal account")
+        );
+        assert!(texts.iter().any(|text| text == "Downloads"));
+        assert!(texts.iter().any(|text| text == "Settings"));
+
+        // Clicking Descargas works signed out and shows the real Downloads view.
+        click_text(&mut app, "Downloads");
+        assert_eq!(app.view, View::Downloads);
+        let texts = rendered_texts(&render(&mut app));
+        for expected in [
+            "Choose folder",
+            "Open folder",
+            "Downloaded",
+            "No downloads yet.",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "Downloads view missing {expected:?}: {texts:?}"
+            );
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Sign in with your Tidal account")
+        );
+
+        // Clicking Ajustes works signed out too and shows the real Settings view.
+        click_text(&mut app, "Settings");
+        assert_eq!(app.view, View::Settings);
+        let texts = rendered_texts(&render(&mut app));
+        for expected in ["Account", "Playback", "Storage", "About"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "Settings view missing {expected:?}: {texts:?}"
+            );
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Sign in with your Tidal account")
+        );
+        assert!(texts.iter().any(|text| text == "Downloads"));
     }
 }

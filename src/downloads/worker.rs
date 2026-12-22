@@ -59,6 +59,11 @@
 //!    `PendingCleared` marker on the event channel). App closes its NeedStream
 //!    gate before sending it and only reopens it when `PendingCleared` arrives,
 //!    so a surviving job can never be resolved with a successor login.
+//! 10. `SetDownloadDir` changes the root for jobs whose download starts after
+//!    the command (`start_download` captures the root into the job reservation);
+//!    jobs already downloading keep their reserved root and published entries
+//!    keep their own recorded root, so changing the folder never migrates or
+//!    invalidates existing downloads.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -82,7 +87,6 @@ use super::store::{
 };
 
 /// Commands accepted by the download worker.
-#[allow(dead_code)] // `Cancel`/`SetConcurrency` are consumed by the worker before the Downloads view lands.
 #[derive(Clone, Debug)]
 pub enum DownloadCmd {
     EnqueueTracks {
@@ -109,6 +113,11 @@ pub enum DownloadCmd {
         track_id: u64,
     },
     SetConcurrency(u8),
+    /// Changes the root folder used by jobs that start afterwards (stream
+    /// resolved / download started). Completed entries keep their own recorded
+    /// root and no files are migrated; a job already downloading keeps the
+    /// root it reserved.
+    SetDownloadDir(PathBuf),
     Shutdown,
 }
 
@@ -297,6 +306,7 @@ async fn save_index_with_retry(index: &DownloadIndex, path: &Path) -> anyhow::Re
 
 #[derive(Clone)]
 struct Reservation {
+    root: PathBuf,
     target: PathBuf,
     part: PathBuf,
     rel: PathBuf,
@@ -606,6 +616,7 @@ impl Worker {
                 self.concurrency = value.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
                 self.schedule();
             }
+            DownloadCmd::SetDownloadDir(dir) => self.settings.download_dir = dir,
             DownloadCmd::Shutdown => return false,
         }
         true
@@ -774,7 +785,12 @@ impl Worker {
             {
                 Ok((target, part)) => {
                     if let Some(job) = self.jobs.get_mut(&track_id) {
-                        job.reservation = Some(Reservation { target, part, rel });
+                        job.reservation = Some(Reservation {
+                            root: root.clone(),
+                            target,
+                            part,
+                            rel,
+                        });
                     }
                 }
                 Err(err) => {
@@ -1264,12 +1280,12 @@ impl Worker {
         };
         let rel_path = res
             .target
-            .strip_prefix(&self.settings.download_dir)
+            .strip_prefix(&res.root)
             .map(Path::to_path_buf)
             .unwrap_or_else(|_| res.rel.clone());
         let entry = DownloadEntry {
             track_id,
-            root: self.settings.download_dir.clone(),
+            root: res.root.clone(),
             rel_path,
             title: track.title.clone(),
             artists: track.artist_names(),
@@ -5062,5 +5078,113 @@ mod tests {
         waiter_c.join().unwrap();
         let again = TagGateHandle::install(103);
         drop(again);
+    }
+
+    #[tokio::test]
+    async fn set_download_dir_routes_new_jobs_and_keeps_existing_roots() {
+        let flac = minimal_flac_bytes();
+        let flac_for_server = flac.clone();
+        let server = TestServer::start(move |path, _| match path {
+            "/audio" => Reply::ok(&flac_for_server),
+            _ => Reply::status(404),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let dir_a = dir.path().join("music-a");
+        let dir_b = dir.path().join("music-b");
+        let (handle, mut rx) = spawn_worker(&paths, &dir_a, 2);
+        let _ = wait_startup_index(&mut rx).await;
+
+        // Track 40 reserves its target in dir_a and pauses in the tag gate.
+        let gate = TagGateHandle::install(40);
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(40, "First Song")],
+                album_id: None,
+            })
+            .unwrap();
+        let need40 = wait_need_stream(&mut rx).await;
+        assert_eq!(need40.track_id, 40);
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 40,
+                attempt: need40.attempt,
+                result: Ok(flac_stream(&[server.url("/audio")])),
+            })
+            .unwrap();
+        wait_job_state(&mut rx, 40, |state| {
+            matches!(state, DownloadJobState::Tagging)
+        })
+        .await;
+        gate.wait_entered(Duration::from_secs(5));
+
+        // Change the root while track 40 is still in flight, then start a new
+        // job: the new job must land in dir_b, the in-flight job keeps dir_a.
+        handle
+            .cmds
+            .send(DownloadCmd::SetDownloadDir(dir_b.clone()))
+            .unwrap();
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(41, "Second Song")],
+                album_id: None,
+            })
+            .unwrap();
+        let need41 = wait_need_stream(&mut rx).await;
+        assert_eq!(need41.track_id, 41);
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 41,
+                attempt: need41.attempt,
+                result: Ok(flac_stream(&[server.url("/audio")])),
+            })
+            .unwrap();
+        let second = wait_completed(&mut rx).await;
+        assert_eq!(second.track_id, 41);
+        assert_eq!(second.root, dir_b, "new job must use the updated root");
+        assert!(second.absolute_path().starts_with(&dir_b));
+        assert!(second.absolute_path().is_file());
+        assert!(
+            std::fs::read(second.absolute_path())
+                .unwrap()
+                .starts_with(b"fLaC"),
+            "published file keeps the audio bytes"
+        );
+
+        // Release track 40: it publishes under the root it reserved (dir_a).
+        gate.release();
+        let first = wait_completed(&mut rx).await;
+        assert_eq!(first.track_id, 40);
+        assert_eq!(
+            first.root, dir_a,
+            "an in-flight job must keep the root it reserved"
+        );
+        assert!(first.absolute_path().starts_with(&dir_a));
+        assert!(first.absolute_path().is_file());
+        assert!(
+            !first.absolute_path().starts_with(&dir_b),
+            "in-flight job must not publish under the new root"
+        );
+        assert!(
+            part_files(&dir_a).is_empty() && part_files(&dir_b).is_empty(),
+            "no staging files left behind"
+        );
+
+        // Removing the old entry still resolves its own recorded root.
+        handle
+            .cmds
+            .send(DownloadCmd::Remove { track_id: 40 })
+            .unwrap();
+        wait_for(&mut rx, "Removed(40)", |ev| {
+            matches!(ev, DownloadEvent::Removed { track_id: 40 })
+        })
+        .await;
+        assert!(!first.absolute_path().exists());
+        assert!(second.absolute_path().is_file());
+        stop_worker(handle, &mut rx).await;
     }
 }
