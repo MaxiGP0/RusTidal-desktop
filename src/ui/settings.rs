@@ -294,8 +294,10 @@ fn appearance_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
 
 fn storage_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     section(ui, s.settings_storage, |ui| {
+        // Render only reads the cached size computed on Settings entry / after
+        // a clear; no cache-directory walk happens on ordinary repaints.
         ui.label(
-            RichText::new(cache_size_text(app.covers.cache_size_bytes(), s))
+            RichText::new(cache_size_text(app.settings.cover_cache_bytes, s))
                 .font(theme::regular(13.5))
                 .color(theme::TEXT),
         );
@@ -455,7 +457,7 @@ mod tests {
             writer,
             LoginUiState::Idle,
         );
-        app.view = View::Settings;
+        app.open_view(View::Settings);
         (app, cmd_rx, event_tx)
     }
 
@@ -582,6 +584,8 @@ mod tests {
         let covers_dir = app.paths.covers_dir();
         std::fs::create_dir_all(&covers_dir).unwrap();
         std::fs::write(covers_dir.join("cover.jpg"), vec![1u8; 2048]).unwrap();
+        // Entering Settings computes the cached cache size once.
+        app.open_view(View::Settings);
         let en = strings(Language::En);
         let ctx = egui::Context::default();
         let output = render(&ctx, &mut app, 1280.0, 1700.0);
@@ -676,6 +680,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _cmds, _tx) = test_app(&dir, false, Language::En);
         config::save_config(&app.paths, &app.config).unwrap();
+        app.settings.cover_cache_bytes = 1536;
         assert_eq!(app.lang, Language::En);
         let ctx = egui::Context::default();
 
@@ -695,6 +700,7 @@ mod tests {
             "Español",
             "Inglés",
             "Inicia sesión para acceder a tu biblioteca.",
+            "Caché de portadas: 1.5 KB",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
@@ -730,14 +736,21 @@ mod tests {
         }
         output.drop_without_applying_deltas();
 
-        // Back to Ajustes (still Spanish) and switch to English live.
+        // Back to Ajustes (still Spanish) and switch to English live. The
+        // language change does not re-enter Settings, so the cached size stays.
         app.back();
         assert_eq!(app.view, View::Settings);
+        app.settings.cover_cache_bytes = 1536;
         let output = click_text(&ctx, &mut app, 1280.0, 1700.0, "Inglés");
         assert_eq!(app.lang, Language::En);
         assert_eq!(app.config.prefs.language, LanguagePref::En);
         let texts = rendered_texts(&output);
-        for expected in ["Settings", "Account", "Sign in to access your library."] {
+        for expected in [
+            "Settings",
+            "Account",
+            "Sign in to access your library.",
+            "Cover cache: 1.5 KB",
+        ] {
             assert!(
                 texts.iter().any(|text| text == expected),
                 "missing {expected:?} in {texts:?}"
@@ -807,6 +820,8 @@ mod tests {
         let covers_dir = app.paths.covers_dir();
         std::fs::create_dir_all(&covers_dir).unwrap();
         std::fs::write(covers_dir.join("cover.jpg"), vec![1u8; 2048]).unwrap();
+        // Re-enter Settings so the cached cache size reflects the new file.
+        app.open_view(View::Settings);
         let ctx = egui::Context::default();
 
         let output = render(&ctx, &mut app, 1280.0, 1700.0);
@@ -816,6 +831,7 @@ mod tests {
         output.drop_without_applying_deltas();
         click_at(&ctx, &mut app, clear_pos, 1280.0, 1700.0);
         assert_eq!(app.covers.cache_size_bytes(), 0);
+        assert_eq!(app.settings.cover_cache_bytes, 0);
         assert_eq!(
             app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
             Some((
@@ -879,5 +895,86 @@ mod tests {
                 .any(|cmd| matches!(cmd, DownloadCmd::CancelAllPending)),
             "sign-out retires pending download jobs: {dl_cmds:?}"
         );
+    }
+
+    #[test]
+    fn settings_cache_size_renders_cached_value_without_disk_walks_and_refreshes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app(&dir, true, Language::En);
+        let covers_dir = app.paths.covers_dir();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        let ctx = egui::Context::default();
+
+        // Helper entered Settings while the cache was empty: cached value is 0.
+        assert_eq!(app.settings.cover_cache_bytes, 0);
+        std::fs::write(covers_dir.join("cover.jpg"), vec![1u8; 2048]).unwrap();
+        // Rendering only reads the cached value; it must not re-walk the disk.
+        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let texts = rendered_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "Cover cache: 0 B"),
+            "render must use the cached size, not walk the cache dir: {texts:?}"
+        );
+        output.drop_without_applying_deltas();
+        assert_eq!(app.settings.cover_cache_bytes, 0);
+
+        // Re-entering Settings computes the new size once.
+        app.open_view(View::Settings);
+        assert_eq!(app.settings.cover_cache_bytes, 2048);
+        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        assert!(
+            rendered_texts(&output)
+                .iter()
+                .any(|text| text == "Cover cache: 2.0 KB")
+        );
+        output.drop_without_applying_deltas();
+
+        // Delete cache files behind the UI's back: several frames must keep
+        // showing the cached value (a per-frame disk walk would show 0 B).
+        std::fs::remove_file(covers_dir.join("cover.jpg")).unwrap();
+        assert_eq!(app.covers.cache_size_bytes(), 0);
+        for _ in 0..3 {
+            let output = render(&ctx, &mut app, 1280.0, 1700.0);
+            let texts = rendered_texts(&output);
+            assert!(
+                texts.iter().any(|text| text == "Cover cache: 2.0 KB"),
+                "cached size must survive frames without disk access: {texts:?}"
+            );
+            assert!(!texts.iter().any(|text| text == "Cover cache: 0 B"));
+            output.drop_without_applying_deltas();
+        }
+
+        // Sentinel: display is driven purely by the cached state.
+        app.settings.cover_cache_bytes = 4096;
+        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        assert!(
+            rendered_texts(&output)
+                .iter()
+                .any(|text| text == "Cover cache: 4.0 KB")
+        );
+        output.drop_without_applying_deltas();
+
+        // Re-entering after the cache changed on disk refreshes the value.
+        std::fs::write(covers_dir.join("other.jpg"), vec![2u8; 3072]).unwrap();
+        app.open_view(View::Downloads);
+        app.open_view(View::Settings);
+        assert_eq!(app.settings.cover_cache_bytes, 3072);
+        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let texts = rendered_texts(&output);
+        assert!(texts.iter().any(|text| text == "Cover cache: 3.0 KB"));
+        let clear_pos = text_positions(&output, "Clear cache")[0];
+        output.drop_without_applying_deltas();
+
+        // Clearing updates the cached size to the actual (0) value in the UI.
+        click_at(&ctx, &mut app, clear_pos, 1280.0, 1700.0);
+        assert_eq!(app.settings.cover_cache_bytes, 0);
+        assert_eq!(app.covers.cache_size_bytes(), 0);
+        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        assert!(
+            rendered_texts(&output)
+                .iter()
+                .any(|text| text == "Cover cache: 0 B")
+        );
+        output.drop_without_applying_deltas();
     }
 }

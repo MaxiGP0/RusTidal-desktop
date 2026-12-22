@@ -347,10 +347,16 @@ pub struct DownloadRemovalConfirm {
 
 /// UI state of the Ajustes (Settings) view that must survive frames: the
 /// sign-out confirmation modal is only closed by Cancel/Escape/outside click or
-/// by confirming (which calls [`App::sign_out`]).
+/// by confirming (which calls [`App::sign_out`]); the cover-cache size is
+/// cached here so rendering never walks the cache directory on every frame.
 #[derive(Default)]
 pub struct SettingsUiState {
     pub confirm_sign_out: bool,
+    /// Last computed cover-cache size in bytes, shown by the Almacenamiento
+    /// section. Recomputed once when entering `View::Settings`
+    /// ([`App::refresh_cover_cache_size`]) and after [`App::clear_cover_cache`];
+    /// the Settings view only reads this cached value during render.
+    pub cover_cache_bytes: u64,
 }
 
 /// State of the downloads subsystem in the UI: the worker-maintained index,
@@ -2175,6 +2181,9 @@ impl App {
                     self.begin_playlist_detail(uuid, kind, title);
                 }
             }
+            // Ajustes shows the cover-cache size; compute it once on entry
+            // (never per frame) so the recursive disk walk stays off repaints.
+            View::Settings => self.refresh_cover_cache_size(),
             _ => {}
         }
         if !matches!(self.view, View::Search) {
@@ -6161,9 +6170,19 @@ impl App {
         }
     }
 
+    /// Recomputes and caches the cover-cache size displayed in Ajustes. Called
+    /// once when entering `View::Settings` (including `Back`/navigation) and
+    /// once after [`App::clear_cover_cache`]. The Settings view renders only
+    /// this cached value, so the recursive directory walk never runs on
+    /// ordinary repaints (hover/scroll/spinner).
+    pub fn refresh_cover_cache_size(&mut self) {
+        self.settings.cover_cache_bytes = self.covers.cache_size_bytes();
+    }
+
     /// Clears the on-disk cover cache (and egui image state), toasting the
-    /// localized success or error result. The Settings cache-size label updates
-    /// on the next frame because it is computed from the cache directory.
+    /// localized success or error result. The cached size shown by Ajustes is
+    /// refreshed once here (normally 0 after a successful clear; the actual
+    /// remaining size after a partial failure).
     pub fn clear_cover_cache(&mut self) {
         match self.covers.clear() {
             Ok(()) => {
@@ -6176,6 +6195,7 @@ impl App {
                 self.toast(ToastLevel::Error, message);
             }
         }
+        self.refresh_cover_cache_size();
     }
 
     /// Starts a new device-flow login attempt with a fresh attempt id.
@@ -28137,5 +28157,50 @@ mod tests {
             env.app.lyrics,
             LyricsState::NotFound { track_id: 3 }
         ));
+    }
+
+    #[test]
+    fn settings_view_caches_cover_cache_size_on_entry_and_refreshes_after_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(&dir);
+        let covers_dir = app.paths.covers_dir();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        std::fs::write(covers_dir.join("a.jpg"), vec![1u8; 1536]).unwrap();
+        assert_eq!(
+            app.settings.cover_cache_bytes, 0,
+            "size is not computed before entering Settings"
+        );
+        app.open_view(View::Settings);
+        assert_eq!(app.settings.cover_cache_bytes, 1536);
+
+        // Disk changes while already on Settings do not alter the cached value
+        // until an explicit refresh/clear or a new entry.
+        std::fs::write(covers_dir.join("b.jpg"), vec![2u8; 1024]).unwrap();
+        assert_eq!(app.settings.cover_cache_bytes, 1536);
+
+        // Clearing updates the cached size to the actual (0) value.
+        app.clear_cover_cache();
+        assert_eq!(app.settings.cover_cache_bytes, 0);
+        assert_eq!(
+            app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
+            Some((
+                ToastLevel::Success,
+                i18n::strings(Language::En).cache_cleared
+            ))
+        );
+
+        // Re-entering Settings refreshes the cached size after disk changes.
+        std::fs::write(covers_dir.join("c.jpg"), vec![3u8; 2048]).unwrap();
+        app.open_view(View::Downloads);
+        assert_eq!(app.settings.cover_cache_bytes, 0);
+        app.open_view(View::Settings);
+        assert_eq!(app.settings.cover_cache_bytes, 2048);
+
+        // `back()` also re-enters Settings and refreshes.
+        std::fs::write(covers_dir.join("d.jpg"), vec![4u8; 1024]).unwrap();
+        app.open_view(View::Downloads);
+        app.back();
+        assert_eq!(app.view, View::Settings);
+        assert_eq!(app.settings.cover_cache_bytes, 3072);
     }
 }
