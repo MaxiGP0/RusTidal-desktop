@@ -69,6 +69,7 @@ pub fn track_context_menu(ui: &mut egui::Ui, app: &mut App, track: &Track) {
     let artist_target = track_artist_target(track);
     let favorite_known = app.library.loaded[LibraryTab::Tracks.index()];
     let is_favorite = app.is_track_favorite(track.id);
+    let is_downloaded = app.downloads.index.get(track.id).is_some();
     let share_url = track.share_url();
 
     if menu_item(ui, s.play, true) {
@@ -87,6 +88,18 @@ pub fn track_context_menu(ui: &mut egui::Ui, app: &mut App, track: &Track) {
     if menu_item(ui, s.add_to_playlist, true) {
         // Consumed at frame start by the add-to-playlist picker modal.
         app.pending_add_to_playlist = Some(track.id);
+        ui.close();
+    }
+    if is_downloaded {
+        if menu_item(ui, s.remove_download, true) {
+            // Destructive: opens the confirmation modal; the worker Remove
+            // command is dispatched only from `App::confirm_remove_download`.
+            app.request_remove_download(track.id, track.title.clone());
+            ui.close();
+        }
+    } else if menu_item(ui, s.download, true) {
+        // Signed-out clicks surface the localized login-required toast in App.
+        app.download_tracks(std::slice::from_ref(track), track.album_id());
         ui.close();
     }
     ui.separator();
@@ -156,6 +169,21 @@ pub fn album_context_menu(ui: &mut egui::Ui, app: &mut App, album: &Album) {
                 app.toast(ToastLevel::Success, s.toast_added_to_queue);
             }
             AlbumTracksAccess::NotLoaded => {
+                app.open_album(album.id);
+            }
+            AlbumTracksAccess::Loading => {}
+        }
+        ui.close();
+    }
+    if menu_item(ui, s.download, tracks_action_enabled) {
+        match access {
+            AlbumTracksAccess::Ready => {
+                let tracks = app.album_detail.tracks.clone();
+                app.download_tracks(&tracks, Some(album.id));
+            }
+            AlbumTracksAccess::NotLoaded => {
+                // Loads the album detail so Download is one click away there;
+                // never enqueues a partial/unknown track list.
                 app.open_album(album.id);
             }
             AlbumTracksAccess::Loading => {}
@@ -260,6 +288,64 @@ pub fn album_overflow_button(ui: &mut egui::Ui, app: &mut App, album: &Album) {
         )
         .on_hover_text(s.more_actions);
     egui::Popup::menu(&response).show(|ui| album_context_menu(ui, app, album));
+}
+
+/// Renders the download-removal confirmation modal when open. Called once per
+/// frame from `ui::show`. Confirming dispatches the destructive worker
+/// `Remove` command; Cancel, Escape and outside clicks dismiss it without
+/// sending anything.
+pub fn show_remove_download_confirm(ctx: &egui::Context, app: &mut App) {
+    let Some(pending) = app.downloads.pending_removal.clone() else {
+        return;
+    };
+    let s = i18n::strings(app.lang);
+    let mut confirm = false;
+    let mut cancel = false;
+    let modal =
+        egui::Modal::new(egui::Id::unique("download_remove_confirm_modal")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(
+                RichText::new(s.remove_download)
+                    .font(theme::semibold(18.0))
+                    .color(theme::TEXT),
+            );
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(s.remove_download_confirm.replace("{title}", &pending.title))
+                        .font(theme::regular(13.5))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .wrap(),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let confirm_button = egui::Button::new(
+                    RichText::new(s.remove_download)
+                        .font(theme::semibold(13.5))
+                        .color(theme::TEXT),
+                )
+                .fill(theme::ERROR)
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_SM));
+                if ui.add(confirm_button).clicked() {
+                    confirm = true;
+                }
+                let cancel_button = egui::Button::new(
+                    RichText::new(s.common_cancel)
+                        .font(theme::regular(13.5))
+                        .color(theme::TEXT),
+                )
+                .fill(theme::SURFACE_ELEVATED);
+                if ui.add(cancel_button).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if confirm {
+        app.confirm_remove_download();
+    } else if cancel || modal.should_close() {
+        app.cancel_remove_download();
+    }
 }
 
 #[cfg(test)]
@@ -1013,5 +1099,298 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         assert_eq!(app.view, View::Search);
+    }
+
+    fn install_fake_download_worker(
+        app: &mut App,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::downloads::worker::DownloadCmd> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.downloads.handle = Some(crate::downloads::worker::DownloadHandle { cmds: tx });
+        rx
+    }
+
+    fn sample_download_entry(
+        root: &std::path::Path,
+        track_id: u64,
+    ) -> crate::downloads::store::DownloadEntry {
+        crate::downloads::store::DownloadEntry {
+            track_id,
+            root: root.to_path_buf(),
+            rel_path: std::path::PathBuf::from(format!(
+                "Band/Record/{track_id:02} - Lanterns.flac"
+            )),
+            title: "Lanterns".to_owned(),
+            artists: "Band".to_owned(),
+            album: "Record".to_owned(),
+            album_id: Some(9),
+            cover: None,
+            duration: 200,
+            codec: crate::api::StreamCodec::Flac,
+            bit_depth: Some(24),
+            sample_rate: Some(96_000),
+            bytes: 42,
+            downloaded_at: "2026-12-22T00:00:00+00:00".to_owned(),
+            file_identity: None,
+        }
+    }
+
+    #[test]
+    fn track_menu_download_and_remove_download_send_worker_commands() {
+        use crate::downloads::worker::DownloadCmd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx, _tx) = test_app(&dir);
+        let mut dl_rx = install_fake_download_worker(&mut app);
+        let track = sample_track(5);
+        let ctx = egui::Context::default();
+
+        let output = run_menu_frame(&ctx, screen_input(), &mut app, |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        let texts = rendered_texts(&output);
+        assert!(texts.iter().any(|text| text == "Download"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text == "Remove download"),
+            "{texts:?}"
+        );
+        output.drop_without_applying_deltas();
+
+        let output = click_label(&ctx, &mut app, "Download", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        output.drop_without_applying_deltas();
+        match dl_rx.try_recv().expect("EnqueueTracks command") {
+            DownloadCmd::EnqueueTracks { tracks, album_id } => {
+                assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![5]);
+                assert_eq!(album_id, Some(9));
+                assert_eq!(tracks[0].title, "Lanterns");
+            }
+            other => panic!("expected EnqueueTracks, got {other:?}"),
+        }
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some("Download started")
+        );
+
+        // Once the track is in the downloads index the menu offers removal.
+        app.downloads
+            .index
+            .insert(sample_download_entry(dir.path(), 5));
+        let output = run_menu_frame(&ctx, screen_input(), &mut app, |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        let texts = rendered_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "Remove download"),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|text| text == "Download"), "{texts:?}");
+        output.drop_without_applying_deltas();
+
+        let output = click_label(&ctx, &mut app, "Remove download", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        output.drop_without_applying_deltas();
+        // Destructive removal requires confirmation: the menu only opens the
+        // confirmation state and dispatches nothing yet.
+        let pending = app
+            .downloads
+            .pending_removal
+            .clone()
+            .expect("Remove download must open the confirmation");
+        assert_eq!(pending.track_id, 5);
+        assert_eq!(pending.title, "Lanterns");
+        assert!(
+            dl_rx.try_recv().is_err(),
+            "Remove command must not be sent before confirmation"
+        );
+    }
+
+    #[test]
+    fn remove_download_confirmation_modal_confirm_cancel_and_escape() {
+        use crate::downloads::worker::DownloadCmd;
+        use eframe::egui::{Event, Key, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx, _tx) = test_app(&dir);
+        let mut dl_rx = install_fake_download_worker(&mut app);
+        app.downloads
+            .index
+            .insert(sample_download_entry(dir.path(), 5));
+        app.request_remove_download(5, "Lanterns");
+        let ctx = egui::Context::default();
+        let run_modal =
+            |ctx: &egui::Context, input: egui::RawInput, app: &mut App| -> egui::FullOutput {
+                ctx.run_ui(input, |ui| {
+                    show_remove_download_confirm(ui.ctx(), app);
+                })
+            };
+        let click_modal = |ctx: &egui::Context, app: &mut App, label: &str| -> egui::FullOutput {
+            let output = run_modal(ctx, screen_input(), app);
+            // Use the last matching text: the modal heading and its confirm
+            // button share the localized "Remove download" copy, and the
+            // button is painted after the heading.
+            fn last_text_center(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+                fn walk(shape: &Shape, needle: &str, out: &mut Option<Pos2>) {
+                    match shape {
+                        Shape::Text(text) => {
+                            if text.galley.text() == needle {
+                                *out = Some(text.pos + text.galley.size() / 2.0);
+                            }
+                        }
+                        Shape::Vec(shapes) => {
+                            for shape in shapes {
+                                walk(shape, needle, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut found = None;
+                for clipped in &output.shapes {
+                    walk(&clipped.shape, needle, &mut found);
+                }
+                found
+            }
+            let pos = last_text_center(&output, label)
+                .unwrap_or_else(|| panic!("modal label {label:?} not rendered"));
+            output.drop_without_applying_deltas();
+            let press = egui::RawInput {
+                events: vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::default(),
+                    },
+                ],
+                ..screen_input()
+            };
+            run_modal(ctx, press, app).drop_without_applying_deltas();
+            let release = egui::RawInput {
+                events: vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::default(),
+                }],
+                ..screen_input()
+            };
+            run_modal(ctx, release, app)
+        };
+
+        // A newly created modal Area is invisible on its first frame: prime it.
+        run_modal(&ctx, screen_input(), &mut app).drop_without_applying_deltas();
+        let output = run_modal(&ctx, screen_input(), &mut app);
+        let texts = rendered_texts(&output);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Lanterns") && text.contains("Remove the download")),
+            "confirmation copy with the track title expected: {texts:?}"
+        );
+        for expected in ["Remove download", "Cancel"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        output.drop_without_applying_deltas();
+        assert!(
+            dl_rx.try_recv().is_err(),
+            "modal must not dispatch Remove before confirming"
+        );
+
+        // Cancel dismisses the modal without dispatching Remove.
+        let output = click_modal(&ctx, &mut app, "Cancel");
+        output.drop_without_applying_deltas();
+        assert!(app.downloads.pending_removal.is_none());
+        assert!(dl_rx.try_recv().is_err(), "Cancel must not dispatch Remove");
+
+        // Escape dismisses the modal without dispatching Remove.
+        app.request_remove_download(5, "Lanterns");
+        run_modal(&ctx, screen_input(), &mut app).drop_without_applying_deltas();
+        run_modal(&ctx, screen_input(), &mut app).drop_without_applying_deltas();
+        let escape = egui::RawInput {
+            events: vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::default(),
+            }],
+            ..screen_input()
+        };
+        let output = run_modal(&ctx, escape, &mut app);
+        output.drop_without_applying_deltas();
+        assert!(
+            app.downloads.pending_removal.is_none(),
+            "Escape must dismiss the confirmation"
+        );
+        assert!(dl_rx.try_recv().is_err(), "Escape must not dispatch Remove");
+
+        // Confirm clears the modal and dispatches exactly one Remove command.
+        app.request_remove_download(5, "Lanterns");
+        run_modal(&ctx, screen_input(), &mut app).drop_without_applying_deltas();
+        run_modal(&ctx, screen_input(), &mut app).drop_without_applying_deltas();
+        let output = click_modal(&ctx, &mut app, "Remove download");
+        output.drop_without_applying_deltas();
+        assert!(app.downloads.pending_removal.is_none());
+        assert!(matches!(
+            dl_rx.try_recv(),
+            Ok(DownloadCmd::Remove { track_id: 5 })
+        ));
+        assert!(dl_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn album_menu_download_uses_loaded_tracks_or_opens_album() {
+        use crate::app::AlbumDetailState;
+        use crate::downloads::worker::DownloadCmd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx, _tx) = test_app(&dir);
+        let mut dl_rx = install_fake_download_worker(&mut app);
+        app.library.loaded[1] = true;
+        let album = Album {
+            id: 9,
+            title: "Record".to_owned(),
+            artist: Some(ArtistRef {
+                id: None,
+                name: "Band".to_owned(),
+            }),
+            ..Album::default()
+        };
+        let ctx = egui::Context::default();
+
+        // Tracks not loaded: Download opens the album (no partial enqueue).
+        let output = click_label(&ctx, &mut app, "Download", |ui, app| {
+            album_context_menu(ui, app, &album);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.view, View::Album(9));
+        assert!(dl_rx.try_recv().is_err());
+        let _ = requests_since(&mut cmd_rx);
+
+        // Loaded detail tracks: Download enqueues them all with the album id.
+        app.album_detail_id = 9;
+        app.album_detail = AlbumDetailState {
+            album: Some(album.clone()),
+            tracks: vec![sample_track(5), sample_track(6)],
+            loading: false,
+            ..AlbumDetailState::default()
+        };
+        let output = click_label(&ctx, &mut app, "Download", |ui, app| {
+            album_context_menu(ui, app, &album);
+        });
+        output.drop_without_applying_deltas();
+        match dl_rx.try_recv().expect("album EnqueueTracks command") {
+            DownloadCmd::EnqueueTracks { tracks, album_id } => {
+                assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![5, 6]);
+                assert_eq!(album_id, Some(9));
+            }
+            other => panic!("expected EnqueueTracks, got {other:?}"),
+        }
     }
 }

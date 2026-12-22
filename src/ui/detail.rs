@@ -275,6 +275,10 @@ fn album_header(
                     let tracks = state.tracks.clone();
                     app.play_now(&tracks, 0, true);
                 }
+                if secondary_button(ui, s.download, has_tracks) {
+                    let tracks = state.tracks.clone();
+                    app.download_tracks(&tracks, Some(album.id));
+                }
                 let favorite_known = app.library.loaded[LibraryTab::Albums.index()];
                 let is_favorite = app.is_album_favorite(album.id);
                 let toggled = std::cell::Cell::new(false);
@@ -1600,5 +1604,43 @@ mod tests {
             !has(&texts, strings2.library_state_unconfirmed) && !has(&texts, "Retry"),
             "successful artist Retry must clear the banner: {texts:?}"
         );
+    }
+
+    #[test]
+    fn album_header_download_button_enqueues_loaded_tracks() {
+        use crate::downloads::worker::DownloadCmd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_app(&dir);
+        let (dl_tx, mut dl_rx) = tokio::sync::mpsc::unbounded_channel();
+        env.app.downloads.handle = Some(crate::downloads::worker::DownloadHandle { cmds: dl_tx });
+        env.app.view = crate::app::View::Album(42);
+        env.app.album_detail_id = 42;
+        env.app.album_detail = crate::app::AlbumDetailState {
+            album: Some(discovery_album()),
+            tracks: Vec::new(),
+            loading: false,
+            ..crate::app::AlbumDetailState::default()
+        };
+        let ctx = egui::Context::default();
+
+        // Empty track list: the button is rendered but disabled.
+        let texts = render(&mut env.app);
+        assert!(has(&texts, "Download"), "{texts:?}");
+        click_label(&ctx, &mut env.app, "Download");
+        assert!(dl_rx.try_recv().is_err(), "disabled with no tracks");
+
+        env.app.album_detail.tracks = vec![
+            track(1, "One More Time", 320, 1, "LOSSLESS"),
+            track(2, "Aerodynamic", 212, 2, "LOSSLESS"),
+        ];
+        click_label(&ctx, &mut env.app, "Download");
+        match dl_rx.try_recv().expect("album header EnqueueTracks") {
+            DownloadCmd::EnqueueTracks { tracks, album_id } => {
+                assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2]);
+                assert_eq!(album_id, Some(42));
+            }
+            other => panic!("expected EnqueueTracks, got {other:?}"),
+        }
     }
 }

@@ -205,6 +205,17 @@ pub struct Strings {
     pub lyrics_loading: &'static str,
     pub lyrics_none: &'static str,
     pub lyrics_error: &'static str,
+    pub download: &'static str,
+    pub remove_download: &'static str,
+    pub downloading: &'static str,
+    pub download_failed: &'static str,
+    pub download_requires_login: &'static str,
+    pub toast_download_started: &'static str,
+    pub download_completed: &'static str,
+    pub download_cancelled: &'static str,
+    pub downloads_unavailable: &'static str,
+    pub download_playlist_incomplete_hint: &'static str,
+    pub remove_download_confirm: &'static str,
 }
 
 /// Resolves the UI language: an explicit preference always wins; `System`
@@ -412,6 +423,17 @@ pub static STRINGS_ES: Strings = Strings {
     lyrics_loading: "Cargando letras…",
     lyrics_none: "Sin letras para esta pista",
     lyrics_error: "No se pudieron cargar las letras.",
+    download: "Descargar",
+    remove_download: "Quitar descarga",
+    downloading: "Descargando…",
+    download_failed: "No se pudo completar la descarga.",
+    download_requires_login: "Inicia sesión para descargar música.",
+    toast_download_started: "Descarga iniciada",
+    download_completed: "Descarga completada",
+    download_cancelled: "Descarga cancelada",
+    downloads_unavailable: "Las descargas no están disponibles. Puede que otra instancia esté usando este perfil.",
+    download_playlist_incomplete_hint: "Carga todas las páginas y espera la actualización antes de descargar la playlist.",
+    remove_download_confirm: "¿Quitar la descarga de «{title}»? Se eliminará el archivo descargado.",
 };
 
 pub static STRINGS_EN: Strings = Strings {
@@ -597,6 +619,17 @@ pub static STRINGS_EN: Strings = Strings {
     lyrics_loading: "Loading lyrics…",
     lyrics_none: "No lyrics for this track",
     lyrics_error: "Could not load the lyrics.",
+    download: "Download",
+    remove_download: "Remove download",
+    downloading: "Downloading…",
+    download_failed: "Could not complete the download.",
+    download_requires_login: "Sign in to download music.",
+    toast_download_started: "Download started",
+    download_completed: "Download completed",
+    download_cancelled: "Download cancelled",
+    downloads_unavailable: "Downloads are unavailable. Another instance may be using this profile.",
+    download_playlist_incomplete_hint: "Load all pages and wait for the refresh before downloading the playlist.",
+    remove_download_confirm: "Remove the download “{title}”? The downloaded file will be deleted.",
 };
 
 #[cfg(test)]
@@ -815,6 +848,17 @@ mod tests {
             lyrics_loading,
             lyrics_none,
             lyrics_error,
+            download,
+            remove_download,
+            downloading,
+            download_failed,
+            download_requires_login,
+            toast_download_started,
+            download_completed,
+            download_cancelled,
+            downloads_unavailable,
+            download_playlist_incomplete_hint,
+            remove_download_confirm,
         } = *s;
         BTreeMap::from([
             ("app_name", app_name),
@@ -1008,6 +1052,20 @@ mod tests {
             ("lyrics_loading", lyrics_loading),
             ("lyrics_none", lyrics_none),
             ("lyrics_error", lyrics_error),
+            ("download", download),
+            ("remove_download", remove_download),
+            ("downloading", downloading),
+            ("download_failed", download_failed),
+            ("download_requires_login", download_requires_login),
+            ("toast_download_started", toast_download_started),
+            ("download_completed", download_completed),
+            ("download_cancelled", download_cancelled),
+            ("downloads_unavailable", downloads_unavailable),
+            (
+                "download_playlist_incomplete_hint",
+                download_playlist_incomplete_hint,
+            ),
+            ("remove_download_confirm", remove_download_confirm),
         ])
     }
 
@@ -1015,7 +1073,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 182, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 193, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

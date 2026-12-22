@@ -34,6 +34,7 @@ pub fn show(ui: &mut eframe::egui::Ui, app: &mut App) {
     shell::show(ui, app);
     playlist_picker::show(ui.ctx(), app);
     playlists::show_dialogs(ui.ctx(), app);
+    menus::show_remove_download_confirm(ui.ctx(), app);
     toast::show(ui.ctx(), app);
 }
 
