@@ -439,6 +439,21 @@ fn detail_header(
                     let tracks = app.playlist_detail.tracks.clone();
                     app.play_now(&tracks, 0, true);
                 }
+                // Downloading requires the complete, fresh track list too: a
+                // partial or stale snapshot would silently download the wrong
+                // collection. Same readiness gate as Play/Shuffle with a
+                // download-specific hint.
+                let download_hint =
+                    (!can_play && has_tracks).then_some(s.download_playlist_incomplete_hint);
+                let download = secondary_button_response(ui, s.download, can_play);
+                let download = match download_hint {
+                    Some(hint) => download.on_hover_text(hint),
+                    None => download,
+                };
+                if download.clicked() {
+                    let tracks = app.playlist_detail.tracks.clone();
+                    app.download_tracks(&tracks, None);
+                }
                 let owned = state.owned || kind == PlaylistKind::Yours;
                 if kind != PlaylistKind::Mix && !owned {
                     let known = app.playlist_saved_known(uuid);
@@ -2134,5 +2149,54 @@ mod tests {
             3,
             "fresh complete playlist plays normally again"
         );
+    }
+
+    #[test]
+    fn playlist_detail_download_button_respects_pagination_and_enqueues_tracks() {
+        use crate::downloads::worker::DownloadCmd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        let (dl_tx, mut dl_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.downloads.handle = Some(crate::downloads::worker::DownloadHandle { cmds: dl_tx });
+        let ctx = egui::Context::default();
+        let draw = |ui: &mut egui::Ui, app: &mut App| {
+            show_detail(
+                ui,
+                app,
+                "p1".to_owned(),
+                PlaylistKind::User,
+                "Road Trip".to_owned(),
+            );
+        };
+
+        // Incomplete pagination (a next page is still pending): Download is
+        // rendered but disabled and never enqueues a partial playlist.
+        let mut state = detail_state("p1", PlaylistKind::User);
+        assert!(state.next.is_some());
+        app.playlist_detail = state.clone();
+        let texts = run_texts(&ctx, &mut app, &draw);
+        assert!(has(&texts, "Download"), "{texts:?}");
+        let output = click_label(&ctx, &mut app, "Download", &draw);
+        output.drop_without_applying_deltas();
+        assert!(
+            dl_rx.try_recv().is_err(),
+            "incomplete playlist must not be enqueued"
+        );
+        let _ = requests_since(&mut cmd_rx);
+
+        // Complete, fresh detail: Download enqueues every loaded track.
+        state.next = None;
+        state.loading_more = false;
+        app.playlist_detail = state;
+        let output = click_label(&ctx, &mut app, "Download", &draw);
+        output.drop_without_applying_deltas();
+        match dl_rx.try_recv().expect("playlist EnqueueTracks command") {
+            DownloadCmd::EnqueueTracks { tracks, album_id } => {
+                assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2]);
+                assert_eq!(album_id, None);
+            }
+            other => panic!("expected EnqueueTracks, got {other:?}"),
+        }
     }
 }

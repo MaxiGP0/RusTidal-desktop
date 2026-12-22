@@ -69,6 +69,7 @@ pub fn track_context_menu(ui: &mut egui::Ui, app: &mut App, track: &Track) {
     let artist_target = track_artist_target(track);
     let favorite_known = app.library.loaded[LibraryTab::Tracks.index()];
     let is_favorite = app.is_track_favorite(track.id);
+    let is_downloaded = app.downloads.index.get(track.id).is_some();
     let share_url = track.share_url();
 
     if menu_item(ui, s.play, true) {
@@ -87,6 +88,16 @@ pub fn track_context_menu(ui: &mut egui::Ui, app: &mut App, track: &Track) {
     if menu_item(ui, s.add_to_playlist, true) {
         // Consumed at frame start by the add-to-playlist picker modal.
         app.pending_add_to_playlist = Some(track.id);
+        ui.close();
+    }
+    if is_downloaded {
+        if menu_item(ui, s.remove_download, true) {
+            app.remove_download(track.id);
+            ui.close();
+        }
+    } else if menu_item(ui, s.download, true) {
+        // Signed-out clicks surface the localized login-required toast in App.
+        app.download_tracks(std::slice::from_ref(track), track.album_id());
         ui.close();
     }
     ui.separator();
@@ -156,6 +167,21 @@ pub fn album_context_menu(ui: &mut egui::Ui, app: &mut App, album: &Album) {
                 app.toast(ToastLevel::Success, s.toast_added_to_queue);
             }
             AlbumTracksAccess::NotLoaded => {
+                app.open_album(album.id);
+            }
+            AlbumTracksAccess::Loading => {}
+        }
+        ui.close();
+    }
+    if menu_item(ui, s.download, tracks_action_enabled) {
+        match access {
+            AlbumTracksAccess::Ready => {
+                let tracks = app.album_detail.tracks.clone();
+                app.download_tracks(&tracks, Some(album.id));
+            }
+            AlbumTracksAccess::NotLoaded => {
+                // Loads the album detail so Download is one click away there;
+                // never enqueues a partial/unknown track list.
                 app.open_album(album.id);
             }
             AlbumTracksAccess::Loading => {}
@@ -1013,5 +1039,150 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         assert_eq!(app.view, View::Search);
+    }
+
+    fn install_fake_download_worker(
+        app: &mut App,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::downloads::worker::DownloadCmd> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.downloads.handle = Some(crate::downloads::worker::DownloadHandle { cmds: tx });
+        rx
+    }
+
+    fn sample_download_entry(
+        root: &std::path::Path,
+        track_id: u64,
+    ) -> crate::downloads::store::DownloadEntry {
+        crate::downloads::store::DownloadEntry {
+            track_id,
+            root: root.to_path_buf(),
+            rel_path: std::path::PathBuf::from(format!(
+                "Band/Record/{track_id:02} - Lanterns.flac"
+            )),
+            title: "Lanterns".to_owned(),
+            artists: "Band".to_owned(),
+            album: "Record".to_owned(),
+            album_id: Some(9),
+            cover: None,
+            duration: 200,
+            codec: crate::api::StreamCodec::Flac,
+            bit_depth: Some(24),
+            sample_rate: Some(96_000),
+            bytes: 42,
+            downloaded_at: "2026-12-22T00:00:00+00:00".to_owned(),
+        }
+    }
+
+    #[test]
+    fn track_menu_download_and_remove_download_send_worker_commands() {
+        use crate::downloads::worker::DownloadCmd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx, _tx) = test_app(&dir);
+        let mut dl_rx = install_fake_download_worker(&mut app);
+        let track = sample_track(5);
+        let ctx = egui::Context::default();
+
+        let output = run_menu_frame(&ctx, screen_input(), &mut app, |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        let texts = rendered_texts(&output);
+        assert!(texts.iter().any(|text| text == "Download"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text == "Remove download"),
+            "{texts:?}"
+        );
+        output.drop_without_applying_deltas();
+
+        let output = click_label(&ctx, &mut app, "Download", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        output.drop_without_applying_deltas();
+        match dl_rx.try_recv().expect("EnqueueTracks command") {
+            DownloadCmd::EnqueueTracks { tracks, album_id } => {
+                assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![5]);
+                assert_eq!(album_id, Some(9));
+                assert_eq!(tracks[0].title, "Lanterns");
+            }
+            other => panic!("expected EnqueueTracks, got {other:?}"),
+        }
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some("Download started")
+        );
+
+        // Once the track is in the downloads index the menu offers removal.
+        app.downloads
+            .index
+            .insert(sample_download_entry(dir.path(), 5));
+        let output = run_menu_frame(&ctx, screen_input(), &mut app, |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        let texts = rendered_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "Remove download"),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|text| text == "Download"), "{texts:?}");
+        output.drop_without_applying_deltas();
+
+        let output = click_label(&ctx, &mut app, "Remove download", |ui, app| {
+            track_context_menu(ui, app, &track);
+        });
+        output.drop_without_applying_deltas();
+        assert!(matches!(
+            dl_rx.try_recv(),
+            Ok(DownloadCmd::Remove { track_id: 5 })
+        ));
+    }
+
+    #[test]
+    fn album_menu_download_uses_loaded_tracks_or_opens_album() {
+        use crate::app::AlbumDetailState;
+        use crate::downloads::worker::DownloadCmd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx, _tx) = test_app(&dir);
+        let mut dl_rx = install_fake_download_worker(&mut app);
+        app.library.loaded[1] = true;
+        let album = Album {
+            id: 9,
+            title: "Record".to_owned(),
+            artist: Some(ArtistRef {
+                id: None,
+                name: "Band".to_owned(),
+            }),
+            ..Album::default()
+        };
+        let ctx = egui::Context::default();
+
+        // Tracks not loaded: Download opens the album (no partial enqueue).
+        let output = click_label(&ctx, &mut app, "Download", |ui, app| {
+            album_context_menu(ui, app, &album);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.view, View::Album(9));
+        assert!(dl_rx.try_recv().is_err());
+        let _ = requests_since(&mut cmd_rx);
+
+        // Loaded detail tracks: Download enqueues them all with the album id.
+        app.album_detail_id = 9;
+        app.album_detail = AlbumDetailState {
+            album: Some(album.clone()),
+            tracks: vec![sample_track(5), sample_track(6)],
+            loading: false,
+            ..AlbumDetailState::default()
+        };
+        let output = click_label(&ctx, &mut app, "Download", |ui, app| {
+            album_context_menu(ui, app, &album);
+        });
+        output.drop_without_applying_deltas();
+        match dl_rx.try_recv().expect("album EnqueueTracks command") {
+            DownloadCmd::EnqueueTracks { tracks, album_id } => {
+                assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![5, 6]);
+                assert_eq!(album_id, Some(9));
+            }
+            other => panic!("expected EnqueueTracks, got {other:?}"),
+        }
     }
 }

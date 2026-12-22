@@ -1,22 +1,29 @@
 //! Application state and eframe integration.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::api::{
     AddOutcome, Album, AlbumKind, ApiError, ApiEvent, ApiHandle, ApiPayload, ApiRequest, Artist,
-    ArtistProfile, ClockFn, FavoriteAlbums, FavoriteArtists, FavoriteTracks,
+    ArtistProfile, ClockFn, DeliveredQuality, FavoriteAlbums, FavoriteArtists, FavoriteTracks,
     INITIAL_SESSION_GENERATION, LOGIN_CANCELLED_CODE, Playlist, PlaylistKind, PlaylistPage,
-    RequestId, SearchKind, StreamInfo, TokenUpdate, Track, spawn_api_worker, system_clock,
+    RequestId, SearchKind, StreamCodec, StreamInfo, StreamTier, TokenUpdate, Track,
+    spawn_api_worker, system_clock,
 };
 use crate::config::{
     self, Config, ConfigWriter, CredentialBinding, Paths, RepeatMode, RightPanelTab, SortKey,
     WriteOutcome,
 };
 use crate::covers::CoverCache;
+use crate::downloads::store::{DownloadEntry, DownloadIndex};
+use crate::downloads::worker::{
+    DownloadCmd, DownloadEvent, DownloadHandle, DownloadJobState, DownloadSettings,
+    spawn_download_worker,
+};
 use crate::i18n::{self, Language, LanguagePref};
 use crate::lyrics::{self, ParsedLyrics};
 use crate::player::{self, PlaySource, PlayerCmd, PlayerEvent, PlayerHandle};
@@ -329,6 +336,30 @@ pub enum LoginUiState {
     Failed(String),
 }
 
+/// State of the downloads subsystem in the UI: the worker-maintained index,
+/// active/terminal jobs, the worker command handle, list filter text and the
+/// worker event receiver/error (Task 19; the Downloads view consumes this in
+/// Task 20).
+#[derive(Default)]
+pub struct DownloadsUiState {
+    pub index: DownloadIndex,
+    /// `track_id -> (title, state)` for queued/in-flight and recent terminal
+    /// (failed/cancelled) jobs. Completed/removed tracks are dropped.
+    pub jobs: BTreeMap<u64, (String, DownloadJobState)>,
+    /// `Some` after `App::new` spawns the worker; cleared on fatal worker error.
+    pub handle: Option<DownloadHandle>,
+    #[allow(dead_code)] // Consumed by the Downloads view filter (Task 20).
+    pub filter: String,
+    /// Worker event channel; `None` for test constructors without a worker.
+    pub rx: Option<UnboundedReceiver<DownloadEvent>>,
+    /// Localized fatal worker/store error (ownership lock busy/IO, index load
+    /// failure); while set, new downloads are refused without touching disk.
+    pub error: Option<String>,
+    /// True once the worker reported `Unavailable` (or its channel closed
+    /// unexpectedly); downloads are read-only/unavailable until restart.
+    pub unavailable: bool,
+}
+
 /// Maps an in-flight request id to the view that issued it. Later tasks add
 /// one variant per pending load/mutation.
 pub enum PendingKind {
@@ -344,6 +375,10 @@ pub enum PendingKind {
     },
     /// `ResolveStream` for the next track queued into mpv (`update_prefetch`).
     PrefetchNext {
+        track_id: u64,
+    },
+    /// `ResolveStream` requested by the download worker (`DownloadEvent::NeedStream`).
+    DownloadStream {
         track_id: u64,
     },
     /// `Lyrics` for the now-playing track (`request_lyrics_for_current`).
@@ -676,6 +711,25 @@ pub fn on_stream_failure(queue: &mut Queue, consecutive_failures: &mut u8) -> Ne
     }
 }
 
+/// Synthetic stream descriptor for a downloaded track: `urls` is intentionally
+/// empty because the playback source is always `PlaySource::Local` resolved
+/// from the entry's own root. Keeps the existing quality badge formatting
+/// (`FLAC 24-bit · 96 kHz` / `AAC 320`) working for offline playback.
+fn synthetic_stream_info(entry: &DownloadEntry) -> StreamInfo {
+    StreamInfo {
+        urls: Vec::new(),
+        codec: entry.codec,
+        tier: match entry.codec {
+            StreamCodec::Flac => StreamTier::Lossless,
+            StreamCodec::Aac => StreamTier::High,
+        },
+        delivered: DeliveredQuality {
+            bit_depth: entry.bit_depth,
+            sample_rate: entry.sample_rate,
+        },
+    }
+}
+
 /// Which persistence operation failed (used for the localized banner copy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageErrorKind {
@@ -824,6 +878,10 @@ pub struct App {
     volume_before_mute: u8,
     /// Transient toast notifications (bottom-left overlay).
     pub toasts: ToastState,
+    /// Downloads worker state: persistent index, jobs, handle and fatal error.
+    /// Deliberately independent from session state: it survives sign-out and
+    /// session expiry so offline playback keeps working.
+    pub downloads: DownloadsUiState,
     /// Home view mixes (daily, discovery, new releases).
     pub home: HomeState,
     /// Active in-flight request id per [`HomeSection`], in [`HomeSection::ALL`]
@@ -894,7 +952,7 @@ pub struct App {
     /// only that confirmation shows the `radio_started` success toast.
     radio_confirm_attempt: Option<u64>,
     /// Album id whose detail/tracks are currently loaded in `album_detail`.
-    album_detail_id: u64,
+    pub(crate) album_detail_id: u64,
     /// Active album detail requests (used to reject stale responses).
     album_requests: Option<AlbumRequests>,
     /// Active artist detail requests (used to reject stale responses).
@@ -1098,6 +1156,19 @@ impl App {
         let (player, player_rx) =
             player::spawn_player(paths.cache_dir.join("cache"), cc.egui_ctx.clone());
         let _ = player.cmds.send(PlayerCmd::SetVolume(config.prefs.volume));
+        // The download worker loads the authoritative on-disk index under its
+        // ownership lock; the App passes an empty initial snapshot and learns
+        // the real entries from the worker's startup `Index` event.
+        let download_settings = DownloadSettings {
+            download_dir: config.prefs.download_dir_or_default(),
+            concurrency: config.prefs.concurrent_downloads,
+        };
+        let (download_handle, download_rx) = spawn_download_worker(
+            paths.clone(),
+            download_settings,
+            DownloadIndex::default(),
+            cc.egui_ctx.clone(),
+        );
 
         let mut app = Self {
             paths,
@@ -1143,6 +1214,11 @@ impl App {
             last_session_save: Instant::now(),
             volume_before_mute,
             toasts: ToastState::default(),
+            downloads: DownloadsUiState {
+                handle: Some(download_handle),
+                rx: Some(download_rx),
+                ..DownloadsUiState::default()
+            },
             home: HomeState::default(),
             home_active: [None; 3],
             library: LibraryState::default(),
@@ -1257,6 +1333,7 @@ impl App {
             last_session_save: Instant::now(),
             volume_before_mute,
             toasts: ToastState::default(),
+            downloads: DownloadsUiState::default(),
             home: HomeState::default(),
             home_active: [None; 3],
             library: LibraryState::default(),
@@ -1352,6 +1429,314 @@ impl App {
         }
     }
 
+    // -----------------------------------------------------------------
+    // Downloads worker integration (Task 19)
+    // -----------------------------------------------------------------
+
+    /// Drains queued download-worker events and handles channel closure.
+    /// Called every frame before views paint and now-playing updates.
+    pub fn poll_download_events(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = self.downloads.rx.as_mut() {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for ev in events {
+            self.handle_download_event(ev);
+        }
+        if disconnected {
+            self.downloads.rx = None;
+            if self
+                .downloads
+                .handle
+                .as_ref()
+                .is_some_and(|handle| handle.cmds.is_closed())
+            {
+                self.downloads.handle = None;
+            }
+            if !self.shutting_down && self.downloads.error.is_none() && !self.downloads.unavailable
+            {
+                let message = i18n::strings(self.lang).downloads_unavailable.to_owned();
+                self.downloads.unavailable = true;
+                self.downloads.error = Some(message.clone());
+                self.toast(ToastLevel::Error, message);
+                // Jobs that were still active can never settle without a worker.
+                for (_title, state) in self.downloads.jobs.values_mut() {
+                    if !matches!(
+                        state,
+                        DownloadJobState::Failed(_) | DownloadJobState::Cancelled
+                    ) {
+                        *state = DownloadJobState::Failed(String::new());
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_download_event(&mut self, ev: DownloadEvent) {
+        match ev {
+            DownloadEvent::Index(index) => {
+                // A track present in the authoritative index can no longer have
+                // an active job (covers completions observed via Index alone).
+                self.downloads
+                    .jobs
+                    .retain(|track_id, _| index.get(*track_id).is_none());
+                self.downloads.index = index;
+            }
+            DownloadEvent::Job {
+                track_id,
+                title,
+                state,
+            } => {
+                let failed = matches!(state, DownloadJobState::Failed(_));
+                let cancelled = matches!(state, DownloadJobState::Cancelled);
+                self.downloads.jobs.insert(track_id, (title, state));
+                if failed {
+                    let message = i18n::strings(self.lang).download_failed.to_owned();
+                    self.toast(ToastLevel::Error, message);
+                } else if cancelled {
+                    let message = i18n::strings(self.lang).download_cancelled.to_owned();
+                    self.toast(ToastLevel::Info, message);
+                }
+            }
+            DownloadEvent::NeedStream { track_id } => self.handle_download_need_stream(track_id),
+            DownloadEvent::Completed(entry) => {
+                self.downloads.jobs.remove(&entry.track_id);
+                let message = i18n::strings(self.lang).download_completed.to_owned();
+                self.toast(ToastLevel::Success, message);
+            }
+            DownloadEvent::Removed { track_id } => {
+                self.downloads.jobs.remove(&track_id);
+            }
+            DownloadEvent::Unavailable(reason) => {
+                tracing::warn!(reason = %reason, "worker de descargas no disponible");
+                let message = i18n::strings(self.lang).downloads_unavailable.to_owned();
+                self.downloads.unavailable = true;
+                self.downloads.error = Some(message.clone());
+                self.downloads.handle = None;
+                self.toast(ToastLevel::Error, message);
+            }
+        }
+    }
+
+    fn send_download_stream_resolved(&self, track_id: u64, result: Result<StreamInfo, ApiError>) {
+        if let Some(handle) = self.downloads.handle.as_ref() {
+            let _ = handle
+                .cmds
+                .send(DownloadCmd::StreamResolved { track_id, result });
+        }
+    }
+
+    /// `DownloadEvent::NeedStream`: resolve the stream through the API worker
+    /// with `PendingKind::DownloadStream`; if the request cannot be dispatched
+    /// (signed out or closed API channel) resolve the worker with an error
+    /// immediately so the job never hangs in `Resolving`.
+    fn handle_download_need_stream(&mut self, track_id: u64) {
+        if !self.signed_in() {
+            self.send_download_stream_resolved(
+                track_id,
+                Err(ApiError::Unauthorized("session ended".to_owned())),
+            );
+            return;
+        }
+        let req = ApiRequest::ResolveStream {
+            track_id,
+            quality: self.config.prefs.quality_pref,
+        };
+        if self
+            .try_send(req, PendingKind::DownloadStream { track_id })
+            .is_none()
+        {
+            self.send_download_stream_resolved(
+                track_id,
+                Err(ApiError::Transport("API worker unavailable".to_owned())),
+            );
+        }
+    }
+
+    fn handle_download_stream_response(
+        &mut self,
+        track_id: u64,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        let resolved = match result {
+            Ok(ApiPayload::Stream(stream)) => Ok(stream),
+            Ok(_) => Err(ApiError::Transport(
+                "unexpected payload while resolving download stream".to_owned(),
+            )),
+            Err(err) => Err(err),
+        };
+        self.send_download_stream_resolved(track_id, resolved);
+    }
+
+    /// Resolves every in-flight download stream request with `Unauthorized`
+    /// before pending requests are cleared on sign-out/session expiry, so the
+    /// worker's jobs fail cleanly instead of waiting forever in `Resolving`.
+    fn fail_pending_download_streams(&mut self) {
+        let track_ids: Vec<u64> = self
+            .pending
+            .values()
+            .filter_map(|kind| match kind {
+                PendingKind::DownloadStream { track_id } => Some(*track_id),
+                _ => None,
+            })
+            .collect();
+        for track_id in track_ids {
+            self.send_download_stream_resolved(
+                track_id,
+                Err(ApiError::Unauthorized("session ended".to_owned())),
+            );
+        }
+    }
+
+    /// API worker disappeared: pending download stream requests can never be
+    /// answered, so release them and resolve the worker with a transport error.
+    fn settle_download_streams_on_worker_disconnect(&mut self) {
+        let track_ids: Vec<u64> = self
+            .pending
+            .values()
+            .filter_map(|kind| match kind {
+                PendingKind::DownloadStream { track_id } => Some(*track_id),
+                _ => None,
+            })
+            .collect();
+        self.pending
+            .retain(|_, kind| !matches!(kind, PendingKind::DownloadStream { .. }));
+        for track_id in track_ids {
+            self.send_download_stream_resolved(
+                track_id,
+                Err(ApiError::Transport("API worker unavailable".to_owned())),
+            );
+        }
+    }
+
+    /// Gracefully stops the download worker (aborts active tasks, removes its
+    /// pending `.part` files, releases the ownership lock) and waits up to
+    /// `timeout` for its event channel to close.
+    fn shutdown_download_worker(&mut self, timeout: Duration) {
+        let Some(handle) = self.downloads.handle.take() else {
+            self.downloads.rx = None;
+            return;
+        };
+        handle.shutdown();
+        drop(handle);
+        let Some(rx) = self.downloads.rx.as_mut() else {
+            return;
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            match rx.try_recv() {
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        self.downloads.rx = None;
+    }
+
+    /// Sends a command to the download worker, surfacing a localized error
+    /// toast (and read-only/unavailable state) when no worker is available.
+    fn send_download_cmd(&mut self, cmd: DownloadCmd) -> bool {
+        let strings = i18n::strings(self.lang);
+        let result = match self
+            .downloads
+            .handle
+            .as_ref()
+            .filter(|_| !self.downloads.unavailable)
+        {
+            Some(handle) => handle.cmds.send(cmd),
+            None => {
+                self.toast(ToastLevel::Error, strings.downloads_unavailable);
+                return false;
+            }
+        };
+        if result.is_ok() {
+            return true;
+        }
+        self.downloads.unavailable = true;
+        self.downloads.handle = None;
+        let message = strings.downloads_unavailable.to_owned();
+        self.downloads.error = Some(message.clone());
+        self.toast(ToastLevel::Error, message);
+        false
+    }
+
+    /// Enqueues `tracks` for download in the worker (`album_id` labels the
+    /// collection for tracks whose metadata lacks an album id). Signed-out
+    /// profiles get the localized login-required toast; an unavailable worker
+    /// is surfaced without panicking.
+    pub fn download_tracks(&mut self, tracks: &[Track], album_id: Option<u64>) {
+        let strings = i18n::strings(self.lang);
+        if !self.signed_in() {
+            self.toast(ToastLevel::Error, strings.download_requires_login);
+            return;
+        }
+        if tracks.is_empty() {
+            return;
+        }
+        let result = match self
+            .downloads
+            .handle
+            .as_ref()
+            .filter(|_| !self.downloads.unavailable)
+        {
+            Some(handle) => handle.cmds.send(DownloadCmd::EnqueueTracks {
+                tracks: tracks.to_vec(),
+                album_id,
+            }),
+            None => {
+                self.toast(ToastLevel::Error, strings.downloads_unavailable);
+                return;
+            }
+        };
+        match result {
+            Ok(()) => self.toast(ToastLevel::Info, strings.toast_download_started),
+            Err(_) => {
+                self.downloads.unavailable = true;
+                self.downloads.handle = None;
+                let message = strings.downloads_unavailable.to_owned();
+                self.downloads.error = Some(message.clone());
+                self.toast(ToastLevel::Error, message);
+            }
+        }
+    }
+
+    /// Asks the worker to delete a downloaded track (file, empty parent dirs
+    /// below the entry root, and index entry).
+    pub fn remove_download(&mut self, track_id: u64) {
+        let _ = self.send_download_cmd(DownloadCmd::Remove { track_id });
+    }
+
+    /// Asks the worker to cancel a queued/in-flight download.
+    #[allow(dead_code)] // Wired by the Downloads view (Task 20).
+    pub fn cancel_download(&mut self, track_id: u64) {
+        let _ = self.send_download_cmd(DownloadCmd::Cancel { track_id });
+    }
+
+    /// Adjusts the worker concurrency (clamped to 1..=4), stores the preference
+    /// and persists it.
+    #[allow(dead_code)] // Wired by the Settings view (Task 21).
+    pub fn set_download_concurrency(&mut self, value: u8) {
+        let clamped = value.clamp(1, 4);
+        self.config.prefs.concurrent_downloads = clamped;
+        let _ = self.send_download_cmd(DownloadCmd::SetConcurrency(clamped));
+        self.persist_prefs();
+    }
+
     /// Drains all currently queued worker events and detects a disconnected
     /// event channel (worker thread exited without a terminal event).
     pub fn drain_api_events(&mut self) {
@@ -1370,6 +1755,7 @@ impl App {
     fn handle_worker_disconnected(&mut self) {
         // Library work can never be answered once the worker is gone, even
         // when no login reconnect is pending: settle spinners and mutations.
+        self.settle_download_streams_on_worker_disconnect();
         self.settle_library_on_worker_disconnect();
         self.settle_search_on_worker_disconnect();
         self.settle_detail_on_worker_disconnect();
@@ -1748,6 +2134,14 @@ impl App {
     fn abandon_dropped_response(&mut self, id: RequestId, kind: &Option<PendingKind>) {
         self.abandon_playback_request(id);
         self.abandon_playlist_request(id, kind);
+        if let Some(PendingKind::DownloadStream { track_id }) = kind {
+            // The session/generation gate dropped the response: release the
+            // worker's job instead of leaving it waiting in Resolving.
+            self.send_download_stream_resolved(
+                *track_id,
+                Err(ApiError::Transport("stream request dropped".to_owned())),
+            );
+        }
         if let Some(PendingKind::Lyrics { track_id }) = kind
             && self.lyrics_request == Some((id, *track_id))
         {
@@ -5623,6 +6017,7 @@ impl App {
         self.login = LoginUiState::Idle;
         self.login_attempt = None;
         self.pending_login_save = None;
+        self.fail_pending_download_streams();
         self.pending.clear();
         self.clear_home_state();
         self.clear_library_state();
@@ -5713,10 +6108,10 @@ impl App {
         self.mark_session_dirty();
     }
 
-    /// Local-download playback hook (downloads land in Task 19): returns the
-    /// downloaded file for `track_id` when available.
-    fn downloads_lookup(&self, _track_id: u64) -> Option<std::path::PathBuf> {
-        None
+    /// Local-download playback hook (Task 19): returns the downloaded entry
+    /// for `track_id` when available.
+    fn downloads_lookup(&self, track_id: u64) -> Option<DownloadEntry> {
+        self.downloads.index.get(track_id).cloned()
     }
 
     /// Marks the session snapshot dirty only when there is something to persist
@@ -6003,8 +6398,12 @@ impl App {
         self.playback.resume_at = None;
         self.playback.duration = track.duration as f64;
 
-        // Downloaded tracks play from disk immediately (Task 19 hook).
-        if let Some(path) = self.downloads_lookup(track.id) {
+        // Downloaded tracks play from disk immediately with no ResolveStream
+        // request; the entry resolves against its own recorded root and the
+        // synthetic quality keeps the now-playing badge working offline.
+        if let Some(entry) = self.downloads_lookup(track.id) {
+            let path = entry.absolute_path();
+            self.playback.quality = Some(synthetic_stream_info(&entry));
             self.playback.current_source = Some(PlaySource::Local(path.clone()));
             self.dispatch_play(track.id, PlaySource::Local(path));
             self.request_lyrics_for_current();
@@ -6313,6 +6712,30 @@ impl App {
                 // resolve is in flight for another track): drop it first.
                 self.send_player(PlayerCmd::ClearNext);
                 self.clear_prefetch();
+                // Downloaded next track: queue the local file directly, with no
+                // API ResolveStream and no PrefetchNext pending entry. When mpv
+                // is not ready yet (still loading), EOF resolves it explicitly
+                // through `begin_track`, which also finds the local entry.
+                if let Some(entry) = self.downloads_lookup(track.id) {
+                    let mpv_ready = !self.playback.awaiting_start
+                        && self.playback.current_source.is_some()
+                        && matches!(
+                            self.playback.status,
+                            PlaybackStatus::Playing | PlaybackStatus::Paused
+                        );
+                    if mpv_ready {
+                        let token = self.playback.attempt.wrapping_add(1);
+                        let synthetic = synthetic_stream_info(&entry);
+                        self.send_player(PlayerCmd::SetNext {
+                            track_id: track.id,
+                            source: PlaySource::Local(entry.absolute_path()),
+                            token,
+                        });
+                        self.playback.prefetched = Some((track.id, synthetic));
+                        self.playback.prefetched_attempt = self.playback.attempt;
+                    }
+                    return;
+                }
                 let req = self.send(
                     ApiRequest::ResolveStream {
                         track_id: track.id,
@@ -6888,8 +7311,17 @@ impl App {
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
         self.playback.watchdog_retried = false;
         self.playback.track = Some(track.clone());
-        self.playback.quality = Some(stream.clone());
-        self.playback.current_source = Some(PlaySource::Stream(stream));
+        // A downloaded prefetched track carries a synthetic StreamInfo (empty
+        // URLs); adopt it as a local source resolved through its own entry.
+        let (quality, source) = match self.downloads_lookup(track.id) {
+            Some(entry) => (
+                synthetic_stream_info(&entry),
+                PlaySource::Local(entry.absolute_path()),
+            ),
+            None => (stream.clone(), PlaySource::Stream(stream)),
+        };
+        self.playback.quality = Some(quality);
+        self.playback.current_source = Some(source);
         self.playback.position_base = 0.0;
         self.playback.position_at = Some(Instant::now());
         self.playback.duration = track.duration as f64;
@@ -7299,6 +7731,7 @@ impl App {
                     self.session_generation = None;
                     self.session_active = false;
                     self.session_reconnecting = false;
+                    self.fail_pending_download_streams();
                     self.pending.clear();
                     self.clear_home_state();
                     self.clear_library_state();
@@ -7373,6 +7806,9 @@ impl App {
                     }
                     Some(PendingKind::PrefetchNext { track_id }) => {
                         self.handle_prefetch_response(id, track_id, result);
+                    }
+                    Some(PendingKind::DownloadStream { track_id }) => {
+                        self.handle_download_stream_response(track_id, result);
                     }
                     Some(PendingKind::Lyrics { track_id }) => {
                         self.handle_lyrics_response(id, track_id, result);
@@ -7853,6 +8289,7 @@ impl App {
         self.session_generation = None;
         self.session_active = false;
         self.session_reconnecting = false;
+        self.fail_pending_download_streams();
         self.pending.clear();
         self.clear_home_state();
         self.clear_library_state();
@@ -7888,6 +8325,7 @@ impl App {
         self.session_generation = None;
         self.session_active = false;
         self.session_reconnecting = false;
+        self.fail_pending_download_streams();
         self.pending.clear();
         self.clear_home_state();
         self.clear_library_state();
@@ -7919,6 +8357,9 @@ impl App {
     ///    hanging the close path.
     fn graceful_shutdown(&mut self) {
         self.shutting_down = true;
+        // Stop the download worker first: aborts active transfers, removes its
+        // own `.part` files and releases the profile ownership lock.
+        self.shutdown_download_worker(self.shutdown_timeout);
         let deadline =
             std::time::Instant::now() + self.shutdown_timeout + self.shutdown_flush_timeout;
         self.config_writer.set_shutdown_deadline(deadline);
@@ -8037,6 +8478,7 @@ impl eframe::App for App {
         // dispatch the next attempt in the same frame.
         self.drain_player_events();
         self.drain_api_events();
+        self.poll_download_events();
         self.poll_persistence();
         self.poll_login_persistence();
         self.poll_playback_watchdog();
@@ -8168,6 +8610,7 @@ mod tests {
             last_session_save: Instant::now(),
             volume_before_mute,
             toasts: ToastState::default(),
+            downloads: DownloadsUiState::default(),
             home: HomeState::default(),
             home_active: [None; 3],
             library: LibraryState::default(),
@@ -25441,5 +25884,819 @@ mod tests {
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
         assert!(env.app.toasts.items.is_empty());
         assert!(env.app.lyrics_request.is_none());
+    }
+
+    // ---------------------------------------------------------------------
+    // Downloads worker integration and offline playback (Task 19)
+    // ---------------------------------------------------------------------
+
+    fn install_fake_download_worker(
+        app: &mut App,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<DownloadCmd>,
+        tokio::sync::mpsc::UnboundedSender<DownloadEvent>,
+    ) {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.downloads.handle = Some(DownloadHandle { cmds: cmd_tx });
+        app.downloads.rx = Some(ev_rx);
+        (cmd_rx, ev_tx)
+    }
+
+    fn sample_download_entry(
+        root: &std::path::Path,
+        track_id: u64,
+        codec: StreamCodec,
+    ) -> DownloadEntry {
+        let ext = match codec {
+            StreamCodec::Flac => "flac",
+            StreamCodec::Aac => "m4a",
+        };
+        DownloadEntry {
+            track_id,
+            root: root.to_path_buf(),
+            rel_path: std::path::PathBuf::from(format!(
+                "Band/Record/{track_id:02} - Song {track_id}.{ext}"
+            )),
+            title: format!("Song {track_id}"),
+            artists: "Band".to_owned(),
+            album: "Record".to_owned(),
+            album_id: Some(77),
+            cover: None,
+            duration: 180,
+            codec,
+            bit_depth: match codec {
+                StreamCodec::Flac => Some(24),
+                StreamCodec::Aac => None,
+            },
+            sample_rate: Some(match codec {
+                StreamCodec::Flac => 96_000,
+                StreamCodec::Aac => 44_100,
+            }),
+            bytes: 1024,
+            downloaded_at: "2026-12-22T00:00:00+00:00".to_owned(),
+        }
+    }
+
+    fn synthetic_quality_for(
+        codec: StreamCodec,
+        bit_depth: Option<i32>,
+        sample_rate: Option<i32>,
+    ) -> StreamInfo {
+        StreamInfo {
+            urls: Vec::new(),
+            codec,
+            tier: match codec {
+                StreamCodec::Flac => StreamTier::Lossless,
+                StreamCodec::Aac => StreamTier::High,
+            },
+            delivered: DeliveredQuality {
+                bit_depth,
+                sample_rate,
+            },
+        }
+    }
+
+    fn write_download_file(entry: &DownloadEntry) {
+        let path = entry.absolute_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"downloaded-audio").unwrap();
+    }
+
+    #[test]
+    fn download_tracks_requires_login_and_toasts_without_enqueueing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, Config::default());
+        let (mut dl_cmds, _dl_events) = install_fake_download_worker(&mut env.app);
+        env.app.download_tracks(&[sample_track(1, 180)], Some(77));
+        assert!(dl_cmds.try_recv().is_err());
+        let en = i18n::strings(Language::En);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Error, en.download_requires_login))
+        );
+    }
+
+    #[test]
+    fn download_tracks_without_worker_toasts_unavailable_and_never_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let en = i18n::strings(Language::En);
+        env.app.download_tracks(&[sample_track(1, 180)], None);
+        assert_eq!(
+            env.app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(en.downloads_unavailable)
+        );
+        env.app.remove_download(1);
+        assert_eq!(
+            env.app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(en.downloads_unavailable)
+        );
+        env.app.cancel_download(1);
+        assert_eq!(
+            env.app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(en.downloads_unavailable)
+        );
+    }
+
+    #[test]
+    fn download_tracks_enqueues_signed_in_and_toasts_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (mut dl_cmds, _dl_events) = install_fake_download_worker(&mut env.app);
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.download_tracks(&tracks, Some(77));
+        match dl_cmds.try_recv().expect("EnqueueTracks command") {
+            DownloadCmd::EnqueueTracks {
+                tracks: got,
+                album_id,
+            } => {
+                assert_eq!(got.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2]);
+                assert_eq!(album_id, Some(77));
+            }
+            other => panic!("expected EnqueueTracks, got {other:?}"),
+        }
+        let en = i18n::strings(Language::En);
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Info, en.toast_download_started))
+        );
+        // Empty batches are a no-op (no command, no toast).
+        let toasts_before = env.app.toasts.items.len();
+        env.app.download_tracks(&[], None);
+        assert!(dl_cmds.try_recv().is_err());
+        assert_eq!(env.app.toasts.items.len(), toasts_before);
+    }
+
+    #[test]
+    fn download_need_stream_resolves_via_api_and_forwards_stream_or_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
+
+        dl_events
+            .send(DownloadEvent::NeedStream { track_id: 5 })
+            .unwrap();
+        env.app.poll_download_events();
+        let (id, req) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            req,
+            ApiRequest::ResolveStream {
+                track_id: 5,
+                quality: crate::config::QualityPref::LosslessPreferred
+            }
+        ));
+        assert!(matches!(
+            env.app.pending.get(&id),
+            Some(PendingKind::DownloadStream { track_id: 5 })
+        ));
+        let stream = sample_stream(StreamCodec::Flac);
+        respond_stream(&mut env, id, stream.clone());
+        match dl_cmds.try_recv().expect("StreamResolved Ok") {
+            DownloadCmd::StreamResolved {
+                track_id: 5,
+                result: Ok(got),
+            } => assert_eq!(got, stream),
+            other => panic!("expected StreamResolved Ok, got {other:?}"),
+        }
+
+        // API error is forwarded as-is.
+        dl_events
+            .send(DownloadEvent::NeedStream { track_id: 6 })
+            .unwrap();
+        env.app.poll_download_events();
+        let (id6, req6) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            req6,
+            ApiRequest::ResolveStream { track_id: 6, .. }
+        ));
+        env.app.handle_api_event(ApiEvent::Response {
+            id: id6,
+            session_generation: 1,
+            result: Err(ApiError::Api {
+                status: 429,
+                message: "slow down".to_owned(),
+            }),
+        });
+        match dl_cmds.try_recv().expect("StreamResolved Err") {
+            DownloadCmd::StreamResolved {
+                track_id: 6,
+                result: Err(ApiError::Api { status: 429, .. }),
+            } => {}
+            other => panic!("expected forwarded ApiError, got {other:?}"),
+        }
+
+        // Unexpected payload becomes a transport error.
+        dl_events
+            .send(DownloadEvent::NeedStream { track_id: 7 })
+            .unwrap();
+        env.app.poll_download_events();
+        let (id7, _) = expect_api_request(&mut env.api_cmds);
+        env.app.handle_api_event(ApiEvent::Response {
+            id: id7,
+            session_generation: 1,
+            result: Ok(ApiPayload::Unit),
+        });
+        match dl_cmds
+            .try_recv()
+            .expect("StreamResolved unexpected payload")
+        {
+            DownloadCmd::StreamResolved {
+                track_id: 7,
+                result: Err(ApiError::Transport(_)),
+            } => {}
+            other => panic!("expected Transport error, got {other:?}"),
+        }
+        assert!(env.app.pending.is_empty());
+    }
+
+    #[test]
+    fn download_need_stream_api_dispatch_failure_resolves_transport_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
+        drop(env.api_cmds);
+        dl_events
+            .send(DownloadEvent::NeedStream { track_id: 8 })
+            .unwrap();
+        env.app.poll_download_events();
+        match dl_cmds
+            .try_recv()
+            .expect("StreamResolved on dispatch failure")
+        {
+            DownloadCmd::StreamResolved {
+                track_id: 8,
+                result: Err(ApiError::Transport(_)),
+            } => {}
+            other => panic!("expected Transport error, got {other:?}"),
+        }
+        assert!(env.app.pending.is_empty());
+    }
+
+    #[test]
+    fn dropped_download_stream_responses_and_api_disconnect_resolve_error() {
+        // Session/generation gate drops the response.
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
+        dl_events
+            .send(DownloadEvent::NeedStream { track_id: 9 })
+            .unwrap();
+        env.app.poll_download_events();
+        let (id, _) = expect_api_request(&mut env.api_cmds);
+        env.app.handle_api_event(ApiEvent::Response {
+            id,
+            session_generation: 99,
+            result: Ok(ApiPayload::Stream(sample_stream(StreamCodec::Flac))),
+        });
+        match dl_cmds
+            .try_recv()
+            .expect("StreamResolved for dropped generation")
+        {
+            DownloadCmd::StreamResolved {
+                track_id: 9,
+                result: Err(ApiError::Transport(_)),
+            } => {}
+            other => panic!("expected Transport error, got {other:?}"),
+        }
+        assert!(env.app.pending.is_empty());
+
+        // Signed-out gate (tokens cleared while the request was in flight).
+        dl_events
+            .send(DownloadEvent::NeedStream { track_id: 10 })
+            .unwrap();
+        env.app.poll_download_events();
+        let (id10, _) = expect_api_request(&mut env.api_cmds);
+        env.app.config.clear_auth();
+        env.app.handle_api_event(ApiEvent::Response {
+            id: id10,
+            session_generation: 1,
+            result: Ok(ApiPayload::Stream(sample_stream(StreamCodec::Flac))),
+        });
+        match dl_cmds
+            .try_recv()
+            .expect("StreamResolved for signed-out gate")
+        {
+            DownloadCmd::StreamResolved {
+                track_id: 10,
+                result: Err(ApiError::Transport(_)),
+            } => {}
+            other => panic!("expected Transport error, got {other:?}"),
+        }
+        assert!(env.app.pending.is_empty());
+
+        // API worker disconnect settles pending download stream requests.
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
+        dl_events
+            .send(DownloadEvent::NeedStream { track_id: 11 })
+            .unwrap();
+        env.app.poll_download_events();
+        let (id11, _) = expect_api_request(&mut env.api_cmds);
+        assert!(env.app.pending.contains_key(&id11));
+        drop(env.api_tx);
+        env.app.drain_api_events();
+        match dl_cmds
+            .try_recv()
+            .expect("StreamResolved on API worker disconnect")
+        {
+            DownloadCmd::StreamResolved {
+                track_id: 11,
+                result: Err(ApiError::Transport(_)),
+            } => {}
+            other => panic!("expected Transport error, got {other:?}"),
+        }
+        assert!(env.app.pending.is_empty());
+    }
+
+    #[test]
+    fn sign_out_and_session_expiry_keep_downloads_and_resolve_pending_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
+        let entry = sample_download_entry(dir.path(), 3, StreamCodec::Flac);
+        env.app.downloads.index.insert(entry);
+        env.app
+            .downloads
+            .jobs
+            .insert(3, ("Song 3".to_owned(), DownloadJobState::Queued));
+        dl_events
+            .send(DownloadEvent::NeedStream { track_id: 3 })
+            .unwrap();
+        env.app.poll_download_events();
+        let _ = expect_api_request(&mut env.api_cmds);
+        env.app.sign_out();
+        match dl_cmds
+            .try_recv()
+            .expect("StreamResolved Unauthorized on sign out")
+        {
+            DownloadCmd::StreamResolved {
+                track_id: 3,
+                result: Err(ApiError::Unauthorized(_)),
+            } => {}
+            other => panic!("expected Unauthorized, got {other:?}"),
+        }
+        assert!(
+            env.app.downloads.index.get(3).is_some(),
+            "offline index survives sign-out"
+        );
+        assert!(
+            env.app.downloads.handle.is_some(),
+            "worker handle survives sign-out"
+        );
+        assert_eq!(
+            env.app.downloads.jobs.get(&3).map(|(_, s)| s.clone()),
+            Some(DownloadJobState::Queued)
+        );
+        assert!(env.app.pending.is_empty());
+        drop(env);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir2, signed_in_config());
+        let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
+        let entry = sample_download_entry(dir2.path(), 4, StreamCodec::Aac);
+        env.app.downloads.index.insert(entry);
+        env.app
+            .downloads
+            .jobs
+            .insert(4, ("Song 4".to_owned(), DownloadJobState::Resolving));
+        dl_events
+            .send(DownloadEvent::NeedStream { track_id: 4 })
+            .unwrap();
+        env.app.poll_download_events();
+        let _ = expect_api_request(&mut env.api_cmds);
+        env.app.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 1,
+            detail: "expired".to_owned(),
+        });
+        match dl_cmds
+            .try_recv()
+            .expect("StreamResolved Unauthorized on expiry")
+        {
+            DownloadCmd::StreamResolved {
+                track_id: 4,
+                result: Err(ApiError::Unauthorized(_)),
+            } => {}
+            other => panic!("expected Unauthorized, got {other:?}"),
+        }
+        assert!(
+            env.app.downloads.index.get(4).is_some(),
+            "offline index survives session expiry"
+        );
+        assert!(env.app.downloads.handle.is_some());
+        assert_eq!(
+            env.app.downloads.jobs.get(&4).map(|(_, s)| s.clone()),
+            Some(DownloadJobState::Resolving)
+        );
+        assert!(env.app.pending.is_empty());
+    }
+
+    #[test]
+    fn download_events_update_index_jobs_and_toasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
+        let en = i18n::strings(Language::En);
+
+        dl_events
+            .send(DownloadEvent::Job {
+                track_id: 4,
+                title: "Song 4".into(),
+                state: DownloadJobState::Queued,
+            })
+            .unwrap();
+        dl_events
+            .send(DownloadEvent::Job {
+                track_id: 4,
+                title: "Song 4".into(),
+                state: DownloadJobState::Resolving,
+            })
+            .unwrap();
+        dl_events
+            .send(DownloadEvent::Job {
+                track_id: 4,
+                title: "Song 4".into(),
+                state: DownloadJobState::Downloading {
+                    received: 5,
+                    total: Some(10),
+                },
+            })
+            .unwrap();
+        env.app.poll_download_events();
+        assert_eq!(
+            env.app.downloads.jobs.get(&4),
+            Some(&(
+                "Song 4".to_owned(),
+                DownloadJobState::Downloading {
+                    received: 5,
+                    total: Some(10)
+                }
+            ))
+        );
+
+        dl_events
+            .send(DownloadEvent::Job {
+                track_id: 5,
+                title: "Song 5".into(),
+                state: DownloadJobState::Failed("boom".into()),
+            })
+            .unwrap();
+        env.app.poll_download_events();
+        assert_eq!(
+            env.app.downloads.jobs.get(&5).map(|(_, s)| s.clone()),
+            Some(DownloadJobState::Failed("boom".into()))
+        );
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Error, en.download_failed))
+        );
+
+        dl_events
+            .send(DownloadEvent::Job {
+                track_id: 6,
+                title: "Song 6".into(),
+                state: DownloadJobState::Cancelled,
+            })
+            .unwrap();
+        env.app.poll_download_events();
+        assert_eq!(
+            env.app.downloads.jobs.get(&6).map(|(_, s)| s.clone()),
+            Some(DownloadJobState::Cancelled)
+        );
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Info, en.download_cancelled))
+        );
+
+        let entry4 = sample_download_entry(dir.path(), 4, StreamCodec::Flac);
+        let mut index = DownloadIndex::default();
+        index.insert(entry4.clone());
+        dl_events.send(DownloadEvent::Index(index)).unwrap();
+        env.app.poll_download_events();
+        assert_eq!(env.app.downloads.index.get(4), Some(&entry4));
+        assert!(
+            env.app.downloads.jobs.get(&4).is_none(),
+            "Index containing the track clears its active job"
+        );
+
+        let entry7 = sample_download_entry(dir.path(), 7, StreamCodec::Aac);
+        dl_events
+            .send(DownloadEvent::Job {
+                track_id: 7,
+                title: "Song 7".into(),
+                state: DownloadJobState::Resolving,
+            })
+            .unwrap();
+        dl_events.send(DownloadEvent::Completed(entry7)).unwrap();
+        env.app.poll_download_events();
+        assert!(env.app.downloads.jobs.get(&7).is_none());
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Success, en.download_completed))
+        );
+
+        dl_events
+            .send(DownloadEvent::Job {
+                track_id: 8,
+                title: "Song 8".into(),
+                state: DownloadJobState::Resolving,
+            })
+            .unwrap();
+        dl_events
+            .send(DownloadEvent::Removed { track_id: 8 })
+            .unwrap();
+        env.app.poll_download_events();
+        assert!(env.app.downloads.jobs.get(&8).is_none());
+        assert!(dl_cmds.try_recv().is_err());
+    }
+
+    #[test]
+    fn download_unavailable_sets_error_and_blocks_new_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (mut dl_cmds, dl_events) = install_fake_download_worker(&mut env.app);
+        let en = i18n::strings(Language::En);
+        dl_events
+            .send(DownloadEvent::Unavailable("busy".into()))
+            .unwrap();
+        env.app.poll_download_events();
+        assert!(env.app.downloads.unavailable);
+        assert_eq!(
+            env.app.downloads.error.as_deref(),
+            Some(en.downloads_unavailable)
+        );
+        assert!(env.app.downloads.handle.is_none());
+        assert_eq!(
+            env.app
+                .toasts
+                .items
+                .last()
+                .map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Error, en.downloads_unavailable))
+        );
+        // Dropping the handle may enqueue a final Shutdown on a live fake
+        // channel; no job command may be sent though.
+        while let Ok(cmd) = dl_cmds.try_recv() {
+            assert!(
+                !matches!(cmd, DownloadCmd::EnqueueTracks { .. }),
+                "unexpected command after Unavailable: {cmd:?}"
+            );
+        }
+
+        env.app.download_tracks(&[sample_track(1, 180)], None);
+        assert!(
+            dl_cmds.try_recv().is_err(),
+            "no command sent after unavailable"
+        );
+        assert_eq!(
+            env.app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(en.downloads_unavailable)
+        );
+
+        // Channel close after Unavailable must not duplicate the toast.
+        let toasts_before = env.app.toasts.items.len();
+        drop(dl_events);
+        env.app.poll_download_events();
+        assert_eq!(env.app.toasts.items.len(), toasts_before);
+        assert!(env.app.downloads.rx.is_none());
+    }
+
+    #[test]
+    fn remove_cancel_and_concurrency_commands_are_forwarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (mut dl_cmds, _dl_events) = install_fake_download_worker(&mut env.app);
+        env.app.remove_download(12);
+        assert!(matches!(
+            dl_cmds.try_recv(),
+            Ok(DownloadCmd::Remove { track_id: 12 })
+        ));
+        env.app.cancel_download(12);
+        assert!(matches!(
+            dl_cmds.try_recv(),
+            Ok(DownloadCmd::Cancel { track_id: 12 })
+        ));
+        env.app.set_download_concurrency(9);
+        assert_eq!(env.app.config.prefs.concurrent_downloads, 4);
+        assert!(matches!(
+            dl_cmds.try_recv(),
+            Ok(DownloadCmd::SetConcurrency(4))
+        ));
+        env.app.set_download_concurrency(0);
+        assert_eq!(env.app.config.prefs.concurrent_downloads, 1);
+        assert!(matches!(
+            dl_cmds.try_recv(),
+            Ok(DownloadCmd::SetConcurrency(1))
+        ));
+    }
+
+    #[test]
+    fn offline_playback_uses_entry_root_local_source_and_synthetic_quality() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        // Root intentionally distinct from the current download_dir preference.
+        let custom_root = dir.path().join("custom-download-root");
+        let entry = sample_download_entry(&custom_root, 1, StreamCodec::Flac);
+        write_download_file(&entry);
+        env.app.downloads.index.insert(entry.clone());
+
+        env.app.play_now(&[sample_track(1, 180)], 0, false);
+        assert!(
+            !env.app.pending.values().any(|kind| matches!(
+                kind,
+                PendingKind::PlayNow { .. } | PendingKind::PrefetchNext { .. }
+            )),
+            "downloaded track must not register a PlayNow ResolveStream"
+        );
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    PlayerCmd::Stop,
+                    PlayerCmd::ClearNext,
+                    PlayerCmd::Play { track_id: 1, source: PlaySource::Local(path), token }
+                ] if *path == entry.absolute_path() && *token == env.app.playback.attempt
+            ),
+            "{cmds:?}"
+        );
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests
+                .iter()
+                .all(|(_, req)| matches!(req, ApiRequest::Lyrics { .. })),
+            "no ResolveStream for a downloaded track: {requests:?}"
+        );
+        assert!(
+            matches!(
+                &env.app.playback.current_source,
+                Some(PlaySource::Local(path)) if *path == entry.absolute_path()
+            ),
+            "entry.root must resolve the local path, not prefs.download_dir"
+        );
+        let expected_quality = synthetic_quality_for(StreamCodec::Flac, Some(24), Some(96_000));
+        assert_eq!(env.app.playback.quality, Some(expected_quality));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+
+        // mpv confirms the local play -> Playing.
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests.is_empty(),
+            "single downloaded track needs no stream or prefetch request: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn offline_playback_works_signed_out_without_api_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, Config::default());
+        let root = dir.path().join("music");
+        let entry = sample_download_entry(&root, 1, StreamCodec::Flac);
+        write_download_file(&entry);
+        env.app.downloads.index.insert(entry.clone());
+        // Signed out and the API worker command channel is gone.
+        drop(env.api_cmds);
+
+        env.app.play_now(&[sample_track(1, 180)], 0, false);
+        assert!(!env.app.signed_in());
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    PlayerCmd::Stop,
+                    PlayerCmd::ClearNext,
+                    PlayerCmd::Play { track_id: 1, source: PlaySource::Local(path), .. }
+                ] if *path == entry.absolute_path()
+            ),
+            "{cmds:?}"
+        );
+        assert!(matches!(
+            &env.app.playback.current_source,
+            Some(PlaySource::Local(path)) if *path == entry.absolute_path()
+        ));
+        assert_eq!(
+            env.app.playback.quality,
+            Some(synthetic_quality_for(
+                StreamCodec::Flac,
+                Some(24),
+                Some(96_000)
+            ))
+        );
+        assert!(
+            env.app.pending.is_empty(),
+            "no API request may be registered for offline playback"
+        );
+        assert!(
+            matches!(env.app.lyrics, LyricsState::Error { track_id: 1, .. }),
+            "optional lyrics fail locally without blocking offline playback: {:?}",
+            env.app.lyrics
+        );
+
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+    }
+
+    #[test]
+    fn offline_prefetch_and_gapless_adoption_stay_local_without_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let root = dir.path().join("music");
+        let e1 = sample_download_entry(&root, 1, StreamCodec::Flac);
+        let e2 = sample_download_entry(&root, 2, StreamCodec::Aac);
+        write_download_file(&e1);
+        write_download_file(&e2);
+        env.app.downloads.index.insert(e1.clone());
+        env.app.downloads.index.insert(e2.clone());
+
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        env.app.play_now(&tracks, 0, false);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    PlayerCmd::Stop,
+                    PlayerCmd::ClearNext,
+                    PlayerCmd::Play { .. }
+                ]
+            ),
+            "{cmds:?}"
+        );
+        let _ = drain_api_requests(&mut env.api_cmds); // automatic lyrics request
+
+        // Started -> Playing -> local prefetch of downloaded track 2.
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests.is_empty(),
+            "local prefetch must not call the API: {requests:?}"
+        );
+        let expected_q2 = synthetic_quality_for(StreamCodec::Aac, None, Some(44_100));
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    PlayerCmd::ClearNext,
+                    PlayerCmd::SetNext { track_id: 2, source: PlaySource::Local(path), token }
+                ] if *path == e2.absolute_path() && *token == env.app.playback.attempt + 1
+            ),
+            "{cmds:?}"
+        );
+        assert_eq!(env.app.playback.prefetched, Some((2, expected_q2.clone())));
+        assert!(env.app.playback.prefetch_request.is_none());
+
+        // Natural EOF -> gapless adoption keeps the local source and quality.
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
+        assert!(
+            matches!(
+                &env.app.playback.current_source,
+                Some(PlaySource::Local(path)) if *path == e2.absolute_path()
+            ),
+            "{:?}",
+            env.app.playback.current_source
+        );
+        assert_eq!(env.app.playback.quality, Some(expected_q2));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(env.app.playback.awaiting_start && env.app.playback.awaiting_gapless);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests
+                .iter()
+                .all(|(_, req)| matches!(req, ApiRequest::Lyrics { .. })),
+            "gapless adoption of a local track must not resolve a stream: {requests:?}"
+        );
     }
 }
