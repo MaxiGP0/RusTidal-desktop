@@ -1130,6 +1130,7 @@ mod tests {
             sample_rate: Some(96_000),
             bytes: 42,
             downloaded_at: "2026-12-22T00:00:00+00:00".to_owned(),
+            file_identity: None,
         }
     }
 

@@ -17,24 +17,30 @@
 //!    driven), `index.prune_missing()`, save if pruned, then emits a full
 //!    `Index` snapshot even when unchanged so the App learns existing entries.
 //! 4. Each job reserves its staging/final paths through
-//!    `lock.reserve_target_path(root, rel, track_id)`; the `.part` is written,
-//!    tagged on a blocking thread and its journal ownership proof is refreshed
-//!    (`refresh_reserved_part`) when tagging replaces the staging file, then
-//!    renamed onto the reserved target. Cancel never deletes a `.part` while
-//!    the old task can still write it: cancellation is cooperative and the
-//!    staging file stays reserved until the task reports `Ended` (tasks clean
-//!    their own staging file). Published files are never touched by
-//!    cancel/failure/shutdown cleanup.
+//!    `lock.reserve_target_path_avoiding(root, rel, track_id, &occupied)`
+//!    where `occupied` holds the other index entries' recorded final targets
+//!    (so a new job never claims a name still owned by an indexed entry whose
+//!    file is temporarily absent). The `.part` is written, tagged on a blocking
+//!    thread with the journal-aware `lock.write_tags_reserved(...)` (the store
+//!    reserves the temp pathname, records its identity before copying, swaps
+//!    it onto the part and finalizes the proof, so a crash at any point leaves
+//!    only provably owned files), then renamed onto the reserved target.
+//!    Cancel never deletes a `.part` while the old task can still write it:
+//!    cancellation is cooperative and the staging file stays reserved until
+//!    the task reports `Ended` (tasks clean their own staging file).
+//!    Published files are never touched by cancel/failure/shutdown cleanup.
 //! 5. Every index mutation is persisted with `index.save(&paths.downloads_file())`
 //!    (briefly retrying `Busy`); `Completed`/`Removed` are emitted only after
 //!    the save succeeded. Publication is write-ahead: the index entry pointing
-//!    at the final target is saved while the journal-owned `.part` still
-//!    exists, then the `.part` is renamed onto the target. A crash between the
-//!    two steps leaves a journal-proven part plus an entry whose target is
-//!    missing, which startup reconciliation cleans (`cleanup_orphan_parts` then
-//!    `prune_missing`); a crash after the rename leaves the indexed target and
-//!    only a stale journal entry. If the rename fails after the write-ahead
-//!    save, the previous index is saved back and the job fails.
+//!    at the final target (including `file_identity`, the strong OS identity of
+//!    the tagged staging file, which rename preserves) is saved while the
+//!    journal-owned `.part` still exists, then the `.part` is renamed onto the
+//!    target. A crash between the two steps leaves a journal-proven part plus
+//!    an entry whose target is missing, which startup reconciliation cleans
+//!    (`cleanup_orphan_parts` then `prune_missing`); a crash after the rename
+//!    leaves the indexed target and only a stale journal entry. If the rename
+//!    fails after the write-ahead save, the previous index is saved back and
+//!    the job fails.
 //! 6. Stream resolution is matched by an `attempt` token carried through
 //!    `NeedStream { track_id, attempt }`, `PendingKind::DownloadStream`, and
 //!    `StreamResolved { track_id, attempt, result }`; a fresh attempt is issued
@@ -44,8 +50,17 @@
 //!    omits `Content-Length`; tagging/file work runs via `spawn_blocking` so
 //!    the async worker loop stays responsive, and cancellation waits for the
 //!    blocking write to stop before releasing the staging pathname.
+//! 8. `Remove` verifies the indexed file's OS identity against the persisted
+//!    `DownloadEntry.file_identity` before unlinking (and refuses legacy
+//!    entries without proof); missing files count as removed, while a replaced
+//!    foreign file is preserved with the entry intact and a sanitized failure.
+//! 9. `CancelAllPending` retires every non-terminal job when the auth session
+//!    ends/is replaced (emitting `Job Cancelled` for each job and a final
+//!    `PendingCleared` marker on the event channel). App closes its NeedStream
+//!    gate before sending it and only reopens it when `PendingCleared` arrives,
+//!    so a surviving job can never be resolved with a successor login.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,7 +78,7 @@ use crate::config::Paths;
 
 use super::store::{
     DownloadEntry, DownloadIndex, DownloadLoadError, DownloadsLock, DownloadsLockError,
-    track_rel_path_with_disc, write_tags,
+    file_identity, track_rel_path_with_disc,
 };
 
 /// Commands accepted by the download worker.
@@ -85,6 +100,11 @@ pub enum DownloadCmd {
     Cancel {
         track_id: u64,
     },
+    /// Session ended or was replaced: cancel every queued/waiting/downloading/
+    /// tagging job (removing their owned staging files) while keeping the
+    /// completed index untouched. Emits `Job Cancelled` for each retired job
+    /// followed by [`DownloadEvent::PendingCleared`].
+    CancelAllPending,
     Remove {
         track_id: u64,
     },
@@ -123,6 +143,12 @@ pub enum DownloadEvent {
     Removed {
         track_id: u64,
     },
+    /// Additive (Task 19 fix round 2): emitted after [`DownloadCmd::CancelAllPending`]
+    /// retired every non-terminal job. On the ordered event channel it acts as
+    /// a barrier: any `NeedStream` emitted before it belongs to the previous
+    /// session and must not be resolved with a successor login; `NeedStream`
+    /// events for jobs enqueued after the command always arrive after it.
+    PendingCleared,
     /// Additive (Task 19 hardening): the worker could not acquire the store
     /// ownership lock or could not load the index. No files or index bytes were
     /// modified, no jobs are accepted, and the worker exits (closing both
@@ -172,17 +198,20 @@ const INDEX_SAVE_ATTEMPTS: u32 = 10;
 const INDEX_SAVE_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 // Sanitized job failure messages (no URLs, tokens or secrets).
-const MSG_UNAUTHORIZED: &str = "sesiÃ³n expirada";
+const MSG_UNAUTHORIZED: &str = "sesión expirada";
 const MSG_RESOLVE_FAILED: &str = "no se pudo resolver el audio";
-const MSG_STREAM_EXPIRED: &str = "el enlace de descarga expirÃ³";
+const MSG_STREAM_EXPIRED: &str = "el enlace de descarga expiró";
 const MSG_FETCH_FAILED: &str = "no se pudo descargar el archivo";
 const MSG_RESERVE_FAILED: &str = "no se pudo reservar el archivo";
 const MSG_PUBLISH_FAILED: &str = "no se pudo publicar el archivo";
-const MSG_SAVE_FAILED: &str = "no se pudo guardar el Ã­ndice";
+const MSG_SAVE_FAILED: &str = "no se pudo guardar el índice";
 const MSG_DELETE_FAILED: &str = "no se pudo eliminar el archivo";
-const MSG_TAG_OWNERSHIP_FAILED: &str = "no se pudo conservar la propiedad del archivo";
+const MSG_IDENTITY_MISMATCH: &str =
+    "el archivo descargado ya no coincide con la identidad registrada";
+const MSG_VERIFY_FAILED: &str = "no se pudo verificar la propiedad del archivo descargado";
+const MSG_PUBLISH_IDENTITY_FAILED: &str = "no se pudo registrar la identidad del archivo publicado";
 const MSG_LOCK_UNAVAILABLE: &str = "bloqueo de descargas ocupado o no disponible";
-const MSG_LOAD_UNAVAILABLE: &str = "no se pudo cargar el Ã­ndice de descargas";
+const MSG_LOAD_UNAVAILABLE: &str = "no se pudo cargar el índice de descargas";
 
 /// Spawns the download worker thread. See the module docs for the store
 /// contract and the `initial_index` semantics.
@@ -414,7 +443,7 @@ async fn run_worker(
     let lock = Arc::new(match DownloadsLock::try_acquire(&index_path) {
         Ok(lock) => lock,
         Err(DownloadsLockError::Busy) => {
-            tracing::warn!("bloqueo de descargas ocupado por otra instancia u operaciÃ³n");
+            tracing::warn!("bloqueo de descargas ocupado por otra instancia u operación");
             emit_unavailable(&events, &ctx, MSG_LOCK_UNAVAILABLE);
             return;
         }
@@ -428,17 +457,17 @@ async fn run_worker(
     let mut index = match DownloadIndex::load(&index_path) {
         Ok(index) => index,
         Err(DownloadLoadError::Busy) => {
-            tracing::warn!("Ã­ndice de descargas ocupado por otra operaciÃ³n; no se modifica");
+            tracing::warn!("índice de descargas ocupado por otra operación; no se modifica");
             emit_unavailable(&events, &ctx, MSG_LOAD_UNAVAILABLE);
             return;
         }
         Err(DownloadLoadError::Io(err)) => {
-            tracing::warn!(reason = ?err.kind(), "no se pudo leer el Ã­ndice de descargas");
+            tracing::warn!(reason = ?err.kind(), "no se pudo leer el índice de descargas");
             emit_unavailable(&events, &ctx, MSG_LOAD_UNAVAILABLE);
             return;
         }
         Err(DownloadLoadError::Quarantine) => {
-            tracing::warn!("no se pudo cuarentenar el Ã­ndice de descargas corrupto");
+            tracing::warn!("no se pudo cuarentenar el índice de descargas corrupto");
             emit_unavailable(&events, &ctx, MSG_LOAD_UNAVAILABLE);
             return;
         }
@@ -451,7 +480,7 @@ async fn run_worker(
     if !cleaned.is_empty() {
         tracing::info!(
             count = cleaned.len(),
-            "partes de descarga huÃ©rfanas eliminadas al iniciar"
+            "partes de descarga huérfanas eliminadas al iniciar"
         );
     }
     let pruned = index.prune_missing();
@@ -461,7 +490,7 @@ async fn run_worker(
             "entradas de descarga ausentes depuradas al iniciar"
         );
         if let Err(err) = save_index_with_retry(&index, &index_path).await {
-            tracing::warn!(reason = %sanitize_reason(&err), "no se pudo guardar el Ã­ndice depurado");
+            tracing::warn!(reason = %sanitize_reason(&err), "no se pudo guardar el índice depurado");
         }
     }
 
@@ -571,6 +600,7 @@ impl Worker {
                 self.on_stream_resolved(track_id, attempt, result);
             }
             DownloadCmd::Cancel { track_id } => self.cancel(track_id),
+            DownloadCmd::CancelAllPending => self.cancel_all_pending(),
             DownloadCmd::Remove { track_id } => self.remove(track_id).await,
             DownloadCmd::SetConcurrency(value) => {
                 self.concurrency = value.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
@@ -729,7 +759,19 @@ impl Worker {
             if let Some(old) = old {
                 let _ = std::fs::remove_file(&old.part);
             }
-            match self.lock.reserve_target_path(&root, &rel, track_id) {
+            // Other index entries keep ownership of their recorded destination
+            // names even while those files are temporarily absent/moved.
+            let occupied: BTreeSet<PathBuf> = self
+                .index
+                .entries
+                .values()
+                .filter(|entry| entry.track_id != track_id)
+                .map(DownloadEntry::absolute_path)
+                .collect();
+            match self
+                .lock
+                .reserve_target_path_avoiding(&root, &rel, track_id, &occupied)
+            {
                 Ok((target, part)) => {
                     if let Some(job) = self.jobs.get_mut(&track_id) {
                         job.reservation = Some(Reservation { target, part, rel });
@@ -1001,21 +1043,147 @@ impl Worker {
         self.schedule();
     }
 
+    /// Retires every non-terminal job (queued/resolving/waiting/downloading/
+    /// tagging): signals cooperative cancellation, keeps deferred staging
+    /// cleanup for still-running tasks, emits `Job Cancelled` for each job and
+    /// a final `PendingCleared` barrier event. Completed index entries and
+    /// published files are untouched.
+    fn cancel_all_pending(&mut self) {
+        let jobs: Vec<Job> = std::mem::take(&mut self.jobs).into_values().collect();
+        self.queue.clear();
+        for job in jobs {
+            let track_id = job.track.id;
+            if let Some(cancel) = &job.task_cancel {
+                cancel.cancel();
+            }
+            let part = job.reservation.as_ref().map(|res| res.part.clone());
+            let task_finished = job
+                .task_done
+                .as_ref()
+                .is_none_or(|done| done.load(Ordering::SeqCst));
+            if let Some(handle) = job.handle {
+                if task_finished {
+                    if let Some(part) = &part {
+                        let _ = std::fs::remove_file(part);
+                    }
+                } else {
+                    self.retiring.insert(
+                        job.task_token,
+                        RetiringTask {
+                            handle: Some(handle),
+                            part,
+                        },
+                    );
+                }
+            } else if let Some(part) = &part {
+                let _ = std::fs::remove_file(part);
+            }
+            self.emit(DownloadEvent::Job {
+                track_id,
+                title: job.title,
+                state: DownloadJobState::Cancelled,
+            });
+        }
+        self.emit(DownloadEvent::PendingCleared);
+    }
+
     async fn remove(&mut self, track_id: u64) {
         let Some(entry) = self.index.get(track_id).cloned() else {
-            tracing::debug!(track_id, "Remove para una pista fuera del Ã­ndice");
+            tracing::debug!(track_id, "Remove para una pista fuera del índice");
             return;
         };
         let path = entry.absolute_path();
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                tracing::warn!(reason = ?err.kind(), "no se pudo eliminar el archivo descargado");
+        // Ownership verification before any unlink: the file at the recorded
+        // path must still be the exact instance whose identity was persisted
+        // at publication. Legacy entries without proof and replaced/foreign
+        // files are never deleted.
+        let Some(expected_identity) = entry.file_identity else {
+            tracing::warn!(
+                track_id,
+                "entrada de descarga sin identidad registrada; no se elimina"
+            );
+            self.emit(DownloadEvent::Job {
+                track_id,
+                title: entry.title,
+                state: DownloadJobState::Failed(MSG_VERIFY_FAILED.to_owned()),
+            });
+            let snapshot = self.index.clone();
+            self.emit(DownloadEvent::Index(snapshot));
+            return;
+        };
+        match std::fs::metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Already absent: counts as removed (identity cannot conflict).
+            }
+            Ok(meta) if meta.is_file() => match file_identity(&path) {
+                Ok(Some(actual)) if actual == expected_identity => {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            tracing::warn!(reason = ?err.kind(), "no se pudo eliminar el archivo descargado");
+                            self.emit(DownloadEvent::Job {
+                                track_id,
+                                title: entry.title,
+                                state: DownloadJobState::Failed(MSG_DELETE_FAILED.to_owned()),
+                            });
+                            let snapshot = self.index.clone();
+                            self.emit(DownloadEvent::Index(snapshot));
+                            return;
+                        }
+                    }
+                }
+                Ok(Some(_)) => {
+                    tracing::warn!(
+                        track_id,
+                        "el archivo descargado fue reemplazado; no se elimina"
+                    );
+                    self.emit(DownloadEvent::Job {
+                        track_id,
+                        title: entry.title,
+                        state: DownloadJobState::Failed(MSG_IDENTITY_MISMATCH.to_owned()),
+                    });
+                    let snapshot = self.index.clone();
+                    self.emit(DownloadEvent::Index(snapshot));
+                    return;
+                }
+                Ok(None) => {
+                    // Raced away between metadata and identity check: the
+                    // recorded file is gone, treat as absent.
+                }
+                Err(err) => {
+                    tracing::warn!(reason = ?err.kind(), track_id, "no se pudo verificar la identidad del archivo descargado");
+                    self.emit(DownloadEvent::Job {
+                        track_id,
+                        title: entry.title,
+                        state: DownloadJobState::Failed(MSG_VERIFY_FAILED.to_owned()),
+                    });
+                    let snapshot = self.index.clone();
+                    self.emit(DownloadEvent::Index(snapshot));
+                    return;
+                }
+            },
+            Ok(_) => {
+                // Directory/other object at the recorded path: never ours.
+                tracing::warn!(
+                    track_id,
+                    "el destino registrado no es un archivo regular; no se elimina"
+                );
                 self.emit(DownloadEvent::Job {
                     track_id,
                     title: entry.title,
-                    state: DownloadJobState::Failed(MSG_DELETE_FAILED.to_owned()),
+                    state: DownloadJobState::Failed(MSG_IDENTITY_MISMATCH.to_owned()),
+                });
+                let snapshot = self.index.clone();
+                self.emit(DownloadEvent::Index(snapshot));
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(reason = ?err.kind(), track_id, "no se pudo comprobar el archivo descargado; no se elimina");
+                self.emit(DownloadEvent::Job {
+                    track_id,
+                    title: entry.title,
+                    state: DownloadJobState::Failed(MSG_VERIFY_FAILED.to_owned()),
                 });
                 let snapshot = self.index.clone();
                 self.emit(DownloadEvent::Index(snapshot));
@@ -1034,7 +1202,7 @@ impl Worker {
                 self.emit(DownloadEvent::Index(snapshot));
             }
             Err(err) => {
-                tracing::warn!(reason = %sanitize_reason(&err), "no se pudo guardar el Ã­ndice tras quitar la descarga");
+                tracing::warn!(reason = %sanitize_reason(&err), "no se pudo guardar el índice tras quitar la descarga");
                 // The file is already gone; drop the stale in-memory entry too
                 // so the track can be downloaded again, but do not claim the
                 // removal was persisted (`Removed` is not emitted). The next
@@ -1083,6 +1251,17 @@ impl Worker {
         let bytes = std::fs::metadata(&res.part)
             .map(|meta| meta.len())
             .unwrap_or(reported_bytes);
+        // Strong OS identity of the staged file recorded in the write-ahead
+        // index entry. Rename preserves identity (NTFS file index / inode) on
+        // Windows and Unix, so the published target keeps this proof.
+        let Some(part_identity) = file_identity(&res.part).ok().flatten() else {
+            tracing::warn!(
+                track_id,
+                "no se pudo obtener la identidad del archivo a publicar"
+            );
+            self.fail_job(track_id, MSG_PUBLISH_IDENTITY_FAILED);
+            return;
+        };
         let rel_path = res
             .target
             .strip_prefix(&self.settings.download_dir)
@@ -1103,6 +1282,7 @@ impl Worker {
             sample_rate: delivered.sample_rate,
             bytes,
             downloaded_at: Utc::now().to_rfc3339(),
+            file_identity: Some(part_identity),
         };
 
         let previous_index = self.index.clone();
@@ -1110,7 +1290,7 @@ impl Worker {
         candidate.insert(entry.clone());
         // 1. Write-ahead index commit while the journal-owned `.part` exists.
         if let Err(err) = save_index_with_retry(&candidate, &self.paths.downloads_file()).await {
-            tracing::warn!(reason = %sanitize_reason(&err), "no se pudo guardar el Ã­ndice tras completar la descarga");
+            tracing::warn!(reason = %sanitize_reason(&err), "no se pudo guardar el índice tras completar la descarga");
             self.fail_job(track_id, MSG_SAVE_FAILED);
             let snapshot = self.index.clone();
             self.emit(DownloadEvent::Index(snapshot));
@@ -1124,7 +1304,7 @@ impl Worker {
             let restore =
                 save_index_with_retry(&previous_index, &self.paths.downloads_file()).await;
             if let Err(err) = &restore {
-                tracing::warn!(reason = %sanitize_reason(err), "no se pudo restaurar el Ã­ndice tras fallar la publicaciÃ³n");
+                tracing::warn!(reason = %sanitize_reason(err), "no se pudo restaurar el índice tras fallar la publicación");
             }
             self.index = previous_index;
             self.fail_job(track_id, MSG_PUBLISH_FAILED);
@@ -1289,7 +1469,6 @@ enum TagOutcome {
     Tagged,
     Untagged,
     Cancelled,
-    RefreshFailed,
 }
 
 async fn run_download_task(
@@ -1372,11 +1551,13 @@ async fn run_download_task(
         return true;
     }
 
-    // Move the blocking file work (`write_tags` copy/sync/rewrite + journal
-    // ownership refresh) off the async executor. The task awaits the blocking
-    // join handle instead of aborting it, so cancellation is honored only
-    // after the write really stopped and this task removes its own staging
-    // file before reporting `Ended`.
+    // Move the blocking file work (journal-aware tag replacement via
+    // `DownloadsLock::write_tags_reserved`) off the async executor. That store
+    // operation keeps journal ownership provable at every crash point (old
+    // part, pending temp, renamed part) and leaves the part untouched on
+    // failure. The task awaits the blocking join handle instead of aborting
+    // it, so cancellation is honored only after the write really stopped and
+    // this task removes its own staging file before reporting `Ended`.
     let tag_part = part.clone();
     let tag_track = track.clone();
     let tag_lock = lock;
@@ -1387,20 +1568,8 @@ async fn run_download_task(
         if is_cancelled(&tag_flag) {
             return TagOutcome::Cancelled;
         }
-        match write_tags(&tag_part, &tag_track, cover.as_deref()) {
-            Ok(()) => {
-                // `write_tags` replaced the staging file with a fresh copy:
-                // transfer the journal ownership proof to the replacement so
-                // crash recovery can still clean it.
-                if let Err(err) = tag_lock.refresh_reserved_part(&tag_part) {
-                    tracing::warn!(
-                        reason = %sanitize_reason(&err),
-                        "no se pudo conservar la propiedad de la parte etiquetada"
-                    );
-                    return TagOutcome::RefreshFailed;
-                }
-                TagOutcome::Tagged
-            }
+        match tag_lock.write_tags_reserved(&tag_part, &tag_track, cover.as_deref()) {
+            Ok(()) => TagOutcome::Tagged,
             Err(err) => {
                 tracing::warn!(
                     reason = %sanitize_reason(&err),
@@ -1412,7 +1581,7 @@ async fn run_download_task(
     });
     let tag_outcome = match tag_task.await {
         Ok(outcome) => outcome,
-        Err(_) => TagOutcome::RefreshFailed,
+        Err(_) => TagOutcome::Untagged,
     };
     if is_cancelled(&cancel_flag) {
         cleanup(&part);
@@ -1422,19 +1591,6 @@ async fn run_download_task(
         TagOutcome::Cancelled => {
             cleanup(&part);
             true
-        }
-        TagOutcome::RefreshFailed => {
-            // The journal may still hold the pre-tag identity. Leave the part
-            // in place so `fail_job` (or the retiring `Ended` cleanup if a
-            // Cancel won the race) removes this exact reservation path; never
-            // pre-clean it here or a newer reservation at the same path could
-            // be deleted by the failure handler.
-            let _ = tx.send(TaskUpdate::Failed {
-                track_id,
-                token,
-                message: MSG_TAG_OWNERSHIP_FAILED,
-            });
-            false
         }
         TagOutcome::Tagged | TagOutcome::Untagged => {
             let bytes = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
@@ -1607,64 +1763,111 @@ fn total_if_complete(lengths: &[Option<u64>], expected: usize) -> Option<u64> {
 }
 
 // -------------------------------------------------------------------------
-// Test-only gate for simulating a slow blocking tag write (one-shot, keyed
-// by track id so parallel tests using other ids are never affected).
+// Test-only gate for simulating a slow blocking tag write. Gates live in a
+// per-track map: each test installs a scoped `TagGateHandle` for its own track
+// id, waits for the closure-entry acknowledgement before acting, and Drop
+// releases/removes only that track's gate.
 // -------------------------------------------------------------------------
 
 #[cfg(test)]
 struct TagGate {
+    entered: (std::sync::Mutex<bool>, std::sync::Condvar),
+    released: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+#[cfg(test)]
+impl TagGate {
+    fn new() -> Self {
+        Self {
+            entered: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+            released: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        }
+    }
+}
+
+#[cfg(test)]
+struct TagGateHandle {
     track_id: u64,
-    released: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    gate: Arc<TagGate>,
 }
 
 #[cfg(test)]
-static TAG_GATE: std::sync::Mutex<Option<TagGate>> = std::sync::Mutex::new(None);
+static TAG_GATES: std::sync::Mutex<BTreeMap<u64, Arc<TagGate>>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 #[cfg(test)]
-fn install_tag_gate(track_id: u64) -> Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> {
-    let released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    *TAG_GATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(TagGate {
-        track_id,
-        released: released.clone(),
-    });
-    released
+impl TagGateHandle {
+    fn install(track_id: u64) -> Self {
+        let gate = Arc::new(TagGate::new());
+        let mut gates = TAG_GATES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            gates.insert(track_id, gate.clone()).is_none(),
+            "a tag gate for track {track_id} is already installed"
+        );
+        Self { track_id, gate }
+    }
+
+    /// Blocks until the worker's blocking tag closure has consumed this track's
+    /// gate and is paused inside it (the closure-entry acknowledgement).
+    fn wait_entered(&self, timeout: Duration) {
+        let (lock, cv) = &self.gate.entered;
+        let entered = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (entered, wait) = cv
+            .wait_timeout_while(entered, timeout, |entered| !*entered)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            *entered && !wait.timed_out(),
+            "timed out waiting for the tag closure of track {} to enter the gate",
+            self.track_id
+        );
+    }
+
+    fn release(&self) {
+        let (lock, cv) = &self.gate.released;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        cv.notify_all();
+    }
 }
 
 #[cfg(test)]
-fn release_tag_gate(gate: &Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>) {
-    let (lock, cv) = &**gate;
-    *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
-    cv.notify_all();
-}
-
-#[cfg(test)]
-fn clear_tag_gate() {
-    *TAG_GATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+impl Drop for TagGateHandle {
+    fn drop(&mut self) {
+        // Unblock any panicking-test waiter and forget only this track's gate.
+        self.release();
+        let mut gates = TAG_GATES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if gates
+            .get(&self.track_id)
+            .is_some_and(|gate| Arc::ptr_eq(gate, &self.gate))
+        {
+            gates.remove(&self.track_id);
+        }
+    }
 }
 
 #[cfg(test)]
 fn wait_for_tag_gate(track_id: u64) {
-    let gate = {
-        let mut slot = TAG_GATE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match slot.as_ref() {
-            Some(gate) if gate.track_id == track_id => slot.take().map(|gate| gate.released),
-            _ => None,
-        }
+    // One-shot per track: the first task for this track consumes its gate, so a
+    // replacement job for the same track never blocks on it.
+    let gate = TAG_GATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&track_id);
+    let Some(gate) = gate else {
+        return;
     };
-    if let Some(gate) = gate {
-        let (lock, cv) = &*gate;
-        let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while !*released {
-            released = cv
-                .wait(released)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
+    let (lock, cv) = &gate.entered;
+    *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+    cv.notify_all();
+    let (lock, cv) = &gate.released;
+    let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while !*released {
+        released = cv
+            .wait(released)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 }
 
@@ -1923,7 +2126,14 @@ mod tests {
             sample_rate: Some(96_000),
             bytes: 12,
             downloaded_at: "2026-12-20T12:34:56+00:00".into(),
+            file_identity: None,
         }
+    }
+
+    fn entry_for_existing_file(track_id: u64, root: &Path, rel: &str) -> DownloadEntry {
+        let mut e = entry(track_id, root, rel);
+        e.file_identity = file_identity(&e.absolute_path()).unwrap();
+        e
     }
 
     fn write_file(path: &Path, bytes: &[u8]) {
@@ -2383,7 +2593,7 @@ mod tests {
         write_file(&file, b"audio");
         write_file(&download_dir.join("keep.txt"), b"unrelated");
         let mut initial = DownloadIndex::default();
-        initial.insert(entry(5, &download_dir, rel));
+        initial.insert(entry_for_existing_file(5, &download_dir, rel));
         initial.save(&paths.downloads_file()).unwrap();
 
         let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
@@ -3455,7 +3665,7 @@ mod tests {
                 .unwrap()
         };
         let mut initial = DownloadIndex::default();
-        initial.insert(entry(23, &download_dir, rel));
+        initial.insert(entry_for_existing_file(23, &download_dir, rel));
         initial.save(&paths.downloads_file()).unwrap();
 
         let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
@@ -3765,8 +3975,7 @@ mod tests {
         let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
         let _ = wait_startup_index(&mut rx).await;
 
-        clear_tag_gate();
-        let gate = install_tag_gate(32);
+        let gate = TagGateHandle::install(32);
         handle
             .cmds
             .send(DownloadCmd::EnqueueTracks {
@@ -3788,6 +3997,9 @@ mod tests {
             matches!(state, DownloadJobState::Tagging)
         })
         .await;
+        // Wait for the closure-entry acknowledgement: the blocking tag closure
+        // is now paused inside the gate (past the cancel check).
+        gate.wait_entered(Duration::from_secs(5));
         let base_part = download_dir.join("Band/Record/03 - Slow Tag.flac.part");
         wait_until("staging part has audio before slow tag", || {
             std::fs::metadata(&base_part).is_ok_and(|meta| meta.len() > 0)
@@ -3848,7 +4060,7 @@ mod tests {
 
         // Let the old blocking tag write return: the cancelled task cleans its
         // own part and never touches the replacement's part or final file.
-        release_tag_gate(&gate);
+        gate.release();
         wait_until("cancelled task removed its own staging part", || {
             !base_part.exists()
         })
@@ -3864,7 +4076,6 @@ mod tests {
             "no orphan staging files: {:?}",
             part_files(&download_dir)
         );
-        clear_tag_gate();
 
         // Remove the replacement download and enqueue again once the old part
         // is gone: the base slot is free again, and the already-ended old task
@@ -4005,6 +4216,11 @@ mod tests {
             "audio payload preserved"
         );
         assert_eq!(entry.bytes, bytes.len() as u64);
+        assert_eq!(
+            entry.file_identity,
+            file_identity(&file).unwrap(),
+            "completed entry must carry the published file's OS identity proof"
+        );
         // The rounded journal entry still references the (now renamed-away)
         // staging path; only shutdown/startup cleanup forgets it.
         assert!(parts_journal_path(&paths.downloads_file()).exists());
@@ -4030,15 +4246,17 @@ mod tests {
         let (target, part) = {
             let lock = DownloadsLock::try_acquire(&index_path).unwrap();
             let (target, part) = lock.reserve_target_path(&download_dir, rel, 40).unwrap();
-            // Tagging replaced the staging file with a fresh identity; the
-            // worker refreshed the journal proof before publication.
-            let replacement = part.with_file_name("tagged-replacement.flac");
-            write_file(&replacement, b"TAGGED-AUDIO");
-            std::fs::rename(&replacement, &part).unwrap();
-            lock.refresh_reserved_part(&part).unwrap();
+            // Tagging succeeded through the journal-aware store operation and
+            // finalized the journal proof to the replacement identity.
+            write_file(&part, &minimal_flac_bytes());
+            lock.write_tags_reserved(&part, &track(40, "Crash A"), None)
+                .unwrap();
+            let identity = file_identity(&part).unwrap().expect("tagged part identity");
             // Write-ahead index commit happened before the crash (rename never ran).
+            let mut stale = entry(40, &download_dir, rel_str);
+            stale.file_identity = Some(identity);
             let mut index = DownloadIndex::default();
-            index.insert(entry(40, &download_dir, rel_str));
+            index.insert(stale);
             index.save(&index_path).unwrap();
             (target, part)
         };
@@ -4072,34 +4290,48 @@ mod tests {
         let (target, part) = {
             let lock = DownloadsLock::try_acquire(&index_path).unwrap();
             let (target, part) = lock.reserve_target_path(&download_dir, rel, 41).unwrap();
-            let replacement = part.with_file_name("tagged-replacement.flac");
-            write_file(&replacement, b"TAGGED-AUDIO");
-            std::fs::rename(&replacement, &part).unwrap();
-            lock.refresh_reserved_part(&part).unwrap();
+            write_file(&part, &minimal_flac_bytes());
+            lock.write_tags_reserved(&part, &track(41, "Crash B"), None)
+                .unwrap();
+            let identity = file_identity(&part).unwrap().expect("tagged part identity");
             // Write-ahead commit, then the rename succeeded, then the process
             // stopped before emitting Completed/Index to the App.
+            let mut stale = entry(41, &download_dir, rel_str);
+            stale.file_identity = Some(identity);
             let mut index = DownloadIndex::default();
-            index.insert(entry(41, &download_dir, rel_str));
+            index.insert(stale);
             index.save(&index_path).unwrap();
             std::fs::rename(&part, &target).unwrap();
             (target, part)
         };
         assert!(target.is_file() && !part.exists());
+        let target_identity = file_identity(&target).unwrap().expect("target identity");
+        assert_eq!(
+            &std::fs::read(&target).unwrap()[..4],
+            b"fLaC",
+            "target carries the tagged file"
+        );
 
         let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
         let startup = wait_startup_index(&mut rx).await;
-        assert!(
-            startup.get(41).is_some(),
-            "indexed target must survive startup reconciliation"
+        let recovered = startup
+            .get(41)
+            .expect("indexed target must survive startup reconciliation");
+        assert_eq!(
+            recovered.file_identity,
+            Some(target_identity),
+            "persisted identity proof must match the recovered target"
         );
         assert!(target.is_file());
-        assert_eq!(std::fs::read(&target).unwrap(), b"TAGGED-AUDIO");
         assert!(
             !parts_journal_path(&index_path).exists(),
             "stale journal entry forgotten without touching the final file"
         );
         let on_disk = DownloadIndex::load(&index_path).unwrap();
-        assert!(on_disk.get(41).is_some());
+        assert_eq!(
+            on_disk.get(41).map(|entry| entry.file_identity),
+            Some(Some(target_identity))
+        );
 
         // The recovered entry owns the target: re-enqueue is deduped.
         handle
@@ -4118,7 +4350,11 @@ mod tests {
         }
         stop_worker(handle, &mut rx).await;
         assert!(target.is_file());
-        assert_eq!(std::fs::read(&target).unwrap(), b"TAGGED-AUDIO");
+        assert_eq!(
+            &std::fs::read(&target).unwrap()[..4],
+            b"fLaC",
+            "recovered target remains untouched"
+        );
     }
 
     #[tokio::test]
@@ -4135,8 +4371,7 @@ mod tests {
         let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
         let _ = wait_startup_index(&mut rx).await;
 
-        clear_tag_gate();
-        let gate = install_tag_gate(34);
+        let gate = TagGateHandle::install(34);
         handle
             .cmds
             .send(DownloadCmd::EnqueueTracks {
@@ -4158,6 +4393,7 @@ mod tests {
             matches!(state, DownloadJobState::Tagging)
         })
         .await;
+        gate.wait_entered(Duration::from_secs(5));
         let part = download_dir.join("Band/Record/03 - Publish Fail.flac.part");
         let target = download_dir.join("Band/Record/03 - Publish Fail.flac");
         wait_until("staging part has audio before tag", || {
@@ -4169,8 +4405,7 @@ mod tests {
         // is paused: the write-ahead index save succeeds, then the rename fails.
         std::fs::create_dir_all(&target).unwrap();
         write_file(&target.join("blocker.txt"), b"blocker");
-        release_tag_gate(&gate);
-        clear_tag_gate();
+        gate.release();
 
         let state = wait_job_state(&mut rx, 34, |state| {
             matches!(state, DownloadJobState::Failed(_))
@@ -4221,7 +4456,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tag_ownership_refresh_failure_fails_job_and_removes_part() {
+    async fn tagging_journal_failure_is_tolerated_and_publishes_untagged_copy() {
         let flac = minimal_flac_bytes();
         let flac_for_server = flac.clone();
         let server = TestServer::start(move |path, _| match path {
@@ -4234,9 +4469,8 @@ mod tests {
         let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
         let _ = wait_startup_index(&mut rx).await;
 
-        clear_tag_gate();
-        let gate = install_tag_gate(35);
-        let mut t = track(35, "Refresh Fail");
+        let gate = TagGateHandle::install(35);
+        let mut t = track(35, "Journal Gone");
         t.album.as_mut().unwrap().cover = None;
         handle
             .cmds
@@ -4259,20 +4493,62 @@ mod tests {
             matches!(state, DownloadJobState::Tagging)
         })
         .await;
-        let part = download_dir.join("Band/Record/03 - Refresh Fail.flac.part");
-        let target = download_dir.join("Band/Record/03 - Refresh Fail.flac");
-        wait_until("staging part has audio before tag", || {
-            std::fs::metadata(&part).is_ok_and(|meta| meta.len() > 0)
-        })
-        .await;
+        gate.wait_entered(Duration::from_secs(5));
 
-        // Lose the reservation journal while tagging is paused: `write_tags`
-        // replaces the part, then the ownership refresh cannot prove ownership.
+        // Lose the reservation journal while tagging is paused: the
+        // journal-aware tag operation refuses to replace a part it cannot
+        // prove it owns; tagging failure is tolerated, so the original audio is
+        // published untagged with a fresh index identity proof.
         std::fs::remove_file(parts_journal_path(&paths.downloads_file())).unwrap();
-        release_tag_gate(&gate);
-        clear_tag_gate();
+        gate.release();
 
-        let state = wait_job_state(&mut rx, 35, |state| {
+        let entry = wait_completed(&mut rx).await;
+        assert_eq!(entry.track_id, 35);
+        assert_eq!(
+            std::fs::read(entry.absolute_path()).unwrap(),
+            flac,
+            "tag failure must preserve the original audio bytes"
+        );
+        assert_eq!(
+            entry.file_identity,
+            file_identity(&entry.absolute_path()).unwrap(),
+            "published file gets an identity proof even when tagging failed"
+        );
+        assert_eq!(entry.bytes, flac.len() as u64);
+        let on_disk = DownloadIndex::load(&paths.downloads_file()).unwrap();
+        assert_eq!(on_disk.get(35), Some(&entry));
+        stop_worker(handle, &mut rx).await;
+        assert_eq!(std::fs::read(entry.absolute_path()).unwrap(), flac);
+    }
+
+    #[tokio::test]
+    async fn remove_refuses_replaced_file_and_keeps_index_then_removes_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let rel = "Band/Record/01 - Owned.flac";
+        let file = download_dir.join(rel);
+        write_file(&file, b"original audio");
+        let original_entry = entry_for_existing_file(50, &download_dir, rel);
+        let original_identity = original_entry.file_identity.expect("identity proof");
+        let mut initial = DownloadIndex::default();
+        initial.insert(original_entry.clone());
+        initial.save(&paths.downloads_file()).unwrap();
+
+        // Move the original away and place a different file at the indexed path.
+        let backup = dir.path().join("moved-original.flac");
+        std::fs::rename(&file, &backup).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        write_file(&file, b"foreign replacement bytes");
+
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let startup = wait_startup_index(&mut rx).await;
+        assert!(startup.get(50).is_some());
+        handle
+            .cmds
+            .send(DownloadCmd::Remove { track_id: 50 })
+            .unwrap();
+        let state = wait_job_state(&mut rx, 50, |state| {
             matches!(state, DownloadJobState::Failed(_))
         })
         .await;
@@ -4280,25 +4556,511 @@ mod tests {
             DownloadJobState::Failed(message) => assert!(!message.is_empty()),
             _ => unreachable!(),
         }
-        wait_until("failed job removed its unprovable part", || !part.exists()).await;
-        assert!(
-            !target.exists(),
-            "unprovable tagged file must not be published"
+        // Index snapshot still contains the entry with its original proof.
+        let snapshot = match wait_for(&mut rx, "Index unchanged after identity mismatch", |ev| {
+            matches!(ev, DownloadEvent::Index(index) if index.get(50).is_some_and(|e| e.file_identity == Some(original_identity)))
+        })
+        .await
+        {
+            DownloadEvent::Index(index) => index,
+            _ => unreachable!(),
+        };
+        assert_eq!(snapshot.get(50).unwrap().absolute_path(), file);
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"foreign replacement bytes",
+            "foreign file at the indexed path must never be deleted"
         );
-        let on_disk = DownloadIndex::load(&paths.downloads_file()).unwrap_or_default();
-        assert!(on_disk.get(35).is_none());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original audio");
+        assert!(
+            DownloadIndex::load(&paths.downloads_file())
+                .unwrap()
+                .get(50)
+                .is_some(),
+            "index entry preserved on disk when deletion is refused"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
         while let Ok(ev) = rx.try_recv() {
             assert!(
-                !matches!(
-                    ev,
-                    DownloadEvent::Completed(_) | DownloadEvent::Removed { .. }
-                ),
-                "failed ownership refresh must not complete: {ev:?}"
+                !matches!(ev, DownloadEvent::Removed { .. }),
+                "replaced file must not emit Removed: {ev:?}"
+            );
+        }
+
+        // Restore the original file (rename preserves its identity): Remove
+        // now verifies the proof and deletes only the original file.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::rename(&backup, &file).unwrap();
+        assert_eq!(
+            file_identity(&file).unwrap(),
+            Some(original_identity),
+            "restored original keeps its recorded identity"
+        );
+        handle
+            .cmds
+            .send(DownloadCmd::Remove { track_id: 50 })
+            .unwrap();
+        wait_for(&mut rx, "Removed(50)", |ev| {
+            matches!(ev, DownloadEvent::Removed { track_id: 50 })
+        })
+        .await;
+        wait_for(
+            &mut rx,
+            "Index without entry 50",
+            |ev| matches!(ev, DownloadEvent::Index(index) if index.entries.is_empty()),
+        )
+        .await;
+        assert!(!file.exists());
+        assert!(
+            DownloadIndex::load(&paths.downloads_file())
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        stop_worker(handle, &mut rx).await;
+    }
+
+    #[tokio::test]
+    async fn remove_legacy_entry_without_identity_fails_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let rel = "Band/Record/01 - Legacy.flac";
+        let file = download_dir.join(rel);
+        write_file(&file, b"legacy audio");
+        let mut legacy = entry(51, &download_dir, rel);
+        legacy.file_identity = None;
+        let mut initial = DownloadIndex::default();
+        initial.insert(legacy);
+        initial.save(&paths.downloads_file()).unwrap();
+
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let startup = wait_startup_index(&mut rx).await;
+        assert!(startup.get(51).is_some());
+        handle
+            .cmds
+            .send(DownloadCmd::Remove { track_id: 51 })
+            .unwrap();
+        let state = wait_job_state(&mut rx, 51, |state| {
+            matches!(state, DownloadJobState::Failed(_))
+        })
+        .await;
+        match state {
+            DownloadJobState::Failed(message) => assert!(!message.is_empty()),
+            _ => unreachable!(),
+        }
+        let snapshot = match wait_for(
+            &mut rx,
+            "Index unchanged for legacy entry",
+            |ev| matches!(ev, DownloadEvent::Index(index) if index.get(51).is_some()),
+        )
+        .await
+        {
+            DownloadEvent::Index(index) => index,
+            _ => unreachable!(),
+        };
+        assert_eq!(snapshot.get(51).unwrap().file_identity, None);
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"legacy audio",
+            "legacy entry without proof must never be blindly deleted"
+        );
+        assert!(
+            DownloadIndex::load(&paths.downloads_file())
+                .unwrap()
+                .get(51)
+                .is_some()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, DownloadEvent::Removed { .. }),
+                "legacy entry must not emit Removed: {ev:?}"
             );
         }
         stop_worker(handle, &mut rx).await;
-        assert!(!part.exists());
-        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn reservation_skips_targets_owned_by_other_index_entries_even_when_absent() {
+        let server = TestServer::start(|path, _| match path {
+            "/one" => Reply::ok(b"OLD-ENTRY-AUDIO"),
+            "/two" => Reply::ok(b"NEW-ENTRY-AUDIO"),
+            _ => Reply::status(404),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let rel = "Band/Record/03 - Shared.flac";
+        let old_file = download_dir.join(rel);
+        write_file(&old_file, b"OLD-ENTRY-AUDIO");
+        let old_entry = entry_for_existing_file(60, &download_dir, rel);
+        let mut index = DownloadIndex::default();
+        index.insert(old_entry);
+        index.save(&paths.downloads_file()).unwrap();
+
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let startup = wait_startup_index(&mut rx).await;
+        assert!(startup.get(60).is_some());
+
+        // Move the indexed file away at runtime: the entry stays in the index
+        // and keeps ownership of its recorded destination while absent.
+        let backup = dir.path().join("moved-old.flac");
+        std::fs::rename(&old_file, &backup).unwrap();
+        assert!(!old_file.exists());
+
+        // A different track with identical filename metadata (same artist,
+        // album, number and title) must not claim the indexed entry's name.
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(61, "Shared")],
+                album_id: None,
+            })
+            .unwrap();
+        let need = wait_need_stream(&mut rx).await;
+        assert_eq!(need.track_id, 61);
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 61,
+                attempt: need.attempt,
+                result: Ok(flac_stream(&[server.url("/two")])),
+            })
+            .unwrap();
+        let new_entry = wait_completed(&mut rx).await;
+        assert_eq!(new_entry.track_id, 61);
+        assert_eq!(
+            new_entry.rel_path,
+            PathBuf::from("Band/Record/03 - Shared (61).flac"),
+            "reservation must skip the target still owned by the indexed entry"
+        );
+        assert!(
+            !old_file.exists(),
+            "the indexed entry's destination must not be created by the new job"
+        );
+        assert_eq!(
+            std::fs::read(new_entry.absolute_path()).unwrap(),
+            b"NEW-ENTRY-AUDIO"
+        );
+
+        // Restore the old file: both entries resolve separately with their own
+        // identity proofs and distinct files.
+        std::fs::rename(&backup, &old_file).unwrap();
+        let stored = DownloadIndex::load(&paths.downloads_file()).unwrap();
+        let stored_old = stored.get(60).expect("old entry kept");
+        assert_eq!(stored_old.absolute_path(), old_file);
+        assert_eq!(stored_old.file_identity, file_identity(&old_file).unwrap());
+        assert_eq!(
+            std::fs::read(stored_old.absolute_path()).unwrap(),
+            b"OLD-ENTRY-AUDIO"
+        );
+        let stored_new = stored.get(61).expect("new entry stored");
+        assert_eq!(
+            stored_new.file_identity,
+            file_identity(&new_entry.absolute_path()).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(stored_new.absolute_path()).unwrap(),
+            b"NEW-ENTRY-AUDIO"
+        );
+        assert_ne!(stored_old.absolute_path(), stored_new.absolute_path());
+
+        // Deleting one entry never touches the other entry's file.
+        handle
+            .cmds
+            .send(DownloadCmd::Remove { track_id: 60 })
+            .unwrap();
+        wait_for(&mut rx, "Removed(60)", |ev| {
+            matches!(ev, DownloadEvent::Removed { track_id: 60 })
+        })
+        .await;
+        assert!(!old_file.exists());
+        assert!(new_entry.absolute_path().is_file());
+        stop_worker(handle, &mut rx).await;
+    }
+
+    #[tokio::test]
+    async fn startup_prune_retains_entries_when_root_is_missing_or_not_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let rel = "Band/Record/01 - Offline.flac";
+        let file = download_dir.join(rel);
+        write_file(&file, b"offline audio");
+        let mut index = DownloadIndex::default();
+        index.insert(entry_for_existing_file(70, &download_dir, rel));
+        index.save(&paths.downloads_file()).unwrap();
+        let index_before = std::fs::read(paths.downloads_file()).unwrap();
+
+        // Root temporarily unavailable (renamed away/unmounted): startup keeps
+        // the entry and must not persist a pruned index.
+        let moved_root = dir.path().join("music-moved");
+        std::fs::rename(&download_dir, &moved_root).unwrap();
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let startup = wait_startup_index(&mut rx).await;
+        assert!(
+            startup.get(70).is_some(),
+            "entry under a missing root must be retained"
+        );
+        assert_eq!(
+            std::fs::read(paths.downloads_file()).unwrap(),
+            index_before,
+            "index must not be rewritten while the root is unavailable"
+        );
+        stop_worker(handle, &mut rx).await;
+
+        // Root restored: entry and audio remain usable and untouched.
+        std::fs::rename(&moved_root, &download_dir).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"offline audio");
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let startup = wait_startup_index(&mut rx).await;
+        assert!(startup.get(70).is_some());
+        assert_eq!(std::fs::read(paths.downloads_file()).unwrap(), index_before);
+        stop_worker(handle, &mut rx).await;
+
+        // Root path exists as a regular file (not a directory): unproven too.
+        let root_file = dir.path().join("music-as-file");
+        write_file(&root_file, b"not a dir");
+        let mut odd = DownloadIndex::default();
+        odd.insert(entry(71, &root_file, "whatever.flac"));
+        odd.save(&paths.downloads_file()).unwrap();
+        let odd_before = std::fs::read(paths.downloads_file()).unwrap();
+        let (handle, mut rx) = spawn_worker(&paths, &root_file, 2);
+        let startup = wait_startup_index(&mut rx).await;
+        assert!(
+            startup.get(71).is_some(),
+            "non-directory root must retain its entries"
+        );
+        assert_eq!(std::fs::read(paths.downloads_file()).unwrap(), odd_before);
+        stop_worker(handle, &mut rx).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_all_pending_cancels_jobs_keeps_index_and_emits_pending_cleared() {
+        let body = vec![b'z'; 4096];
+        let server = TestServer::start(move |path, _| match path {
+            "/slow" => Reply::chunked(&body, 1024, Duration::from_millis(300)),
+            "/ok" => Reply::ok(b"OK"),
+            _ => Reply::status(404),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let existing_rel = "Band/Record/01 - Done.flac";
+        write_file(&download_dir.join(existing_rel), b"done audio");
+        let mut index = DownloadIndex::default();
+        index.insert(entry_for_existing_file(80, &download_dir, existing_rel));
+        index.save(&paths.downloads_file()).unwrap();
+
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let startup = wait_startup_index(&mut rx).await;
+        assert!(startup.get(80).is_some());
+
+        // concurrency 2: 81 downloads slowly, 82 waits Resolving, 83 queued.
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(81, "Slow"), track(82, "Wait")],
+                album_id: None,
+            })
+            .unwrap();
+        let mut needs = vec![
+            wait_need_stream(&mut rx).await,
+            wait_need_stream(&mut rx).await,
+        ];
+        needs.sort_by_key(|need| need.track_id);
+        assert_eq!(
+            needs.iter().map(|need| need.track_id).collect::<Vec<_>>(),
+            vec![81, 82]
+        );
+        let slow_need = *needs.iter().find(|need| need.track_id == 81).unwrap();
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 81,
+                attempt: slow_need.attempt,
+                result: Ok(flac_stream(&[server.url("/slow")])),
+            })
+            .unwrap();
+        wait_job_state(&mut rx, 81, |state| {
+            matches!(state, DownloadJobState::Downloading { .. })
+        })
+        .await;
+        let slow_part = download_dir.join("Band/Record/03 - Slow.flac.part");
+        wait_until("slow part receives initial bytes", || {
+            std::fs::metadata(&slow_part).is_ok_and(|meta| meta.len() > 0)
+        })
+        .await;
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(83, "Queued")],
+                album_id: None,
+            })
+            .unwrap();
+        wait_job_state(&mut rx, 83, |state| {
+            matches!(state, DownloadJobState::Queued)
+        })
+        .await;
+
+        handle.cmds.send(DownloadCmd::CancelAllPending).unwrap();
+        let mut cancelled = Vec::new();
+        let mut cleared = false;
+        while cancelled.len() < 3 || !cleared {
+            match wait_for(&mut rx, "cancel-all events", |ev| {
+                matches!(
+                    ev,
+                    DownloadEvent::Job {
+                        state: DownloadJobState::Cancelled,
+                        ..
+                    } | DownloadEvent::PendingCleared
+                )
+            })
+            .await
+            {
+                DownloadEvent::Job {
+                    track_id,
+                    state: DownloadJobState::Cancelled,
+                    ..
+                } => cancelled.push(track_id),
+                DownloadEvent::PendingCleared => cleared = true,
+                _ => {}
+            }
+        }
+        cancelled.sort_unstable();
+        assert_eq!(cancelled, vec![81, 82, 83]);
+        wait_until("slow cancelled part cleaned", || !slow_part.exists()).await;
+        assert!(
+            part_files(&download_dir).is_empty(),
+            "cancel-all must clean every owned staging part: {:?}",
+            part_files(&download_dir)
+        );
+        // Completed index entry remains intact; cancelled jobs are not indexed.
+        let snapshot = DownloadIndex::load(&paths.downloads_file()).unwrap();
+        assert!(snapshot.get(80).is_some());
+        assert!(
+            snapshot.get(81).is_none() && snapshot.get(82).is_none() && snapshot.get(83).is_none()
+        );
+        assert_eq!(
+            std::fs::read(download_dir.join(existing_rel)).unwrap(),
+            b"done audio"
+        );
+
+        // After the barrier a fresh job can still be enqueued and resolved.
+        handle
+            .cmds
+            .send(DownloadCmd::EnqueueTracks {
+                tracks: vec![track(84, "After")],
+                album_id: None,
+            })
+            .unwrap();
+        let next = wait_need_stream(&mut rx).await;
+        assert_eq!(next.track_id, 84);
+        handle
+            .cmds
+            .send(DownloadCmd::StreamResolved {
+                track_id: 84,
+                attempt: next.attempt,
+                result: Ok(flac_stream(&[server.url("/ok")])),
+            })
+            .unwrap();
+        let entry = wait_completed(&mut rx).await;
+        assert_eq!(entry.track_id, 84);
+        assert_eq!(std::fs::read(entry.absolute_path()).unwrap(), b"OK");
+        stop_worker(handle, &mut rx).await;
+    }
+
+    #[tokio::test]
+    async fn remove_missing_file_counts_as_removed_and_cleans_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let download_dir = dir.path().join("music");
+        let rel = "Band/Record/01 - Gone.flac";
+        let file = download_dir.join(rel);
+        write_file(&file, b"gone soon");
+        let mut initial = DownloadIndex::default();
+        initial.insert(entry_for_existing_file(52, &download_dir, rel));
+        initial.save(&paths.downloads_file()).unwrap();
+
+        let (handle, mut rx) = spawn_worker(&paths, &download_dir, 2);
+        let startup = wait_startup_index(&mut rx).await;
+        assert!(startup.get(52).is_some());
+        // File disappears at runtime: Update treats missing as already removed.
+        std::fs::remove_file(&file).unwrap();
+        handle
+            .cmds
+            .send(DownloadCmd::Remove { track_id: 52 })
+            .unwrap();
+        wait_for(&mut rx, "Removed(52)", |ev| {
+            matches!(ev, DownloadEvent::Removed { track_id: 52 })
+        })
+        .await;
+        wait_for(
+            &mut rx,
+            "Index without entry 52",
+            |ev| matches!(ev, DownloadEvent::Index(index) if index.entries.is_empty()),
+        )
+        .await;
+        assert!(!file.exists());
+        assert!(
+            DownloadIndex::load(&paths.downloads_file())
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        stop_worker(handle, &mut rx).await;
+    }
+
+    #[test]
+    fn tag_gates_are_isolated_per_track_and_acknowledged() {
+        let gate_a = TagGateHandle::install(101);
+        let gate_b = TagGateHandle::install(102);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let tx_a = done_tx.clone();
+        let waiter_a = std::thread::spawn(move || {
+            wait_for_tag_gate(101);
+            tx_a.send(101).unwrap();
+        });
+        let tx_b = done_tx.clone();
+        let waiter_b = std::thread::spawn(move || {
+            wait_for_tag_gate(102);
+            tx_b.send(102).unwrap();
+        });
+        gate_a.wait_entered(Duration::from_secs(5));
+        gate_b.wait_entered(Duration::from_secs(5));
+
+        // Releasing one track's gate never releases the other track's waiter.
+        gate_a.release();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 101);
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "gate 102 must stay blocked while only gate 101 was released"
+        );
+        // A one-shot gate is consumed by its first waiter: a later waiter for
+        // the same track (e.g. a replacement job) proceeds without blocking.
+        wait_for_tag_gate(101);
+        gate_b.release();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 102);
+        waiter_a.join().unwrap();
+        waiter_b.join().unwrap();
+        drop(gate_a);
+        drop(gate_b);
+
+        // Scoped cleanup: dropping a handle with a blocked waiter releases it
+        // and removes only its own track entry, so the id can be reused.
+        let gate_c = TagGateHandle::install(103);
+        let (tx_c, rx_c) = std::sync::mpsc::channel();
+        let waiter_c = std::thread::spawn(move || {
+            wait_for_tag_gate(103);
+            tx_c.send(()).unwrap();
+        });
+        gate_c.wait_entered(Duration::from_secs(5));
+        drop(gate_c);
+        rx_c.recv_timeout(Duration::from_secs(5))
+            .expect("dropping the handle releases the blocked waiter");
+        waiter_c.join().unwrap();
+        let again = TagGateHandle::install(103);
+        drop(again);
     }
 }

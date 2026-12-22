@@ -59,9 +59,31 @@
 //!    entry whose target is missing, so startup cleanup removes the part and
 //!    `prune_missing` drops the entry; a crash after the rename leaves the
 //!    indexed target in place and cleanup only forgets the stale journal entry.
+//! 8. Task 19 fix round 2 adds journal-aware tagging:
+//!    [`DownloadsLock::write_tags_reserved`] reserves a unique temp pathname in
+//!    the journal before creating it, records its file identity before copying
+//!    any bytes, atomically replaces the reserved `.part`, and finalizes the
+//!    journal proof to the replacement identity. Cleanup accepts only the
+//!    recorded old identity, the recorded pending temp identity (or the empty
+//!    file created exclusively right after a pathname reservation), and never
+//!    deletes foreign replacements, unregistered files or directories.
+//!    [`DownloadsLock::refresh_reserved_part`] remains available for callers
+//!    that replace a reserved part themselves.
+//! 9. Each [`DownloadEntry`] records `file_identity`, the strong OS identity of
+//!    the published file (rename preserves identity on Windows/Linux), captured
+//!    from the tagged `.part` before the write-ahead index commit. `remove`
+//!    and local playback verify the identity again before unlinking/playing;
+//!    legacy entries without proof fail safely (never blindly deleted/played).
+//! 10. `prune_missing` first proves the entry's recorded `root` is an
+//!    accessible directory before treating a target `NotFound`/non-file as
+//!    confirmed absence; an unavailable root (missing, unreadable, not a
+//!    directory) retains every entry under it. Reservations can additionally
+//!    treat other index entries' recorded final targets as occupied
+//!    ([`DownloadsLock::reserve_target_path_avoiding`]) even when those files
+//!    are temporarily absent.
 #![allow(dead_code)] // Consumed by the download worker and UI (Task 19).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions, TryLockError};
 use std::io::Write as _;
@@ -97,6 +119,14 @@ pub struct DownloadEntry {
     pub sample_rate: Option<i32>,
     pub bytes: u64,
     pub downloaded_at: String,
+    /// Strong OS identity of the published file (volume serial + file index on
+    /// Windows, device + inode on Unix), recorded from the tagged staging file
+    /// before the write-ahead index commit (rename preserves the identity).
+    /// Used to verify ownership before deleting or playing the file locally.
+    /// `None` for legacy entries or when no proof was available: such entries
+    /// are never blindly deleted or selected for local playback.
+    #[serde(default)]
+    pub file_identity: Option<u64>,
 }
 
 impl DownloadEntry {
@@ -104,6 +134,14 @@ impl DownloadEntry {
     pub fn absolute_path(&self) -> PathBuf {
         self.root.join(&self.rel_path)
     }
+}
+
+/// Strong OS identity of the existing file at `path`: `Ok(Some(identity))`
+/// for an existing file, `Ok(None)` when the path is confirmed missing
+/// (`NotFound`) or the platform cannot provide an identity, and `Err` for
+/// other metadata/open errors.
+pub fn file_identity(path: &Path) -> std::io::Result<Option<u64>> {
+    file_identity_at(path)
 }
 
 /// The downloads index persisted as `downloads.json`.
@@ -301,14 +339,19 @@ impl DownloadIndex {
     /// Removes entries whose `absolute_path()` no longer exists as a file and
     /// returns the removed track ids in ascending order.
     ///
-    /// Only confirmed absence (`NotFound`) or a confirmed non-file target
-    /// (directory/other) removes an entry. Other metadata errors
-    /// (`PermissionDenied`, unavailable/not-ready roots, transient I/O) mean
-    /// availability is unknown and the entry is retained, so reconciliation
-    /// never discards history for a temporarily unplugged drive/folder.
+    /// Each entry's recorded `root` must first resolve to an accessible
+    /// directory. Only then is the target inspected: confirmed absence
+    /// (`NotFound`) or a confirmed non-file target (directory/other) removes
+    /// the entry. Any other metadata error (`PermissionDenied`, transient I/O)
+    /// on the target retains the entry. If the root itself is missing,
+    /// unreadable, any metadata error, or exists as a non-directory, target
+    /// absence is unproven and every entry under that root is retained, so a
+    /// temporarily absent folder/mount never discards offline catalog entries.
+    /// (Nested mounts below an accessible root are not probed: a target
+    /// `NotFound` under a reachable root is treated as confirmed absence.)
     /// Callers must not save a prune result while entries are under a lock or
     /// unavailable-root assumption they consider provisional (Task 19 holds
-    /// the ownership lock and saves only after this call).
+    /// the ownership lock and saves only on confirmed removals).
     pub fn prune_missing(&mut self) -> Vec<u64> {
         self.prune_missing_with(|path| std::fs::metadata(path))
     }
@@ -319,7 +362,7 @@ impl DownloadIndex {
     ) -> Vec<u64> {
         let mut removed = Vec::new();
         self.entries.retain(|track_id, entry| {
-            match classify_prune_result(metadata(&entry.absolute_path())) {
+            match classify_prune_entry(&entry.root, &entry.absolute_path(), &metadata) {
                 PruneDecision::Keep => true,
                 PruneDecision::Remove => {
                     removed.push(*track_id);
@@ -336,6 +379,22 @@ impl DownloadIndex {
 enum PruneDecision {
     Keep,
     Remove,
+}
+
+/// Classifies one entry using root reachability first: only an accessible
+/// directory root may confirm target absence/non-file classification.
+fn classify_prune_entry(
+    root: &Path,
+    absolute_path: &Path,
+    metadata: &impl Fn(&Path) -> std::io::Result<Metadata>,
+) -> PruneDecision {
+    match metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        // Missing, denied, transient error or a non-directory at the recorded
+        // root: availability is unknown, always retain the entry.
+        _ => return PruneDecision::Keep,
+    }
+    classify_prune_result(metadata(absolute_path))
 }
 
 /// Classifies one metadata lookup of an entry's absolute path:
@@ -428,6 +487,22 @@ struct PartReservation {
     target: PathBuf,
     part: PathBuf,
     identity: u64,
+    /// Journal-aware tag replacement in progress: the unique sibling temp path
+    /// reserved before creation and (once created, before any bytes are
+    /// written) its OS file identity. Cleanup accepts the temp file only when
+    /// its identity matches this proof, or — before the identity is recorded —
+    /// when it is the empty regular file created exclusively for the reserved
+    /// pathname. The temp may have been renamed onto `part` before the journal
+    /// was finalized; cleanup then accepts `part` carrying this identity too.
+    #[serde(default)]
+    replacement: Option<PartReplacement>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PartReplacement {
+    path: PathBuf,
+    #[serde(default)]
+    identity: Option<u64>,
 }
 
 /// Tidal-owned reservation journal: the only authority
@@ -495,12 +570,31 @@ impl DownloadsLock {
         rel: &Path,
         track_id: u64,
     ) -> anyhow::Result<(PathBuf, PathBuf)> {
-        self.reserve_target_path_with(
+        self.reserve_target_path_avoiding(root, rel, track_id, &BTreeSet::new())
+    }
+
+    /// Like [`DownloadsLock::reserve_target_path`], but additionally treats
+    /// every path in `occupied` as busy even when nothing exists on disk there.
+    /// The worker passes the other index entries' recorded final targets so a
+    /// new download never claims a destination name still owned by an indexed
+    /// entry whose file is temporarily missing or moved. Candidates owned by
+    /// `occupied` are skipped without creating their `.part` staging file.
+    pub fn reserve_target_path_avoiding(
+        &self,
+        root: &Path,
+        rel: &Path,
+        track_id: u64,
+        occupied: &BTreeSet<PathBuf>,
+    ) -> anyhow::Result<(PathBuf, PathBuf)> {
+        self.reserve_target_path_hooked_occupied(
             root,
             rel,
             track_id,
             MAX_COLLISION_ATTEMPTS,
+            occupied,
             create_reserved_part,
+            |path| std::fs::metadata(path),
+            |_, _| {},
         )
     }
 
@@ -513,11 +607,12 @@ impl DownloadsLock {
         max_attempts: u64,
         create_new: impl FnMut(&Path) -> std::io::Result<File>,
     ) -> anyhow::Result<(PathBuf, PathBuf)> {
-        self.reserve_target_path_hooked(
+        self.reserve_target_path_hooked_occupied(
             root,
             rel,
             track_id,
             max_attempts,
+            &BTreeSet::new(),
             create_new,
             |path| std::fs::metadata(path),
             |_, _| {},
@@ -533,6 +628,30 @@ impl DownloadsLock {
         rel: &Path,
         track_id: u64,
         max_attempts: u64,
+        create_new: impl FnMut(&Path) -> std::io::Result<File>,
+        inspect: impl FnMut(&Path) -> std::io::Result<Metadata>,
+        after_acquire: impl FnMut(&Path, &Path),
+    ) -> anyhow::Result<(PathBuf, PathBuf)> {
+        self.reserve_target_path_hooked_occupied(
+            root,
+            rel,
+            track_id,
+            max_attempts,
+            &BTreeSet::new(),
+            create_new,
+            inspect,
+            after_acquire,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_target_path_hooked_occupied(
+        &self,
+        root: &Path,
+        rel: &Path,
+        track_id: u64,
+        max_attempts: u64,
+        occupied: &BTreeSet<PathBuf>,
         mut create_new: impl FnMut(&Path) -> std::io::Result<File>,
         mut inspect: impl FnMut(&Path) -> std::io::Result<Metadata>,
         mut after_acquire: impl FnMut(&Path, &Path),
@@ -559,6 +678,10 @@ impl DownloadsLock {
                     return Err(anyhow::Error::new(err)
                         .context(format!("no se pudo comprobar {}", target.display())));
                 }
+            }
+            // Index-owned destinations are busy even when currently absent.
+            if is_occupied_target(occupied, &target) {
+                continue;
             }
             let part = part_path(&target);
             // Exclusive reservation of the staging pathname.
@@ -610,6 +733,7 @@ impl DownloadsLock {
                 target: target.clone(),
                 part: part.clone(),
                 identity,
+                replacement: None,
             };
             if let Err(err) = self.record_reservation(&reservation) {
                 let _ = std::fs::remove_file(&part);
@@ -644,25 +768,15 @@ impl DownloadsLock {
     /// tagged temporary copy), so crash recovery can still prove ownership.
     ///
     /// Under the operation lock, every consistent reservation whose `part`
-    /// equals `part` is updated to the current OS file identity of `part` and
-    /// the journal is published atomically. The identity check in
+    /// equals `part` is updated to the current OS file identity of `part`
+    /// (clearing any pending replacement proof) and the journal is published
+    /// atomically. The identity check in
     /// [`DownloadsLock::cleanup_orphan_parts`] is not weakened: only paths that
     /// already have a consistent journal reservation can be refreshed, the
     /// current path must exist as a regular file with a readable OS identity,
     /// and unreserved/foreign/missing/non-file paths are refused without
     /// modifying the journal. A missing journal yields `Err` (nothing to prove).
     pub fn refresh_reserved_part(&self, part: &Path) -> anyhow::Result<()> {
-        let journal_path = parts_journal_path(&self.index_path);
-        let _lock = IndexOpLock::acquire_blocking(&self.index_path)
-            .map_err(anyhow::Error::new)
-            .context("no se pudo bloquear el journal de reservas")?;
-        let mut journal = read_journal_for_update(&journal_path)?;
-        if journal.reservations.is_empty() {
-            anyhow::bail!(
-                "no hay una reserva registrada para la parte {}",
-                part.display()
-            );
-        }
         let metadata = std::fs::metadata(part)
             .with_context(|| format!("no se pudo comprobar la parte {}", part.display()))?;
         if !metadata.is_file() {
@@ -675,35 +789,295 @@ impl DownloadsLock {
             Some(identity) => identity,
             None => anyhow::bail!("la parte reservada ya no existe: {}", part.display()),
         };
-        let mut matched = 0usize;
-        for (token, reservation) in journal.reservations.iter_mut() {
-            if reservation_entry_is_consistent(token, reservation) && reservation.part == part {
-                reservation.identity = identity;
-                matched += 1;
+        self.update_journal_for_part(part, |journal, tokens| {
+            for token in tokens {
+                if let Some(reservation) = journal.reservations.get_mut(token) {
+                    reservation.identity = identity;
+                    reservation.replacement = None;
+                }
             }
+            Ok(())
+        })
+    }
+
+    /// Journal-aware tagging for a reserved `.part` held by this ownership
+    /// lock.
+    ///
+    /// Copying + tagging replaces the staging file (new OS file identity), so
+    /// doing `write_tags` and updating the journal afterwards would leave a
+    /// crash window where the journal only proves the old identity and cleanup
+    /// retains the tagged part forever. This method keeps ownership provable
+    /// at every crash point:
+    ///
+    /// 1. verifies `part` is a regular file whose identity matches a consistent
+    ///    reservation for that exact path;
+    /// 2. generates a unique sibling temp pathname and records it in the
+    ///    reservation journal **before creating it** (`identity: None`);
+    /// 3. creates the temp file exclusively (`create_new`) and persists its
+    ///    identity in the journal **before writing any bytes**;
+    /// 4. copies the original into the temp copy, syncs it and writes tags
+    ///    (same merge/cover behavior as [`write_tags`]);
+    /// 5. atomically renames the temp copy over `part`;
+    /// 6. finalizes the journal proof to the new identity (if this write fails,
+    ///    the persisted pending replacement proof still covers the renamed
+    ///    part, so cleanup can still prove and remove it).
+    ///
+    /// A crash before step 2 leaves the old part proven; after step 2 the
+    /// reserved (missing or empty) temp is covered; after step 3 the temp's
+    /// recorded identity is covered; after step 5 the renamed part carries the
+    /// recorded replacement identity. Any failure in steps 3-5 removes the
+    /// temp, clears the pending replacement record and leaves the original
+    /// `part` byte-for-byte untouched.
+    pub fn write_tags_reserved(
+        &self,
+        part: &Path,
+        track: &Track,
+        cover_jpeg: Option<&[u8]>,
+    ) -> anyhow::Result<()> {
+        self.write_tags_reserved_with_hook(part, track, cover_jpeg, &mut |_| true)
+    }
+
+    /// Test seam: `hook` observes each crash-relevant phase; returning `false`
+    /// simulates a process stop at that point (the method returns `Err`
+    /// without reverting or removing anything, leaving journal/files exactly
+    /// as a crash would).
+    fn write_tags_reserved_with_hook(
+        &self,
+        part: &Path,
+        track: &Track,
+        cover_jpeg: Option<&[u8]>,
+        hook: &mut dyn FnMut(TagReplacePhase) -> bool,
+    ) -> anyhow::Result<()> {
+        // 1. Verify current ownership: regular file whose identity matches a
+        //    consistent reservation for this exact part path.
+        let current_identity = {
+            let metadata = std::fs::metadata(part)
+                .with_context(|| format!("no se pudo comprobar la parte {}", part.display()))?;
+            if !metadata.is_file() {
+                anyhow::bail!(
+                    "la parte reservada no es un archivo regular: {}",
+                    part.display()
+                );
+            }
+            let identity = file_identity_at(part)?.ok_or_else(|| {
+                anyhow::anyhow!("la parte reservada ya no existe: {}", part.display())
+            })?;
+            let journal_path = parts_journal_path(&self.index_path);
+            let _lock = IndexOpLock::acquire_blocking(&self.index_path)
+                .map_err(anyhow::Error::new)
+                .context("no se pudo bloquear el journal de reservas")?;
+            let journal = read_journal_for_update(&journal_path)?;
+            let owns = journal.reservations.iter().any(|(token, reservation)| {
+                reservation_entry_is_consistent(token, reservation)
+                    && reservation.part == part
+                    && reservation.identity == identity
+            });
+            if !owns {
+                anyhow::bail!(
+                    "la identidad de la parte no coincide con una reserva registrada: {}",
+                    part.display()
+                );
+            }
+            identity
+        };
+
+        // 2. Reserve the unique temp pathname in the journal BEFORE creating it.
+        let temp = unique_temp_candidate(part, "tag", true);
+        self.update_journal_for_part(part, |journal, tokens| {
+            for token in tokens {
+                if let Some(reservation) = journal.reservations.get_mut(token) {
+                    reservation.replacement = Some(PartReplacement {
+                        path: temp.clone(),
+                        identity: None,
+                    });
+                }
+            }
+            Ok(())
+        })?;
+        if !hook(TagReplacePhase::PathReserved) {
+            anyhow::bail!("reemplazo de etiquetas interrumpido (reserva de temporal)");
         }
-        if matched == 0 {
+
+        // 3. Create the temp exclusively at the reserved pathname and persist
+        //    its identity BEFORE copying any bytes.
+        let mut temp_file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            Err(err) => {
+                let _ = self.clear_replacement(part, &temp);
+                return Err(anyhow::Error::new(err)
+                    .context(format!("no se pudo crear el temporal {}", temp.display())));
+            }
+        };
+        let Some(temp_identity) = file_identity_of(&temp_file) else {
+            drop(temp_file);
+            let _ = std::fs::remove_file(&temp);
+            let _ = self.clear_replacement(part, &temp);
+            anyhow::bail!(
+                "no se pudo obtener la identidad del temporal {}",
+                temp.display()
+            );
+        };
+        let identity_result = self.update_journal_for_part(part, |journal, tokens| {
+            for token in tokens {
+                if let Some(reservation) = journal.reservations.get_mut(token)
+                    && let Some(replacement) = reservation.replacement.as_mut()
+                    && replacement.path == temp
+                {
+                    replacement.identity = Some(temp_identity);
+                }
+            }
+            Ok(())
+        });
+        if let Err(err) = identity_result {
+            drop(temp_file);
+            let _ = std::fs::remove_file(&temp);
+            let _ = self.clear_replacement(part, &temp);
+            return Err(err);
+        }
+        if !hook(TagReplacePhase::IdentityRecorded) {
+            drop(temp_file);
+            anyhow::bail!("reemplazo de etiquetas interrumpido (identidad registrada)");
+        }
+
+        // 4. Copy the original into the temp copy and tag the copy.
+        let copy_result = (|| -> anyhow::Result<()> {
+            let mut original =
+                File::open(part).with_context(|| format!("no se pudo abrir {}", part.display()))?;
+            std::io::copy(&mut original, &mut temp_file)
+                .with_context(|| format!("no se pudo copiar {}", part.display()))?;
+            temp_file
+                .sync_all()
+                .with_context(|| format!("no se pudo sincronizar {}", temp.display()))?;
+            Ok(())
+        })();
+        drop(temp_file);
+        if let Err(err) = copy_result {
+            let _ = std::fs::remove_file(&temp);
+            let _ = self.clear_replacement(part, &temp);
+            return Err(err);
+        }
+        if let Err(err) = save_tags_into_file(&temp, track, cover_jpeg) {
+            let _ = std::fs::remove_file(&temp);
+            let _ = self.clear_replacement(part, &temp);
+            return Err(err.context(format!(
+                "no se pudieron guardar las etiquetas en {}",
+                part.display()
+            )));
+        }
+
+        // 5. Atomically replace the reserved part with the journal-proven temp.
+        if let Err(err) = std::fs::rename(&temp, part) {
+            let _ = std::fs::remove_file(&temp);
+            let _ = self.clear_replacement(part, &temp);
+            return Err(
+                anyhow::Error::new(err).context(format!("no se pudo publicar {}", part.display()))
+            );
+        }
+        if !hook(TagReplacePhase::Renamed) {
+            anyhow::bail!("reemplazo de etiquetas interrumpido (renombrado)");
+        }
+
+        // 6. Finalize the journal proof. If this write fails, the persisted
+        //    pending replacement proof still covers the renamed part, so
+        //    tagging succeeded and cleanup remains safe.
+        if let Err(err) =
+            self.finalize_replacement_journal(part, &temp, current_identity, temp_identity)
+        {
+            tracing::warn!(
+                reason = %err,
+                "no se pudo finalizar el journal tras etiquetar la parte"
+            );
+        }
+        let _ = hook(TagReplacePhase::Finalized);
+        Ok(())
+    }
+
+    fn update_journal_for_part(
+        &self,
+        part: &Path,
+        mutate: impl FnOnce(&mut ReservationJournal, &[String]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let journal_path = parts_journal_path(&self.index_path);
+        let _lock = IndexOpLock::acquire_blocking(&self.index_path)
+            .map_err(anyhow::Error::new)
+            .context("no se pudo bloquear el journal de reservas")?;
+        let mut journal = read_journal_for_update(&journal_path)?;
+        let tokens: Vec<String> = journal
+            .reservations
+            .iter()
+            .filter(|(token, reservation)| {
+                reservation_entry_is_consistent(token, reservation) && reservation.part == part
+            })
+            .map(|(token, _)| token.clone())
+            .collect();
+        if tokens.is_empty() {
             anyhow::bail!(
                 "no hay una reserva consistente registrada para la parte {}",
                 part.display()
             );
         }
+        mutate(&mut journal, &tokens)?;
         write_journal_locked(&journal_path, &journal)
     }
 
-    /// Removes abandoned staging `.part` files that this downloads store can
-    /// prove it created and owns through the reservation journal
-    /// ([`parts_journal_path`]).
+    fn clear_replacement(&self, part: &Path, temp: &Path) -> anyhow::Result<()> {
+        self.update_journal_for_part(part, |journal, tokens| {
+            for token in tokens {
+                if let Some(reservation) = journal.reservations.get_mut(token)
+                    && reservation
+                        .replacement
+                        .as_ref()
+                        .is_some_and(|replacement| replacement.path == temp)
+                {
+                    reservation.replacement = None;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn finalize_replacement_journal(
+        &self,
+        part: &Path,
+        temp: &Path,
+        old_identity: u64,
+        new_identity: u64,
+    ) -> anyhow::Result<()> {
+        self.update_journal_for_part(part, |journal, tokens| {
+            for token in tokens {
+                if let Some(reservation) = journal.reservations.get_mut(token) {
+                    let matches_replacement = reservation
+                        .replacement
+                        .as_ref()
+                        .is_some_and(|replacement| replacement.path == temp);
+                    if matches_replacement || reservation.identity == old_identity {
+                        reservation.identity = new_identity;
+                        reservation.replacement = None;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Removes abandoned staging `.part` files (and journal-proven tag
+    /// replacement temp files) that this downloads store can prove it created
+    /// and owns through the reservation journal ([`parts_journal_path`]).
     ///
-    /// Only files matching a journal reservation whose current OS file
-    /// identity still equals the recorded identity are deleted; the entry is
-    /// then dropped. Entries whose part is confirmed missing (completed rename
-    /// or cancel) are forgotten without touching the final target. Replaced or
-    /// unprovable files, inconsistent/tampered entries and entries whose
-    /// metadata/identity cannot be read are retained untouched. Corrupt
-    /// journal files are quarantined best-effort and never cause deletions;
-    /// unregistered files (including old `.flac.part`/`.m4a.part` files and
-    /// `.part` paths derived from index entries) are never scanned or removed.
+    /// For every consistent reservation, the reserved `part` is deleted only
+    /// when its current OS file identity equals the recorded primary identity
+    /// or the recorded pending replacement identity (rename happened before the
+    /// journal was finalized). A recorded pending replacement temp path is
+    /// deleted only when its identity matches the recorded replacement identity
+    /// or — before that identity is persisted — when it is the empty regular
+    /// file created exclusively for the journal-reserved unique pathname. If
+    /// any present file is foreign/unprovable or its metadata/identity cannot
+    /// be read, the whole entry and all its files are retained untouched.
+    /// Entries whose files are all confirmed missing are forgotten without
+    /// touching the final target. Corrupt journals are quarantined best-effort
+    /// and never cause deletions; unregistered files (including old
+    /// `.flac.part`/`.m4a.part` files and `.part` paths derived from index
+    /// entries) are never scanned or removed.
     ///
     /// Call only while holding this ownership guard, before accepting jobs.
     /// Returns the removed paths sorted and deduplicated.
@@ -720,38 +1094,9 @@ impl DownloadsLock {
             if !reservation_entry_is_consistent(token, reservation) {
                 continue; // tampered/inconsistent entry: never delete
             }
-            match std::fs::metadata(&reservation.part) {
-                Ok(meta) if meta.is_file() => {
-                    let identity = match file_identity_at(&reservation.part) {
-                        Ok(Some(identity)) => identity,
-                        Ok(None) => {
-                            // Raced away: completed/cancelled, forget entry.
-                            drop_tokens.push(token.clone());
-                            continue;
-                        }
-                        Err(_) => continue, // cannot prove now: retain
-                    };
-                    if identity != reservation.identity {
-                        // Replaced by another file: retain it and the entry.
-                        continue;
-                    }
-                    match std::fs::remove_file(&reservation.part) {
-                        Ok(()) => {
-                            removed.push(reservation.part.clone());
-                            drop_tokens.push(token.clone());
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            drop_tokens.push(token.clone());
-                        }
-                        Err(_) => {} // could not remove: retain entry
-                    }
-                }
-                Ok(_) => {} // directory/other at the part path: not ours
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    // Completed (part renamed onto target) or cancelled.
-                    drop_tokens.push(token.clone());
-                }
-                Err(_) => {} // metadata unavailable: retain entry
+            match cleanup_reservation_files(reservation, &mut removed) {
+                CleanupOutcome::Gone => drop_tokens.push(token.clone()),
+                CleanupOutcome::Retain => {}
             }
         }
         for token in drop_tokens {
@@ -898,6 +1243,168 @@ fn reservation_entry_is_consistent(token: &str, reservation: &PartReservation) -
         && reservation.token == token
         && reservation.target.file_name().is_some()
         && reservation.part == part_path(&reservation.target)
+        && reservation.replacement.as_ref().is_none_or(|replacement| {
+            replacement.path != reservation.part && replacement.path.file_name().is_some()
+        })
+}
+
+/// Crash-relevant phases of [`DownloadsLock::write_tags_reserved`] exposed to
+/// the test seam.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TagReplacePhase {
+    /// Temp pathname recorded in the journal; temp file not created yet.
+    PathReserved,
+    /// Temp created exclusively and its identity persisted; no bytes copied yet.
+    IdentityRecorded,
+    /// Temp renamed over the reserved `.part`; journal not finalized yet.
+    Renamed,
+    /// Journal proof finalized to the replacement identity.
+    Finalized,
+}
+
+/// Generates a unique sibling temp pathname for `target` (process id +
+/// monotonic sequence + timestamp) without creating the file. Used by the
+/// journal-aware tagging flow, which must record the pathname before creating
+/// it exclusively with `create_new`.
+fn unique_temp_candidate(target: &Path, tag: &str, preserve_extension: bool) -> PathBuf {
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
+    let file_name = target.file_name().unwrap_or_else(|| OsStr::new("temp"));
+    let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let token = format!("{tag}-{}-{seq}-{nanos}", std::process::id());
+    let mut name = OsString::new();
+    if preserve_extension && let (Some(stem), Some(ext)) = (target.file_stem(), target.extension())
+    {
+        name.push(stem);
+        name.push(".");
+        name.push(&token);
+        name.push(".");
+        name.push(ext);
+    } else {
+        name.push(file_name);
+        name.push(".");
+        name.push(&token);
+        name.push(".tmp");
+    }
+    match parent {
+        Some(parent) => parent.join(&name),
+        None => PathBuf::from(&name),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupOutcome {
+    Gone,
+    Retain,
+}
+
+/// Probes a reserved pathname against identities the journal can prove:
+/// - `Ok(None)`: confirmed missing (`NotFound` or raced away before open);
+/// - `Ok(Some(true))`: regular file whose OS identity is in `accepted`;
+/// - `Ok(Some(false))`: present but foreign/unprovable (identity mismatch,
+///   directory or other non-file);
+/// - `Err(())`: metadata/identity could not be read → caller retains.
+fn probe_owned_file(path: &Path, accepted: &[u64]) -> Result<Option<bool>, ()> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => match file_identity_at(path) {
+            Ok(Some(identity)) => Ok(Some(accepted.contains(&identity))),
+            Ok(None) => Ok(None),
+            Err(_) => Err(()),
+        },
+        Ok(_) => Ok(Some(false)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// Probes the pending replacement temp pathname of a journal-aware tag swap.
+/// With a recorded identity, it follows [`probe_owned_file`]. Before the
+/// identity is persisted (crash between exclusive creation and the identity
+/// journal write), the only file this profile can have created at the
+/// journal-reserved unique pathname is the empty regular file from `create_new`
+/// (no bytes are copied before the identity record); any non-empty/non-file
+/// object there is unprovable and retained.
+fn probe_pending_temp(path: &Path, identity: Option<u64>) -> Result<Option<bool>, ()> {
+    match identity {
+        Some(identity) => probe_owned_file(path, &[identity]),
+        None => match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(Some(meta.len() == 0)),
+            Ok(_) => Ok(Some(false)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+        },
+    }
+}
+
+/// Decides and performs cleanup for one consistent reservation. Only files
+/// whose identity is provably owned are deleted; if any present file is
+/// foreign/unprovable or unreadable, nothing is deleted for this entry.
+fn cleanup_reservation_files(
+    reservation: &PartReservation,
+    removed: &mut Vec<PathBuf>,
+) -> CleanupOutcome {
+    let mut part_identities = vec![reservation.identity];
+    if let Some(replacement) = &reservation.replacement
+        && let Some(identity) = replacement.identity
+        && !part_identities.contains(&identity)
+    {
+        // Crash after the temp was renamed over `part` but before the journal
+        // was finalized: the part now carries the pending replacement identity.
+        part_identities.push(identity);
+    }
+    let part_present = match probe_owned_file(&reservation.part, &part_identities) {
+        Ok(Some(true)) => Some(true),
+        Ok(Some(false)) | Err(()) => return CleanupOutcome::Retain,
+        Ok(None) => None,
+    };
+    let temp_present = match &reservation.replacement {
+        Some(replacement) => match probe_pending_temp(&replacement.path, replacement.identity) {
+            Ok(Some(true)) => Some(true),
+            Ok(Some(false)) | Err(()) => return CleanupOutcome::Retain,
+            Ok(None) => None,
+        },
+        None => None,
+    };
+    let mut targets = Vec::new();
+    if part_present == Some(true) {
+        targets.push(reservation.part.clone());
+    }
+    if temp_present == Some(true)
+        && let Some(replacement) = &reservation.replacement
+    {
+        targets.push(replacement.path.clone());
+    }
+    for path in targets {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed.push(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return CleanupOutcome::Retain,
+        }
+    }
+    CleanupOutcome::Gone
+}
+
+/// True when `target` matches any index-owned destination in `occupied`,
+/// regardless of whether a file currently exists there. Windows comparisons
+/// are case-insensitive.
+fn is_occupied_target(occupied: &BTreeSet<PathBuf>, target: &Path) -> bool {
+    if occupied.contains(target) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let lowered = target.to_string_lossy().to_lowercase();
+        if occupied
+            .iter()
+            .any(|path| path.to_string_lossy().to_lowercase() == lowered)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Reads the journal while holding the operation lock for an update
@@ -1405,7 +1912,38 @@ mod tests {
             sample_rate: Some(96_000),
             bytes: 12_345,
             downloaded_at: "2026-12-20T12:34:56+00:00".into(),
+            file_identity: None,
         }
+    }
+
+    fn entry_with_identity(
+        track_id: u64,
+        root: &Path,
+        rel_path: impl AsRef<Path>,
+    ) -> DownloadEntry {
+        let mut e = entry(track_id, root, rel_path);
+        e.file_identity = file_identity_at(&e.absolute_path()).unwrap();
+        e
+    }
+
+    fn all_files_under(dir: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, &mut out);
+        out.sort();
+        out
     }
 
     fn sample_track() -> Track {
@@ -2267,6 +2805,7 @@ mod tests {
                 target: victim_target.clone(),
                 part: victim.clone(),
                 identity: victim_identity ^ 0x55AA,
+                replacement: None,
             },
         );
         journal.reservations.insert(
@@ -2277,6 +2816,7 @@ mod tests {
                 target: current.join("other.flac"),
                 part: victim.clone(),
                 identity: victim_identity,
+                replacement: None,
             },
         );
         journal.reservations.insert(
@@ -2287,6 +2827,7 @@ mod tests {
                 target: victim_target.clone(),
                 part: victim.clone(),
                 identity: victim_identity,
+                replacement: None,
             },
         );
         write_test_journal(&journal_path, &journal);
@@ -3678,5 +4219,445 @@ mod tests {
         assert!(lock.refresh_reserved_part(&part).is_err());
         assert_eq!(std::fs::read(&journal_path).unwrap(), before);
         assert!(part.is_dir());
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 19 fix round 2: persisted file identity proof, root-aware prune,
+    // index-aware reservations and journal-aware tag replacement.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn download_entry_file_identity_roundtrips_and_legacy_json_defaults_to_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.flac");
+        write_file(&path, b"audio");
+        let identity = file_identity(&path).unwrap().expect("file identity");
+        assert_eq!(identity, file_identity_at(&path).unwrap().unwrap());
+
+        let mut e = entry(1, dir.path(), "song.flac");
+        e.file_identity = Some(identity);
+        let mut value = serde_json::to_value(&e).unwrap();
+        assert_eq!(value["file_identity"], serde_json::json!(identity));
+        let roundtrip: DownloadEntry = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(roundtrip.file_identity, Some(identity));
+
+        // Legacy downloads.json entries without the proof deserialize as None.
+        value.as_object_mut().unwrap().remove("file_identity");
+        let legacy: DownloadEntry = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.file_identity, None);
+
+        // Legacy whole-index documents load with None proofs.
+        let index_path = dir.path().join("downloads.json");
+        write_file(
+            &index_path,
+            br#"{"entries":{"1":{"track_id":1,"root":"/tmp/root","rel_path":"song.flac","title":"T","artists":"A","album":"B","album_id":null,"cover":null,"duration":10,"codec":"flac","bit_depth":null,"sample_rate":null,"bytes":5,"downloaded_at":"2026-01-01T00:00:00+00:00"}}}"#,
+        );
+        let index = DownloadIndex::load(&index_path).unwrap();
+        assert_eq!(index.get(1).unwrap().file_identity, None);
+
+        // Missing path: file_identity is Ok(None).
+        assert_eq!(
+            file_identity(&dir.path().join("missing.flac")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn prune_missing_requires_reachable_root_before_removing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("root");
+        write_file(&root.join("present.flac"), b"audio");
+        std::fs::create_dir_all(root.join("folder.flac")).unwrap();
+        let root_file = base.join("root-as-file");
+        write_file(&root_file, b"not a directory");
+
+        let e_present = entry(1, &root, "present.flac");
+        let e_absent = entry(2, &root, "absent.flac");
+        let e_dir = entry(3, &root, "folder.flac");
+        let e_denied = entry(4, &root, "denied.flac");
+        let denied_abs = e_denied.absolute_path();
+        let build_index = || {
+            let mut index = DownloadIndex::default();
+            for e in [&e_present, &e_absent, &e_dir, &e_denied] {
+                index.insert(e.clone());
+            }
+            index
+        };
+
+        // Root reachable: existing target kept, absent/non-file removed, denied retained.
+        let mut index = build_index();
+        let removed = index.prune_missing_with(|path| {
+            if path == root {
+                std::fs::metadata(&root)
+            } else if path == denied_abs {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "sharing violation",
+                ))
+            } else {
+                std::fs::metadata(path)
+            }
+        });
+        assert_eq!(removed, vec![2, 3]);
+        assert_eq!(
+            index.entries.keys().copied().collect::<Vec<_>>(),
+            vec![1, 4]
+        );
+
+        // Root itself missing (e.g. temporarily renamed/unmounted): retain ALL,
+        // even though the full target lookup would report NotFound.
+        let mut index = build_index();
+        let removed = index.prune_missing_with(|path| {
+            if path == root {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "root missing",
+                ))
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "target appears missing through unmounted parent",
+                ))
+            }
+        });
+        assert!(removed.is_empty());
+        assert_eq!(
+            index.entries.keys().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+
+        // Root metadata denied / any error: retain all.
+        let mut index = build_index();
+        let removed = index.prune_missing_with(|path| {
+            if path == root {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "root inaccessible",
+                ))
+            } else {
+                std::fs::metadata(path)
+            }
+        });
+        assert!(removed.is_empty());
+        assert_eq!(index.entries.len(), 4);
+
+        // Root path exists but is not a directory: retain all.
+        let mut index = build_index();
+        let removed = index.prune_missing_with(|path| {
+            if path == root {
+                std::fs::metadata(&root_file)
+            } else {
+                std::fs::metadata(path)
+            }
+        });
+        assert!(removed.is_empty());
+        assert_eq!(index.entries.len(), 4);
+    }
+
+    #[test]
+    fn reserve_target_path_avoiding_skips_index_owned_targets_even_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("music");
+        let index_path = base.join("config").join("downloads.json");
+        let lock = test_downloads_lock(&index_path);
+        let rel = PathBuf::from("Artist")
+            .join("Album")
+            .join("01 - Title.flac");
+        let folder = root.join("Artist").join("Album");
+
+        let mut occupied = BTreeSet::new();
+        occupied.insert(folder.join("01 - Title.flac"));
+        let (target1, part1) = lock
+            .reserve_target_path_avoiding(&root, &rel, 42, &occupied)
+            .unwrap();
+        assert_eq!(target1, folder.join("01 - Title (42).flac"));
+        assert_eq!(part1, folder.join("01 - Title (42).flac.part"));
+        assert!(!folder.join("01 - Title.flac").exists());
+        assert!(
+            !folder.join("01 - Title.flac.part").exists(),
+            "occupied slot must not even create its staging part"
+        );
+        assert!(part1.is_file());
+
+        // A second index-owned (suffixed) target is skipped as well.
+        occupied.insert(folder.join("01 - Title (42).flac"));
+        let (target2, part2) = lock
+            .reserve_target_path_avoiding(&root, &rel, 42, &occupied)
+            .unwrap();
+        assert_eq!(target2, folder.join("01 - Title (42-2).flac"));
+        assert_eq!(part2, folder.join("01 - Title (42-2).flac.part"));
+        assert!(part2.is_file());
+
+        // Without occupied index targets the base candidate is used.
+        let (target3, part3) = lock.reserve_target_path(&root, &rel, 42).unwrap();
+        assert_eq!(target3, folder.join("01 - Title.flac"));
+        assert!(part3.is_file());
+        let journal = read_test_journal(&parts_journal_path(&index_path));
+        assert_eq!(journal.reservations.len(), 3);
+    }
+
+    #[test]
+    fn write_tags_reserved_writes_tags_and_finalizes_journal_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("root");
+        let index_path = base.join("config").join("downloads.json");
+        let journal_path = parts_journal_path(&index_path);
+        let lock = test_downloads_lock(&index_path);
+        let rel = PathBuf::from("A").join("01 - Tag.flac");
+        let (target, part) = lock.reserve_target_path(&root, &rel, 78).unwrap();
+        write_minimal_flac(&part);
+        let old_identity = file_identity_at(&part).unwrap().unwrap();
+
+        lock.write_tags_reserved(&part, &sample_track(), Some(b"JPEG-COVER-BYTES"))
+            .unwrap();
+        let new_identity = file_identity_at(&part).unwrap().unwrap();
+        assert_ne!(new_identity, old_identity);
+        let tagged = read_flac(&part);
+        let tag = tagged.primary_tag().expect("primary tag");
+        assert_eq!(tag.title().as_deref(), Some("Instant Crush"));
+        assert_eq!(
+            tag.pictures().len(),
+            1,
+            "cover merge behavior preserved by journal-aware tagging"
+        );
+        assert_eq!(tag.pictures()[0].data(), b"JPEG-COVER-BYTES");
+        let journal = read_test_journal(&journal_path);
+        assert_eq!(journal.reservations.len(), 1);
+        let reservation = journal.reservations.values().next().unwrap();
+        assert_eq!(reservation.identity, new_identity);
+        assert!(
+            reservation.replacement.is_none(),
+            "pending replacement proof must be finalized"
+        );
+        assert_eq!(
+            all_files_under(&root),
+            vec![part.clone()],
+            "no temp leftovers after successful tagging"
+        );
+
+        // Crash before publication: the finalized proof lets cleanup remove it.
+        drop(lock);
+        let lock = test_downloads_lock(&index_path);
+        assert_eq!(lock.cleanup_orphan_parts(), vec![part.clone()]);
+        assert!(!part.exists());
+        assert!(!target.exists());
+        assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn write_tags_reserved_failure_preserves_part_and_clears_pending_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("root");
+        let index_path = base.join("config").join("downloads.json");
+        let journal_path = parts_journal_path(&index_path);
+        let lock = test_downloads_lock(&index_path);
+        let rel = PathBuf::from("A").join("01 - Bad.flac");
+        let (target, part) = lock.reserve_target_path(&root, &rel, 79).unwrap();
+        write_file(&part, b"not-a-real-audio-container");
+        let old_identity = file_identity_at(&part).unwrap().unwrap();
+
+        let err = lock
+            .write_tags_reserved(&part, &sample_track(), None)
+            .unwrap_err();
+        assert!(!format!("{err:#}").is_empty());
+        assert_eq!(std::fs::read(&part).unwrap(), b"not-a-real-audio-container");
+        assert_eq!(
+            file_identity_at(&part).unwrap().unwrap(),
+            old_identity,
+            "failed tagging must leave the original staging file untouched"
+        );
+        let journal = read_test_journal(&journal_path);
+        assert_eq!(journal.reservations.len(), 1);
+        let reservation = journal.reservations.values().next().unwrap();
+        assert_eq!(reservation.identity, old_identity);
+        assert!(
+            reservation.replacement.is_none(),
+            "pending replacement proof cleared after failure"
+        );
+        assert_eq!(all_files_under(&root), vec![part.clone()]);
+        assert_eq!(lock.cleanup_orphan_parts(), vec![part.clone()]);
+        assert!(!part.exists());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn write_tags_reserved_crash_seams_leave_provable_owned_files_only() {
+        use TagReplacePhase::*;
+        for phase in [PathReserved, IdentityRecorded, Renamed] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path();
+            let root = base.join("root");
+            let index_path = base.join("config").join("downloads.json");
+            let journal_path = parts_journal_path(&index_path);
+            let rel = PathBuf::from("A").join("01 - Tag.flac");
+            let lock = test_downloads_lock(&index_path);
+            let (target, part) = lock.reserve_target_path(&root, &rel, 77).unwrap();
+            write_minimal_flac(&part);
+            let old_identity = file_identity_at(&part).unwrap().unwrap();
+
+            let err = lock
+                .write_tags_reserved_with_hook(&part, &sample_track(), None, &mut |seen| {
+                    seen != phase
+                })
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("interrumpido"),
+                "phase {phase:?}: {err:#}"
+            );
+            let journal = read_test_journal(&journal_path);
+            assert_eq!(journal.reservations.len(), 1, "phase {phase:?}");
+            let reservation = journal.reservations.values().next().unwrap();
+            let replacement = reservation
+                .replacement
+                .as_ref()
+                .expect("pending replacement proof recorded");
+            match phase {
+                PathReserved => {
+                    assert!(replacement.identity.is_none());
+                    assert!(!replacement.path.exists(), "temp not created yet");
+                    assert_eq!(file_identity_at(&part).unwrap().unwrap(), old_identity);
+                }
+                IdentityRecorded => {
+                    let temp_id = replacement.identity.expect("temp identity persisted");
+                    assert_eq!(
+                        file_identity_at(&replacement.path).unwrap().unwrap(),
+                        temp_id
+                    );
+                    assert_eq!(std::fs::metadata(&replacement.path).unwrap().len(), 0);
+                    assert_eq!(file_identity_at(&part).unwrap().unwrap(), old_identity);
+                }
+                Renamed => {
+                    let new_id = replacement.identity.expect("temp identity persisted");
+                    assert!(!replacement.path.exists(), "temp renamed onto part");
+                    assert_eq!(file_identity_at(&part).unwrap().unwrap(), new_id);
+                    assert_ne!(new_id, old_identity);
+                }
+                Finalized => unreachable!("loop covers crash phases only"),
+            }
+            let temp_path = replacement.path.clone();
+
+            // Simulated crash: drop ownership lock, reacquire and reconcile.
+            drop(lock);
+            let lock = test_downloads_lock(&index_path);
+            let removed = lock.cleanup_orphan_parts();
+            assert!(
+                removed.contains(&part),
+                "phase {phase:?}: owned part must be removed, removed={removed:?}"
+            );
+            if phase == IdentityRecorded {
+                assert!(
+                    removed.contains(&temp_path),
+                    "phase {phase:?}: owned temp must be removed, removed={removed:?}"
+                );
+            }
+            assert!(!part.exists(), "phase {phase:?}");
+            assert!(!temp_path.exists(), "phase {phase:?}: no temp leftovers");
+            assert!(!target.exists());
+            assert!(!journal_path.exists(), "phase {phase:?}: journal cleaned");
+            assert!(
+                all_files_under(&root).is_empty(),
+                "phase {phase:?}: leftovers {:?}",
+                all_files_under(&root)
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_never_touches_foreign_files_around_pending_replacement() {
+        // A) Crash after rename, then a foreign file replaces the part before
+        // cleanup: the pending proof does not match the foreign identity, so
+        // neither the foreign file nor the journal entry is removed.
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("root");
+        let index_path = base.join("config").join("downloads.json");
+        let journal_path = parts_journal_path(&index_path);
+        let rel = PathBuf::from("A").join("01 - Foreign.flac");
+        let lock = test_downloads_lock(&index_path);
+        let (target, part) = lock.reserve_target_path(&root, &rel, 81).unwrap();
+        write_minimal_flac(&part);
+        lock.write_tags_reserved_with_hook(&part, &sample_track(), None, &mut |seen| {
+            seen != TagReplacePhase::Renamed
+        })
+        .unwrap_err();
+        drop(lock);
+        let journal_before = read_test_journal(&journal_path);
+        drop(journal_before);
+        std::fs::remove_file(&part).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        write_file(&part, b"foreign replacement bytes");
+        assert!(all_files_under(&root).len() == 1);
+        let lock = test_downloads_lock(&index_path);
+        assert!(lock.cleanup_orphan_parts().is_empty());
+        assert_eq!(std::fs::read(&part).unwrap(), b"foreign replacement bytes");
+        assert!(!target.exists());
+        assert_eq!(read_test_journal(&journal_path).reservations.len(), 1);
+        drop(lock);
+
+        // B) Pending replacement with identity=None: an empty temp (created
+        // exclusively right before the crash) is removed with the old part.
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("root");
+        let index_path = base.join("config").join("downloads.json");
+        let journal_path = parts_journal_path(&index_path);
+        let lock = test_downloads_lock(&index_path);
+        let (target, part) = lock
+            .reserve_target_path(&root, Path::new("A/02 - Empty Temp.flac"), 82)
+            .unwrap();
+        write_minimal_flac(&part);
+        let empty_temp = part.with_file_name("02 - Empty Temp.flac.tag-1-0.flac");
+        write_file(&empty_temp, b"");
+        let mut journal = read_test_journal(&journal_path);
+        journal
+            .reservations
+            .values_mut()
+            .next()
+            .unwrap()
+            .replacement = Some(PartReplacement {
+            path: empty_temp.clone(),
+            identity: None,
+        });
+        write_test_journal(&journal_path, &journal);
+        let removed = lock.cleanup_orphan_parts();
+        assert_eq!(removed, vec![part.clone(), empty_temp.clone()]);
+        assert!(!part.exists() && !empty_temp.exists() && !target.exists());
+        assert!(!journal_path.exists());
+        drop(lock);
+
+        // C) Same identity=None state with a NON-empty (foreign) temp file:
+        // unprovable, so nothing is deleted and the entry is retained.
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("root");
+        let index_path = base.join("config").join("downloads.json");
+        let journal_path = parts_journal_path(&index_path);
+        let lock = test_downloads_lock(&index_path);
+        let (target, part) = lock
+            .reserve_target_path(&root, Path::new("A/03 - Foreign Temp.flac"), 83)
+            .unwrap();
+        write_minimal_flac(&part);
+        let foreign_temp = part.with_file_name("03 - Foreign Temp.flac.tag-1-0.flac");
+        write_file(&foreign_temp, b"foreign temp bytes");
+        let mut journal = read_test_journal(&journal_path);
+        journal
+            .reservations
+            .values_mut()
+            .next()
+            .unwrap()
+            .replacement = Some(PartReplacement {
+            path: foreign_temp.clone(),
+            identity: None,
+        });
+        write_test_journal(&journal_path, &journal);
+        assert!(lock.cleanup_orphan_parts().is_empty());
+        assert!(part.is_file());
+        assert_eq!(std::fs::read(&foreign_temp).unwrap(), b"foreign temp bytes");
+        assert!(!target.exists());
+        assert_eq!(read_test_journal(&journal_path).reservations.len(), 1);
     }
 }
