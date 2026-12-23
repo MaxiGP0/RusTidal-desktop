@@ -4316,6 +4316,7 @@ dependencies = [
  "lofty",
  "open",
  "rand 0.8.8",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "serde",
