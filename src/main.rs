@@ -60,6 +60,20 @@ fn init_logging(log_dir: &Path) -> Option<WorkerGuard> {
     }
 }
 
+/// Loads the bundled app mark and resizes it for the window/taskbar icon.
+fn load_window_icon() -> Option<std::sync::Arc<egui::IconData>> {
+    let decoded = image::load_from_memory(include_bytes!("../assets/icon.png")).ok()?;
+    let resized = decoded
+        .resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let (width, height) = resized.dimensions();
+    Some(std::sync::Arc::new(egui::IconData {
+        rgba: resized.into_raw(),
+        width,
+        height,
+    }))
+}
+
 fn main() -> eframe::Result {
     let paths = config::Paths::detect();
     let log_guard = init_logging(&paths.log_dir());
@@ -75,11 +89,15 @@ fn main() -> eframe::Result {
         .map(config::clamp_window_size)
         .unwrap_or(config::DEFAULT_WINDOW_SIZE);
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(initial_size)
+        .with_min_inner_size(config::MIN_WINDOW_SIZE)
+        .with_title("Tidal Desktop");
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size(initial_size)
-            .with_min_inner_size(config::MIN_WINDOW_SIZE)
-            .with_title("Tidal Desktop"),
+        viewport,
         ..Default::default()
     };
 
@@ -92,4 +110,16 @@ fn main() -> eframe::Result {
     // (including `App::on_exit`/Drop) and flush pending log lines at exit.
     drop(log_guard);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bundled_window_icon_decodes_to_256_rgba() {
+        let icon = super::load_window_icon().expect("bundled window icon must decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert!(icon.rgba.iter().any(|&channel| channel != 0));
+    }
 }
