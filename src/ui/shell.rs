@@ -301,16 +301,14 @@ fn sidebar(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
 
 fn logo(ui: &mut egui::Ui, s: &'static Strings) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), theme::ACCENT);
-        // Equalizer bars inside the brand badge.
-        for (i, h) in [9.0_f32, 16.0, 12.0, 7.0].into_iter().enumerate() {
-            let x = rect.left() + 7.5 + i as f32 * 4.0;
-            let bar_rect =
-                Rect::from_center_size(Pos2::new(x + 1.25, rect.center().y), Vec2::new(2.5, h));
-            p.rect_filled(bar_rect, CornerRadius::same(2), theme::BG);
-        }
+        ui.add(
+            egui::Image::from_bytes(
+                "bytes://rustidal-logo.png",
+                include_bytes!("../../assets/icon.png"),
+            )
+            .fit_to_exact_size(Vec2::splat(34.0))
+            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+        );
         ui.add_space(2.0);
         ui.label(
             RichText::new(s.app_name)
