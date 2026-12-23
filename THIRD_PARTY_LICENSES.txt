@@ -7627,7 +7627,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ================================================================================
-[T0065] MIT
+[T0065] BSL-1.0
 ================================================================================
 
 Boost Software License - Version 1.0 - August 17th, 2003
@@ -9795,7 +9795,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ================================================================================
-[T0105] MIT
+[T0105] Unicode-3.0
 ================================================================================
 
 UNICODE LICENSE V3

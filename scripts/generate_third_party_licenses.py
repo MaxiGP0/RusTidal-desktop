@@ -205,8 +205,22 @@ def label_from_content(text: str, filename_label: str | None) -> str | None:
     if filename_label:
         return filename_label
     head = text[:2000].lower()
+    # Explicit license titles / SPDX identifiers come before the generic MIT
+    # permission sentence, which Boost and Unicode V3 texts also contain.
     if "apache license" in head and "version 2.0" in head:
         return "Apache-2.0"
+    if (
+        "boost software license" in head
+        or "bsl-1.0" in head
+        or "boost license" in head
+    ):
+        return "BSL-1.0"
+    if (
+        "unicode license v3" in head
+        or "unicode, inc. license" in head
+        or "unicode-3.0" in head
+    ):
+        return "Unicode-3.0"
     if "mit license" in head or "permission is hereby granted, free of charge" in head:
         return "MIT"
     if (
@@ -218,8 +232,6 @@ def label_from_content(text: str, filename_label: str | None) -> str | None:
         if "neither the name" in head or "may be used to endorse" in head:
             return "BSD-3-Clause"
         return "BSD-2-Clause"
-    if "boost software license" in head:
-        return "BSL-1.0"
     if "gnu lesser general public license" in head:
         return "LGPL"
     if "gnu general public license" in head:

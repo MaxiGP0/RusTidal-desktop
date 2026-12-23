@@ -41,6 +41,12 @@ fn find_windres() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    // Resource-compiler discovery depends on these environment variables; a
+    // change (for example installing windres or setting WINDRES) must re-run
+    // this script instead of reusing a build that skipped the icon.
+    println!("cargo:rerun-if-env-changed=WINDRES");
+    println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=LOCALAPPDATA");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

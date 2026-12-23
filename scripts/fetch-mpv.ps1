@@ -15,7 +15,9 @@
     Re-running the script is a no-op when a working vendor\mpv\mpv.exe of
     version 0.41 or newer already exists (use -Force to re-download). An older
     or unreadable cached binary is never reused: the script downloads a current
-    build instead.
+    build instead. Every archive or installed candidate is staged in a temporary
+    directory and validated (>= 0.41) before vendor\mpv\mpv.exe is replaced, so
+    unsupported or broken binaries are never published to vendor\mpv.
 #>
 [CmdletBinding()]
 param(
@@ -86,11 +88,73 @@ function Test-UsableMpv {
 
 function Copy-MpvFromDirectory([string]$SourceExe) {
     $sourceDir = Split-Path -Parent $SourceExe
-    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
-    Copy-Item -LiteralPath $SourceExe -Destination $DestExe -Force
     $sourceCom = Join-Path $sourceDir 'mpv.com'
-    if (Test-Path -LiteralPath $sourceCom) {
-        Copy-Item -LiteralPath $sourceCom -Destination $DestCom -Force
+    $stageDir = Join-Path $env:TEMP ("tidal-mpv-candidate-" + [Guid]::NewGuid().ToString('N'))
+    $tmpExe = $null
+    $tmpCom = $null
+    $tmpExeBak = $null
+    $tmpComBak = $null
+    try {
+        New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+        $stagedExe = Join-Path $stageDir 'mpv.exe'
+        $stagedCom = Join-Path $stageDir 'mpv.com'
+        Copy-Item -LiteralPath $SourceExe -Destination $stagedExe -Force
+        $hasCom = Test-Path -LiteralPath $sourceCom -PathType Leaf
+        if ($hasCom) {
+            Copy-Item -LiteralPath $sourceCom -Destination $stagedCom -Force
+        }
+
+        # Validate the staged candidate before touching vendor\mpv so an
+        # unsupported or broken binary is never published (not even briefly).
+        $info = Get-MpvVersionInfo -ExePath $stagedExe
+        if ($null -eq $info) {
+            throw "Candidate mpv from '$sourceDir' failed validation ('mpv.exe --version' did not run correctly); vendor\mpv was not modified."
+        }
+        if (-not $info.Supported) {
+            throw "Candidate mpv from '$sourceDir' is $($info.Full), older than $($info.Minimum) (required for restricted named-pipe IPC); vendor\mpv was not modified."
+        }
+
+        # Copy to temporary names inside vendor\mpv, then replace the published
+        # copies so a failed copy cannot leave a partial/unsupported binary.
+        New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+        $token = [Guid]::NewGuid().ToString('N')
+        $tmpExe = Join-Path $DestDir (".mpv.exe." + $token + '.tmp')
+        Copy-Item -LiteralPath $stagedExe -Destination $tmpExe -Force
+        if ($hasCom) {
+            $tmpCom = Join-Path $DestDir (".mpv.com." + $token + '.tmp')
+            Copy-Item -LiteralPath $stagedCom -Destination $tmpCom -Force
+        }
+        if (Test-Path -LiteralPath $DestExe -PathType Leaf) {
+            # File.Replace needs an explicit backup path: PowerShell binds a
+            # $null string argument to '' (invalid path).
+            $tmpExeBak = Join-Path $DestDir (".mpv.exe." + $token + '.bak')
+            [System.IO.File]::Replace($tmpExe, $DestExe, $tmpExeBak)
+            $tmpExe = $null
+            Remove-Item -LiteralPath $tmpExeBak -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $tmpExeBak -PathType Leaf)) { $tmpExeBak = $null }
+        } else {
+            [System.IO.File]::Move($tmpExe, $DestExe)
+            $tmpExe = $null
+        }
+        if ($tmpCom) {
+            if (Test-Path -LiteralPath $DestCom -PathType Leaf) {
+                $tmpComBak = Join-Path $DestDir (".mpv.com." + $token + '.bak')
+                [System.IO.File]::Replace($tmpCom, $DestCom, $tmpComBak)
+                $tmpCom = $null
+                Remove-Item -LiteralPath $tmpComBak -Force -ErrorAction SilentlyContinue
+                if (-not (Test-Path -LiteralPath $tmpComBak -PathType Leaf)) { $tmpComBak = $null }
+            } else {
+                [System.IO.File]::Move($tmpCom, $DestCom)
+                $tmpCom = $null
+            }
+        }
+    } finally {
+        foreach ($leftover in @($tmpExe, $tmpCom, $tmpExeBak, $tmpComBak)) {
+            if ($leftover -and (Test-Path -LiteralPath $leftover -PathType Leaf)) {
+                Remove-Item -LiteralPath $leftover -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -171,8 +235,16 @@ function Find-InstalledMpvExe {
     $onPath = Get-Command mpv.exe -ErrorAction SilentlyContinue
     if ($onPath -and $onPath.Source) { $candidates.Add($onPath.Source) }
 
+    # Test candidates in priority order and skip unsupported/unreadable ones so
+    # an old install does not hide a usable one later in the list. Each path is
+    # tested at most once.
+    $tested = @{}
     foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        if (-not $candidate) { continue }
+        if ($tested.ContainsKey($candidate)) { continue }
+        $tested[$candidate] = $true
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        if (Test-UsableMpv -ExePath $candidate) {
             return $candidate
         }
     }
@@ -180,9 +252,14 @@ function Find-InstalledMpvExe {
     # 3) Last resort: scan the WinGet packages tree for portable zip installs.
     $packagesDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
     if (Test-Path -LiteralPath $packagesDir) {
-        $found = Get-ChildItem -LiteralPath $packagesDir -Recurse -File -Filter 'mpv.exe' -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if ($found) { return $found.FullName }
+        $files = @(Get-ChildItem -LiteralPath $packagesDir -Recurse -File -Filter 'mpv.exe' -ErrorAction SilentlyContinue)
+        foreach ($file in $files) {
+            if ($tested.ContainsKey($file.FullName)) { continue }
+            $tested[$file.FullName] = $true
+            if (Test-UsableMpv -ExePath $file.FullName) {
+                return $file.FullName
+            }
+        }
     }
     return $null
 }

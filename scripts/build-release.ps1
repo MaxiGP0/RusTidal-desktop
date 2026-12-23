@@ -9,18 +9,25 @@
          assets\licenses\mpv-Copyright.txt, GPL-2.0.txt, LGPL-2.1.txt and
          vendor\mpv\mpv.exe), rejecting a missing vendor mpv with fetch instructions.
       2. Runs `vendor\mpv\mpv.exe --version` (GUI-subsystem binary, stdout
-         redirected) and requires mpv 0.41 or newer (restricted named-pipe IPC
-         prerequisite); the exact packaged version is recorded in mpv\VERSION.txt.
+         redirected) and requires mpv 0.41 or newer as an early prerequisite
+         before building. After copying that binary into the staging directory,
+         validates the STAGED mpv.exe again, requires mpv 0.41 or newer, and
+         records that staged copy's version in mpv\VERSION.txt (version header,
+         minimum, upstream source/build URLs and the written source offer).
       3. Runs `cargo build --release --message-format=json-render-diagnostics`
          from the repository root with UTF-8 console output decoding (restored
          afterwards). When CARGO_BUILD_JOBS is not set, defaults it to 1.
       4. Derives the release executable from cargo's compiler-artifact JSON, so a
          configured [build] target or CARGO_BUILD_TARGET is respected and fresh
          (up-to-date) builds still work.
-      5. Populates and verifies a unique staging directory under dist\, then swaps
-         it into dist\tidal-desktop as a unit under an exclusive cross-process
-         lock (dist\.release.lock): the previous directory is moved aside, removed
-         after a successful swap, and restored if the swap fails.
+      5. Early on every invocation, under the exclusive release lock, recovers an
+         interrupted publication from dist\.publish-backup.txt (restoring or
+         cleaning the recorded .old-* backup). Then populates and verifies a
+         unique staging directory under dist\, records the backup path in
+         dist\.publish-backup.txt BEFORE moving the previous release aside, swaps
+         staging into dist\tidal-desktop as a unit, restores the backup if the
+         swap fails, and removes the marker only after the swap and backup
+         cleanup succeed.
       6. Prints the resulting release tree (relative paths + sizes) and the
          packaged mpv version.
     The script resolves the repository root relative to its own location, uses
@@ -38,6 +45,7 @@ $ProgressPreference = 'SilentlyContinue'
 $RepoRootFull = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd('\')
 $DistRoot = Join-Path $RepoRootFull 'dist'
 $DistDirFull = [System.IO.Path]::GetFullPath((Join-Path $DistRoot 'tidal-desktop'))
+$PublishMarker = Join-Path $DistRoot '.publish-backup.txt'
 $VendorMpv = Join-Path $RepoRootFull 'vendor\mpv\mpv.exe'
 $InterOfl = Join-Path $RepoRootFull 'assets\fonts\OFL.txt'
 $MpvCopyright = Join-Path $RepoRootFull 'assets\licenses\mpv-Copyright.txt'
@@ -179,6 +187,145 @@ function Enter-ReleaseLock {
     }
 }
 
+function Test-ReleaseTreeQuiet {
+    param([Parameter(Mandatory = $true)][string]$Root)
+    try {
+        Assert-ReleaseTree -Root $Root
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Get-ManualRecoveryInstructions {
+    param(
+        [Parameter(Mandatory = $true)][string]$FinalDir,
+        [Parameter(Mandatory = $true)][string]$MarkerPath,
+        [string]$BackupDir = ''
+    )
+    if ($BackupDir) {
+        return "Automatic recovery failed. Final: '$FinalDir'. Backup: '$BackupDir'. Marker: '$MarkerPath'. Manual recovery: if the backup is a complete release tree, move '$FinalDir' out of the way, rename '$BackupDir' to '$FinalDir', and delete '$MarkerPath'; if no valid backup exists, delete '$FinalDir' and '$MarkerPath' and re-run scripts\build-release.ps1."
+    }
+    return "Automatic recovery failed. Final: '$FinalDir'. Marker: '$MarkerPath'. Manual recovery: locate the previous release backup (dist\.old-*), restore it to '$FinalDir' if valid, and delete '$MarkerPath'; if no valid backup exists, delete '$FinalDir' and '$MarkerPath' and re-run scripts\build-release.ps1."
+}
+
+# Durable recovery for an interrupted publish swap. The marker records the
+# backup directory of the previous release; it is written before the previous
+# dist\tidal-desktop is moved aside and is only removed once the new release is
+# in place and the backup has been cleaned up.
+function Invoke-PublishRecovery {
+    param(
+        [Parameter(Mandatory = $true)][string]$DistRoot,
+        [Parameter(Mandatory = $true)][string]$FinalDir,
+        [Parameter(Mandatory = $true)][string]$MarkerPath
+    )
+    if (-not (Test-Path -LiteralPath $MarkerPath -PathType Leaf)) { return }
+    Write-Step 'Recovering from an interrupted release publication'
+    $backupFromMarker = $null
+    $markerResolved = $false
+    try {
+        $markerText = [System.IO.File]::ReadAllText($MarkerPath, [System.Text.Encoding]::UTF8)
+        $lines = @($markerText -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($lines.Count -gt 0) {
+            $rawPath = [string]$lines[0]
+            if ([System.IO.Path]::IsPathRooted($rawPath)) {
+                $candidate = [System.IO.Path]::GetFullPath($rawPath)
+            } else {
+                $candidate = [System.IO.Path]::GetFullPath((Join-Path $DistRoot $rawPath))
+            }
+            $distFull = [System.IO.Path]::GetFullPath($DistRoot).TrimEnd('\')
+            $candidateParent = [System.IO.Path]::GetDirectoryName($candidate)
+            if ($candidateParent -and ($candidateParent.TrimEnd('\') -ieq $distFull) -and ([System.IO.Path]::GetFileName($candidate) -ine [System.IO.Path]::GetFileName($FinalDir))) {
+                $backupFromMarker = $candidate
+                $markerResolved = $true
+            }
+        }
+    } catch {
+        $markerResolved = $false
+    }
+    if (-not $markerResolved) {
+        $hint = Get-ManualRecoveryInstructions -FinalDir $FinalDir -MarkerPath $MarkerPath -BackupDir ''
+        throw "The publication marker '$MarkerPath' is unreadable or does not name a backup directory directly under '$DistRoot'. $hint"
+    }
+
+    $finalExists = [System.IO.Directory]::Exists($FinalDir)
+    $backupExists = [System.IO.Directory]::Exists($backupFromMarker)
+    $finalValid = $false
+    $backupValid = $false
+    if ($finalExists) { $finalValid = Test-ReleaseTreeQuiet -Root $FinalDir }
+    if ($backupExists) { $backupValid = Test-ReleaseTreeQuiet -Root $backupFromMarker }
+
+    if (-not $finalExists) {
+        if ($backupExists -and $backupValid) {
+            [System.IO.Directory]::Move($backupFromMarker, $FinalDir)
+            Remove-Item -LiteralPath $MarkerPath -Force
+            Write-Warning "Interrupted publication recovered: restored the previous release from '$backupFromMarker' to '$FinalDir' and removed '$MarkerPath'."
+            return
+        }
+        $hint = Get-ManualRecoveryInstructions -FinalDir $FinalDir -MarkerPath $MarkerPath -BackupDir $backupFromMarker
+        if ($backupExists) {
+            throw "Interrupted publication left '$FinalDir' missing and the recorded backup '$backupFromMarker' is not a valid release tree. $hint"
+        }
+        throw "Interrupted publication left '$FinalDir' missing and the recorded backup '$backupFromMarker' does not exist. $hint"
+    }
+
+    if ($backupExists) {
+        if ($finalValid) {
+            try {
+                Remove-Item -LiteralPath $backupFromMarker -Recurse -Force -ErrorAction Stop
+            } catch {
+                Write-Warning "Could not remove stale backup '$backupFromMarker' during recovery: $($_.Exception.Message). Keeping '$MarkerPath' so a later run can retry."
+                return
+            }
+            Remove-Item -LiteralPath $MarkerPath -Force
+            Write-Warning "Kept the validated release at '$FinalDir'; removed stale backup '$backupFromMarker' and marker '$MarkerPath'."
+            return
+        }
+        if ($backupValid) {
+            try {
+                Remove-Item -LiteralPath $FinalDir -Recurse -Force -ErrorAction Stop
+            } catch {
+                $hint = Get-ManualRecoveryInstructions -FinalDir $FinalDir -MarkerPath $MarkerPath -BackupDir $backupFromMarker
+                throw "Could not remove the incomplete release '$FinalDir' while restoring backup '$backupFromMarker': $($_.Exception.Message). $hint"
+            }
+            try {
+                [System.IO.Directory]::Move($backupFromMarker, $FinalDir)
+            } catch {
+                $hint = Get-ManualRecoveryInstructions -FinalDir $FinalDir -MarkerPath $MarkerPath -BackupDir $backupFromMarker
+                throw "Could not restore backup '$backupFromMarker' to '$FinalDir': $($_.Exception.Message). $hint"
+            }
+            Remove-Item -LiteralPath $MarkerPath -Force
+            Write-Warning "Incomplete release at '$FinalDir' was replaced with the previous release from '$backupFromMarker'; removed '$MarkerPath'."
+            return
+        }
+        $hint = Get-ManualRecoveryInstructions -FinalDir $FinalDir -MarkerPath $MarkerPath -BackupDir $backupFromMarker
+        throw "Interrupted publication left neither '$FinalDir' nor backup '$backupFromMarker' as a valid release tree. $hint"
+    }
+
+    if ($finalValid) {
+        Remove-Item -LiteralPath $MarkerPath -Force
+        Write-Warning "Removed stale publication marker '$MarkerPath': '$FinalDir' is a valid release and backup '$backupFromMarker' no longer exists."
+        return
+    }
+    $hint = Get-ManualRecoveryInstructions -FinalDir $FinalDir -MarkerPath $MarkerPath -BackupDir $backupFromMarker
+    throw "Publication marker '$MarkerPath' references missing backup '$backupFromMarker' and '$FinalDir' is not a valid release tree. $hint"
+}
+
+# ---------------------------------------------------------------------------
+# 0. Recover an interrupted publication early, under the release lock
+# ---------------------------------------------------------------------------
+[System.IO.Directory]::CreateDirectory($DistRoot) | Out-Null
+$recoveryLockPath = Join-Path $DistRoot '.release.lock'
+$recoveryLock = $null
+try {
+    $recoveryLock = Enter-ReleaseLock -LockPath $recoveryLockPath
+    Invoke-PublishRecovery -DistRoot $DistRoot -FinalDir $DistDirFull -MarkerPath $PublishMarker
+} finally {
+    if ($recoveryLock) {
+        $recoveryLock.Dispose()
+    }
+}
+
 # ---------------------------------------------------------------------------
 # 1. Prerequisites
 # ---------------------------------------------------------------------------
@@ -202,14 +349,14 @@ Write-Ok 'prerequisites OK'
 # 2. Verify the bundled mpv version (0.41+ named-pipe isolation prerequisite)
 # ---------------------------------------------------------------------------
 Write-Step 'Verifying bundled mpv version (requires 0.41 or newer)'
-$mpvInfo = Get-MpvVersionInfo -ExePath $VendorMpv
-if ($null -eq $mpvInfo) {
+$vendorMpvInfo = Get-MpvVersionInfo -ExePath $VendorMpv
+if ($null -eq $vendorMpvInfo) {
     throw "Could not determine the version of $VendorMpv ('--version' failed or printed unexpected output). Re-run: powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1 -Force"
 }
-if (-not $mpvInfo.Supported) {
-    throw "vendor\mpv\mpv.exe is mpv $($mpvInfo.Full), but RusTidal requires mpv $($mpvInfo.Minimum) or newer (restricted named-pipe IPC). Run: powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1 -Force"
+if (-not $vendorMpvInfo.Supported) {
+    throw "vendor\mpv\mpv.exe is mpv $($vendorMpvInfo.Full), but RusTidal requires mpv $($vendorMpvInfo.Minimum) or newer (restricted named-pipe IPC). Run: powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1 -Force"
 }
-Write-Ok "mpv $($mpvInfo.Full) (>= $($mpvInfo.Minimum))"
+Write-Ok "vendor mpv $($vendorMpvInfo.Full) (>= $($vendorMpvInfo.Minimum); the staged copy is validated again)"
 
 # ---------------------------------------------------------------------------
 # 3. cargo build --release (single job unless CARGO_BUILD_JOBS is already set)
@@ -307,6 +454,7 @@ $stagingMpv = Join-Path $stagingDir 'mpv'
 $stagingLicenses = Join-Path $stagingDir 'licenses'
 $lockStream = $null
 $backupDir = $null
+$stagedMpvInfo = $null
 $rows = @()
 $totalBytes = [int64]0
 
@@ -333,12 +481,30 @@ try {
         Copy-Item -LiteralPath $copy.Source -Destination $copy.Destination -Force
     }
 
+    # Validate the exact staged copy (not the earlier vendor observation) and
+    # derive every VERSION.txt field from it; if vendor\mpv\mpv.exe changed while
+    # cargo was building, an unsupported/broken copy is rejected here and the
+    # release is not published.
+    Write-Step 'Validating staged mpv copy (requires 0.41 or newer)'
+    $stagedMpvPath = Join-Path $stagingMpv 'mpv.exe'
+    $stagedMpvInfo = Get-MpvVersionInfo -ExePath $stagedMpvPath
+    if ($null -eq $stagedMpvInfo) {
+        throw "Could not determine the version of the staged mpv '$stagedMpvPath' ('--version' failed or printed unexpected output). vendor\mpv\mpv.exe may have changed during the build; nothing was published. Re-run: powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1 -Force"
+    }
+    if (-not $stagedMpvInfo.Supported) {
+        throw "The staged mpv '$stagedMpvPath' is mpv $($stagedMpvInfo.Full), but RusTidal requires mpv $($stagedMpvInfo.Minimum) or newer (restricted named-pipe IPC). vendor\mpv\mpv.exe may have changed during the build; nothing was published. Run: powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1 -Force"
+    }
+    Write-Ok "staged mpv $($stagedMpvInfo.Full) (>= $($stagedMpvInfo.Minimum))"
+
     $versionLines = @(
-        "mpv version: $($mpvInfo.Full)",
-        "Minimum required by RusTidal: $($mpvInfo.Minimum)",
-        "Version header: $($mpvInfo.FirstLine)",
+        "mpv version: $($stagedMpvInfo.Full)",
+        "Minimum required by RusTidal: $($stagedMpvInfo.Minimum)",
+        "Version header: $($stagedMpvInfo.FirstLine)",
         "Binary: mpv\mpv.exe (separate executable; see licenses\mpv-Copyright.txt, licenses\GPL-2.0.txt and licenses\LGPL-2.1.txt)",
-        "Source: vendor\mpv\mpv.exe, fetched by scripts\fetch-mpv.ps1 (shinchiro/mpv-winbuild-cmake build)"
+        "Source: vendor\mpv\mpv.exe, fetched by scripts\fetch-mpv.ps1 (shinchiro/mpv-winbuild-cmake build)",
+        "Upstream mpv source: https://github.com/mpv-player/mpv (the suffix after -g in the version header identifies the commit)",
+        "Build recipe and dependency sources: https://github.com/shinchiro/mpv-winbuild-cmake",
+        "Corresponding source written offer (GPLv2 section 3(b), valid for at least 3 years): https://github.com/MaxiGP0/RusTidal-desktop/issues (see THIRD_PARTY_NOTICES.md)"
     )
     [System.IO.File]::WriteAllText((Join-Path $stagingMpv 'VERSION.txt'), (($versionLines -join "`n") + "`n"), $Utf8NoBom)
 
@@ -349,9 +515,24 @@ try {
     # dist\tidal-desktop is always replaced as one complete directory.
     $lockPath = Join-Path $DistRoot '.release.lock'
     $lockStream = Enter-ReleaseLock -LockPath $lockPath
+
+    # Re-check under the publication lock: another invocation could have been
+    # interrupted after our startup recovery and before we acquired this lock.
+    Invoke-PublishRecovery -DistRoot $DistRoot -FinalDir $DistDirFull -MarkerPath $PublishMarker
+
     if ([System.IO.Directory]::Exists($DistDirFull)) {
         $backupDir = Join-Path $DistRoot (".old-" + $runToken)
-        [System.IO.Directory]::Move($DistDirFull, $backupDir)
+        # Durable journal: record the backup path BEFORE moving the previous
+        # release aside so a crash between the two moves can be recovered.
+        [System.IO.File]::WriteAllText($PublishMarker, ($backupDir + "`n"), $Utf8NoBom)
+        try {
+            [System.IO.Directory]::Move($DistDirFull, $backupDir)
+        } catch {
+            if ((Test-Path -LiteralPath $PublishMarker -PathType Leaf) -and (Test-ReleaseTreeQuiet -Root $DistDirFull)) {
+                Remove-Item -LiteralPath $PublishMarker -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        }
     }
     try {
         [System.IO.Directory]::Move($stagingDir, $DistDirFull)
@@ -360,8 +541,11 @@ try {
             try {
                 [System.IO.Directory]::Move($backupDir, $DistDirFull)
                 $backupDir = $null
+                if (Test-Path -LiteralPath $PublishMarker -PathType Leaf) {
+                    Remove-Item -LiteralPath $PublishMarker -Force -ErrorAction SilentlyContinue
+                }
             } catch {
-                Write-Warning "Could not restore the previous dist\tidal-desktop from '$backupDir': $($_.Exception.Message)"
+                Write-Warning "Could not restore the previous dist\tidal-desktop from '$backupDir': $($_.Exception.Message). Re-run scripts\build-release.ps1 to recover automatically (marker: $PublishMarker)."
             }
         }
         throw
@@ -370,23 +554,32 @@ try {
     $backupDir = $null
     Assert-ReleaseTree -Root $DistDirFull
 
-    # Compute the listing while the lock is still held so it certifies this run.
+    # Compute the listing and finish backup cleanup while the lock is still
+    # held so the result certifies this run and recovery cannot race it.
     $distFiles = @(Get-ChildItem -LiteralPath $DistDirFull -Recurse -File | Sort-Object FullName)
     foreach ($file in $distFiles) {
         $relative = $file.FullName.Substring($DistDirFull.Length).TrimStart('\')
         $totalBytes += $file.Length
         $rows += [pscustomobject]@{ Relative = $relative; Size = (Format-Size $file.Length) }
     }
-    $lockStream.Dispose()
-    $lockStream = $null
-
+    $backupCleanupOk = $true
     if ($backupDirToRemove -and [System.IO.Directory]::Exists($backupDirToRemove)) {
         try {
-            Remove-Item -LiteralPath $backupDirToRemove -Recurse -Force
+            Remove-Item -LiteralPath $backupDirToRemove -Recurse -Force -ErrorAction Stop
         } catch {
-            Write-Warning "Release is ready, but the previous dist backup could not be removed: $backupDirToRemove ($($_.Exception.Message))"
+            $backupCleanupOk = $false
+            Write-Warning "Release is ready, but the previous dist backup could not be removed: $backupDirToRemove ($($_.Exception.Message)). Keeping '$PublishMarker' so a later run finishes the cleanup."
         }
     }
+    if ($backupCleanupOk -and (Test-Path -LiteralPath $PublishMarker -PathType Leaf)) {
+        try {
+            Remove-Item -LiteralPath $PublishMarker -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "Release is ready, but the publication marker could not be removed: $PublishMarker ($($_.Exception.Message))."
+        }
+    }
+    $lockStream.Dispose()
+    $lockStream = $null
 } finally {
     if ($lockStream) {
         $lockStream.Dispose()
@@ -408,7 +601,7 @@ $maxLen = 0
 foreach ($row in $rows) {
     if ($row.Relative.Length -gt $maxLen) { $maxLen = $row.Relative.Length }
 }
-Write-Host "    mpv packaged: $($mpvInfo.Full) (>= $($mpvInfo.Minimum))"
+Write-Host "    mpv packaged: $($stagedMpvInfo.Full) (>= $($stagedMpvInfo.Minimum))"
 Write-Host '    dist\tidal-desktop\'
 foreach ($row in $rows) {
     Write-Host ("      {0}  {1}" -f $row.Relative.PadRight($maxLen), $row.Size.PadLeft(10))
