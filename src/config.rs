@@ -147,6 +147,28 @@ pub enum SortKey {
     Artist,
 }
 
+/// Minimum persisted window inner size (logical points): 1024×680.
+pub const MIN_WINDOW_SIZE: [f32; 2] = [1024.0, 680.0];
+/// Window inner size used on first launch (no `prefs.window_size` yet).
+pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
+
+/// Clamps a window inner size to the supported minimum without imposing an
+/// upper bound. Non-finite or non-positive values fall back to the minimum so
+/// a corrupt `prefs.window_size` can never produce an unusable window.
+pub fn clamp_window_size(size: [f32; 2]) -> [f32; 2] {
+    let clamp_axis = |value: f32, minimum: f32| {
+        if value.is_finite() {
+            value.max(minimum)
+        } else {
+            minimum
+        }
+    };
+    [
+        clamp_axis(size[0], MIN_WINDOW_SIZE[0]),
+        clamp_axis(size[1], MIN_WINDOW_SIZE[1]),
+    ]
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SortsPrefs {
@@ -1713,6 +1735,25 @@ mod tests {
             "a delivered barrier reports it once"
         );
         drop(held);
+    }
+
+    #[test]
+    fn clamp_window_size_enforces_minimum() {
+        assert_eq!(MIN_WINDOW_SIZE, [1024.0, 680.0]);
+        assert_eq!(DEFAULT_WINDOW_SIZE, [1280.0, 800.0]);
+        assert_eq!(clamp_window_size([500.0, 300.0]), MIN_WINDOW_SIZE);
+        assert_eq!(clamp_window_size([1024.0, 680.0]), [1024.0, 680.0]);
+        assert_eq!(clamp_window_size([1600.0, 900.0]), [1600.0, 900.0]);
+        assert_eq!(clamp_window_size([0.0, -10.0]), MIN_WINDOW_SIZE);
+        assert_eq!(
+            clamp_window_size([f32::NAN, f32::INFINITY]),
+            MIN_WINDOW_SIZE
+        );
+        assert_eq!(
+            clamp_window_size([f32::NEG_INFINITY, 5000.0]),
+            [1024.0, 5000.0]
+        );
+        assert_eq!(clamp_window_size([f32::MAX, 700.0]), [f32::MAX, 700.0]);
     }
 
     #[test]

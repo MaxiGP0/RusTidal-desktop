@@ -18,7 +18,7 @@ use crate::config::{
     self, Config, ConfigWriter, CredentialBinding, Paths, QualityPref, RepeatMode, RightPanelTab,
     SortKey, WriteOutcome,
 };
-use crate::covers::CoverCache;
+use crate::covers::{CoverCache, CoverSize};
 use crate::downloads::store::{DownloadEntry, DownloadIndex, file_identity};
 use crate::downloads::worker::{
     DownloadCmd, DownloadEvent, DownloadHandle, DownloadJobState, DownloadSettings,
@@ -26,6 +26,7 @@ use crate::downloads::worker::{
 };
 use crate::i18n::{self, Language, LanguagePref};
 use crate::lyrics::{self, ParsedLyrics};
+use crate::media_controls::{self, MediaCmd, MediaControlEvent, MediaPlaybackState};
 use crate::player::{self, PlaySource, PlayerCmd, PlayerEvent, PlayerHandle};
 use crate::queue::{NextAction, PeekNext, Queue, QueueTrack, RemoveResult};
 use crate::search::{SEARCH_MIN_CHARS, SearchState, TabState};
@@ -712,6 +713,11 @@ pub struct PlaybackUi {
     /// True once the watchdog already issued its single explicit retry for the
     /// current awaited lifecycle (prevents retry loops).
     pub watchdog_retried: bool,
+    /// OS media `Pause` requested while the current attempt is still loading /
+    /// awaiting start. The first `Started` keeps the start and applies an
+    /// absolute `SetPaused(true)` (entering `Paused`); OS media `Play` cancels
+    /// it. Reset on every new track/replay/stop lifecycle.
+    pub pause_pending: bool,
 }
 
 impl Default for PlaybackUi {
@@ -738,6 +744,87 @@ impl Default for PlaybackUi {
             prefetched_attempt: 0,
             awaiting_since: None,
             watchdog_retried: false,
+            pause_pending: false,
+        }
+    }
+}
+
+/// Keyboard shortcuts handled by the app before any UI is painted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutAction {
+    /// `Space`: toggle play/pause while no text input owns the keyboard.
+    TogglePlayPause,
+    /// `Ctrl+Left`: previous track (global, also while typing).
+    Previous,
+    /// `Ctrl+Right`: next track (global, also while typing).
+    Next,
+    /// `Ctrl+F`: open Search and request focus (global; session-gated on use).
+    OpenSearch,
+    /// `Ctrl+Q`: close the app.
+    Quit,
+    /// `Esc`: dismiss the topmost modal, else clear the pending Search focus.
+    Escape,
+}
+
+impl ShortcutAction {
+    /// Global chords stay active while typing; text-affecting keys do not.
+    pub fn is_global(self) -> bool {
+        matches!(
+            self,
+            ShortcutAction::Previous
+                | ShortcutAction::Next
+                | ShortcutAction::OpenSearch
+                | ShortcutAction::Quit
+        )
+    }
+}
+
+/// Pure shortcut gate: while a text input is focused only global chords are
+/// allowed, so Space/Escape/arrows keep reaching Search and other text fields.
+pub fn shortcut_allowed(text_focused: bool, action: ShortcutAction) -> bool {
+    !text_focused || action.is_global()
+}
+
+/// Maximum difference (in logical points) between two captured window sizes
+/// still considered the same size (absorbs fractional DPI rounding).
+const WINDOW_SIZE_EPSILON: f32 = 0.5;
+
+/// Metadata last pushed to the OS media controls (used to suppress duplicate
+/// `MediaCmd::NowPlaying` updates for the same track/metadata).
+#[derive(Clone, Debug, PartialEq)]
+struct SentMediaTrack {
+    id: u64,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    cover_url: Option<String>,
+    duration: Option<Duration>,
+}
+
+/// Last media state acknowledged by the media-controls channel.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SentMediaState {
+    track: Option<SentMediaTrack>,
+    playback: Option<MediaPlaybackState>,
+}
+
+/// Exit position captured before stopping the player, tied to the track it was
+/// captured for. If a queued error advances the queue during shutdown, the
+/// frozen value is ignored for the new entry instead of being saved beside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrozenExitPosition {
+    track_id: Option<u64>,
+    position_secs: f64,
+}
+
+/// OS playback state mapping: only Playing/Paused are distinct; Stopped,
+/// Loading and Error all mirror as Stopped.
+fn media_playback_state(status: &PlaybackStatus) -> MediaPlaybackState {
+    match status {
+        PlaybackStatus::Playing => MediaPlaybackState::Playing,
+        PlaybackStatus::Paused => MediaPlaybackState::Paused,
+        PlaybackStatus::Stopped | PlaybackStatus::Loading | PlaybackStatus::Error(_) => {
+            MediaPlaybackState::Stopped
         }
     }
 }
@@ -1015,8 +1102,7 @@ pub struct App {
     artist_requests: Option<ArtistRequests>,
     /// Search view state: query text, active tab and per-tab paginated results.
     pub search: SearchState,
-    /// Current active request id per search tab, in [`SEARCH_TABS`] order
-    /// (Tracks, Albums, Artists, Playlists). Responses from superseded ids
+    /// Current active request id per search tab, in [`SEARCH_TABS`] order    /// (Tracks, Albums, Artists, Playlists). Responses from superseded ids
     /// are ignored so abandoned/replaced requests can never settle newer
     /// state.
     search_active: [Option<RequestId>; 4],
@@ -1043,6 +1129,32 @@ pub struct App {
     /// Fresh login finished before `/sessions` supplied the account id; wait
     /// for a same-generation metadata update to retry owner-scoped restore.
     session_restore_awaiting_owner: bool,
+    /// Last normal window inner size observed (logical points), used to detect
+    /// real resizes and persist `prefs.window_size` without per-frame writes.
+    last_window_size: Option<[f32; 2]>,
+    /// Restored window size pending to be applied once on the first frame.
+    pending_window_size: Option<[f32; 2]>,
+    /// OS media-controls command sender; `None` in tests and once unavailable.
+    media_cmds: Option<std::sync::mpsc::Sender<MediaCmd>>,
+    /// OS media-controls event receiver polled each frame; `None` in tests.
+    media_events: Option<UnboundedReceiver<MediaControlEvent>>,
+    /// Last metadata/playback state acknowledged by the media-controls thread.
+    media_sent: SentMediaState,
+    /// True once `graceful_shutdown` ran so `on_exit` + `Drop` are idempotent.
+    shutdown_done: bool,
+    /// Whether egui owned the keyboard (a widget was focused) at the end of
+    /// the previous UI frame. egui 0.38 clears focus in `begin_pass` when
+    /// Escape is pressed, so the shortcut gate needs this to avoid stealing
+    /// Escape from a text field/modal that was focused when Escape arrived.
+    text_focused_last_frame: bool,
+    /// Prepared neutral placeholder `file://` thumbnail shown by the OS media
+    /// controls when a track has no cached artwork (or its cover is remote).
+    neutral_media_cover: Option<String>,
+    /// Test-only hook invoked at the exit-position capture boundary (right
+    /// before the player is stopped), so shutdown tests can assert against the
+    /// exact frozen value without sampling it earlier.
+    #[cfg(test)]
+    exit_capture_hook: Option<Box<dyn Fn(FrozenExitPosition)>>,
 }
 
 const FIRST_REQUEST_ID: RequestId = 1;
@@ -1184,6 +1296,22 @@ fn initial_session_state(config: &Config, now: DateTime<Utc>) -> (bool, bool) {
     )
 }
 
+/// Native main-window handle for the media-controls thread. Windows SMTC
+/// requires an HWND; other platforms ignore it.
+#[cfg(target_os = "windows")]
+fn main_window_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => Some(handle.hwnd.get() as isize),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn main_window_hwnd(_cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    None
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         ui::theme::apply(&cc.egui_ctx);
@@ -1204,6 +1332,28 @@ impl App {
             config.prefs.volume
         } else {
             80
+        };
+        // Window persistence: clamp any saved size once and use it both as the
+        // restored size (applied on the first frame) and as the baseline for
+        // change detection.
+        let window_size = config.prefs.window_size.map(config::clamp_window_size);
+        config.prefs.window_size = window_size;
+        // OS media controls (SMTC) need the main window HWND on Windows; the
+        // handle comes from the eframe creation context and is passed to the
+        // dedicated media-controls thread.
+        if let Some(hwnd) = main_window_hwnd(cc) {
+            media_controls::register_window_handle(&cc.egui_ctx, hwnd);
+        }
+        let (media_cmds, media_events) = media_controls::spawn_media_controls(cc.egui_ctx.clone());
+        let neutral_media_cover = match media_controls::prepare_neutral_artwork_url() {
+            Ok(url) => Some(url),
+            Err(err) => {
+                tracing::warn!(
+                    reason = %err,
+                    "no se pudo preparar la portada neutra de los controles multimedia"
+                );
+                None
+            }
         };
         let (api, api_rx) = spawn_api_worker(config.clone(), cc.egui_ctx.clone());
         let config_writer = ConfigWriter::spawn(paths.clone());
@@ -1317,6 +1467,16 @@ impl App {
             library_load_rev: [0; 4],
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
+            last_window_size: window_size,
+            pending_window_size: window_size,
+            media_cmds: Some(media_cmds),
+            media_events: Some(media_events),
+            media_sent: SentMediaState::default(),
+            shutdown_done: false,
+            text_focused_last_frame: false,
+            neutral_media_cover,
+            #[cfg(test)]
+            exit_capture_hook: None,
         };
         if app.queue.current().is_some() {
             // The downloads worker loads the index asynchronously and emits its
@@ -1353,6 +1513,8 @@ impl App {
         } else {
             80
         };
+        let window_size = config.prefs.window_size.map(config::clamp_window_size);
+        config.prefs.window_size = window_size;
         let covers = CoverCache::new_for_tests(paths.covers_dir(), egui::Context::default());
         let (player, _player_cmds, _player_tx, player_rx) = PlayerHandle::test_pair();
         let mut app = Self {
@@ -1442,6 +1604,16 @@ impl App {
             library_load_rev: [0; 4],
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
+            last_window_size: window_size,
+            pending_window_size: window_size,
+            media_cmds: None,
+            media_events: None,
+            media_sent: SentMediaState::default(),
+            shutdown_done: false,
+            text_focused_last_frame: false,
+            neutral_media_cover: None,
+            #[cfg(test)]
+            exit_capture_hook: None,
         };
         app.startup_lyrics_deferred = false;
         app.request_lyrics_for_current();
@@ -6374,6 +6546,7 @@ impl App {
     fn fail_player_dispatch(&mut self) {
         self.radio_confirm_attempt = None;
         self.clear_awaiting_start();
+        self.playback.pause_pending = false;
         self.playback.play_request = None;
         self.playback.quality = None;
         self.playback.current_source = None;
@@ -6494,6 +6667,9 @@ impl App {
         self.last_session_save = Instant::now();
         self.session_restore_retry_at = None;
         self.session_restore_awaiting_owner = false;
+        // Withdrawing playback (sign-out, expiry, failed login) clears the OS
+        // media controls immediately and resets the sent-state cache.
+        self.sync_media_controls();
     }
 
     /// Closes the NeedStream gate immediately and queues
@@ -6761,6 +6937,7 @@ impl App {
         }
         self.playback.play_request = None;
         self.clear_prefetch();
+        self.playback.pause_pending = false;
         self.playback.track = Some(track.clone());
         self.mark_session_dirty();
         self.playback.status = PlaybackStatus::Loading;
@@ -6945,6 +7122,9 @@ impl App {
         match self.playback.status {
             PlaybackStatus::Playing | PlaybackStatus::Paused => {
                 if self.playback.current_source.is_some() {
+                    // An explicit toggle supersedes any pending media-pause
+                    // intent from the current pending start.
+                    self.playback.pause_pending = false;
                     self.send_player(PlayerCmd::TogglePause);
                 } else if let Some(track) = self.queue.current().cloned() {
                     self.radio_intent = None;
@@ -7315,7 +7495,14 @@ impl App {
     /// sessions and never exceeds the shutdown budget. An explicit removal that
     /// emptied playback (`session_empty_save_pending`) writes the empty snapshot
     /// so the next launch does not restore removed tracks.
-    fn save_session_on_exit(&mut self, deadline: Instant) {
+    ///
+    /// `frozen_exit` is the exit position captured before the player was
+    /// stopped together with the track it belongs to, so shutdown waits never
+    /// advance the saved resume point. It is only used while the current track
+    /// is still the captured one: if a queued response advances the queue
+    /// during shutdown, the new entry is saved with its own `session_position()`
+    /// (including any pending `resume_at`).
+    fn save_session_on_exit(&mut self, deadline: Instant, frozen_exit: Option<FrozenExitPosition>) {
         if !self.session_dirty && !self.session_empty_save_pending {
             return;
         }
@@ -7329,9 +7516,22 @@ impl App {
             self.session_dirty = false;
             return;
         }
+        let current_track_id = self.current_playback_track_id();
+        let position_secs = if empty {
+            0.0
+        } else {
+            match frozen_exit {
+                Some(frozen)
+                    if frozen.track_id.is_some() && frozen.track_id == current_track_id =>
+                {
+                    frozen.position_secs
+                }
+                _ => self.session_position(),
+            }
+        };
         let session = SessionFile {
             queue: self.queue.snapshot(),
-            position_secs: if empty { 0.0 } else { self.session_position() },
+            position_secs,
             owner_user_id: Some(owner),
         };
         match session::save_session_until(&self.paths, &session, deadline) {
@@ -7442,6 +7642,7 @@ impl App {
         let resume = self.playback.resume_at;
         let frozen = resume.unwrap_or_else(|| self.current_position());
         self.clear_awaiting_start();
+        self.playback.pause_pending = false;
         self.playback.play_request = None;
         self.clear_prefetch();
         self.playback.current_source = None;
@@ -7651,6 +7852,19 @@ impl App {
             }
             // Task 17 hooks the lyrics request for the now-playing track here.
             self.update_prefetch();
+            // A media Pause requested while this attempt was loading/awaiting
+            // start is applied now: keep the confirmed start, send the absolute
+            // pause command and enter Paused coherently (the worker's later
+            // Paused(true) event is accepted idempotently).
+            if self.playback.pause_pending {
+                self.playback.pause_pending = false;
+                self.send_player(PlayerCmd::SetPaused(true));
+                let current = self.current_position();
+                self.playback.position_base = current;
+                self.playback.position_at = None;
+                self.playback.status = PlaybackStatus::Paused;
+                self.mark_session_dirty();
+            }
             return;
         }
         // No start pending: only a media-error recovery where mpv auto-advanced
@@ -7720,6 +7934,7 @@ impl App {
         self.radio_confirm_attempt = None;
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
         self.playback.watchdog_retried = false;
+        self.playback.pause_pending = false;
         self.playback.track = Some(track.clone());
         // Adopt the exact source+quality snapshot that was submitted to mpv
         // with `SetNext`. Never re-read the downloads index here: a download
@@ -7848,6 +8063,7 @@ impl App {
         self.playback.quality = None;
         self.playback.current_source = None;
         self.clear_awaiting_start();
+        self.playback.pause_pending = false;
         let action = on_stream_failure(&mut self.queue, &mut self.playback.consecutive_failures);
         match action {
             // The failed attempt never dispatched a Play to mpv (the previous
@@ -7881,6 +8097,7 @@ impl App {
         self.playback.resume_at = None;
         self.playback.consecutive_failures = 0;
         self.playback.play_request = None;
+        self.playback.pause_pending = false;
         self.clear_prefetch();
         self.mark_session_dirty();
     }
@@ -7928,6 +8145,7 @@ impl App {
         if let Some(source) = self.playback.current_source.clone() {
             self.playback.attempt = self.playback.attempt.wrapping_add(1);
             self.clear_awaiting_start();
+            self.playback.pause_pending = false;
             if retire_current {
                 self.send_player(PlayerCmd::Stop);
                 self.send_player(PlayerCmd::ClearNext);
@@ -7955,6 +8173,7 @@ impl App {
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
         self.clear_awaiting_start();
+        self.playback.pause_pending = false;
         self.playback.status = PlaybackStatus::Stopped;
         self.playback.position_base = 0.0;
         self.playback.position_at = None;
@@ -8782,20 +9001,557 @@ impl App {
         self.login = LoginUiState::Failed(i18n::strings(self.lang).login_save_failed.to_owned());
     }
 
-    /// Graceful shutdown ordering:
-    /// 1. stop/ack the worker (its command loop stops, flushes queued token
+    // -----------------------------------------------------------------
+    // OS media controls (Task 21: Windows SMTC / media keys)
+    // -----------------------------------------------------------------
+
+    /// Test-only: installs an in-memory media channel pair so headless tests
+    /// can observe [`MediaCmd`]s and inject [`MediaControlEvent`]s without
+    /// spawning the real OS media-controls thread.
+    #[cfg(test)]
+    pub(crate) fn install_test_media(
+        &mut self,
+    ) -> (
+        std::sync::mpsc::Receiver<MediaCmd>,
+        tokio::sync::mpsc::UnboundedSender<MediaControlEvent>,
+    ) {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+        self.media_cmds = Some(cmd_tx);
+        self.media_events = Some(event_rx);
+        self.media_sent = SentMediaState::default();
+        (cmd_rx, event_tx)
+    }
+
+    /// Sends one command to the media-controls thread. A closed channel means
+    /// the thread already exited (unsupported platform or SMTC failure); the
+    /// dead sender is dropped so later syncs become no-ops.
+    fn send_media_cmd(&mut self, cmd: MediaCmd) -> bool {
+        let Some(tx) = self.media_cmds.as_ref() else {
+            return false;
+        };
+        if tx.send(cmd).is_ok() {
+            return true;
+        }
+        tracing::debug!("canal de controles multimedia cerrado; se descarta el comando");
+        self.media_cmds = None;
+        false
+    }
+
+    /// Local `file://` artwork URL for `cover` (a TIDAL image id or full URL):
+    /// 1. an existing controlled CoverCache file (640 px `Large` first, then
+    ///    `Thumb`) is served as `file://`; the remote URL is never handed to the
+    ///    OS media worker;
+    /// 2. otherwise, only for a usable signed-in online session, the
+    ///    controlled CoverCache is asked to fetch it (`covers.get`: allowlist,
+    ///    redirect checks and cooldowns live in the cache worker); the local
+    ///    file URL is picked up by a later sync once the download publishes;
+    /// 3. signed-out or offline sessions are cached-only and never queue a
+    ///    fetch;
+    /// 4. no cached file -> `None` (caller falls back to the neutral
+    ///    placeholder thumbnail).
+    fn media_cover_url(&self, cover: &str) -> Option<String> {
+        let cover = cover.trim();
+        if cover.is_empty() {
+            return None;
+        }
+        let cached = self
+            .covers
+            .get_cached(cover, CoverSize::Large)
+            .or_else(|| self.covers.get_cached(cover, CoverSize::Thumb));
+        if let Some(path) = cached.filter(|path| media_controls::is_existing_file(path)) {
+            return Some(media_controls::file_url_for_path(&path));
+        }
+        if self.session_usable() && !self.offline {
+            return self
+                .covers
+                .get(cover, CoverSize::Large)
+                .filter(|path| media_controls::is_existing_file(path))
+                .map(|path| media_controls::file_url_for_path(&path));
+        }
+        None
+    }
+
+    /// Snapshot of the OS-facing metadata for `track`: local `file://` artwork
+    /// (cached CoverCache file or the neutral placeholder) or `None` when no
+    /// local placeholder could be prepared; duration only when positive; title/
+    /// artist/album as owned strings (missing ones are sent as empty strings so
+    /// stale SMTC text is blanked). Remote `http(s)` artwork URLs are never
+    /// included: the OS worker must not become an uncontrolled artwork fetcher,
+    /// especially while signed out or offline.
+    fn media_track_snapshot(&self, track: &QueueTrack) -> SentMediaTrack {
+        let cover_url = track
+            .cover
+            .as_deref()
+            .and_then(|cover| self.media_cover_url(cover))
+            .or_else(|| self.neutral_media_cover.clone());
+        SentMediaTrack {
+            id: track.id,
+            title: Some(track.title.clone()),
+            artist: Some(track.artists.clone()),
+            album: Some(track.album.clone()),
+            cover_url,
+            duration: (track.duration > 0).then(|| Duration::from_secs(u64::from(track.duration))),
+        }
+    }
+
+    /// Pushes metadata/playback changes to the OS media controls, sending only
+    /// what changed since the last acknowledged command:
+    /// - current track changed, or its controlled local artwork became cached
+    ///   -> `NowPlaying` (title, artists, album, local `file://` cover URL or
+    ///   neutral placeholder, duration when positive);
+    /// - mapped playback state changed -> `Playback(Playing|Paused|Stopped)`;
+    /// - no current track (empty queue / sign-out / withdrawn playback) ->
+    ///   `Clear` and the cached sent state is reset.
+    ///
+    /// Channel acceptance only deduplicates commands; the media worker owns
+    /// retrying failed platform applications from its latest desired state.
+    /// `Loading` and `Error` mirror as `Stopped` while keeping the current
+    /// track's metadata visible until another track replaces it or playback is
+    /// cleared. Called at frame boundaries (after events and after UI) so every
+    /// transition path is covered without per-event hooks.
+    pub(crate) fn sync_media_controls(&mut self) {
+        if self.media_cmds.is_none() {
+            return;
+        }
+        let current = self
+            .playback
+            .track
+            .clone()
+            .or_else(|| self.queue.current().cloned());
+        match current {
+            Some(track) => {
+                let snapshot = self.media_track_snapshot(&track);
+                if self.media_sent.track.as_ref() != Some(&snapshot) {
+                    let cmd = MediaCmd::NowPlaying {
+                        title: snapshot.title.clone(),
+                        artist: snapshot.artist.clone(),
+                        album: snapshot.album.clone(),
+                        cover_url: snapshot.cover_url.clone(),
+                        duration: snapshot.duration,
+                    };
+                    if self.send_media_cmd(cmd) {
+                        self.media_sent.track = Some(snapshot);
+                    }
+                }
+                let playback = media_playback_state(&self.playback.status);
+                if self.media_sent.playback != Some(playback)
+                    && self.send_media_cmd(MediaCmd::Playback(playback))
+                {
+                    self.media_sent.playback = Some(playback);
+                }
+            }
+            None => {
+                if (self.media_sent.track.is_some() || self.media_sent.playback.is_some())
+                    && self.send_media_cmd(MediaCmd::Clear)
+                {
+                    self.media_sent = SentMediaState::default();
+                }
+            }
+        }
+    }
+
+    /// Non-blocking drain of OS media-control events queued since the last
+    /// frame. A closed event channel (media thread exited) is dropped.
+    pub fn poll_media_events(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = self.media_events.as_mut() {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.media_events = None;
+        }
+        for event in events {
+            self.handle_media_event(event);
+        }
+    }
+
+    /// True when a transport key has something to act on. Prevents OS media
+    /// keys from touching an empty, Login or signed-out player.
+    fn has_media_target(&self) -> bool {
+        !self.queue.is_empty() || self.playback.track.is_some()
+    }
+
+    /// True when the player worker owns a confirmed live mpv session for the
+    /// current track (`Started` received and no start confirmation pending).
+    /// Only then do absolute `SetPaused(true/false)` commands address a real
+    /// mpv session; `Loading`/`Stopped`/`Error` and restored paused tracks
+    /// without a source keep using the start/retry path.
+    fn media_live_playback(&self) -> bool {
+        self.playback.current_source.is_some()
+            && !self.playback.awaiting_start
+            && matches!(
+                self.playback.status,
+                PlaybackStatus::Playing | PlaybackStatus::Paused
+            )
+    }
+
+    /// Applies one OS media-control event. With no queue and no current track
+    /// every event is inert, so Login / signed-out states never resurrect
+    /// playback. Offline/downloaded playback (which may run signed out) is a
+    /// real target once a track exists.
+    ///
+    /// For a confirmed live mpv session, `Play`/`Pause` send absolute
+    /// `PlayerCmd::SetPaused(false/true)` (idempotent, never derived from the
+    /// last reported status), so rapid OS events such as two `Pause`s or
+    /// `Play` then `Pause` before a worker reply cannot toggle twice or be
+    /// dropped against a stale status. During a pending start:
+    /// - `Loading` (resolving or Play dispatched, awaiting `Started`): `Pause`
+    ///   records `pause_pending` without dropping the start; the first
+    ///   `Started` sends `SetPaused(true)` and enters `Paused`;
+    /// - gapless adoption (`awaiting_start` while `Playing`): `Pause` records
+    ///   the intent and sends absolute `SetPaused(true)` immediately (never
+    ///   `TogglePause`), and the first `Started` keeps the track paused;
+    /// - `Play` clears any pending pause; it sends absolute `SetPaused(false)`
+    ///   for a live or awaiting-start source, or falls back to the existing
+    ///   start/retry path when no live source exists.
+    pub fn handle_media_event(&mut self, event: MediaControlEvent) {
+        if !self.has_media_target() {
+            return;
+        }
+        match event {
+            MediaControlEvent::Play => {
+                self.playback.pause_pending = false;
+                if self.media_live_playback() {
+                    self.send_player(PlayerCmd::SetPaused(false));
+                } else if self.playback.awaiting_start
+                    && self.playback.status == PlaybackStatus::Playing
+                    && self.playback.current_source.is_some()
+                {
+                    // Gapless adoption waiting for its Started confirmation:
+                    // absolute resume cancels any pause already sent to mpv.
+                    self.send_player(PlayerCmd::SetPaused(false));
+                } else if self.playback.status != PlaybackStatus::Playing {
+                    // Loading continues its pending start without pause; a
+                    // restored/stopped/failed track resolves and starts here.
+                    self.toggle_play_pause();
+                }
+            }
+            MediaControlEvent::Pause => {
+                if self.media_live_playback() {
+                    self.send_player(PlayerCmd::SetPaused(true));
+                } else if self.playback.status == PlaybackStatus::Loading {
+                    // Stream still resolving or Play dispatched awaiting
+                    // Started: keep the pending start, apply pause on Started.
+                    self.playback.pause_pending = true;
+                } else if self.playback.awaiting_start
+                    && self.playback.status == PlaybackStatus::Playing
+                    && self.playback.current_source.is_some()
+                {
+                    // Gapless adoption is already playing in mpv while its
+                    // Started confirmation is pending: absolute pause now and
+                    // re-apply it when Started confirms the attempt so the
+                    // Playing state cannot overwrite the pause.
+                    self.playback.pause_pending = true;
+                    self.send_player(PlayerCmd::SetPaused(true));
+                } else if self.playback.status == PlaybackStatus::Playing {
+                    // Legacy fallback (Playing without a live source).
+                    self.toggle_play_pause();
+                }
+            }
+            MediaControlEvent::Toggle => self.toggle_play_pause(),
+            MediaControlEvent::Next => self.next_manual(),
+            MediaControlEvent::Previous => self.previous_manual(),
+            MediaControlEvent::Stop => self.stop_playback_internal(),
+            MediaControlEvent::SeekBy(secs) => {
+                if self.playback.track.is_some() {
+                    let target = self.current_position() + secs as f64;
+                    self.seek_to(target);
+                }
+            }
+        }
+        self.sync_media_controls();
+    }
+
+    /// Stops the media-controls thread: queues `Shutdown`, closes the command
+    /// channel and forgets the event receiver/cached state. Non-blocking.
+    fn shutdown_media_controls(&mut self) {
+        if let Some(tx) = self.media_cmds.take() {
+            let _ = tx.send(MediaCmd::Shutdown);
+            // Dropping `tx` closes the channel even if the thread was busy.
+        }
+        self.media_events = None;
+        self.media_sent = SentMediaState::default();
+    }
+
+    // -----------------------------------------------------------------
+    // Shortcuts (Task 21)
+    // -----------------------------------------------------------------
+
+    /// Maps a pressed key + modifiers to the shortcut it triggers. Ctrl (or
+    /// egui's logical `command`, which equals Ctrl on Windows) selects the
+    /// global chords; plain keys only match Space/Escape without Alt.
+    fn shortcut_for_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<ShortcutAction> {
+        if modifiers.ctrl || modifiers.command {
+            return match key {
+                egui::Key::ArrowLeft => Some(ShortcutAction::Previous),
+                egui::Key::ArrowRight => Some(ShortcutAction::Next),
+                egui::Key::F => Some(ShortcutAction::OpenSearch),
+                egui::Key::Q => Some(ShortcutAction::Quit),
+                _ => None,
+            };
+        }
+        if modifiers.alt {
+            return None;
+        }
+        match key {
+            egui::Key::Space => Some(ShortcutAction::TogglePlayPause),
+            egui::Key::Escape => Some(ShortcutAction::Escape),
+            _ => None,
+        }
+    }
+
+    /// Remembers whether egui owns the keyboard at the end of a UI frame. Must
+    /// be called after all widgets rendered: on the next frame, pressing Escape
+    /// makes egui clear focus during `begin_pass` before `handle_shortcuts`
+    /// runs, so the previous frame's state is what proves a text field/modal
+    /// owned Escape and must receive it unconsumed.
+    pub(crate) fn remember_text_focus(&mut self, ctx: &egui::Context) {
+        self.text_focused_last_frame = ctx.egui_wants_keyboard_input();
+    }
+
+    /// Handles keyboard shortcuts before any UI is painted. While a text input
+    /// owns the keyboard, text-affecting keys (Space/Escape) are skipped and
+    /// left in the event stream so Search and other text fields keep them;
+    /// global chords (Ctrl+Left/Right/F/Q) still work. Handled shortcuts are
+    /// consumed so focused widgets never react twice, and key-repeat events
+    /// are consumed but ignored.
+    ///
+    /// Escape is special: egui popups/context menus (`Popup::menu`), DragValue
+    /// and label selection close themselves by observing `key_pressed(Escape)`
+    /// during the UI pass. Escape is therefore only removed from the stream
+    /// when [`App::handle_escape`] actually closed an app surface (modal,
+    /// confirm, picker or pending Search focus); otherwise it stays in
+    /// `input.events` and reaches egui.
+    pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let text_focused = ctx.egui_wants_keyboard_input() || self.text_focused_last_frame;
+        let mut hits: Vec<(ShortcutAction, bool)> = Vec::new();
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    repeat,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let Some(action) = Self::shortcut_for_key(*key, *modifiers) else {
+                    return true;
+                };
+                if !shortcut_allowed(text_focused, action) {
+                    return true;
+                }
+                hits.push((action, *repeat));
+                // Unhandled Escape must remain visible to egui surfaces; it is
+                // removed below only if `handle_escape` actually handles it.
+                action == ShortcutAction::Escape
+            });
+        });
+        let triggered = |wanted: ShortcutAction| {
+            hits.iter()
+                .any(|(action, repeat)| *action == wanted && !*repeat)
+        };
+        // Global chords first (also available while typing).
+        if triggered(ShortcutAction::Quit) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if triggered(ShortcutAction::OpenSearch) {
+            self.handle_search_shortcut(true);
+        }
+        if triggered(ShortcutAction::Previous) && self.has_media_target() {
+            self.previous_manual();
+        }
+        if triggered(ShortcutAction::Next) && self.has_media_target() {
+            self.next_manual();
+        }
+        if triggered(ShortcutAction::TogglePlayPause) && self.has_media_target() {
+            self.toggle_play_pause();
+        }
+        if triggered(ShortcutAction::Escape) && self.handle_escape() {
+            // An app modal/confirm/picker or pending Search focus consumed
+            // Escape: remove the press from the stream so egui popups and
+            // widgets cannot react to the same key press a second time.
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Escape,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if Self::shortcut_for_key(egui::Key::Escape, *modifiers)
+                            == Some(ShortcutAction::Escape)
+                    )
+                });
+            });
+        }
+        // If `handle_escape` returned false, the Escape press stays in
+        // `input.events` so egui menus/popups/editing widgets close themselves.
+    }
+
+    /// Escape while no text input is focused: closes the topmost modal/confirm
+    /// in overlay order (sign-out confirm, download removal confirm, playlist
+    /// delete/rename/create dialogs, add-to-playlist picker), else clears a
+    /// pending Search focus request. Returns true when something was closed.
+    pub fn handle_escape(&mut self) -> bool {
+        if self.settings.confirm_sign_out {
+            self.settings.confirm_sign_out = false;
+            return true;
+        }
+        if self.downloads.pending_removal.is_some() {
+            self.cancel_remove_download();
+            return true;
+        }
+        if self.playlist_dialogs.delete.is_some() {
+            self.close_delete_playlist_dialog();
+            return true;
+        }
+        if self.playlist_dialogs.rename.is_some() {
+            self.close_rename_playlist_dialog();
+            return true;
+        }
+        if self.playlist_dialogs.create_open {
+            self.close_create_playlist_dialog();
+            return true;
+        }
+        if self.playlist_picker.open {
+            self.close_playlist_picker();
+            return true;
+        }
+        if self.search.focused {
+            self.search.focused = false;
+            return true;
+        }
+        false
+    }
+
+    // -----------------------------------------------------------------
+    // Window size persistence (Task 21)
+    // -----------------------------------------------------------------
+
+    /// Applies a restored window size once on the first frame, then tracks the
+    /// real inner size: real changes are clamped to the minimum and persisted
+    /// through `prefs.window_size` (ordered conditional config writer). Frames
+    /// while minimized, maximized or fullscreen are ignored so the normal
+    /// window size survives; non-positive/non-finite rects are ignored too.
+    pub fn capture_window_size(&mut self, ctx: &egui::Context) {
+        if let Some(size) = self.pending_window_size.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                size[0], size[1],
+            )));
+            // Do not capture before the requested resize lands; the next frame
+            // reports the real inner rect.
+            return;
+        }
+        let (rect, skip) = ctx.input(|input| {
+            let viewport = input.viewport();
+            let skip = viewport.maximized == Some(true)
+                || viewport.minimized == Some(true)
+                || viewport.fullscreen == Some(true);
+            (viewport.inner_rect, skip)
+        });
+        if skip {
+            return;
+        }
+        let Some(rect) = rect else {
+            return;
+        };
+        let size = [rect.width(), rect.height()];
+        if !size[0].is_finite() || !size[1].is_finite() || size[0] <= 0.0 || size[1] <= 0.0 {
+            return;
+        }
+        let clamped = config::clamp_window_size(size);
+        let changed = match self.last_window_size {
+            Some(last) => {
+                (last[0] - clamped[0]).abs() > WINDOW_SIZE_EPSILON
+                    || (last[1] - clamped[1]).abs() > WINDOW_SIZE_EPSILON
+            }
+            None => true,
+        };
+        if !changed {
+            return;
+        }
+        self.last_window_size = Some(clamped);
+        if self.config.prefs.window_size != Some(clamped) {
+            self.config.prefs.window_size = Some(clamped);
+            self.persist_prefs();
+        }
+    }
+
+    /// Graceful shutdown (idempotent: `eframe::App::on_exit` and `Drop` both
+    /// call it, the second call is a no-op). Ordering:
+    /// 1. stop the player worker (`shutdown_blocking`, bounded by
+    ///    `shutdown_timeout`): kills mpv and removes manifests, no orphan;
+    /// 2. stop the OS media-controls thread (queued `Shutdown`, non-blocking);
+    /// 3. stop the download worker: aborts active transfers, removes its own
+    ///    `.part` files and releases the profile ownership lock (bounded);
+    /// 4. stop/ack the API worker (its command loop stops, flushes queued token
     ///    handoffs and invalidates the generation before cancelling tasks), so
     ///    an unacknowledged shutdown is reported because a renewal may be
     ///    missing;
-    /// 2. drain all queued worker→App events, so in-flight token renewals are
+    /// 5. drain all queued worker→App events, so in-flight token renewals are
     ///    merged and their resulting config writes are enqueued;
-    /// 3. flush the ConfigWriter barrier under one overall deadline (propagated
-    ///    to the writer's profile-lock wait and its Drop cleanup): commands that
-    ///    cannot complete in time fail and are reported as unsaved instead of
-    ///    hanging the close path.
+    /// 6. flush the ConfigWriter barrier under one overall deadline (window
+    ///    size and all other prefs + credentials are persisted through it):
+    ///    commands that cannot complete in time fail and are reported as
+    ///    unsaved instead of hanging the close path;
+    /// 7. save the owner-checked session snapshot (queue + position) within
+    ///    the same deadline.
     fn graceful_shutdown(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
         self.shutting_down = true;
-        // Stop the download worker first: aborts active transfers, removes its
+        // Freeze the exit position BEFORE stopping the player and tie it to the
+        // track it was captured for: `shutdown_blocking` (and the later
+        // download/API/config waits) must not count as playback time, and a
+        // queued response that advances the queue during shutdown must never
+        // pair this track's position with the next track. `session_position()`
+        // already prefers a pending `resume_at`; keep `resume_at`, queue and
+        // track untouched.
+        let frozen_exit = FrozenExitPosition {
+            track_id: self.current_playback_track_id(),
+            position_secs: self.session_position(),
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.exit_capture_hook.as_ref() {
+            hook(frozen_exit);
+        }
+        if self.playback.status == PlaybackStatus::Playing {
+            self.playback.position_base = frozen_exit.position_secs;
+            self.playback.position_at = None;
+        }
+        // Stop the player first: kills mpv and cleans manifests within budget.
+        // In unit tests shutdown_timeout is zero: the Shutdown command and
+        // abort flag are sent without waiting for an acknowledgement.
+        if let Err(err) = self.player.shutdown_blocking(self.shutdown_timeout) {
+            if self.shutdown_timeout.is_zero() {
+                tracing::debug!(reason = %err, "apagado del reproductor sin espera");
+            } else {
+                tracing::warn!(
+                    reason = %err,
+                    "el reproductor no confirmó el apagado dentro del plazo"
+                );
+            }
+        }
+        // Stop the OS media controls (queued Shutdown + closed channel).
+        self.shutdown_media_controls();
+        // Stop the download worker: aborts active transfers, removes its
         // own `.part` files and releases the profile ownership lock.
         self.shutdown_download_worker(self.shutdown_timeout);
         let deadline =
@@ -8834,7 +9590,7 @@ impl App {
                 .as_ref()
                 .is_none_or(|pending| pending.committed.is_some() && pending.ack.is_none());
             if self.session_write.is_none() && !self.session_write_dirty && login_done {
-                self.save_session_on_exit(deadline);
+                self.save_session_on_exit(deadline, Some(frozen_exit));
                 return;
             }
             if std::time::Instant::now() >= deadline {
@@ -8847,7 +9603,7 @@ impl App {
         // Drain any acknowledgement that landed just before the deadline.
         self.poll_persistence();
         self.poll_login_persistence();
-        self.save_session_on_exit(deadline);
+        self.save_session_on_exit(deadline, Some(frozen_exit));
     }
 }
 
@@ -8911,12 +9667,16 @@ impl eframe::App for App {
     // eframe 0.38 replaced the old `App::update(ctx, frame)` hook with
     // `App::ui(ui, frame)`; the shell is painted into the root `ui`.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Window size tracking first: a pending restored size is applied once,
+        // then real inner-size changes are persisted to `prefs.window_size`.
+        self.capture_window_size(ui.ctx());
         // Player events first: a stale Started/EOF queued before a new Play
         // response is then rejected as superseded before the response can
         // dispatch the next attempt in the same frame.
         self.drain_player_events();
         self.drain_api_events();
         self.poll_download_events();
+        self.poll_media_events();
         self.poll_persistence();
         self.poll_login_persistence();
         self.poll_playback_watchdog();
@@ -8934,11 +9694,11 @@ impl eframe::App for App {
         if let Some(delay) = self.session_autosave_delay(self.last_session_save.elapsed()) {
             ui.ctx().request_repaint_after(delay);
         }
-        // Ctrl+F opens Search and requests input focus for a usable session.
-        let search_shortcut = ui
-            .ctx()
-            .input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
-        self.handle_search_shortcut(search_shortcut);
+        // Mirror any state change from the events above to the OS media
+        // controls, then handle global shortcuts (Ctrl+Left/Right/F/Q, and
+        // Space/Escape only while no text input is focused).
+        self.sync_media_controls();
+        self.handle_shortcuts(ui.ctx());
         // Pending-start watchdog wakeup (also covers the exhausted-retry
         // timeout that transitions to the terminal manual-retryable Error).
         if self.playback.awaiting_start
@@ -8957,13 +9717,27 @@ impl eframe::App for App {
             ui.ctx().request_repaint_after(delay);
         }
         ui::show(ui, self);
+        // UI actions (play/pause, next/previous, sign-out, queue clears) can
+        // change the current track or playback state during the frame: mirror
+        // them immediately so SMTC never lags a frame behind.
+        self.sync_media_controls();
+        self.remember_text_focus(ui.ctx());
+    }
+
+    /// eframe calls `on_exit` once when the event loop shuts down (window
+    /// close, `ViewportCommand::Close` / Ctrl+Q); `Drop` is the fallback for
+    /// other exits. `graceful_shutdown` is idempotent, so whichever runs first
+    /// performs the cleanup exactly once.
+    fn on_exit(&mut self) {
+        self.graceful_shutdown();
     }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
-        // Stop the worker, drain its queued handoff (enqueueing token writes),
+        // Stop the workers, drain queued handoffs (enqueueing token writes),
         // then flush ConfigWriter; failures are reported, not swallowed.
+        // Idempotent with `eframe::App::on_exit`.
         self.graceful_shutdown();
     }
 }
@@ -9003,6 +9777,8 @@ mod tests {
         } else {
             80
         };
+        let window_size = config.prefs.window_size.map(config::clamp_window_size);
+        config.prefs.window_size = window_size;
         let covers = CoverCache::new_for_tests(paths.covers_dir(), egui::Context::default());
         let mut app = App {
             paths,
@@ -9091,6 +9867,16 @@ mod tests {
             library_load_rev: [0; 4],
             session_restore_retry_at: initial.session_restore_retry_at,
             session_restore_awaiting_owner: initial.session_restore_awaiting_owner,
+            last_window_size: window_size,
+            pending_window_size: window_size,
+            media_cmds: None,
+            media_events: None,
+            media_sent: SentMediaState::default(),
+            shutdown_done: false,
+            text_focused_last_frame: false,
+            neutral_media_cover: None,
+            #[cfg(test)]
+            exit_capture_hook: None,
         };
         app.startup_lyrics_deferred = false;
         app.request_lyrics_for_current();
@@ -25571,7 +26357,7 @@ mod tests {
         );
 
         env.app
-            .save_session_on_exit(Instant::now() + Duration::from_secs(1));
+            .save_session_on_exit(Instant::now() + Duration::from_secs(1), None);
         assert!(!env.app.session_dirty);
         assert!(!env.app.session_empty_save_pending);
         assert!(!env.app.empty_queue_save_unsaved());
@@ -25676,7 +26462,7 @@ mod tests {
         assert!(env.app.empty_queue_save_unsaved());
 
         env.app
-            .save_session_on_exit(Instant::now() + Duration::from_secs(1));
+            .save_session_on_exit(Instant::now() + Duration::from_secs(1), None);
         let disk = session::load_session(&paths);
         assert_eq!(disk.owner_user_id, Some(2));
         assert_eq!(disk.queue.tracks.len(), 2);
@@ -26247,7 +27033,7 @@ mod tests {
         drop(lock);
 
         env.app
-            .save_session_on_exit(Instant::now() + Duration::from_secs(1));
+            .save_session_on_exit(Instant::now() + Duration::from_secs(1), None);
         assert!(!env.app.session_empty_save_pending);
         assert!(!env.app.session_dirty);
         assert_eq!(env.app.session_autosave_delay(Duration::ZERO), None);
@@ -28789,5 +29575,1833 @@ mod tests {
         assert_eq!(disk.prefs.language, LanguagePref::Es);
         assert_eq!(disk.prefs.volume, 44);
         assert_eq!(disk, app.config);
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 21: OS media controls (SMTC), shortcuts, window persistence and
+    // graceful shutdown
+    // ---------------------------------------------------------------------
+
+    fn drain_media_cmds(rx: &std::sync::mpsc::Receiver<MediaCmd>) -> Vec<MediaCmd> {
+        rx.try_iter().collect()
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn key_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn viewport_input(size: Option<(f32, f32)>, maximized: Option<bool>) -> egui::RawInput {
+        let info = egui::ViewportInfo {
+            inner_rect: size
+                .map(|(w, h)| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
+            maximized,
+            ..Default::default()
+        };
+        let mut input = egui::RawInput::default();
+        input.viewports.insert(egui::ViewportId::ROOT, info);
+        input
+    }
+
+    fn viewport_commands(output: &egui::FullOutput) -> Vec<egui::ViewportCommand> {
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands.clone())
+            .unwrap_or_default()
+    }
+
+    /// Runs one headless egui pass and returns the viewport commands it
+    /// emitted, discarding texture deltas (headless tests have no painter).
+    fn run_pass(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        mut run: impl FnMut(&mut egui::Ui),
+    ) -> Vec<egui::ViewportCommand> {
+        let output = ctx.run_ui(input, |ui| run(ui));
+        let commands = viewport_commands(&output);
+        output.drop_without_applying_deltas();
+        commands
+    }
+
+    fn start_live_playback(env: &mut TestEnv, tracks: &[Track], start: usize) {
+        env.app.play_now(tracks, start, false);
+        let (req, _) = expect_api_request(&mut env.api_cmds);
+        respond_stream(env, req, sample_stream(StreamCodec::Flac));
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+    }
+
+    #[test]
+    fn shortcuts_are_ignored_while_typing() {
+        const ALL_ACTIONS: [ShortcutAction; 6] = [
+            ShortcutAction::TogglePlayPause,
+            ShortcutAction::Previous,
+            ShortcutAction::Next,
+            ShortcutAction::OpenSearch,
+            ShortcutAction::Quit,
+            ShortcutAction::Escape,
+        ];
+        for action in ALL_ACTIONS {
+            assert!(
+                shortcut_allowed(false, action),
+                "{action:?} must work when no text input is focused"
+            );
+        }
+        // Typing in Search or any text field keeps text-affecting keys.
+        assert!(!shortcut_allowed(true, ShortcutAction::TogglePlayPause));
+        assert!(!shortcut_allowed(true, ShortcutAction::Escape));
+        // Global Ctrl combos still work while typing.
+        assert!(shortcut_allowed(true, ShortcutAction::Previous));
+        assert!(shortcut_allowed(true, ShortcutAction::Next));
+        assert!(shortcut_allowed(true, ShortcutAction::OpenSearch));
+        assert!(shortcut_allowed(true, ShortcutAction::Quit));
+    }
+
+    #[test]
+    fn shortcut_space_toggles_play_pause_only_when_not_typing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        start_live_playback(&mut env, &[sample_track(1, 180)], 0);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        let ctx = egui::Context::default();
+
+        // Space with no text input focused toggles play/pause and is consumed
+        // so a focused button cannot also react to the same key.
+        let mut space_still_available = true;
+        let _ = run_pass(
+            &ctx,
+            key_input(vec![key_event(egui::Key::Space, egui::Modifiers::NONE)]),
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+                space_still_available = ui.ctx().input(|i| i.key_pressed(egui::Key::Space));
+            },
+        );
+        assert!(
+            !space_still_available,
+            "handled Space must be consumed from the input stream"
+        );
+        assert!(
+            matches!(
+                drain_player_cmds(&mut env.player_cmds).as_slice(),
+                [PlayerCmd::TogglePause]
+            ),
+            "Space must toggle play/pause"
+        );
+
+        // Key-repeat Space never toggles repeatedly.
+        let _ = run_pass(
+            &ctx,
+            key_input(vec![egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+            },
+        );
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+
+        // Focus a text input: Space belongs to the text field now.
+        let text_id = egui::Id::unique("task21-shortcut-text");
+        let mut text = String::new();
+        let _ = run_pass(&ctx, egui::RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
+            ui.memory_mut(|memory| memory.request_focus(text_id));
+            env.app.remember_text_focus(ui.ctx());
+        });
+        assert!(ctx.egui_wants_keyboard_input());
+        let mut space_reached_field = false;
+        let _ = run_pass(
+            &ctx,
+            key_input(vec![
+                key_event(egui::Key::Space, egui::Modifiers::NONE),
+                egui::Event::Text(" ".to_owned()),
+            ]),
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+                space_reached_field = ui.ctx().input(|i| i.key_pressed(egui::Key::Space));
+                ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
+            },
+        );
+        assert!(
+            space_reached_field,
+            "Space must not be consumed while typing"
+        );
+        assert_eq!(text, " ", "Space must reach the focused text field");
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "Space while typing must not toggle playback"
+        );
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+    }
+
+    #[test]
+    fn shortcut_ctrl_combos_navigate_search_and_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 200)];
+        start_live_playback(&mut env, &tracks, 0);
+        let ctx = egui::Context::default();
+        let ctrl = egui::Modifiers::CTRL;
+
+        // Ctrl+Right -> next track.
+        let _ = run_pass(
+            &ctx,
+            key_input(vec![key_event(egui::Key::ArrowRight, ctrl)]),
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+            },
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        let (req, _) = expect_api_request(&mut env.api_cmds);
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+
+        // Ctrl+Left at the start of track 2 -> previous track.
+        let _ = run_pass(
+            &ctx,
+            key_input(vec![key_event(egui::Key::ArrowLeft, ctrl)]),
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+            },
+        );
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+
+        // Ctrl+F (command modifier form) -> opens Search and requests focus.
+        let _ = run_pass(
+            &ctx,
+            key_input(vec![key_event(egui::Key::F, egui::Modifiers::COMMAND)]),
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+            },
+        );
+        assert_eq!(env.app.view, View::Search);
+        assert!(env.app.search.focused);
+
+        // Ctrl+Q -> ViewportCommand::Close.
+        let commands = run_pass(&ctx, key_input(vec![key_event(egui::Key::Q, ctrl)]), |ui| {
+            env.app.handle_shortcuts(ui.ctx());
+        });
+        assert!(
+            commands.contains(&egui::ViewportCommand::Close),
+            "expected Close viewport command, got {commands:?}"
+        );
+    }
+
+    #[test]
+    fn shortcut_escape_closes_top_modal_then_clears_search_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let ctx = egui::Context::default();
+        env.app.settings.confirm_sign_out = true;
+        env.app.downloads.pending_removal = Some(DownloadRemovalConfirm {
+            track_id: 5,
+            title: "Song".to_owned(),
+        });
+        env.app.playlist_dialogs.create_open = true;
+        env.app.playlist_dialogs.create_name = "Draft".to_owned();
+        env.app.playlist_picker.open = true;
+        env.app.playlist_picker.track_id = Some(9);
+        env.app.playlist_picker.new_name = "Draft".to_owned();
+        env.app.search.focused = true;
+
+        let esc = || {
+            key_input(vec![
+                key_event(egui::Key::Escape, egui::Modifiers::NONE),
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ])
+        };
+        let press_escape = |app: &mut App| {
+            let mut consumed = false;
+            let _ = run_pass(&ctx, esc(), |ui| {
+                app.handle_shortcuts(ui.ctx());
+                consumed = !ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+            });
+            assert!(consumed, "handled Escape must be consumed");
+        };
+
+        // Each Escape closes exactly the topmost layer, in overlay order.
+        press_escape(&mut env.app);
+        assert!(!env.app.settings.confirm_sign_out);
+        assert!(env.app.downloads.pending_removal.is_some());
+        press_escape(&mut env.app);
+        assert!(env.app.downloads.pending_removal.is_none());
+        assert!(env.app.playlist_dialogs.create_open);
+        press_escape(&mut env.app);
+        assert!(!env.app.playlist_dialogs.create_open);
+        assert!(env.app.playlist_picker.open);
+        press_escape(&mut env.app);
+        assert!(!env.app.playlist_picker.open);
+        assert_eq!(env.app.playlist_picker.track_id, None);
+        assert!(env.app.search.focused);
+        press_escape(&mut env.app);
+        assert!(!env.app.search.focused);
+
+        // Rename/delete playlist dialogs also close through the same handler.
+        env.app.playlist_dialogs.rename = Some(PlaylistRenameDialog {
+            uuid: "pl-1".to_owned(),
+            name: "Old".to_owned(),
+        });
+        assert!(env.app.handle_escape());
+        assert!(env.app.playlist_dialogs.rename.is_none());
+        env.app.playlist_dialogs.delete = Some(PlaylistDeleteDialog {
+            uuid: "pl-1".to_owned(),
+            title: "Old".to_owned(),
+        });
+        assert!(env.app.handle_escape());
+        assert!(env.app.playlist_dialogs.delete.is_none());
+        assert!(!env.app.handle_escape(), "nothing left to close");
+
+        // While a text input is focused, Escape is left for the text field/modal.
+        let text_id = egui::Id::unique("task21-escape-text");
+        let mut text = String::new();
+        let _ = run_pass(&ctx, egui::RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
+            ui.memory_mut(|memory| memory.request_focus(text_id));
+            env.app.remember_text_focus(ui.ctx());
+        });
+        env.app.settings.confirm_sign_out = true;
+        let mut escape_reached_ui = false;
+        let _ = run_pass(&ctx, esc(), |ui| {
+            env.app.handle_shortcuts(ui.ctx());
+            escape_reached_ui = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+            ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
+        });
+        assert!(
+            escape_reached_ui,
+            "Escape must not be consumed while typing"
+        );
+        assert!(
+            env.app.settings.confirm_sign_out,
+            "shortcut layer must not close modals while a text input owns Escape"
+        );
+    }
+
+    /// Locates a painted text label and returns its center (headless click
+    /// targeting, same technique as the menus UI tests).
+    fn painted_text_center(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, out: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    if out.is_none() && text.galley.text() == needle {
+                        *out = Some(text.pos + text.galley.size() / 2.0);
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    /// Renders a button with a real `egui::Popup::menu` attached (the same
+    /// popup mechanism as the app's row/overflow/context menus) and reports
+    /// whether the popup body rendered this pass.
+    fn show_popup_menu_row(ui: &mut egui::Ui, label: &str) -> bool {
+        let mut body_rendered = false;
+        let response = ui.button(label);
+        egui::Popup::menu(&response).show(|ui| {
+            body_rendered = true;
+            ui.label("Menu entry");
+        });
+        body_rendered
+    }
+
+    fn popup_test_screen() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 800.0))
+    }
+
+    fn render_popup_row_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> (bool, egui::FullOutput) {
+        let mut body_rendered = false;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(popup_test_screen()),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    body_rendered = show_popup_menu_row(ui, "Row");
+                });
+            },
+        );
+        (body_rendered, output)
+    }
+
+    fn click_popup_row(ctx: &egui::Context, pos: egui::Pos2) {
+        for pressed in [true, false] {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(popup_test_screen()),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = show_popup_menu_row(ui, "Row");
+                    });
+                },
+            );
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    fn escape_press_release() -> Vec<egui::Event> {
+        vec![
+            key_event(egui::Key::Escape, egui::Modifiers::NONE),
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn unhandled_escape_passes_through_to_open_egui_popups() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let ctx = egui::Context::default();
+
+        // Locate the row button and click it to open its egui::Popup::menu
+        // (same popup mechanism as the app's row/overflow/context menus).
+        let (_, output) = render_popup_row_frame(&ctx, Vec::new());
+        let row_pos = painted_text_center(&output, "Row").expect("row button text must be painted");
+        output.drop_without_applying_deltas();
+        click_popup_row(&ctx, row_pos);
+        let (body_open, output) = render_popup_row_frame(&ctx, Vec::new());
+        output.drop_without_applying_deltas();
+        assert!(
+            body_open,
+            "the egui menu must be open before pressing Escape"
+        );
+
+        // No app modal/picker/search focus is open: Escape is not an app
+        // shortcut here and must stay in the event stream so egui closes the
+        // menu (Popup::menu checks `key_pressed(Escape)` and marks itself
+        // closed at the end of the pass, so closure shows on the next frame).
+        let mut escape_visible_to_egui = false;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(popup_test_screen()),
+                events: escape_press_release(),
+                ..Default::default()
+            },
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+                escape_visible_to_egui = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_popup_menu_row(ui, "Row");
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(
+            escape_visible_to_egui,
+            "unhandled Escape must remain in egui's input so popups/menus can close"
+        );
+        let (body_after, output) = render_popup_row_frame(&ctx, Vec::new());
+        output.drop_without_applying_deltas();
+        assert!(
+            !body_after,
+            "the open egui menu must close on Escape instead of staying open"
+        );
+
+        // Re-open the menu, then open an app modal too: the first Escape is
+        // handled by the modal and consumed so the menu is NOT double-handled;
+        // the next Escape (nothing app-level left) passes through and closes it.
+        click_popup_row(&ctx, row_pos);
+        let (body_reopened, output) = render_popup_row_frame(&ctx, Vec::new());
+        output.drop_without_applying_deltas();
+        assert!(
+            body_reopened,
+            "menu must reopen after clicking the row again"
+        );
+        env.app.settings.confirm_sign_out = true;
+        let mut escape_visible = true;
+        let mut body_after_handled_escape = false;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(popup_test_screen()),
+                events: escape_press_release(),
+                ..Default::default()
+            },
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+                escape_visible = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    body_after_handled_escape = show_popup_menu_row(ui, "Row");
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(
+            !env.app.settings.confirm_sign_out,
+            "Escape must close the app modal"
+        );
+        assert!(
+            !escape_visible,
+            "Escape handled by an app modal must be consumed"
+        );
+        assert!(
+            body_after_handled_escape,
+            "the same Escape must not also be handled by the egui popup"
+        );
+        let (body_still_open, output) = render_popup_row_frame(&ctx, Vec::new());
+        output.drop_without_applying_deltas();
+        assert!(
+            body_still_open,
+            "the menu stays open after the modal consumed Escape"
+        );
+
+        let mut escape_visible = false;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(popup_test_screen()),
+                events: escape_press_release(),
+                ..Default::default()
+            },
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+                escape_visible = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_popup_menu_row(ui, "Row");
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(
+            escape_visible,
+            "second Escape is unhandled app-level and reaches egui"
+        );
+        let (body_after_second_escape, output) = render_popup_row_frame(&ctx, Vec::new());
+        output.drop_without_applying_deltas();
+        assert!(
+            !body_after_second_escape,
+            "second Escape closes the open popup once no app surface handles it"
+        );
+    }
+
+    #[test]
+    fn window_size_restores_clamps_and_persists_only_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(
+            dir.path().join("roaming").join(config::APP_DIR),
+            dir.path().join("local").join(config::APP_DIR),
+        );
+        let mut cfg = signed_in_config();
+        cfg.prefs.window_size = Some([640.0, 400.0]);
+        config::save_config(&paths, &cfg).unwrap();
+
+        let mut env = test_playback_env(&dir, cfg);
+        assert_eq!(env.app.pending_window_size, Some([1024.0, 680.0]));
+        assert_eq!(env.app.last_window_size, Some([1024.0, 680.0]));
+        assert_eq!(env.app.config.prefs.window_size, Some([1024.0, 680.0]));
+
+        let ctx = egui::Context::default();
+        // First frame: restored (clamped) size is applied once via InnerSize.
+        let commands = run_pass(
+            &ctx,
+            viewport_input(Some((1280.0, 800.0)), Some(false)),
+            |ui| {
+                env.app.capture_window_size(ui.ctx());
+            },
+        );
+        assert!(
+            commands.contains(&egui::ViewportCommand::InnerSize(egui::vec2(1024.0, 680.0))),
+            "expected restored InnerSize command, got {commands:?}"
+        );
+        assert!(env.app.pending_window_size.is_none());
+        assert_eq!(
+            env.app.config.prefs.window_size,
+            Some([1024.0, 680.0]),
+            "the first frame must not overwrite the restored size before it lands"
+        );
+        env.app.flush_config().unwrap();
+
+        // Frames at the restored size are no-ops (no resize command, no write).
+        let commands = run_pass(
+            &ctx,
+            viewport_input(Some((1024.0, 680.0)), Some(false)),
+            |ui| {
+                env.app.capture_window_size(ui.ctx());
+            },
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::InnerSize(_)))
+        );
+        assert!(env.app.session_write.is_none());
+        assert!(!env.app.renewal_desired);
+        assert_eq!(env.app.config.prefs.window_size, Some([1024.0, 680.0]));
+
+        // Resize: captured and persisted once.
+        let _ = run_pass(
+            &ctx,
+            viewport_input(Some((1400.0, 900.0)), Some(false)),
+            |ui| {
+                env.app.capture_window_size(ui.ctx());
+            },
+        );
+        assert_eq!(env.app.config.prefs.window_size, Some([1400.0, 900.0]));
+        assert_eq!(env.app.last_window_size, Some([1400.0, 900.0]));
+        env.app.flush_config().unwrap();
+        assert_eq!(
+            config::load_config(&paths).prefs.window_size,
+            Some([1400.0, 900.0])
+        );
+
+        // Sub-epsilon size jitter is ignored (no new persistence request).
+        let _ = run_pass(
+            &ctx,
+            viewport_input(Some((1400.2, 900.2)), Some(false)),
+            |ui| {
+                env.app.capture_window_size(ui.ctx());
+            },
+        );
+        assert!(env.app.session_write.is_none());
+        assert!(!env.app.renewal_desired);
+        assert_eq!(env.app.config.prefs.window_size, Some([1400.0, 900.0]));
+
+        // Maximized and zero-sized frames never overwrite the normal size.
+        let _ = run_pass(
+            &ctx,
+            viewport_input(Some((1920.0, 1080.0)), Some(true)),
+            |ui| {
+                env.app.capture_window_size(ui.ctx());
+            },
+        );
+        let _ = run_pass(&ctx, viewport_input(Some((0.0, 0.0)), Some(false)), |ui| {
+            env.app.capture_window_size(ui.ctx());
+        });
+        assert_eq!(env.app.config.prefs.window_size, Some([1400.0, 900.0]));
+
+        // A normal frame below the minimum persists the clamped minimum.
+        let _ = run_pass(
+            &ctx,
+            viewport_input(Some((800.0, 500.0)), Some(false)),
+            |ui| {
+                env.app.capture_window_size(ui.ctx());
+            },
+        );
+        assert_eq!(env.app.config.prefs.window_size, Some([1024.0, 680.0]));
+        assert_eq!(env.app.last_window_size, Some([1024.0, 680.0]));
+
+        // on_exit flushes the latest window size; the next launch loads it.
+        eframe::App::on_exit(&mut env.app);
+        assert_eq!(
+            config::load_config(&paths).prefs.window_size,
+            Some([1024.0, 680.0])
+        );
+    }
+
+    #[test]
+    fn media_commands_track_metadata_playback_and_clear_without_spam() {
+        use crate::covers::CoverSize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (media_rx, _media_events_tx) = env.app.install_test_media();
+        let neutral = "file:///neutral-media-placeholder.png";
+        env.app.neutral_media_cover = Some(neutral.to_owned());
+
+        let mut t1 = sample_track(1, 180);
+        t1.album.as_mut().unwrap().cover = Some("ab-cd-ef".to_owned());
+        // Seed the controlled CoverCache 640 px file for track 1: the OS media
+        // command carries that local file:// URL (never a remote URL).
+        let cached_path = env.app.covers.cover_path("ab-cd-ef", CoverSize::Large);
+        std::fs::create_dir_all(cached_path.parent().unwrap()).unwrap();
+        std::fs::write(&cached_path, b"cached-cover").unwrap();
+        let expected_cover = format!("file://{}", cached_path.display());
+        let mut t2 = sample_track(2, 240);
+        t2.artists.clear();
+        t2.album = None;
+        env.app.play_now(&[t1, t2], 0, false);
+
+        // Loading is mirrored as Stopped; metadata is pushed once for track 1.
+        env.app.sync_media_controls();
+        let cmds = drain_media_cmds(&media_rx);
+        assert_eq!(cmds.len(), 2, "{cmds:?}");
+        match &cmds[0] {
+            MediaCmd::NowPlaying {
+                title,
+                artist,
+                album,
+                cover_url,
+                duration,
+            } => {
+                assert_eq!(title.as_deref(), Some("Song 1"));
+                assert_eq!(artist.as_deref(), Some("Band"));
+                assert_eq!(album.as_deref(), Some("Record"));
+                assert_eq!(cover_url.as_deref(), Some(expected_cover.as_str()));
+                assert_eq!(*duration, Some(Duration::from_secs(180)));
+            }
+            other => panic!("expected NowPlaying, got {other:?}"),
+        }
+        assert!(
+            matches!(cmds[1], MediaCmd::Playback(MediaPlaybackState::Stopped)),
+            "{cmds:?}"
+        );
+
+        // Unchanged state never re-emits commands.
+        env.app.sync_media_controls();
+        assert!(drain_media_cmds(&media_rx).is_empty());
+
+        // Resolve + Started -> Playing only (metadata not duplicated).
+        let (req, _) = expect_api_request(&mut env.api_cmds);
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        let _ = drain_api_requests(&mut env.api_cmds); // prefetch request
+        env.app.sync_media_controls();
+        let cmds = drain_media_cmds(&media_rx);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [MediaCmd::Playback(MediaPlaybackState::Playing)]
+            ),
+            "{cmds:?}"
+        );
+
+        // Pause/resume and error transitions.
+        env.app.handle_player_event(PlayerEvent::Paused(true));
+        env.app.sync_media_controls();
+        assert!(matches!(
+            drain_media_cmds(&media_rx).as_slice(),
+            [MediaCmd::Playback(MediaPlaybackState::Paused)]
+        ));
+        env.app.handle_player_event(PlayerEvent::Paused(false));
+        env.app.sync_media_controls();
+        assert!(matches!(
+            drain_media_cmds(&media_rx).as_slice(),
+            [MediaCmd::Playback(MediaPlaybackState::Playing)]
+        ));
+        env.app.sync_media_controls();
+        assert!(drain_media_cmds(&media_rx).is_empty());
+        env.app
+            .handle_player_event(PlayerEvent::Error("decode failed".to_owned()));
+        env.app.sync_media_controls();
+        assert!(matches!(
+            drain_media_cmds(&media_rx).as_slice(),
+            [MediaCmd::Playback(MediaPlaybackState::Stopped)]
+        ));
+
+        // Retry track 1 after the error, then move to track 2: metadata changes
+        // first and the new Loading attempt mirrors as Stopped.
+        env.app.toggle_play_pause();
+        let (req, _) = expect_api_request(&mut env.api_cmds);
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        let _ = drain_api_requests(&mut env.api_cmds);
+        env.app.sync_media_controls();
+        assert!(matches!(
+            drain_media_cmds(&media_rx).as_slice(),
+            [MediaCmd::Playback(MediaPlaybackState::Playing)]
+        ));
+
+        env.app.next_manual();
+        env.app.sync_media_controls();
+        let cmds = drain_media_cmds(&media_rx);
+        assert_eq!(cmds.len(), 2, "{cmds:?}");
+        match &cmds[0] {
+            MediaCmd::NowPlaying {
+                title,
+                artist,
+                album,
+                cover_url,
+                duration,
+            } => {
+                assert_eq!(title.as_deref(), Some("Song 2"));
+                // Missing text fields are sent as empty strings (not None) so
+                // Windows SMTC blanks the previous track's artist/album text.
+                assert_eq!(artist.as_deref(), Some(""));
+                assert_eq!(album.as_deref(), Some(""));
+                assert_eq!(
+                    cover_url.as_deref(),
+                    Some(neutral),
+                    "track without artwork uses the neutral placeholder file URL"
+                );
+                assert_eq!(*duration, Some(Duration::from_secs(240)));
+            }
+            other => panic!("expected NowPlaying for track 2, got {other:?}"),
+        }
+        assert!(
+            matches!(cmds[1], MediaCmd::Playback(MediaPlaybackState::Stopped)),
+            "{cmds:?}"
+        );
+
+        // Finish track 2, then manual next at the end of the queue -> Clear.
+        let (req, _) = expect_api_request(&mut env.api_cmds);
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        env.app.sync_media_controls();
+        assert!(matches!(
+            drain_media_cmds(&media_rx).as_slice(),
+            [MediaCmd::Playback(MediaPlaybackState::Playing)]
+        ));
+        env.app.next_manual();
+        env.app.sync_media_controls();
+        assert!(
+            matches!(drain_media_cmds(&media_rx).as_slice(), [MediaCmd::Clear]),
+            "an empty queue must clear the OS media controls"
+        );
+        env.app.sync_media_controls();
+        assert!(
+            drain_media_cmds(&media_rx).is_empty(),
+            "Clear must reset the cached media state"
+        );
+    }
+
+    fn expect_seek(cmds: Vec<PlayerCmd>, expected: f64) {
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Seek(value)] if (*value - expected).abs() < 1e-6),
+            "expected Seek({expected}), got {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn media_events_control_playback_next_previous_seek_and_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (media_rx, media_tx) = env.app.install_test_media();
+        let tracks = [sample_track(1, 180), sample_track(2, 200)];
+        start_live_playback(&mut env, &tracks, 0);
+        env.app.sync_media_controls();
+        let _ = drain_media_cmds(&media_rx);
+        env.app.playback.duration = 180.0;
+
+        // Live source: Play/Pause send absolute SetPaused commands so rapid
+        // events cannot act on a stale reported status.
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        assert!(matches!(
+            drain_player_cmds(&mut env.player_cmds).as_slice(),
+            [PlayerCmd::SetPaused(true)]
+        ));
+        env.app.handle_player_event(PlayerEvent::Paused(true));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        assert!(matches!(
+            drain_player_cmds(&mut env.player_cmds).as_slice(),
+            [PlayerCmd::SetPaused(true)]
+        ));
+
+        media_tx.send(MediaControlEvent::Play).unwrap();
+        env.app.poll_media_events();
+        assert!(matches!(
+            drain_player_cmds(&mut env.player_cmds).as_slice(),
+            [PlayerCmd::SetPaused(false)]
+        ));
+        env.app.handle_player_event(PlayerEvent::Paused(false));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        media_tx.send(MediaControlEvent::Play).unwrap();
+        env.app.poll_media_events();
+        assert!(matches!(
+            drain_player_cmds(&mut env.player_cmds).as_slice(),
+            [PlayerCmd::SetPaused(false)]
+        ));
+
+        // SeekBy works while Paused with a live source and clamps to [0, duration].
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        env.app.handle_player_event(PlayerEvent::Paused(true));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.playback.position_base = 100.0;
+        env.app.playback.position_at = None;
+        media_tx.send(MediaControlEvent::SeekBy(30)).unwrap();
+        env.app.poll_media_events();
+        expect_seek(drain_player_cmds(&mut env.player_cmds), 130.0);
+        media_tx.send(MediaControlEvent::SeekBy(60)).unwrap();
+        env.app.poll_media_events();
+        expect_seek(drain_player_cmds(&mut env.player_cmds), 180.0);
+        media_tx.send(MediaControlEvent::SeekBy(-50)).unwrap();
+        env.app.poll_media_events();
+        expect_seek(drain_player_cmds(&mut env.player_cmds), 130.0);
+        media_tx.send(MediaControlEvent::SeekBy(i64::MAX)).unwrap();
+        env.app.poll_media_events();
+        expect_seek(drain_player_cmds(&mut env.player_cmds), 180.0);
+        media_tx.send(MediaControlEvent::SeekBy(i64::MIN)).unwrap();
+        env.app.poll_media_events();
+        expect_seek(drain_player_cmds(&mut env.player_cmds), 0.0);
+
+        // Next advances to track 2; Previous at its start returns to track 1.
+        media_tx.send(MediaControlEvent::Next).unwrap();
+        env.app.poll_media_events();
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        let (req, _) = expect_api_request(&mut env.api_cmds);
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        media_tx.send(MediaControlEvent::Previous).unwrap();
+        env.app.poll_media_events();
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+
+        // Stop stops playback.
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        media_tx.send(MediaControlEvent::Stop).unwrap();
+        env.app.poll_media_events();
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert!(
+            drain_player_cmds(&mut env.player_cmds)
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Stop))
+        );
+
+        // A closed event channel is dropped cleanly (no panic on later polls).
+        drop(media_tx);
+        env.app.poll_media_events();
+        assert!(env.app.media_events.is_none());
+        env.app.poll_media_events();
+    }
+
+    #[test]
+    fn media_play_pause_use_absolute_commands_for_live_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (_media_rx, media_tx) = env.app.install_test_media();
+        start_live_playback(&mut env, &[sample_track(1, 180), sample_track(2, 200)], 0);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(env.app.playback.current_source.is_some());
+
+        // Two Pause events before any player reply: both dispatch the absolute
+        // pause command (idempotent), never two TogglePause cycles.
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [PlayerCmd::SetPaused(true), PlayerCmd::SetPaused(true)]
+            ),
+            "two Pause events must send two absolute SetPaused(true): {cmds:?}"
+        );
+        // Worker Paused replies keep the UI state coherent (final state paused).
+        env.app.handle_player_event(PlayerEvent::Paused(true));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+
+        // Play then Pause while the app still reports Paused: both absolute
+        // commands are dispatched in order instead of acting on stale status.
+        media_tx.send(MediaControlEvent::Play).unwrap();
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [PlayerCmd::SetPaused(false), PlayerCmd::SetPaused(true)]
+            ),
+            "Play then Pause must send SetPaused(false) then SetPaused(true): {cmds:?}"
+        );
+        // No optimistic status flip: the UI follows the worker's Paused events.
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        env.app.handle_player_event(PlayerEvent::Paused(false));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+
+        // Play while already Playing and Pause while Playing are both absolute.
+        media_tx.send(MediaControlEvent::Play).unwrap();
+        env.app.poll_media_events();
+        assert!(matches!(
+            drain_player_cmds(&mut env.player_cmds).as_slice(),
+            [PlayerCmd::SetPaused(false)]
+        ));
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        assert!(matches!(
+            drain_player_cmds(&mut env.player_cmds).as_slice(),
+            [PlayerCmd::SetPaused(true)]
+        ));
+        env.app.handle_player_event(PlayerEvent::Paused(true));
+
+        // After Stop the mpv session is no longer live: Play falls back to the
+        // existing start/retry path (ResolveStream + Play) instead of SetPaused.
+        media_tx.send(MediaControlEvent::Stop).unwrap();
+        env.app.poll_media_events();
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        let stop_cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            stop_cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::Stop)),
+            "{stop_cmds:?}"
+        );
+        media_tx.send(MediaControlEvent::Play).unwrap();
+        env.app.poll_media_events();
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        let (req, request) = expect_api_request(&mut env.api_cmds);
+        assert!(
+            matches!(request, ApiRequest::ResolveStream { track_id: 1, .. }),
+            "Play without a live source must retry via ResolveStream: {request:?}"
+        );
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        let retry_cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            retry_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Play { track_id: 1, .. })),
+            "retry must dispatch Play after resolving: {retry_cmds:?}"
+        );
+        assert!(
+            !retry_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::SetPaused(_))),
+            "no absolute pause before Started confirms a live source: {retry_cmds:?}"
+        );
+
+        // Restored paused track with no live mpv source: Pause is a no-op and
+        // Play resolves/starts it (existing no-live behavior preserved).
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        let (_media_rx2, media_tx2) = env2.app.install_test_media();
+        let restored = QueueTrack::from(&sample_track(7, 120));
+        let _ = env2.app.queue.play_now(&[restored.clone()], 0);
+        env2.app.playback.track = Some(restored);
+        env2.app.playback.status = PlaybackStatus::Paused;
+        env2.app.playback.current_source = None;
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        let _ = drain_api_requests(&mut env2.api_cmds);
+        media_tx2.send(MediaControlEvent::Pause).unwrap();
+        env2.app.poll_media_events();
+        assert!(drain_player_cmds(&mut env2.player_cmds).is_empty());
+        assert!(drain_api_requests(&mut env2.api_cmds).is_empty());
+        media_tx2.send(MediaControlEvent::Play).unwrap();
+        env2.app.poll_media_events();
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Loading);
+        let (req2, request2) = expect_api_request(&mut env2.api_cmds);
+        assert!(
+            matches!(request2, ApiRequest::ResolveStream { track_id: 7, .. }),
+            "no-live Play must resolve the current track: {request2:?}"
+        );
+        respond_stream(&mut env2, req2, sample_stream(StreamCodec::Flac));
+        let cmds2 = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            cmds2
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Play { track_id: 7, .. })),
+            "{cmds2:?}"
+        );
+    }
+
+    #[test]
+    fn media_cover_uses_cached_local_cover_file_never_remote_url() {
+        use crate::covers::CoverSize;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Signed out: cached-only, never a remote URL handoff.
+        let mut env = test_playback_env(&dir, Config::default());
+        let (media_rx, _tx) = env.app.install_test_media();
+        let neutral = "file:///neutral-media-placeholder.png";
+        env.app.neutral_media_cover = Some(neutral.to_owned());
+        let remote = "https://resources.tidal.com/images/ab/cd/ef/640x640.jpg";
+        let mut track = QueueTrack::from(&sample_track(1, 180));
+        track.cover = Some(remote.to_owned());
+        env.app.playback.track = Some(track);
+        env.app.sync_media_controls();
+        let cmds = drain_media_cmds(&media_rx);
+        let first_cover = match &cmds[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected NowPlaying, got {other:?}"),
+        };
+        assert_eq!(
+            first_cover.as_deref(),
+            Some(neutral),
+            "uncached remote cover must fall back to the neutral local placeholder, never a remote URL"
+        );
+        assert!(!format!("{first_cover:?}").contains("http"));
+
+        // Once a controlled CoverCache file exists for the cover (640 px Large),
+        // the snapshot switches to that local file:// URL on the next sync.
+        let cached_path = env.app.covers.cover_path(remote, CoverSize::Large);
+        std::fs::create_dir_all(cached_path.parent().unwrap()).unwrap();
+        std::fs::write(&cached_path, b"cached-cover-bytes").unwrap();
+        env.app.sync_media_controls();
+        let cmds = drain_media_cmds(&media_rx);
+        let cached_cover = match &cmds[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected updated NowPlaying, got {other:?}"),
+        };
+        let expected = format!("file://{}", cached_path.display());
+        assert_eq!(cached_cover.as_deref(), Some(expected.as_str()));
+        assert!(!format!("{cached_cover:?}").contains("http"));
+    }
+
+    #[test]
+    fn media_cover_offline_never_queues_cover_fetch() {
+        use crate::covers::CoverSize;
+        use crate::covers::test_support::{Reply, TestServer, encode_jpeg};
+
+        let jpeg = encode_jpeg(8, 8, 12);
+        let server = TestServer::start(move |_| Reply::normal(200, jpeg.clone()));
+        let url = server.url("/offline-cover.jpg");
+        let neutral = "file:///neutral-media-placeholder.png";
+        let trusted_remote = "https://resources.tidal.com/images/ab/cd/ef/640x640.jpg";
+        let dir = tempfile::tempdir().unwrap();
+
+        // Signed-in but offline: cached-only, zero CoverCache fetch/HTTP even
+        // though the test cache would allow loopback HTTP.
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (media_rx, _tx) = env.app.install_test_media();
+        env.app.neutral_media_cover = Some(neutral.to_owned());
+        env.app.offline = true;
+        let mut track = QueueTrack::from(&sample_track(2, 180));
+        track.cover = Some(trusted_remote.to_owned());
+        env.app.playback.track = Some(track.clone());
+        env.app.sync_media_controls();
+        let cmds = drain_media_cmds(&media_rx);
+        let cover = match &cmds[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected NowPlaying, got {other:?}"),
+        };
+        assert_eq!(
+            cover.as_deref(),
+            Some(neutral),
+            "offline remote artwork must resolve to the neutral local placeholder"
+        );
+        // A loopback URL that the test CoverCache could fetch if queued: the
+        // offline path must never queue it.
+        track.cover = Some(url.clone());
+        track.title = "Offline loopback cover".to_owned();
+        env.app.playback.track = Some(track);
+        env.app.sync_media_controls();
+        let cmds = drain_media_cmds(&media_rx);
+        let cover = match &cmds[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected NowPlaying, got {other:?}"),
+        };
+        assert_eq!(cover.as_deref(), Some(neutral));
+
+        // Signed-out profile behaves the same way.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, Config::default());
+        let (media_rx2, _tx2) = env2.app.install_test_media();
+        env2.app.neutral_media_cover = Some(neutral.to_owned());
+        let mut track2 = QueueTrack::from(&sample_track(3, 180));
+        track2.cover = Some(trusted_remote.to_owned());
+        env2.app.playback.track = Some(track2.clone());
+        env2.app.sync_media_controls();
+        let cmds2 = drain_media_cmds(&media_rx2);
+        let cover2 = match &cmds2[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected NowPlaying, got {other:?}"),
+        };
+        assert_eq!(cover2.as_deref(), Some(neutral));
+        track2.cover = Some(url.clone());
+        track2.title = "Signed-out loopback cover".to_owned();
+        env2.app.playback.track = Some(track2);
+        env2.app.sync_media_controls();
+        let cmds2 = drain_media_cmds(&media_rx2);
+        let cover2 = match &cmds2[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected NowPlaying, got {other:?}"),
+        };
+        assert_eq!(cover2.as_deref(), Some(neutral));
+
+        // Give a wrongly queued fetch time to reach the loopback server.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            server.request_count(),
+            0,
+            "signed-out/offline media artwork must never contact the network"
+        );
+        assert!(
+            env.app.covers.get_cached(&url, CoverSize::Large).is_none(),
+            "no cover file may be fetched while offline"
+        );
+        assert!(
+            env2.app.covers.get_cached(&url, CoverSize::Large).is_none(),
+            "no cover file may be fetched while signed out"
+        );
+    }
+
+    #[test]
+    fn media_cover_signed_in_online_fetches_through_cover_cache_then_updates() {
+        use crate::covers::CoverSize;
+        use crate::covers::test_support::{Reply, TestServer, encode_jpeg, wait_until};
+
+        let jpeg = encode_jpeg(8, 8, 12);
+        let server = TestServer::start(move |_| Reply::normal(200, jpeg.clone()));
+        let url = server.url("/online-cover.jpg");
+        let neutral = "file:///neutral-media-placeholder.png";
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (media_rx, _tx) = env.app.install_test_media();
+        env.app.neutral_media_cover = Some(neutral.to_owned());
+        let mut track = QueueTrack::from(&sample_track(4, 180));
+        track.cover = Some(url.clone());
+        env.app.playback.track = Some(track);
+        env.app.playback.status = PlaybackStatus::Paused;
+
+        // First sync: cache miss. The controlled CoverCache fetch is queued and
+        // the OS media channel only sees the neutral placeholder (never remote).
+        env.app.sync_media_controls();
+        let first = drain_media_cmds(&media_rx);
+        let first_cover = match &first[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected NowPlaying, got {other:?}"),
+        };
+        assert_eq!(
+            first_cover.as_deref(),
+            Some(neutral),
+            "cache miss must not hand the remote URL to the OS: {first_cover:?}"
+        );
+
+        // The CoverCache worker (allowlist/redirect checks) publishes the file;
+        // the next media sync picks it up as a local file:// thumbnail.
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                env.app.covers.get_cached(&url, CoverSize::Large).is_some()
+            }),
+            "signed-in online media artwork should be fetched through CoverCache"
+        );
+        let cached = env.app.covers.get_cached(&url, CoverSize::Large).unwrap();
+        env.app.sync_media_controls();
+        let second = drain_media_cmds(&media_rx);
+        let second_cover = match &second[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected updated NowPlaying, got {other:?}"),
+        };
+        let expected = format!("file://{}", cached.display());
+        assert_eq!(second_cover.as_deref(), Some(expected.as_str()));
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[test]
+    fn media_pause_during_pending_start_is_applied_when_started() {
+        // Case A: track still resolving (Loading, no source yet). Pause must
+        // keep the pending start and apply an absolute pause on first Started.
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (_media_rx, media_tx) = env.app.install_test_media();
+        env.app.play_now(&[sample_track(1, 180)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "Pause while resolving must not stop/toggle anything"
+        );
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+
+        let (req, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 1, .. }
+        ));
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        let play_cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            play_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Play { track_id: 1, .. })),
+            "pending start must not be dropped: {play_cmds:?}"
+        );
+        assert!(
+            !play_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::SetPaused(_) | PlayerCmd::TogglePause)),
+            "pause must wait for the first Started: {play_cmds:?}"
+        );
+
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(
+            env.app.playback.status,
+            PlaybackStatus::Paused,
+            "first Started must leave playback paused"
+        );
+        let started_cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            started_cmds.iter().any(|cmd| cmd_is_set_paused(cmd, true)),
+            "Started must dispatch absolute SetPaused(true): {started_cmds:?}"
+        );
+        assert!(
+            !started_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::TogglePause | PlayerCmd::SetPaused(false))),
+            "pending pause must never use TogglePause or resume: {started_cmds:?}"
+        );
+
+        // Case B: gapless adoption is awaiting_start while Playing. Pause sends
+        // absolute SetPaused(true) (never TogglePause), is idempotent, and the
+        // first Started keeps the track paused.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        let (_media_rx2, media_tx2) = env2.app.install_test_media();
+        let tracks = [sample_track(1, 180), sample_track(2, 200)];
+        env2.app.play_now(&tracks, 0, false);
+        let (req, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, req, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        let (prefetch_req, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, prefetch_req, sample_stream(StreamCodec::Aac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env2.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Playing);
+        assert!(env2.app.playback.awaiting_start);
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+
+        media_tx2.send(MediaControlEvent::Pause).unwrap();
+        env2.app.poll_media_events();
+        let pause_cmds = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            matches!(&pause_cmds[..], [cmd] if cmd_is_set_paused(cmd, true)),
+            "awaiting_start Pause must send SetPaused(true), not TogglePause: {pause_cmds:?}"
+        );
+        assert!(env2.app.playback.awaiting_start, "start is still awaited");
+        media_tx2.send(MediaControlEvent::Pause).unwrap();
+        env2.app.poll_media_events();
+        let pause_cmds = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            matches!(&pause_cmds[..], [cmd] if cmd_is_set_paused(cmd, true)),
+            "repeated Pause stays idempotent absolute SetPaused(true): {pause_cmds:?}"
+        );
+
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Paused);
+        let started_cmds = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            started_cmds.iter().any(|cmd| cmd_is_set_paused(cmd, true)),
+            "Started must re-apply the pending absolute pause: {started_cmds:?}"
+        );
+        assert!(
+            !started_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::TogglePause | PlayerCmd::SetPaused(false))),
+            "{started_cmds:?}"
+        );
+    }
+
+    fn cmd_is_set_paused(cmd: &PlayerCmd, expected: bool) -> bool {
+        matches!(cmd, PlayerCmd::SetPaused(value) if *value == expected)
+    }
+
+    #[test]
+    fn media_play_cancels_pending_pause_during_start() {
+        // Case A: resolving track, Pause then Play before Started -> pending
+        // pause is cancelled, no pause command is sent, and the start completes.
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (_media_rx, media_tx) = env.app.install_test_media();
+        env.app.play_now(&[sample_track(9, 180)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        media_tx.send(MediaControlEvent::Play).unwrap();
+        env.app.poll_media_events();
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "Play while resolving cancels the pause without extra commands"
+        );
+        let (req, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 9, .. }
+        ));
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        let started_cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            !started_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::SetPaused(_) | PlayerCmd::TogglePause)),
+            "cancelled pending pause must not be applied on Started: {started_cmds:?}"
+        );
+
+        // Case B: gapless awaiting_start Playing, Pause sends SetPaused(true),
+        // then Play cancels the pending pause and sends SetPaused(false).
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        let (_media_rx2, media_tx2) = env2.app.install_test_media();
+        let tracks = [sample_track(1, 180), sample_track(2, 200)];
+        env2.app.play_now(&tracks, 0, false);
+        let (req, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, req, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        let (prefetch_req, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, prefetch_req, sample_stream(StreamCodec::Aac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert!(env2.app.playback.awaiting_start);
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+
+        media_tx2.send(MediaControlEvent::Pause).unwrap();
+        env2.app.poll_media_events();
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        media_tx2.send(MediaControlEvent::Play).unwrap();
+        env2.app.poll_media_events();
+        let play_cmds = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            matches!(&play_cmds[..], [cmd] if cmd_is_set_paused(cmd, false)),
+            "Play must cancel the pending pause with absolute SetPaused(false): {play_cmds:?}"
+        );
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Playing);
+        let started_cmds = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            !started_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::SetPaused(_) | PlayerCmd::TogglePause)),
+            "Play cancelled the pending pause: {started_cmds:?}"
+        );
+    }
+
+    #[test]
+    fn media_events_are_noop_without_track_and_sign_out_clears_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (media_rx, media_tx) = env.app.install_test_media();
+
+        // Signed-out / Login: no queue and no current track. Media keys do
+        // nothing and never start playback.
+        for ev in [
+            MediaControlEvent::Play,
+            MediaControlEvent::Pause,
+            MediaControlEvent::Toggle,
+            MediaControlEvent::Next,
+            MediaControlEvent::Previous,
+            MediaControlEvent::Stop,
+            MediaControlEvent::SeekBy(30),
+        ] {
+            media_tx.send(ev).unwrap();
+        }
+        env.app.poll_media_events();
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert!(env.app.playback.track.is_none());
+        assert!(env.app.queue.is_empty());
+        env.app.sync_media_controls();
+        assert!(drain_media_cmds(&media_rx).is_empty());
+
+        // Live playback pushes metadata and Playing.
+        start_live_playback(&mut env, &[sample_track(1, 180)], 0);
+        env.app.sync_media_controls();
+        let cmds = drain_media_cmds(&media_rx);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    MediaCmd::NowPlaying { .. },
+                    MediaCmd::Playback(MediaPlaybackState::Playing)
+                ]
+            ),
+            "{cmds:?}"
+        );
+
+        // Sign-out clears the OS controls immediately and resets the cache.
+        env.app.sign_out();
+        assert!(
+            drain_media_cmds(&media_rx)
+                .iter()
+                .any(|cmd| matches!(cmd, MediaCmd::Clear)),
+            "sign-out must clear the OS media controls"
+        );
+        env.app.sync_media_controls();
+        assert!(
+            drain_media_cmds(&media_rx).is_empty(),
+            "Clear must not be repeated once the cache is reset"
+        );
+
+        // After sign-out the media keys remain inert and never resurrect audio.
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        for ev in [
+            MediaControlEvent::Play,
+            MediaControlEvent::Toggle,
+            MediaControlEvent::Next,
+            MediaControlEvent::Previous,
+            MediaControlEvent::Stop,
+        ] {
+            media_tx.send(ev).unwrap();
+        }
+        env.app.poll_media_events();
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert!(env.app.playback.track.is_none());
+        assert!(env.app.queue.is_empty());
+        env.app.sync_media_controls();
+        assert!(drain_media_cmds(&media_rx).is_empty());
+    }
+
+    #[test]
+    fn graceful_shutdown_frozen_position_is_tied_to_its_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        let tracks = [sample_track(1, 180), sample_track(2, 200)];
+        start_live_playback(&mut env, &tracks, 0);
+        env.app.playback.position_base = 30.0;
+        env.app.playback.position_at = Some(Instant::now() - Duration::from_millis(500));
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+
+        // An already-queued PlayNow failure for track A (1) is only drained by
+        // shutdown after the exit position has been captured/frozen. The
+        // failure advances the queue to track B (2) and clears resume_at.
+        let stale_id = 4242;
+        env.app.playback.play_request = Some((stale_id, 1));
+        env.app
+            .pending
+            .insert(stale_id, PendingKind::PlayNow { track_id: 1 });
+        env.api_tx
+            .send(ApiEvent::Response {
+                id: stale_id,
+                session_generation: 1,
+                result: Err(ApiError::Transport("queued failure".to_owned())),
+            })
+            .unwrap();
+        let paths = env.app.paths.clone();
+
+        eframe::App::on_exit(&mut env.app);
+        assert_eq!(
+            env.app.queue.current().map(|t| t.id),
+            Some(2),
+            "the queued PlayNow failure must advance the queue during the shutdown drain"
+        );
+        let saved = session::load_session(&paths);
+        assert_eq!(saved.owner_user_id, Some(1));
+        assert_eq!(saved.queue.tracks.len(), 2);
+        assert_eq!(saved.queue.cursor, Some(1));
+        assert_eq!(
+            saved.position_secs, 0.0,
+            "track B must not inherit track A's frozen exit position"
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_freezes_exit_position_before_slow_worker_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        start_live_playback(&mut env, &[sample_track(1, 180)], 0);
+        env.app.playback.position_base = 30.0;
+        env.app.playback.position_at = Some(Instant::now() - Duration::from_millis(500));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+
+        // Observe the exact value at the exit-position capture boundary instead
+        // of sampling it earlier (no scheduling tolerance needed).
+        let captured = std::rc::Rc::new(std::cell::Cell::new(None::<FrozenExitPosition>));
+        let hook_captured = captured.clone();
+        env.app.exit_capture_hook = Some(Box::new(move |frozen| hook_captured.set(Some(frozen))));
+
+        // Unacknowledging download/API workers and the test player make the
+        // shutdown wait ~3 × 120 ms after the exit position is captured;
+        // those waits must not count as playback time.
+        let (download_tx, mut download_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadCmd>();
+        let (_download_events_tx, download_events_rx) = tokio::sync::mpsc::unbounded_channel();
+        env.app.downloads.handle = Some(DownloadHandle { cmds: download_tx });
+        env.app.downloads.rx = Some(download_events_rx);
+        env.app.shutdown_timeout = Duration::from_millis(120);
+        env.app.shutdown_flush_timeout = Duration::from_millis(120);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        let paths = env.app.paths.clone();
+
+        let started = Instant::now();
+        eframe::App::on_exit(&mut env.app);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "test requires real shutdown waits to prove the freeze: {elapsed:?}"
+        );
+        let frozen = captured
+            .get()
+            .expect("exit capture hook must observe the frozen position");
+        assert_eq!(frozen.track_id, Some(1));
+        assert!(
+            (30.45..31.0).contains(&frozen.position_secs),
+            "test setup expects the captured position near 30.5 s, got {}",
+            frozen.position_secs
+        );
+        let saved = session::load_session(&paths);
+        assert_eq!(saved.owner_user_id, Some(1));
+        assert_eq!(saved.queue.tracks.len(), 1);
+        assert_eq!(saved.queue.tracks[0].id, 1);
+        assert_eq!(
+            saved.position_secs, frozen.position_secs,
+            "saved exit position must equal the captured frozen position even after {elapsed:?} of shutdown waits"
+        );
+        // The playback clock itself is frozen at the same captured value and
+        // the pending resume point is untouched.
+        assert_eq!(
+            env.app.current_position(),
+            frozen.position_secs,
+            "current_position advanced during shutdown"
+        );
+        assert_eq!(env.app.playback.resume_at, None);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(1));
+        let mut saw_download_shutdown = false;
+        while let Ok(cmd) = download_rx.try_recv() {
+            if matches!(cmd, DownloadCmd::Shutdown) {
+                saw_download_shutdown = true;
+            }
+        }
+        assert!(saw_download_shutdown);
+
+        // Pending resume_at wins over the live/frozen position and survives exit.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        config::save_config(&env2.app.paths, &env2.app.config).unwrap();
+        let queued = QueueTrack::from(&sample_track(5, 200));
+        let _ = env2.app.queue.play_now(&[queued.clone()], 0);
+        env2.app.playback.track = Some(queued);
+        env2.app.playback.status = PlaybackStatus::Paused;
+        env2.app.playback.duration = 200.0;
+        env2.app.playback.position_base = 10.0;
+        env2.app.playback.resume_at = Some(55.0);
+        env2.app.session_dirty = true;
+        let captured2 = std::rc::Rc::new(std::cell::Cell::new(None::<FrozenExitPosition>));
+        let hook_captured2 = captured2.clone();
+        env2.app.exit_capture_hook = Some(Box::new(move |frozen| hook_captured2.set(Some(frozen))));
+        eframe::App::on_exit(&mut env2.app);
+        let frozen2 = captured2
+            .get()
+            .expect("exit capture hook must observe the pending resume position");
+        assert_eq!(frozen2.track_id, Some(5));
+        assert_eq!(frozen2.position_secs, 55.0);
+        let saved2 = session::load_session(&env2.app.paths);
+        assert_eq!(saved2.owner_user_id, Some(1));
+        assert_eq!(
+            saved2.position_secs, frozen2.position_secs,
+            "pending resume_at must be the saved exit position"
+        );
+        assert_eq!(env2.app.playback.resume_at, Some(55.0));
+        assert_eq!(env2.app.playback.track.as_ref().map(|t| t.id), Some(5));
+        assert_eq!(env2.app.queue.current().map(|t| t.id), Some(5));
+    }
+
+    #[test]
+    fn graceful_shutdown_saves_prefs_session_and_stops_all_workers_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = signed_in_config();
+        cfg.prefs.window_size = Some([1200.0, 760.0]);
+        let paths = Paths::at(
+            dir.path().join("roaming").join(config::APP_DIR),
+            dir.path().join("local").join(config::APP_DIR),
+        );
+        config::save_config(&paths, &cfg).unwrap();
+        let mut env = test_playback_env(&dir, cfg);
+
+        // Fake download worker that stays alive until it receives Shutdown.
+        let (download_tx, mut download_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadCmd>();
+        let (_download_events_tx, download_events_rx) = tokio::sync::mpsc::unbounded_channel();
+        env.app.downloads.handle = Some(DownloadHandle { cmds: download_tx });
+        env.app.downloads.rx = Some(download_events_rx);
+        let (media_rx, _media_events_tx) = env.app.install_test_media();
+
+        start_live_playback(&mut env, &[sample_track(1, 180)], 0);
+        env.app.playback.position_base = 42.0;
+        env.app.playback.position_at = Some(Instant::now());
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        let _ = drain_media_cmds(&media_rx);
+
+        // Preferences changed just before exit must reach disk on on_exit.
+        env.app.config.prefs.volume = 33;
+        env.app.config.prefs.sorts.tracks = SortKey::Date;
+        env.app.persist_prefs();
+
+        eframe::App::on_exit(&mut env.app);
+        assert!(env.app.shutting_down);
+        assert!(env.app.shutdown_done);
+        assert!(env.app.media_cmds.is_none());
+        assert!(env.app.media_events.is_none());
+
+        // Preferences flushed, credentials preserved.
+        let disk = config::load_config(&paths);
+        assert_eq!(disk.prefs.window_size, Some([1200.0, 760.0]));
+        assert_eq!(disk.prefs.volume, 33);
+        assert_eq!(disk.prefs.sorts.tracks, SortKey::Date);
+        assert_eq!(disk.access_token.as_deref(), Some("old-access"));
+        assert_eq!(disk.refresh_token.as_deref(), Some("old-refresh"));
+
+        // Session flushed with the live position.
+        let saved = session::load_session(&paths);
+        assert_eq!(saved.owner_user_id, Some(1));
+        assert_eq!(saved.queue.tracks.len(), 1);
+        assert_eq!(saved.queue.tracks[0].id, 1);
+        assert!(
+            (saved.position_secs - 42.0).abs() < 1.0,
+            "unexpected saved position {}",
+            saved.position_secs
+        );
+
+        // Player, download worker, API worker and media thread all receive Shutdown.
+        let player_cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            player_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Shutdown)),
+            "player must receive Shutdown: {player_cmds:?}"
+        );
+        let mut download_shutdown = 0;
+        while let Ok(cmd) = download_rx.try_recv() {
+            if matches!(cmd, DownloadCmd::Shutdown) {
+                download_shutdown += 1;
+            }
+        }
+        assert!(
+            download_shutdown >= 1,
+            "download worker must receive Shutdown"
+        );
+        let mut api_shutdown = false;
+        while let Ok(cmd) = env.api_cmds.try_recv() {
+            if matches!(cmd, WorkerCmd::Shutdown { .. }) {
+                api_shutdown = true;
+            }
+        }
+        assert!(api_shutdown, "API worker must receive Shutdown");
+        let media_cmds = drain_media_cmds(&media_rx);
+        assert!(
+            media_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, MediaCmd::Shutdown)),
+            "media thread must receive Shutdown: {media_cmds:?}"
+        );
+
+        // A second exit path (eframe on_exit + Drop) is a no-op.
+        env.app.config.prefs.volume = 99;
+        eframe::App::on_exit(&mut env.app);
+        assert!(
+            !drain_player_cmds(&mut env.player_cmds)
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Shutdown)),
+            "player must not be shut down twice"
+        );
+        assert!(
+            download_rx.try_recv().is_err(),
+            "no second download Shutdown"
+        );
+        assert!(env.api_cmds.try_recv().is_err(), "no second API Shutdown");
+        assert!(media_rx.try_recv().is_err(), "no second media Shutdown");
+        assert_eq!(
+            config::load_config(&paths).prefs.volume,
+            33,
+            "graceful shutdown must be idempotent"
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_is_bounded_and_tolerates_unresponsive_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        // Download worker that never closes its event channel; the player/API
+        // test channels never acknowledge shutdown either.
+        let (download_tx, mut download_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadCmd>();
+        let (_download_events_tx, download_events_rx) = tokio::sync::mpsc::unbounded_channel();
+        env.app.downloads.handle = Some(DownloadHandle { cmds: download_tx });
+        env.app.downloads.rx = Some(download_events_rx);
+        let (media_rx, _media_events_tx) = env.app.install_test_media();
+        env.app.shutdown_timeout = Duration::from_millis(80);
+        env.app.shutdown_flush_timeout = Duration::from_millis(120);
+
+        let started = Instant::now();
+        eframe::App::on_exit(&mut env.app);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "shutdown must stay bounded with unresponsive workers: {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "the bounded wait should actually have run: {elapsed:?}"
+        );
+        assert!(env.app.shutdown_done);
+        assert!(
+            drain_player_cmds(&mut env.player_cmds)
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Shutdown))
+        );
+        let mut saw_download_shutdown = false;
+        while let Ok(cmd) = download_rx.try_recv() {
+            if matches!(cmd, DownloadCmd::Shutdown) {
+                saw_download_shutdown = true;
+            }
+        }
+        assert!(saw_download_shutdown);
+        let mut saw_api_shutdown = false;
+        while let Ok(cmd) = env.api_cmds.try_recv() {
+            if matches!(cmd, WorkerCmd::Shutdown { .. }) {
+                saw_api_shutdown = true;
+            }
+        }
+        assert!(saw_api_shutdown);
+        assert!(
+            drain_media_cmds(&media_rx)
+                .iter()
+                .any(|cmd| matches!(cmd, MediaCmd::Shutdown))
+        );
     }
 }

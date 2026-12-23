@@ -10,6 +10,7 @@ mod downloads;
 mod i18n;
 mod library;
 mod lyrics;
+mod media_controls;
 mod player;
 mod queue;
 mod search;
@@ -61,20 +62,34 @@ fn init_logging(log_dir: &Path) -> Option<WorkerGuard> {
 
 fn main() -> eframe::Result {
     let paths = config::Paths::detect();
-    let _log_guard = init_logging(&paths.log_dir());
+    let log_guard = init_logging(&paths.log_dir());
     tracing::info!("Tidal Desktop iniciando");
+
+    // Restore the persisted window size before the native window is created:
+    // eframe 0.38 builds the window from `NativeOptions`, so `App::new` alone
+    // cannot change the initial viewport. `App::new` reads the same preference
+    // again (clamped) and re-applies it once through `ViewportCommand::InnerSize`.
+    let initial_size = config::load_config(&paths)
+        .prefs
+        .window_size
+        .map(config::clamp_window_size)
+        .unwrap_or(config::DEFAULT_WINDOW_SIZE);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([1024.0, 680.0])
+            .with_inner_size(initial_size)
+            .with_min_inner_size(config::MIN_WINDOW_SIZE)
             .with_title("Tidal Desktop"),
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "Tidal Desktop",
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
-    )
+    );
+    // Keep the non-blocking logging guard alive through the whole event loop
+    // (including `App::on_exit`/Drop) and flush pending log lines at exit.
+    drop(log_guard);
+    result
 }
