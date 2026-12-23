@@ -666,12 +666,15 @@ fn discard_bad_cache_entry(
     size: CoverSize,
     uri: &str,
     ctx: &egui::Context,
+    allow_fetch: bool,
 ) {
     app.covers.invalidate(cover, size);
     // Clears the included bytes, the image loader's cached decode error and
     // any texture state for this URI so the refetched file is decoded afresh.
     ctx.forget_image(uri);
-    let _ = app.covers.get(cover, size);
+    if allow_fetch {
+        let _ = app.covers.get(cover, size);
+    }
 }
 
 /// Paints a `px`×`px` cover with corner `rounding`:
@@ -699,6 +702,34 @@ pub fn show_cover(
     px: f32,
     rounding: f32,
 ) {
+    show_cover_with(ui, app, cover, size, px, rounding, true);
+}
+
+/// Like [`show_cover`], but only renders a cover that is already cached on
+/// disk (or already decoded in egui): never queues a background fetch, never
+/// touches CoverCache pending/cooldown state and never repairs a bad cache
+/// entry by downloading it again. Used by the signed-out/offline Downloads
+/// view so saved rows cannot trigger artwork requests.
+pub fn show_cover_cached_only(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    cover: Option<&str>,
+    size: CoverSize,
+    px: f32,
+    rounding: f32,
+) {
+    show_cover_with(ui, app, cover, size, px, rounding, false);
+}
+
+fn show_cover_with(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    cover: Option<&str>,
+    size: CoverSize,
+    px: f32,
+    rounding: f32,
+    allow_fetch: bool,
+) {
     let px = px.max(0.0);
     let radius = CornerRadius::same(rounding.round().clamp(0.0, 255.0) as u8);
     let cover = cover.map(str::trim).filter(|cover| !cover.is_empty());
@@ -725,7 +756,12 @@ pub fn show_cover(
             ui.put(rect, image);
             return;
         }
-        if let Some(path) = app.covers.get(cover, size) {
+        let cached = if allow_fetch {
+            app.covers.get(cover, size)
+        } else {
+            app.covers.get_cached(cover, size)
+        };
+        if let Some(path) = cached {
             let usable = match read_cached_cover(&path) {
                 Ok(bytes) if cover_header_valid(&bytes) => Some(bytes),
                 _ => None,
@@ -754,11 +790,11 @@ pub fn show_cover(
                             // entry and fall through to the placeholder.
                         }
                         Err(_) => {
-                            discard_bad_cache_entry(app, cover, size, &uri, &ctx);
+                            discard_bad_cache_entry(app, cover, size, &uri, &ctx, allow_fetch);
                         }
                     }
                 }
-                None => discard_bad_cache_entry(app, cover, size, &uri, &ctx),
+                None => discard_bad_cache_entry(app, cover, size, &uri, &ctx, allow_fetch),
             }
         }
     }
@@ -991,6 +1027,86 @@ mod tests {
             "a cache hit must render the image instead of the placeholder"
         );
         assert!(decoded);
+    }
+
+    #[test]
+    fn show_cover_cached_only_never_queues_and_renders_cached_cover() {
+        let good = encode_jpeg(8, 8, 9);
+        let server = TestServer::start({
+            let good = good.clone();
+            move |_| Reply::normal(200, good.clone())
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let cover = server.url("/cached-only.jpg");
+        let path = app.covers.cover_path(&cover, CoverSize::Thumb);
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+
+        // Uncached: placeholder only, nothing queued, no HTTP request.
+        let output = ctx.run_ui(raw_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.vertical(|ui| {
+                    show_cover_cached_only(
+                        ui,
+                        &mut app,
+                        Some(&cover),
+                        CoverSize::Thumb,
+                        64.0,
+                        10.0,
+                    );
+                });
+            });
+        });
+        let placeholder = rect_shapes(&output)
+            .iter()
+            .any(|r| r.rect.size() == Vec2::splat(64.0) && r.fill == theme::SURFACE);
+        output.drop_without_applying_deltas();
+        assert!(placeholder);
+        assert!(!path.exists());
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            server.request_count(),
+            0,
+            "cached-only rendering must never queue a fetch"
+        );
+
+        // Cached: renders the decoded image without contacting the network.
+        std::fs::write(&path, &good).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut decoded = false;
+        loop {
+            let output = ctx.run_ui(raw_input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        show_cover_cached_only(
+                            ui,
+                            &mut app,
+                            Some(&cover),
+                            CoverSize::Thumb,
+                            64.0,
+                            10.0,
+                        );
+                    });
+                });
+            });
+            if output
+                .textures_delta
+                .set
+                .values()
+                .flatten()
+                .any(|delta| delta.image.resolution() == [8, 8])
+            {
+                decoded = true;
+            }
+            output.drop_without_applying_deltas();
+            if decoded || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(decoded, "cached cover must render in cached-only mode");
+        assert_eq!(server.request_count(), 0);
     }
 
     /// Renders one 64×64 `show_cover` frame; returns (allocated size, whether

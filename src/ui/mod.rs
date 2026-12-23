@@ -4,6 +4,7 @@
 //! hardcode user-facing copy.
 
 pub mod detail;
+pub mod downloads;
 pub mod home;
 pub mod library;
 pub mod login;
@@ -14,6 +15,7 @@ pub mod playlist_picker;
 pub mod playlists;
 pub mod queue_panel;
 pub mod search;
+pub mod settings;
 pub mod shell;
 pub mod theme;
 pub mod toast;
@@ -35,6 +37,7 @@ pub fn show(ui: &mut eframe::egui::Ui, app: &mut App) {
     playlist_picker::show(ui.ctx(), app);
     playlists::show_dialogs(ui.ctx(), app);
     menus::show_remove_download_confirm(ui.ctx(), app);
+    settings::show_sign_out_confirm(ui.ctx(), app);
     toast::show(ui.ctx(), app);
 }
 

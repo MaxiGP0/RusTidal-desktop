@@ -516,6 +516,20 @@ impl CoverCache {
         None
     }
 
+    /// Returns the cached file for `cover` at `size` only when it already
+    /// exists on disk. Never queues a download, never touches pending/cooldown
+    /// bookkeeping and never contacts the network; blank identifiers return
+    /// `None`. Used by cached-only surfaces such as the signed-out/offline
+    /// Downloads view so browsing saved rows cannot trigger artwork requests.
+    pub fn get_cached(&self, cover: &str, size: CoverSize) -> Option<PathBuf> {
+        let cover = cover.trim();
+        if cover.is_empty() {
+            return None;
+        }
+        let path = self.cover_path(cover, size);
+        path.is_file().then_some(path)
+    }
+
     /// Removes the cached file for `cover` at `size` (if present), clears its
     /// failure cooldown and forgets its egui image state so the next
     /// [`get`](Self::get) queues a fresh download and decodes it afresh.
@@ -563,64 +577,94 @@ impl CoverCache {
         &self.dir
     }
 
-    /// Recursive sum of the sizes of all files under the cache directory.
-    /// Missing or unreadable entries contribute zero; never panics.
-    #[allow(dead_code)] // Shown by the Settings view (Task 20).
+    /// Sum of the sizes of cache-owned cover files (and recognized owned
+    /// staging temps) directly inside the cache directory. Foreign top-level
+    /// files, `.part` files and subdirectories are never counted (for example
+    /// downloaded audio when a download root overlaps the cache directory);
+    /// missing or unreadable entries contribute zero; never panics.
     pub fn cache_size_bytes(&self) -> u64 {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
         let mut total: u64 = 0;
-        let mut stack = vec![self.dir.clone()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let Ok(file_type) = entry.file_type() else {
-                    continue;
-                };
-                if file_type.is_dir() {
-                    stack.push(entry.path());
-                } else if file_type.is_file()
-                    && let Ok(meta) = entry.metadata()
-                {
-                    total = total.saturating_add(meta.len());
-                }
+            if !is_owned_cache_file_name(name) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
             }
         }
         total
     }
 
-    /// Deletes every cached file under the cache directory (including stray
-    /// subdirectories) while keeping the directory itself, forgets the egui
+    /// Removes every cache-owned final cover file directly inside the cache
+    /// directory plus recognized owned staging temps that are at least
+    /// [`STALE_TEMP_AGE`] old, keeps the directory itself, forgets the egui
     /// image state for removed cover files and clears failure cooldowns.
-    /// In-flight downloads are not cancelled and may repopulate their file
-    /// when they finish.
-    #[allow(dead_code)] // "Clear cache" action in Settings (Task 20).
+    ///
+    /// Deletion is confined to top-level regular files whose names match the
+    /// cache's own naming scheme ([`is_owned_cache_file_name`]): subdirectories
+    /// (which may hold downloaded audio when a download root overlaps the cache
+    /// directory), unrelated files, non-cache `.jpg`, `.part` files, bare or
+    /// foreign `.tmp` files and symlinks are never touched or recursed into.
+    /// Fresh owned staging temps are preserved because an active writer (this
+    /// or another instance) may be about to rename them onto their final cache
+    /// name; stale ones (abandoned by a crashed writer) are reclaimed like
+    /// [`prune_cache`] does. Entries that disappear concurrently are ignored;
+    /// in-flight downloads are not cancelled and may repopulate their file when
+    /// they finish.
     pub fn clear(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("no se pudo crear la carpeta {}", self.dir.display()))?;
+        let now = std::time::SystemTime::now();
         let entries = std::fs::read_dir(&self.dir)
             .with_context(|| format!("no se pudo leer la carpeta {}", self.dir.display()))?;
         for entry in entries {
             let entry = entry.with_context(|| {
                 format!("no se pudo leer una entrada de {}", self.dir.display())
             })?;
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_owned_cache_file_name(&name) {
+                continue;
+            }
             let path = entry.path();
             let file_type = entry
                 .file_type()
                 .with_context(|| format!("no se pudo inspeccionar {}", path.display()))?;
-            let forget_name = if file_type.is_file() {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .map(str::to_owned)
-            } else {
-                None
-            };
-            let result = if file_type.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            match result {
+            // Only top-level regular files: never recurse into directories or
+            // follow symlinks, even when a name mimics a cache file.
+            if !file_type.is_file() {
+                continue;
+            }
+            let is_final_cover = is_cache_cover_file_name(&name);
+            if !is_final_cover {
+                // Recognized staging temp: only reclaim stale ones so an active
+                // writer can still publish its fresh temp after clear.
+                let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+                    continue;
+                };
+                let stale = now
+                    .duration_since(modified)
+                    .is_ok_and(|age| age >= STALE_TEMP_AGE);
+                if !stale {
+                    continue;
+                }
+            }
+            match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
@@ -628,7 +672,7 @@ impl CoverCache {
                         .with_context(|| format!("no se pudo borrar {}", path.display()));
                 }
             }
-            if let Some(name) = forget_name {
+            if is_final_cover {
                 self.ctx.forget_image(&cover_bytes_uri_for_name(&name));
             }
         }
@@ -640,6 +684,60 @@ impl CoverCache {
     pub fn cover_path(&self, cover: &str, size: CoverSize) -> PathBuf {
         self.dir.join(cache_file_name(cover, size))
     }
+}
+
+/// True when `name` is a cache-owned top-level file name: either a final cover
+/// file produced by [`cache_file_name`] (`<readable>-<320|640>-<16 lowercase
+/// hex>.jpg`) or one of its staging temps (`<final>.<pid>.<seq>.tmp`, see
+/// [`temp_sibling`]). Foreign files, audio, `.part`, bare/foreign `.tmp` and
+/// directories are rejected so `clear` never deletes files the cover cache does
+/// not own.
+fn is_owned_cache_file_name(name: &str) -> bool {
+    let Some(stripped) = name.strip_suffix(".tmp") else {
+        return is_cache_cover_file_name(name);
+    };
+    let Some((prefix, seq)) = stripped.rsplit_once('.') else {
+        return false;
+    };
+    if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some((final_name, pid)) = prefix.rsplit_once('.') else {
+        return false;
+    };
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    is_cache_cover_file_name(final_name)
+}
+
+/// True when `name` matches the exact final-cover naming scheme generated by
+/// [`cache_file_name`]: `<readable>-<320|640>-<16 lowercase hex>.jpg` where
+/// `readable` is 1..=24 ASCII alphanumerics/`-`/`_` without a trailing
+/// separator.
+fn is_cache_cover_file_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".jpg") else {
+        return false;
+    };
+    let Some((rest, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    if hash.len() != 16 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    let Some((readable, px)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    if px != "320" && px != "640" {
+        return false;
+    }
+    if readable.is_empty() || readable.len() > READABLE_PREFIX_MAX || readable.ends_with(['-', '_'])
+    {
+        return false;
+    }
+    readable
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 impl Drop for CoverCache {
@@ -1612,7 +1710,10 @@ mod tests {
         assert_eq!(cache.cache_size_bytes(), 0);
 
         // Populate via the public path helper (no worker involved), including a
-        // nested stray file so the recursive size sum is exercised.
+        // nested stray file that the cache does NOT own: cache size counts only
+        // owned top-level files, and clear must leave stray subdirectories and
+        // their contents intact (Task 20 review fix: a download root may
+        // overlap the covers directory).
         let id = "11111111-2222-3333-4444-555555555555";
         let thumb = cache.cover_path(id, CoverSize::Thumb);
         let large = cache.cover_path(id, CoverSize::Large);
@@ -1621,7 +1722,7 @@ mod tests {
         let nested = cache_dir.join("nested").join("extra.bin");
         std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
         std::fs::write(&nested, vec![0u8; 7]).unwrap();
-        assert_eq!(cache.cache_size_bytes(), 357);
+        assert_eq!(cache.cache_size_bytes(), 350);
         assert_eq!(
             cache.get(id, CoverSize::Thumb),
             Some(thumb.clone()),
@@ -1632,19 +1733,158 @@ mod tests {
         assert!(cache_dir.is_dir(), "clear keeps the cache directory");
         assert!(!thumb.exists());
         assert!(!large.exists());
-        assert!(!nested.exists());
-        assert!(!nested.parent().unwrap().exists());
+        assert_eq!(
+            std::fs::read(&nested).unwrap(),
+            vec![0u8; 7],
+            "unowned nested files survive clear"
+        );
+        assert!(nested.parent().unwrap().is_dir());
         assert_eq!(cache.cache_size_bytes(), 0);
         assert_eq!(
             std::fs::read_dir(&cache_dir).unwrap().count(),
-            0,
-            "cache directory is empty after clear"
+            1,
+            "only the unowned nested directory remains after clear"
         );
 
         // Clearing an already empty cache succeeds and keeps the directory.
+        std::fs::remove_dir_all(nested.parent().unwrap()).unwrap();
         cache.clear().unwrap();
         assert!(cache_dir.is_dir());
         assert_eq!(cache.cache_size_bytes(), 0);
+    }
+
+    #[test]
+    fn clear_only_deletes_owned_covers_and_stale_owned_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("covers");
+        let cache = new_test_cache(&cache_dir, egui::Context::default());
+        let id = "aaaa1111-bbbb-2222-cccc-333333333333";
+        let owned_cover = cache.cover_path(id, CoverSize::Thumb);
+        let stale_temp = cache_dir.join(format!(
+            "{}.{}.{}.tmp",
+            cache_file_name("temp-cover", CoverSize::Large),
+            4242,
+            7
+        ));
+        let fresh_temp_name = cache_file_name("fresh-cover", CoverSize::Thumb);
+        let fresh_temp = cache_dir.join(format!("{fresh_temp_name}.4242.8.tmp"));
+        std::fs::write(&owned_cover, vec![1u8; 120]).unwrap();
+        std::fs::write(&stale_temp, vec![2u8; 30]).unwrap();
+        set_mtime(
+            &stale_temp,
+            SystemTime::now() - STALE_TEMP_AGE - Duration::from_secs(60),
+        );
+        std::fs::write(&fresh_temp, vec![3u8; 40]).unwrap();
+
+        // Files the cover cache does not own: unrelated files, non-cache jpgs,
+        // audio/partial downloads, bare or foreign .tmp files and nested dirs.
+        let foreign_files = [
+            cache_dir.join("notes.txt"),
+            cache_dir.join("photo.jpg"),
+            cache_dir.join("song.flac"),
+            cache_dir.join("song.flac.part"),
+            cache_dir.join("bare.tmp"),
+            cache_dir.join(format!(
+                "{}.abc.0.tmp",
+                cache_file_name("foreign-pid", CoverSize::Thumb)
+            )),
+            cache_dir.join("staging.jpg.123.0.tmp"),
+            cache_dir.join(format!(
+                "{}.123.0.tmp",
+                cache_file_name("wrong-ext", CoverSize::Thumb).replace(".jpg", ".png")
+            )),
+            cache_dir.join(format!(
+                "{}.123.0.tmp",
+                cache_file_name("upper-hash", CoverSize::Thumb).replace(".jpg", ".JPG")
+            )),
+        ];
+        for (index, path) in foreign_files.iter().enumerate() {
+            std::fs::write(path, vec![10u8 + index as u8; 11]).unwrap();
+        }
+        let nested = cache_dir.join("Band").join("Record").join("01 - Song.flac");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, vec![7u8; 500]).unwrap();
+        // A directory whose name looks like an owned cover file is never recursed.
+        let dir_lookalike = cache_dir.join(cache_file_name("lookalike-dir", CoverSize::Thumb));
+        std::fs::create_dir_all(&dir_lookalike).unwrap();
+        std::fs::write(dir_lookalike.join("inside.flac"), vec![8u8; 40]).unwrap();
+
+        assert_eq!(
+            cache.cache_size_bytes(),
+            190,
+            "owned cover, stale temp and fresh temp are counted (120+30+40)"
+        );
+        cache.clear().unwrap();
+        assert!(!owned_cover.exists());
+        assert!(
+            !stale_temp.exists(),
+            "stale owned staging temp is reclaimed"
+        );
+        assert!(
+            fresh_temp.is_file(),
+            "a fresh owned staging temp may belong to an active writer and must survive clear"
+        );
+        assert_eq!(std::fs::read(&fresh_temp).unwrap(), vec![3u8; 40]);
+        for path in &foreign_files {
+            assert!(
+                path.is_file(),
+                "foreign file must survive clear: {}",
+                path.display()
+            );
+        }
+        assert_eq!(std::fs::read(&nested).unwrap(), vec![7u8; 500]);
+        assert_eq!(
+            std::fs::read(dir_lookalike.join("inside.flac")).unwrap(),
+            vec![8u8; 40]
+        );
+        assert_eq!(
+            cache.cache_size_bytes(),
+            40,
+            "only the fresh owned staging temp remains counted"
+        );
+
+        // The fresh staging temp is still publishable after clear (the active
+        // writer's rename onto its final cache name succeeds).
+        let published = cache_dir.join(&fresh_temp_name);
+        std::fs::rename(&fresh_temp, &published).unwrap();
+        assert_eq!(std::fs::read(&published).unwrap(), vec![3u8; 40]);
+        assert_eq!(cache.cache_size_bytes(), 40);
+        std::fs::remove_file(&published).unwrap();
+        assert_eq!(cache.cache_size_bytes(), 0);
+    }
+
+    #[test]
+    fn get_cached_never_queues_fetches_or_touches_pending() {
+        let good = encode_jpeg(8, 8, 4);
+        let server = TestServer::start({
+            let good = good.clone();
+            move |_| Reply::normal(200, good.clone())
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("covers");
+        let cache = new_test_cache(&cache_dir, egui::Context::default());
+        let cover = server.url("/no-fetch.jpg");
+        let path = cache.cover_path(&cover, CoverSize::Thumb);
+
+        // Uncached: returns None without queueing or reserving a pending key.
+        assert_eq!(cache.get_cached(&cover, CoverSize::Thumb), None);
+        assert_eq!(cache.get_cached("   ", CoverSize::Thumb), None);
+        assert!(shared_guard(&cache.shared).pending.is_empty());
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(server.request_count(), 0, "get_cached must never fetch");
+
+        // Cached file: returns it without any pending entry, cooldown or request.
+        std::fs::write(&path, &good).unwrap();
+        assert_eq!(
+            cache.get_cached(&cover, CoverSize::Thumb),
+            Some(path.clone())
+        );
+        let state = shared_guard(&cache.shared);
+        assert!(state.pending.is_empty());
+        assert!(state.cooldowns.is_empty());
+        drop(state);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(server.request_count(), 0);
     }
 
     #[test]
