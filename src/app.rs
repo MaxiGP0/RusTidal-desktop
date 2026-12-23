@@ -803,13 +803,17 @@ struct SentMediaState {
 }
 
 /// Snapshot of the OS-facing metadata for `track`: 640 px cover URL via
-/// `cover_art_url`, duration only when positive.
+/// `cover_art_url`, duration only when positive. Missing title/artist/album
+/// are sent as empty strings (`Some("")`, not `None`) because souvlaki skips
+/// `None` fields on Windows and the previous track's text would otherwise
+/// remain stale in the SMTC overlay. Cover art stays `None` when absent
+/// (souvlaki 0.9.3 cannot explicitly clear the thumbnail).
 fn media_track_snapshot(track: &QueueTrack) -> SentMediaTrack {
     SentMediaTrack {
         id: track.id,
-        title: (!track.title.is_empty()).then(|| track.title.clone()),
-        artist: (!track.artists.is_empty()).then(|| track.artists.clone()),
-        album: (!track.album.is_empty()).then(|| track.album.clone()),
+        title: Some(track.title.clone()),
+        artist: Some(track.artists.clone()),
+        album: Some(track.album.clone()),
         cover_url: track
             .cover
             .as_deref()
@@ -9142,6 +9146,13 @@ impl App {
     /// global chords (Ctrl+Left/Right/F/Q) still work. Handled shortcuts are
     /// consumed so focused widgets never react twice, and key-repeat events
     /// are consumed but ignored.
+    ///
+    /// Escape is special: egui popups/context menus (`Popup::menu`), DragValue
+    /// and label selection close themselves by observing `key_pressed(Escape)`
+    /// during the UI pass. Escape is therefore only removed from the stream
+    /// when [`App::handle_escape`] actually closed an app surface (modal,
+    /// confirm, picker or pending Search focus); otherwise it stays in
+    /// `input.events` and reaches egui.
     pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let text_focused = ctx.egui_wants_keyboard_input() || self.text_focused_last_frame;
         let mut hits: Vec<(ShortcutAction, bool)> = Vec::new();
@@ -9164,7 +9175,9 @@ impl App {
                     return true;
                 }
                 hits.push((action, *repeat));
-                false
+                // Unhandled Escape must remain visible to egui surfaces; it is
+                // removed below only if `handle_escape` actually handles it.
+                action == ShortcutAction::Escape
             });
         });
         let triggered = |wanted: ShortcutAction| {
@@ -9187,9 +9200,27 @@ impl App {
         if triggered(ShortcutAction::TogglePlayPause) && self.has_media_target() {
             self.toggle_play_pause();
         }
-        if triggered(ShortcutAction::Escape) {
-            let _ = self.handle_escape();
+        if triggered(ShortcutAction::Escape) && self.handle_escape() {
+            // An app modal/confirm/picker or pending Search focus consumed
+            // Escape: remove the press from the stream so egui popups and
+            // widgets cannot react to the same key press a second time.
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Escape,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if Self::shortcut_for_key(egui::Key::Escape, *modifiers)
+                            == Some(ShortcutAction::Escape)
+                    )
+                });
+            });
         }
+        // If `handle_escape` returned false, the Escape press stays in
+        // `input.events` so egui menus/popups/editing widgets close themselves.
     }
 
     /// Escape while no text input is focused: closes the topmost modal/confirm
@@ -29673,6 +29704,232 @@ mod tests {
         );
     }
 
+    /// Locates a painted text label and returns its center (headless click
+    /// targeting, same technique as the menus UI tests).
+    fn painted_text_center(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, out: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    if out.is_none() && text.galley.text() == needle {
+                        *out = Some(text.pos + text.galley.size() / 2.0);
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    /// Renders a button with a real `egui::Popup::menu` attached (the same
+    /// popup mechanism as the app's row/overflow/context menus) and reports
+    /// whether the popup body rendered this pass.
+    fn show_popup_menu_row(ui: &mut egui::Ui, label: &str) -> bool {
+        let mut body_rendered = false;
+        let response = ui.button(label);
+        egui::Popup::menu(&response).show(|ui| {
+            body_rendered = true;
+            ui.label("Menu entry");
+        });
+        body_rendered
+    }
+
+    fn popup_test_screen() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 800.0))
+    }
+
+    fn render_popup_row_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> (bool, egui::FullOutput) {
+        let mut body_rendered = false;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(popup_test_screen()),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    body_rendered = show_popup_menu_row(ui, "Row");
+                });
+            },
+        );
+        (body_rendered, output)
+    }
+
+    fn click_popup_row(ctx: &egui::Context, pos: egui::Pos2) {
+        for pressed in [true, false] {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(popup_test_screen()),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = show_popup_menu_row(ui, "Row");
+                    });
+                },
+            );
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    fn escape_press_release() -> Vec<egui::Event> {
+        vec![
+            key_event(egui::Key::Escape, egui::Modifiers::NONE),
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn unhandled_escape_passes_through_to_open_egui_popups() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let ctx = egui::Context::default();
+
+        // Locate the row button and click it to open its egui::Popup::menu
+        // (same popup mechanism as the app's row/overflow/context menus).
+        let (_, output) = render_popup_row_frame(&ctx, Vec::new());
+        let row_pos = painted_text_center(&output, "Row").expect("row button text must be painted");
+        output.drop_without_applying_deltas();
+        click_popup_row(&ctx, row_pos);
+        let (body_open, output) = render_popup_row_frame(&ctx, Vec::new());
+        output.drop_without_applying_deltas();
+        assert!(
+            body_open,
+            "the egui menu must be open before pressing Escape"
+        );
+
+        // No app modal/picker/search focus is open: Escape is not an app
+        // shortcut here and must stay in the event stream so egui closes the
+        // menu (Popup::menu checks `key_pressed(Escape)` and marks itself
+        // closed at the end of the pass, so closure shows on the next frame).
+        let mut escape_visible_to_egui = false;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(popup_test_screen()),
+                events: escape_press_release(),
+                ..Default::default()
+            },
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+                escape_visible_to_egui = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_popup_menu_row(ui, "Row");
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(
+            escape_visible_to_egui,
+            "unhandled Escape must remain in egui's input so popups/menus can close"
+        );
+        let (body_after, output) = render_popup_row_frame(&ctx, Vec::new());
+        output.drop_without_applying_deltas();
+        assert!(
+            !body_after,
+            "the open egui menu must close on Escape instead of staying open"
+        );
+
+        // Re-open the menu, then open an app modal too: the first Escape is
+        // handled by the modal and consumed so the menu is NOT double-handled;
+        // the next Escape (nothing app-level left) passes through and closes it.
+        click_popup_row(&ctx, row_pos);
+        let (body_reopened, output) = render_popup_row_frame(&ctx, Vec::new());
+        output.drop_without_applying_deltas();
+        assert!(
+            body_reopened,
+            "menu must reopen after clicking the row again"
+        );
+        env.app.settings.confirm_sign_out = true;
+        let mut escape_visible = true;
+        let mut body_after_handled_escape = false;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(popup_test_screen()),
+                events: escape_press_release(),
+                ..Default::default()
+            },
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+                escape_visible = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    body_after_handled_escape = show_popup_menu_row(ui, "Row");
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(
+            !env.app.settings.confirm_sign_out,
+            "Escape must close the app modal"
+        );
+        assert!(
+            !escape_visible,
+            "Escape handled by an app modal must be consumed"
+        );
+        assert!(
+            body_after_handled_escape,
+            "the same Escape must not also be handled by the egui popup"
+        );
+        let (body_still_open, output) = render_popup_row_frame(&ctx, Vec::new());
+        output.drop_without_applying_deltas();
+        assert!(
+            body_still_open,
+            "the menu stays open after the modal consumed Escape"
+        );
+
+        let mut escape_visible = false;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(popup_test_screen()),
+                events: escape_press_release(),
+                ..Default::default()
+            },
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+                escape_visible = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_popup_menu_row(ui, "Row");
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(
+            escape_visible,
+            "second Escape is unhandled app-level and reaches egui"
+        );
+        let (body_after_second_escape, output) = render_popup_row_frame(&ctx, Vec::new());
+        output.drop_without_applying_deltas();
+        assert!(
+            !body_after_second_escape,
+            "second Escape closes the open popup once no app surface handles it"
+        );
+    }
+
     #[test]
     fn window_size_restores_clamps_and_persists_only_on_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -29795,7 +30052,9 @@ mod tests {
 
         let mut t1 = sample_track(1, 180);
         t1.album.as_mut().unwrap().cover = Some("ab-cd-ef".to_owned());
-        let t2 = sample_track(2, 240);
+        let mut t2 = sample_track(2, 240);
+        t2.artists.clear();
+        t2.album = None;
         env.app.play_now(&[t1, t2], 0, false);
 
         // Loading is mirrored as Stopped; metadata is pushed once for track 1.
@@ -29892,11 +30151,16 @@ mod tests {
         match &cmds[0] {
             MediaCmd::NowPlaying {
                 title,
+                artist,
+                album,
                 cover_url,
                 duration,
-                ..
             } => {
                 assert_eq!(title.as_deref(), Some("Song 2"));
+                // Missing text fields are sent as empty strings (not None) so
+                // Windows SMTC blanks the previous track's artist/album text.
+                assert_eq!(artist.as_deref(), Some(""));
+                assert_eq!(album.as_deref(), Some(""));
                 assert_eq!(*cover_url, None);
                 assert_eq!(*duration, Some(Duration::from_secs(240)));
             }

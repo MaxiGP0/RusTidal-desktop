@@ -137,6 +137,15 @@ fn run_media_thread(
             reason = %err,
             "no se pudieron adjuntar los controles multimedia del sistema"
         );
+        // Best-effort rollback: attach enables buttons/properties before it
+        // can fail, so detach (and the Drop impl) to leave the window's SMTC
+        // in a clean disabled state.
+        if let Err(detach_err) = controls.detach() {
+            tracing::debug!(
+                reason = %detach_err,
+                "no se pudieron desadjuntar los controles multimedia tras fallar la suscripción"
+            );
+        }
         return;
     }
 
