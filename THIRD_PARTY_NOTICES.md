@@ -1,0 +1,100 @@
+# Avisos de terceros (Third-Party Notices)
+
+RusTidal / Tidal Desktop (`tidal-desktop` 0.1.0) se distribuye bajo la **GNU General Public License v3.0 o posterior** (`GPL-3.0-or-later`); el texto completo está en [`LICENSE`](LICENSE).
+
+Este documento enumera los componentes de terceros usados por la aplicación, su licencia y su origen. Las versiones de los crates de Rust corresponden a `Cargo.lock` y su licencia se tomó de los metadatos publicados en crates.io. Los textos completos de cada licencia están en el repositorio y en el paquete de cada componente; si hubiera alguna discrepancia, prevalece la licencia del componente original.
+
+RusTidal es un cliente **no oficial** y no está afiliado, patrocinado ni respaldado por TIDAL. «TIDAL» es una marca de sus respectivos titulares.
+
+## Proyectos de referencia y credenciales
+
+### Riptide
+
+- **Autor / copyright:** Fezzik the Giant.
+- **Licencia:** GNU General Public License v3.0 (`GPL-3.0`).
+- **Origen:** <https://github.com/fezzik-the-giant/riptide>
+- **Uso en este proyecto:** referencia y adaptación de la lógica de autenticación (flujo de dispositivo OAuth), endpoints y parsers de la API de TIDAL (catálogo JSON:API v2, *playback info* v1, letras) y del enfoque de reproducción con mpv. Varias partes de `src/api/*`, `src/auth.rs` y `src/lyrics.rs` derivan de ese conocimiento. Por eso RusTidal se publica bajo `GPL-3.0-or-later`.
+
+### tidalapi y tiddl (credenciales públicas de cliente)
+
+- **tidalapi (python-tidal, EbbLabs):** GNU Lesser General Public License v3.0 (`LGPL-3.0`) — <https://github.com/EbbLabs/python-tidal>
+- **tiddl:** Apache License 2.0 (`Apache-2.0`) — <https://github.com/oskvr37/tiddl>
+- **Uso en este proyecto:** el `client_id` y el `client_secret` públicos del cliente de TV embebidos por defecto en `src/auth.rs` son las credenciales públicas que usan proyectos abiertos como Riptide, tidalapi y tiddl. No se copió código de tidalapi ni de tiddl. Son credenciales **no oficiales** que TIDAL puede revocar o cambiar en cualquier momento; se pueden reemplazar con `client_id` / `client_secret` propios en `config.json`.
+
+## Interfaz, audio y recursos
+
+### egui / eframe / egui_extras
+
+- **Componentes:** `egui` 0.38.1, `eframe` 0.38.1, `egui_extras` 0.38.1.
+- **Copyright:** egui contributors (Emil Ernerfeldt y colaboradores).
+- **Licencia:** MIT OR Apache-2.0.
+- **Origen:** <https://github.com/emilk/egui>
+- **Uso:** interfaz gráfica inmediata, ventana nativa (`eframe`/`wgpu`) y widgets adicionales (`egui_extras`, feature `image`).
+
+### Fuente Inter
+
+- **Archivos:** `assets/fonts/Inter-Regular.ttf` e `assets/fonts/Inter-SemiBold.ttf` (Inter 4.1, builds estáticos TrueType), embebidos en `tidal-desktop.exe` mediante `include_bytes!`.
+- **Copyright:** Copyright (c) 2016 The Inter Project Authors (<https://github.com/rsms/inter>).
+- **Licencia:** SIL Open Font License, Version 1.1 (`OFL-1.1`). Texto completo en [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt) (también se copia como `licenses/OFL-Inter.txt` en la carpeta de release).
+- **Origen:** <https://github.com/rsms/inter> — release <https://github.com/rsms/inter/releases/tag/v4.1>.
+
+### mpv
+
+- **Componente:** `mpv` v0.42.0 (build `v0.42.0-3-g902818753` provisto por `scripts/fetch-mpv.ps1` desde los builds de shinchiro: <https://github.com/shinchiro/mpv-winbuild-cmake>).
+- **Copyright:** Copyright © 2000-2026 mpv/MPlayer/mplayer2 projects y colaboradores.
+- **Licencia:** GNU General Public License v2 o posterior (`GPL-2.0-or-later`) por defecto; GNU Lesser General Public License v2.1 o posterior (`LGPL-2.1-or-later`) sólo en compilaciones sin archivos exclusivamente GPL. El aviso de copyright y las licencias completas están en <https://github.com/mpv-player/mpv/blob/master/Copyright>, `LICENSE.GPL` y `LICENSE.LGPL`.
+- **Origen:** <https://github.com/mpv-player/mpv> — <https://mpv.io>
+- **Uso:** se distribuye como **ejecutable separado** (`mpv\mpv.exe` junto a `tidal-desktop.exe`) y se controla por un *named pipe* local; no se enlaza dentro de la aplicación. `vendor\mpv\mpv.exe` no se versiona en el repositorio: lo descarga el script de fetch.
+
+## Dependencias directas de Rust
+
+Todas se obtienen de crates.io. Las licencias son las declaradas en los metadatos de cada crate.
+
+| Crate | Versión | Licencia (SPDX) | Origen |
+|---|---|---|---|
+| `souvlaki` | 0.9.3 | MIT | <https://github.com/Sinono3/souvlaki> |
+| `lofty` | 0.26.0 | MIT OR Apache-2.0 | <https://github.com/Serial-ATA/lofty-rs> |
+| `rfd` | 0.18.0 | MIT | <https://github.com/PolyMeilex/rfd> |
+| `tokio` | 1.54.2 | MIT | <https://github.com/tokio-rs/tokio> |
+| `reqwest` | 0.13.5 | MIT OR Apache-2.0 | <https://github.com/seanmonstar/reqwest> |
+| `image` | 0.25.10 | MIT OR Apache-2.0 | <https://github.com/image-rs/image> |
+| `serde` | 1.0.230 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | <https://github.com/serde-rs/json> |
+| `anyhow` | 1.0.105 | MIT OR Apache-2.0 | <https://github.com/dtolnay/anyhow> |
+| `thiserror` | 2.0.21 | MIT OR Apache-2.0 | <https://github.com/dtolnay/thiserror> |
+| `futures` | 0.3.34 | MIT OR Apache-2.0 | <https://github.com/rust-lang/futures-rs> |
+| `base64` | 0.23.1 | MIT OR Apache-2.0 | <https://github.com/marshallpierce/rust-base64> |
+| `chrono` | 0.4.46 | MIT OR Apache-2.0 | <https://github.com/chronotope/chrono> |
+| `dirs` | 7.0.0 | MIT OR Apache-2.0 | <https://codeberg.org/dirs/dirs-rs> |
+| `open` | 5.4.5 | MIT | <https://github.com/Byron/open-rs> |
+| `raw-window-handle` | 0.6.2 | MIT OR Apache-2.0 OR Zlib | <https://github.com/rust-windowing/raw-window-handle> |
+| `sys-locale` | 0.3.2 | MIT OR Apache-2.0 | <https://github.com/1Password/sys-locale> |
+| `tracing` | 0.1.45 | MIT | <https://github.com/tokio-rs/tracing> |
+| `tracing-subscriber` | 0.3.24 | MIT | <https://github.com/tokio-rs/tracing> |
+| `tracing-appender` | 0.2.6 | MIT | <https://github.com/tokio-rs/tracing> |
+| `rand` | 0.8.8 | MIT OR Apache-2.0 | <https://github.com/rust-random/rand> |
+
+**Notas de uso:**
+
+- `souvlaki`: integración con Windows System Media Transport Controls (SMTC) y teclas multimedia.
+- `lofty`: lectura/escritura de etiquetas y portada embebida en FLAC y M4A durante las descargas.
+- `rfd`: selector nativo de carpeta para las descargas.
+- `reqwest` (con `rustls`): cliente HTTP; arrastra dependencias criptográficas transitivas (por ejemplo `rustls`, `ring`/`aws-lc-rs`) con sus propias licencias permisivas (ISC, OpenSSL, MIT, Apache-2.0, BSD).
+- `tokio`: runtime asíncrono de los workers de API y descargas.
+- `raw-window-handle`: obtención del HWND de la ventana principal para SMTC.
+
+### Sólo para desarrollo y pruebas (no se distribuyen)
+
+| Crate | Versión | Licencia | Origen | Uso |
+|---|---|---|---|---|
+| `wiremock` | 0.6.5 | MIT/Apache-2.0 | <https://github.com/LukeMathWalker/wiremock-rs> | Servidor HTTP simulado en tests; no forma parte del binario release. |
+| `tempfile` | 3.27.0 | MIT OR Apache-2.0 | <https://github.com/Stebalien/tempfile> | Directorios temporales en tests; no forma parte del binario release. |
+
+## Dependencias transitivas
+
+Además de las dependencias directas, el binario release incluye crates transitivos resueltos en `Cargo.lock` (el lockfile lista 560 paquetes de crates.io, incluidos los de compilación, tests y plataformas que no son Windows). Según los metadatos de esos paquetes, predominan las licencias permisivas MIT, Apache-2.0, BSD (2 y 3 cláusulas), ISC, Zlib, Unicode-3.0, Unlicense, CC0 y BSL-1.0; también hay componentes bajo MPL-2.0 (por ejemplo `option-ext`, transitiva de `dirs`) y las licencias ya mencionadas de la pila criptográfica de `rustls`. Para el detalle exacto de cada crate, versión y licencia, ver `Cargo.lock` y el `LICENSE`/`Cargo.toml` del paquete correspondiente en crates.io.
+
+## Marcas y contenido
+
+- TIDAL y sus logotipos son marcas de sus titulares. Este proyecto no reclama ningún derecho sobre ellos ni sobre el catálogo que se reproduce o descarga con la cuenta del usuario.
+- Las descargas que realiza la aplicación son para **uso personal**; el usuario es responsable de cumplir los términos de servicio de TIDAL y la legislación aplicable.

@@ -4239,19 +4239,16 @@ mod tests {
         release_access_only_poll.release();
 
         // Access-only response: incomplete, no tokens, no session lookup.
-        loop {
-            match next_event(&mut rx).await {
-                ApiEvent::LoginFinished { attempt_id, result } => {
-                    assert_eq!(attempt_id, 1);
-                    assert_eq!(result, Err(INCOMPLETE_SESSION_CODE.to_owned()));
-                    break;
-                }
-                ApiEvent::TokensUpdated {
-                    login_attempt: Some(1),
-                    ..
-                } => panic!("access-only login must not emit tokens"),
-                other => panic!("unexpected event for attempt 1: {other:?}"),
+        match next_event(&mut rx).await {
+            ApiEvent::LoginFinished { attempt_id, result } => {
+                assert_eq!(attempt_id, 1);
+                assert_eq!(result, Err(INCOMPLETE_SESSION_CODE.to_owned()));
             }
+            ApiEvent::TokensUpdated {
+                login_attempt: Some(1),
+                ..
+            } => panic!("access-only login must not emit tokens"),
+            other => panic!("unexpected event for attempt 1: {other:?}"),
         }
         let requests = recorded(&sessions).await;
         assert!(
