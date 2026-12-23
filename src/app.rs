@@ -806,8 +806,11 @@ struct SentMediaState {
 /// `cover_art_url`, duration only when positive. Missing title/artist/album
 /// are sent as empty strings (`Some("")`, not `None`) because souvlaki skips
 /// `None` fields on Windows and the previous track's text would otherwise
-/// remain stale in the SMTC overlay. Cover art stays `None` when absent
-/// (souvlaki 0.9.3 cannot explicitly clear the thumbnail).
+/// remain stale in the SMTC overlay. Artwork goes through the same destination
+/// policy as the cover cache (`covers::is_trusted_cover_url`): only HTTPS
+/// `tidal.com`/`*.tidal.com` URLs without userinfo or non-default ports are
+/// handed off; anything else becomes `None` so the media bridge substitutes
+/// its neutral local thumbnail (never the untrusted URL).
 fn media_track_snapshot(track: &QueueTrack) -> SentMediaTrack {
     SentMediaTrack {
         id: track.id,
@@ -817,7 +820,8 @@ fn media_track_snapshot(track: &QueueTrack) -> SentMediaTrack {
         cover_url: track
             .cover
             .as_deref()
-            .map(|cover| cover_art_url(cover, 640)),
+            .map(|cover| cover_art_url(cover, 640))
+            .filter(|url| crate::covers::is_trusted_cover_url(url)),
         duration: (track.duration > 0).then(|| Duration::from_secs(u64::from(track.duration))),
     }
 }
@@ -7471,8 +7475,10 @@ impl App {
     /// exit (wired into `graceful_shutdown`). Skips clean/unarmed-empty/signed-out
     /// sessions and never exceeds the shutdown budget. An explicit removal that
     /// emptied playback (`session_empty_save_pending`) writes the empty snapshot
-    /// so the next launch does not restore removed tracks.
-    fn save_session_on_exit(&mut self, deadline: Instant) {
+    /// so the next launch does not restore removed tracks. `frozen_position`
+    /// is the exit position captured before the player was stopped, so shutdown
+    /// waits never advance the saved resume point.
+    fn save_session_on_exit(&mut self, deadline: Instant, frozen_position: Option<f64>) {
         if !self.session_dirty && !self.session_empty_save_pending {
             return;
         }
@@ -7488,7 +7494,11 @@ impl App {
         }
         let session = SessionFile {
             queue: self.queue.snapshot(),
-            position_secs: if empty { 0.0 } else { self.session_position() },
+            position_secs: if empty {
+                0.0
+            } else {
+                frozen_position.unwrap_or_else(|| self.session_position())
+            },
             owner_user_id: Some(owner),
         };
         match session::save_session_until(&self.paths, &session, deadline) {
@@ -9060,22 +9070,48 @@ impl App {
         !self.queue.is_empty() || self.playback.track.is_some()
     }
 
+    /// True when the player worker owns a confirmed live mpv session for the
+    /// current track (`Started` received and no start confirmation pending).
+    /// Only then do absolute `SetPaused(true/false)` commands address a real
+    /// mpv session; `Loading`/`Stopped`/`Error` and restored paused tracks
+    /// without a source keep using the start/retry path.
+    fn media_live_playback(&self) -> bool {
+        self.playback.current_source.is_some()
+            && !self.playback.awaiting_start
+            && matches!(
+                self.playback.status,
+                PlaybackStatus::Playing | PlaybackStatus::Paused
+            )
+    }
+
     /// Applies one OS media-control event. With no queue and no current track
     /// every event is inert, so Login / signed-out states never resurrect
     /// playback. Offline/downloaded playback (which may run signed out) is a
     /// real target once a track exists.
+    ///
+    /// For a confirmed live mpv session, `Play`/`Pause` send absolute
+    /// `PlayerCmd::SetPaused(false/true)` (idempotent, never derived from the
+    /// last reported status), so rapid OS events such as two `Pause`s or
+    /// `Play` then `Pause` before a worker reply cannot toggle twice or be
+    /// dropped against a stale status. Without a live source, `Play` keeps the
+    /// existing start/retry behavior and `Pause` stays a no-op unless the app
+    /// reports `Playing`.
     pub fn handle_media_event(&mut self, event: MediaControlEvent) {
         if !self.has_media_target() {
             return;
         }
         match event {
             MediaControlEvent::Play => {
-                if self.playback.status != PlaybackStatus::Playing {
+                if self.media_live_playback() {
+                    self.send_player(PlayerCmd::SetPaused(false));
+                } else if self.playback.status != PlaybackStatus::Playing {
                     self.toggle_play_pause();
                 }
             }
             MediaControlEvent::Pause => {
-                if self.playback.status == PlaybackStatus::Playing {
+                if self.media_live_playback() {
+                    self.send_player(PlayerCmd::SetPaused(true));
+                } else if self.playback.status == PlaybackStatus::Playing {
                     self.toggle_play_pause();
                 }
             }
@@ -9337,6 +9373,15 @@ impl App {
         }
         self.shutdown_done = true;
         self.shutting_down = true;
+        // Freeze the exit position BEFORE stopping the player:
+        // `shutdown_blocking` (and the later download/API/config waits) must
+        // not count as playback time. `session_position()` already prefers a
+        // pending `resume_at`; keep `resume_at`, queue and track untouched.
+        let exit_position = self.session_position();
+        if self.playback.status == PlaybackStatus::Playing {
+            self.playback.position_base = exit_position;
+            self.playback.position_at = None;
+        }
         // Stop the player first: kills mpv and cleans manifests within budget.
         // In unit tests shutdown_timeout is zero: the Shutdown command and
         // abort flag are sent without waiting for an acknowledgement.
@@ -9391,7 +9436,7 @@ impl App {
                 .as_ref()
                 .is_none_or(|pending| pending.committed.is_some() && pending.ack.is_none());
             if self.session_write.is_none() && !self.session_write_dirty && login_done {
-                self.save_session_on_exit(deadline);
+                self.save_session_on_exit(deadline, Some(exit_position));
                 return;
             }
             if std::time::Instant::now() >= deadline {
@@ -9404,7 +9449,7 @@ impl App {
         // Drain any acknowledgement that landed just before the deadline.
         self.poll_persistence();
         self.poll_login_persistence();
-        self.save_session_on_exit(deadline);
+        self.save_session_on_exit(deadline, Some(exit_position));
     }
 }
 
@@ -26155,7 +26200,7 @@ mod tests {
         );
 
         env.app
-            .save_session_on_exit(Instant::now() + Duration::from_secs(1));
+            .save_session_on_exit(Instant::now() + Duration::from_secs(1), None);
         assert!(!env.app.session_dirty);
         assert!(!env.app.session_empty_save_pending);
         assert!(!env.app.empty_queue_save_unsaved());
@@ -26260,7 +26305,7 @@ mod tests {
         assert!(env.app.empty_queue_save_unsaved());
 
         env.app
-            .save_session_on_exit(Instant::now() + Duration::from_secs(1));
+            .save_session_on_exit(Instant::now() + Duration::from_secs(1), None);
         let disk = session::load_session(&paths);
         assert_eq!(disk.owner_user_id, Some(2));
         assert_eq!(disk.queue.tracks.len(), 2);
@@ -26831,7 +26876,7 @@ mod tests {
         drop(lock);
 
         env.app
-            .save_session_on_exit(Instant::now() + Duration::from_secs(1));
+            .save_session_on_exit(Instant::now() + Duration::from_secs(1), None);
         assert!(!env.app.session_empty_save_pending);
         assert!(!env.app.session_dirty);
         assert_eq!(env.app.session_autosave_delay(Duration::ZERO), None);
@@ -30213,31 +30258,37 @@ mod tests {
         let _ = drain_media_cmds(&media_rx);
         env.app.playback.duration = 180.0;
 
-        // Pause while Playing -> TogglePause; Pause while Paused -> no-op.
+        // Live source: Play/Pause send absolute SetPaused commands so rapid
+        // events cannot act on a stale reported status.
         media_tx.send(MediaControlEvent::Pause).unwrap();
         env.app.poll_media_events();
         assert!(matches!(
             drain_player_cmds(&mut env.player_cmds).as_slice(),
-            [PlayerCmd::TogglePause]
+            [PlayerCmd::SetPaused(true)]
         ));
         env.app.handle_player_event(PlayerEvent::Paused(true));
         assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
         media_tx.send(MediaControlEvent::Pause).unwrap();
         env.app.poll_media_events();
-        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+        assert!(matches!(
+            drain_player_cmds(&mut env.player_cmds).as_slice(),
+            [PlayerCmd::SetPaused(true)]
+        ));
 
-        // Play while Paused -> TogglePause; Play while Playing -> no-op.
         media_tx.send(MediaControlEvent::Play).unwrap();
         env.app.poll_media_events();
         assert!(matches!(
             drain_player_cmds(&mut env.player_cmds).as_slice(),
-            [PlayerCmd::TogglePause]
+            [PlayerCmd::SetPaused(false)]
         ));
         env.app.handle_player_event(PlayerEvent::Paused(false));
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         media_tx.send(MediaControlEvent::Play).unwrap();
         env.app.poll_media_events();
-        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+        assert!(matches!(
+            drain_player_cmds(&mut env.player_cmds).as_slice(),
+            [PlayerCmd::SetPaused(false)]
+        ));
 
         // SeekBy works while Paused with a live source and clamps to [0, duration].
         media_tx.send(MediaControlEvent::Pause).unwrap();
@@ -30291,6 +30342,174 @@ mod tests {
         env.app.poll_media_events();
         assert!(env.app.media_events.is_none());
         env.app.poll_media_events();
+    }
+
+    #[test]
+    fn media_play_pause_use_absolute_commands_for_live_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (_media_rx, media_tx) = env.app.install_test_media();
+        start_live_playback(&mut env, &[sample_track(1, 180), sample_track(2, 200)], 0);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(env.app.playback.current_source.is_some());
+
+        // Two Pause events before any player reply: both dispatch the absolute
+        // pause command (idempotent), never two TogglePause cycles.
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [PlayerCmd::SetPaused(true), PlayerCmd::SetPaused(true)]
+            ),
+            "two Pause events must send two absolute SetPaused(true): {cmds:?}"
+        );
+        // Worker Paused replies keep the UI state coherent (final state paused).
+        env.app.handle_player_event(PlayerEvent::Paused(true));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+
+        // Play then Pause while the app still reports Paused: both absolute
+        // commands are dispatched in order instead of acting on stale status.
+        media_tx.send(MediaControlEvent::Play).unwrap();
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [PlayerCmd::SetPaused(false), PlayerCmd::SetPaused(true)]
+            ),
+            "Play then Pause must send SetPaused(false) then SetPaused(true): {cmds:?}"
+        );
+        // No optimistic status flip: the UI follows the worker's Paused events.
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        env.app.handle_player_event(PlayerEvent::Paused(false));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+
+        // Play while already Playing and Pause while Playing are both absolute.
+        media_tx.send(MediaControlEvent::Play).unwrap();
+        env.app.poll_media_events();
+        assert!(matches!(
+            drain_player_cmds(&mut env.player_cmds).as_slice(),
+            [PlayerCmd::SetPaused(false)]
+        ));
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        assert!(matches!(
+            drain_player_cmds(&mut env.player_cmds).as_slice(),
+            [PlayerCmd::SetPaused(true)]
+        ));
+        env.app.handle_player_event(PlayerEvent::Paused(true));
+
+        // After Stop the mpv session is no longer live: Play falls back to the
+        // existing start/retry path (ResolveStream + Play) instead of SetPaused.
+        media_tx.send(MediaControlEvent::Stop).unwrap();
+        env.app.poll_media_events();
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        let stop_cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            stop_cmds.iter().any(|cmd| matches!(cmd, PlayerCmd::Stop)),
+            "{stop_cmds:?}"
+        );
+        media_tx.send(MediaControlEvent::Play).unwrap();
+        env.app.poll_media_events();
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        let (req, request) = expect_api_request(&mut env.api_cmds);
+        assert!(
+            matches!(request, ApiRequest::ResolveStream { track_id: 1, .. }),
+            "Play without a live source must retry via ResolveStream: {request:?}"
+        );
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        let retry_cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            retry_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Play { track_id: 1, .. })),
+            "retry must dispatch Play after resolving: {retry_cmds:?}"
+        );
+        assert!(
+            !retry_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::SetPaused(_))),
+            "no absolute pause before Started confirms a live source: {retry_cmds:?}"
+        );
+
+        // Restored paused track with no live mpv source: Pause is a no-op and
+        // Play resolves/starts it (existing no-live behavior preserved).
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        let (_media_rx2, media_tx2) = env2.app.install_test_media();
+        let restored = QueueTrack::from(&sample_track(7, 120));
+        let _ = env2.app.queue.play_now(&[restored.clone()], 0);
+        env2.app.playback.track = Some(restored);
+        env2.app.playback.status = PlaybackStatus::Paused;
+        env2.app.playback.current_source = None;
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        let _ = drain_api_requests(&mut env2.api_cmds);
+        media_tx2.send(MediaControlEvent::Pause).unwrap();
+        env2.app.poll_media_events();
+        assert!(drain_player_cmds(&mut env2.player_cmds).is_empty());
+        assert!(drain_api_requests(&mut env2.api_cmds).is_empty());
+        media_tx2.send(MediaControlEvent::Play).unwrap();
+        env2.app.poll_media_events();
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Loading);
+        let (req2, request2) = expect_api_request(&mut env2.api_cmds);
+        assert!(
+            matches!(request2, ApiRequest::ResolveStream { track_id: 7, .. }),
+            "no-live Play must resolve the current track: {request2:?}"
+        );
+        respond_stream(&mut env2, req2, sample_stream(StreamCodec::Flac));
+        let cmds2 = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            cmds2
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Play { track_id: 7, .. })),
+            "{cmds2:?}"
+        );
+    }
+
+    #[test]
+    fn media_now_playing_enforces_trusted_artwork_policy() {
+        let mut track = QueueTrack::from(&sample_track(1, 180));
+
+        // Relative dashed cover id -> trusted TIDAL CDN 640 URL.
+        track.cover = Some("ab-cd-ef".to_owned());
+        assert_eq!(
+            media_track_snapshot(&track).cover_url.as_deref(),
+            Some("https://resources.tidal.com/images/ab/cd/ef/640x640.jpg")
+        );
+        // Trusted full TIDAL HTTPS URLs pass through.
+        for trusted in [
+            "https://resources.tidal.com/images/ab/cd/ef/640x640.jpg",
+            "https://tidal.com/art.jpg",
+            "https://cdn.tidal.com/art.jpg?token=x",
+        ] {
+            track.cover = Some(trusted.to_owned());
+            assert_eq!(
+                media_track_snapshot(&track).cover_url.as_deref(),
+                Some(trusted),
+                "{trusted}"
+            );
+        }
+        // Untrusted absolute artwork never reaches the OS media handoff.
+        for evil in [
+            "http://resources.tidal.com/images/ab/cd/ef/640x640.jpg",
+            "http://evil.example/cover.jpg",
+            "https://evil.example/cover.jpg",
+            "https://resources.tidal.com@evil.example/cover.jpg",
+            "https://user:pass@resources.tidal.com/cover.jpg",
+            "https://resources.tidal.com:8443/cover.jpg",
+            "https://tidal.com.evil.example/cover.jpg",
+            "https://evil-tidal.com/cover.jpg",
+        ] {
+            track.cover = Some(evil.to_owned());
+            assert_eq!(media_track_snapshot(&track).cover_url, None, "{evil}");
+        }
+        track.cover = None;
+        assert_eq!(media_track_snapshot(&track).cover_url, None);
     }
 
     #[test]
@@ -30367,6 +30586,94 @@ mod tests {
         assert!(env.app.queue.is_empty());
         env.app.sync_media_controls();
         assert!(drain_media_cmds(&media_rx).is_empty());
+    }
+
+    #[test]
+    fn graceful_shutdown_freezes_exit_position_before_slow_worker_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        start_live_playback(&mut env, &[sample_track(1, 180)], 0);
+        env.app.playback.position_base = 30.0;
+        env.app.playback.position_at = Some(Instant::now() - Duration::from_millis(500));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        let expected = env.app.session_position();
+        assert!(
+            (expected - 30.5).abs() < 0.1,
+            "test setup expects ~30.5 s current position, got {expected}"
+        );
+
+        // Unacknowledging download/API workers and the test player make the
+        // shutdown wait ~3 × 120 ms after the exit position is captured;
+        // those waits must not count as playback time.
+        let (download_tx, mut download_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadCmd>();
+        let (_download_events_tx, download_events_rx) = tokio::sync::mpsc::unbounded_channel();
+        env.app.downloads.handle = Some(DownloadHandle { cmds: download_tx });
+        env.app.downloads.rx = Some(download_events_rx);
+        env.app.shutdown_timeout = Duration::from_millis(120);
+        env.app.shutdown_flush_timeout = Duration::from_millis(120);
+        let _ = drain_api_requests(&mut env.api_cmds);
+        let paths = env.app.paths.clone();
+
+        let started = Instant::now();
+        eframe::App::on_exit(&mut env.app);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "test requires real shutdown waits to prove the freeze: {elapsed:?}"
+        );
+        let saved = session::load_session(&paths);
+        assert_eq!(saved.owner_user_id, Some(1));
+        assert_eq!(saved.queue.tracks.len(), 1);
+        assert_eq!(saved.queue.tracks[0].id, 1);
+        // The pre-stop capture happens microseconds after `expected` above, so
+        // allow 5 ms (far below the ~375 ms of shutdown waits being guarded).
+        let frozen_tolerance = 5e-3;
+        assert!(
+            (saved.position_secs - expected).abs() < frozen_tolerance,
+            "saved exit position {} must equal the pre-stop frozen position {expected} (shutdown took {elapsed:?})",
+            saved.position_secs
+        );
+        // The playback clock itself is frozen at the same value and the
+        // pending resume point is untouched.
+        assert!(
+            (env.app.current_position() - expected).abs() < frozen_tolerance,
+            "current_position advanced during shutdown: {} vs {expected}",
+            env.app.current_position()
+        );
+        assert_eq!(env.app.playback.resume_at, None);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(1));
+        let mut saw_download_shutdown = false;
+        while let Ok(cmd) = download_rx.try_recv() {
+            if matches!(cmd, DownloadCmd::Shutdown) {
+                saw_download_shutdown = true;
+            }
+        }
+        assert!(saw_download_shutdown);
+
+        // Pending resume_at wins over the live/frozen position and survives exit.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        config::save_config(&env2.app.paths, &env2.app.config).unwrap();
+        let queued = QueueTrack::from(&sample_track(5, 200));
+        let _ = env2.app.queue.play_now(&[queued.clone()], 0);
+        env2.app.playback.track = Some(queued);
+        env2.app.playback.status = PlaybackStatus::Paused;
+        env2.app.playback.duration = 200.0;
+        env2.app.playback.position_base = 10.0;
+        env2.app.playback.resume_at = Some(55.0);
+        env2.app.session_dirty = true;
+        assert_eq!(env2.app.session_position(), 55.0);
+        eframe::App::on_exit(&mut env2.app);
+        let saved2 = session::load_session(&env2.app.paths);
+        assert_eq!(saved2.owner_user_id, Some(1));
+        assert_eq!(
+            saved2.position_secs, 55.0,
+            "pending resume_at must be the saved exit position"
+        );
+        assert_eq!(env2.app.playback.resume_at, Some(55.0));
+        assert_eq!(env2.app.playback.track.as_ref().map(|t| t.id), Some(5));
+        assert_eq!(env2.app.queue.current().map(|t| t.id), Some(5));
     }
 
     #[test]
