@@ -2,7 +2,14 @@
 
 RusTidal / Tidal Desktop (`tidal-desktop` 0.1.0) se distribuye bajo la **GNU General Public License v3.0 o posterior** (`GPL-3.0-or-later`); el texto completo está en [`LICENSE`](LICENSE).
 
-Este documento enumera los componentes de terceros usados por la aplicación, su licencia y su origen. Las versiones de los crates de Rust corresponden a `Cargo.lock` y su licencia se tomó de los metadatos publicados en crates.io. El texto completo de la GPLv3 está en [`LICENSE`](LICENSE) y el de la SIL OFL 1.1 de la fuente Inter en [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt) (copia en `licenses/OFL-Inter.txt` dentro de la carpeta de release). Los textos completos del resto de las licencias (MIT, Apache-2.0, BSD, ISC, GPL/LGPL de mpv, etc.) no se reproducen en este repositorio: están en el paquete o repositorio upstream de cada componente (ver los enlaces y las licencias SPDX indicadas). Si hubiera alguna discrepancia, prevalece la licencia del componente original.
+Este documento enumera los componentes de terceros usados por la aplicación, su licencia y su origen. Las versiones de los crates de Rust corresponden a `Cargo.lock` y su licencia se tomó de los metadatos publicados en crates.io. Los textos completos de licencias y avisos de copyright quedan incluidos en el repositorio y en la carpeta de release así:
+
+- [`LICENSE`](LICENSE): texto completo de la GPLv3 (licencia del proyecto).
+- [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt) (en la release: [`licenses/OFL-Inter.txt`](licenses/OFL-Inter.txt)): texto completo de la SIL OFL 1.1 de la fuente Inter.
+- [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt): avisos de copyright, autores, licencias SPDX y textos completos de las licencias/avisos de los **322 crates de Rust** usados para compilar y empaquetar `tidal-desktop.exe` (dependencias directas y transitivas de runtime y build para `x86_64-pc-windows-gnu`), con textos idénticos deduplicados. Se genera con `scripts/generate_third_party_licenses.py` a partir de `cargo metadata` y de los archivos `LICENSE*`/`COPYING*`/`NOTICE*` de cada paquete; los crates que no traen archivo de licencia usan el texto canónico SPDX correspondiente. Los crates sólo de desarrollo/pruebas no se distribuyen y no se incluyen.
+- [`assets/licenses/`](assets/licenses/) (en la release: `licenses/`): `mpv-Copyright.txt`, `GPL-2.0.txt` y `LGPL-2.1.txt`, que acompañan al ejecutable separado `mpv\mpv.exe`; el script de release también registra la versión empaquetada en `mpv\VERSION.txt`.
+
+Los componentes que no se distribuyen como código (Riptide como referencia, tidalapi/tiddl como origen de credenciales) se documentan en este archivo con sus enlaces. Si hubiera alguna discrepancia, prevalece la licencia del componente original.
 
 RusTidal es un cliente **no oficial** y no está afiliado, patrocinado ni respaldado por TIDAL. «TIDAL» es una marca de sus respectivos titulares.
 
@@ -29,26 +36,26 @@ RusTidal es un cliente **no oficial** y no está afiliado, patrocinado ni respal
 - **Copyright:** egui contributors (Emil Ernerfeldt y colaboradores).
 - **Licencia:** MIT OR Apache-2.0.
 - **Origen:** <https://github.com/emilk/egui>
-- **Uso:** interfaz gráfica inmediata, ventana nativa (`eframe`/`wgpu`) y widgets adicionales (`egui_extras`, feature `image`).
+- **Uso:** interfaz gráfica inmediata, ventana nativa (`eframe`/`wgpu`) y widgets adicionales (`egui_extras`, feature `image`). Los avisos y textos MIT/Apache-2.0 aplicables están en `THIRD_PARTY_LICENSES.txt`.
 
 ### Fuente Inter
 
 - **Archivos:** `assets/fonts/Inter-Regular.ttf` e `assets/fonts/Inter-SemiBold.ttf` (Inter 4.1, builds estáticos TrueType), embebidos en `tidal-desktop.exe` mediante `include_bytes!`.
 - **Copyright:** Copyright (c) 2016 The Inter Project Authors (<https://github.com/rsms/inter>).
-- **Licencia:** SIL Open Font License, Version 1.1 (`OFL-1.1`). Texto completo en [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt) (también se copia como `licenses/OFL-Inter.txt` en la carpeta de release).
+- **Licencia:** SIL Open Font License, Version 1.1 (`OFL-1.1`). Texto completo en el repositorio: [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt); en la carpeta de release: [`licenses/OFL-Inter.txt`](licenses/OFL-Inter.txt).
 - **Origen:** <https://github.com/rsms/inter> — release <https://github.com/rsms/inter/releases/tag/v4.1>.
 
 ### mpv
 
-- **Componente:** `mpv` v0.42.0 (build `v0.42.0-3-g902818753` provisto por `scripts/fetch-mpv.ps1` desde los builds de shinchiro: <https://github.com/shinchiro/mpv-winbuild-cmake>).
-- **Copyright:** Copyright © 2000-2026 mpv/MPlayer/mplayer2 projects y colaboradores.
-- **Licencia:** GNU General Public License v2 o posterior (`GPL-2.0-or-later`) por defecto; GNU Lesser General Public License v2.1 o posterior (`LGPL-2.1-or-later`) sólo en compilaciones sin archivos exclusivamente GPL. El aviso de copyright y las licencias completas están en <https://github.com/mpv-player/mpv/blob/master/Copyright>, `LICENSE.GPL` y `LICENSE.LGPL`.
+- **Componente:** `mpv` (ejecutable x86_64 para Windows obtenido por `scripts/fetch-mpv.ps1` desde los builds de shinchiro: <https://github.com/shinchiro/mpv-winbuild-cmake>). La versión empaquetada puede variar entre releases: `scripts/build-release.ps1` exige **mpv 0.41 o posterior**, imprime la versión detectada y la registra en `mpv\VERSION.txt` dentro de la release. Como ejemplo, el binario usado al preparar esta versión era `v0.42.0-3-g902818753` (no es una versión fija).
+- **Copyright:** Copyright © 2000-2026 mpv/MPlayer/mplayer2 projects y colaboradores (el año y la línea exactos figuran en `licenses/mpv-Copyright.txt` de la release).
+- **Licencia:** GNU General Public License v2 o posterior (`GPL-2.0-or-later`) por defecto; GNU Lesser General Public License v2.1 o posterior (`LGPL-2.1-or-later`) sólo en compilaciones sin archivos exclusivamente GPL. El aviso de copyright y las licencias completas se incluyen en la release como `licenses/mpv-Copyright.txt`, `licenses/GPL-2.0.txt` y `licenses/LGPL-2.1.txt` (fuente en `assets/licenses/`); upstream: <https://github.com/mpv-player/mpv/blob/master/Copyright>, `LICENSE.GPL` y `LICENSE.LGPL`.
 - **Origen:** <https://github.com/mpv-player/mpv> — <https://mpv.io>
-- **Uso:** se distribuye como **ejecutable separado** (`mpv\mpv.exe` junto a `tidal-desktop.exe`) y se controla por un *named pipe* local; no se enlaza dentro de la aplicación. `vendor\mpv\mpv.exe` no se versiona en el repositorio: lo descarga el script de fetch.
+- **Uso:** se distribuye como **ejecutable separado** (`mpv\mpv.exe` junto a `tidal-desktop.exe`) y se controla por un *named pipe* local; no se enlaza dentro de la aplicación. La versión mínima 0.41 responde a que el modelo de amenaza del IPC depende de los controles de pipe restringido de mpv 0.41+. `vendor\mpv\mpv.exe` no se versiona en el repositorio: lo descarga el script de fetch (que también rechaza versiones anteriores a 0.41).
 
-## Dependencias directas de Rust
+## Dependencias de Rust (runtime y build)
 
-Todas se obtienen de crates.io. Las licencias son las declaradas en los metadatos de cada crate.
+Todas se obtienen de crates.io. Las licencias de la tabla son las declaradas en los metadatos de cada crate directo; los avisos de copyright, autores, repositorio y textos completos de todos los crates empaquetados (directos y transitivos, 322 paquetes) están en [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt).
 
 | Crate | Versión | Licencia (SPDX) | Origen |
 |---|---|---|---|
@@ -85,6 +92,8 @@ Todas se obtienen de crates.io. Las licencias son las declaradas en los metadato
 
 ### Sólo para desarrollo y pruebas (no se distribuyen)
 
+Estos crates no forman parte del binario release ni de `THIRD_PARTY_LICENSES.txt`.
+
 | Crate | Versión | Licencia | Origen | Uso |
 |---|---|---|---|---|
 | `wiremock` | 0.6.5 | MIT OR Apache-2.0 | <https://github.com/LukeMathWalker/wiremock-rs> | Servidor HTTP simulado en tests; no forma parte del binario release. |
@@ -92,7 +101,7 @@ Todas se obtienen de crates.io. Las licencias son las declaradas en los metadato
 
 ## Dependencias transitivas
 
-Además de las dependencias directas, el binario release incluye crates transitivos resueltos en `Cargo.lock` (el lockfile lista 560 paquetes de crates.io, incluidos los de compilación, tests y plataformas que no son Windows). Según los metadatos de esos paquetes, predominan las licencias permisivas MIT, Apache-2.0, BSD (2 y 3 cláusulas), ISC, Zlib, Unicode-3.0, Unlicense, CC0 y BSL-1.0; también hay componentes bajo MPL-2.0 (por ejemplo `option-ext`, transitiva de `dirs`) y las licencias ya mencionadas de la pila criptográfica de `rustls`. Para el detalle exacto de cada crate, versión y licencia, ver `Cargo.lock` y el `LICENSE`/`Cargo.toml` del paquete correspondiente en crates.io.
+Además de las dependencias directas, el binario release incluye crates transitivos resueltos en `Cargo.lock` (el lockfile lista 560 paquetes de crates.io, incluidos los de compilación, tests y plataformas que no son Windows). Para `x86_64-pc-windows-gnu`, `THIRD_PARTY_LICENSES.txt` cubre los 322 paquetes de runtime y build efectivamente resueltos (excluye los 9 paquetes sólo de desarrollo/pruebas), con textos deduplicados: predominan MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, Unlicense, CC0 y BSL-1.0; también hay componentes bajo MPL-2.0 (`option-ext`, transitiva de `dirs`) y la pila criptográfica de `rustls`. Para el detalle exacto de cada crate, versión y licencia, ver `THIRD_PARTY_LICENSES.txt` y `Cargo.lock`.
 
 ## Marcas y contenido
 

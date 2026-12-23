@@ -8,8 +8,9 @@ Cliente de escritorio nativo para **TIDAL**, escrito en Rust con **egui/eframe**
 
 - Windows 10 u 11 x64.
 - Una cuenta TIDAL (el plan y la región determinan la calidad disponible).
-- [mpv](https://mpv.io) para el audio: en desarrollo/release se obtiene con `scripts\fetch-mpv.ps1` (queda en `vendor\mpv\mpv.exe`) y el script de release lo copia junto al ejecutable.
-- Para compilar: Rust estable con host `x86_64-pc-windows-gnu`, `rustfmt`, `clippy` y MinGW-w64 portable. No hace falta permisos de administrador: `scripts\setup-toolchain.ps1` instala todo en el perfil del usuario.
+- [mpv](https://mpv.io) **0.41 o posterior** para el audio (el modelo de seguridad del IPC por *named pipe* depende de los controles de pipe restringido de mpv 0.41+). `scripts\fetch-mpv.ps1` descarga el último build x86_64 de shinchiro en `vendor\mpv\mpv.exe` (rechaza versiones anteriores a 0.41) y `scripts\build-release.ps1` lo copia y registra la versión empaquetada en `dist\tidal-desktop\mpv\VERSION.txt`.
+- Para compilar: Rust estable con host `x86_64-pc-windows-gnu`, `rustfmt`, `clippy` y MinGW-w64 portable. No hace falta permisos de administrador: `scripts\setup-toolchain.ps1` instala todo en el perfil del usuario, asegura el toolchain `stable-x86_64-pc-windows-gnu` y lo selecciona para este repositorio.
+- Opcional: Python 3 sólo si querés regenerar `THIRD_PARTY_LICENSES.txt` (el archivo generado ya está versionado y no hace falta Python para compilar ni para armar la release).
 
 ## Instalación y compilación (sin administrador)
 
@@ -17,10 +18,12 @@ Desde la raíz del repositorio, en PowerShell:
 
 ```powershell
 # 1) Toolchain de usuario: Rust (x86_64-pc-windows-gnu), rustfmt, clippy y MinGW-w64 portable.
+#    Si cargo ya existe, asegura/instala el toolchain GNU y lo selecciona para este repo
+#    (rustup override set stable-x86_64-pc-windows-gnu; no cambia el default global).
 #    Genera .cargo\config.toml (no versionado) apuntando el linker a gcc.exe.
 powershell -ExecutionPolicy Bypass -File scripts\setup-toolchain.ps1
 
-# 2) mpv portable en vendor\mpv\mpv.exe (build de shinchiro; si falla la descarga, usa winget shinchiro.mpv).
+# 2) mpv portable (>= 0.41) en vendor\mpv\mpv.exe (build de shinchiro; si falla la descarga, usa winget shinchiro.mpv).
 powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1
 
 # 3) Compilar release (opcional: limitar CPU/RAM con un solo job).
@@ -33,37 +36,57 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 Si `setup-toolchain.ps1` instaló Rust por primera vez, abrí una terminal nueva (o agregá `%USERPROFILE%\.cargo\bin` al `PATH`) antes de usar `cargo`.
 
+**Si ya tenés Rust instalado (por ejemplo con el host MSVC):** `setup-toolchain.ps1` instala el toolchain `stable-x86_64-pc-windows-gnu` si falta, lo selecciona sólo para este repositorio con `rustup override set stable-x86_64-pc-windows-gnu` y después escribe `.cargo\config.toml` con el linker `gcc.exe` de MinGW; tu toolchain por defecto no se toca. El script necesita `rustup`: si encontrás un `cargo` autocontenido sin `rustup`, falla con instrucciones (instalá rustup desde <https://rustup.rs> o quitá ese `cargo` del `PATH`). El equivalente manual, después de correr el script para MinGW y `.cargo\config.toml`, es:
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+rustup override set stable-x86_64-pc-windows-gnu   # ejecutado dentro del repositorio
+rustup component add --toolchain stable-x86_64-pc-windows-gnu rustfmt clippy
+```
+
+Antes de compilar podés confirmar que el repo usa el host GNU con `rustc -vV` (debe decir `host: x86_64-pc-windows-gnu`); `rustup override list` muestra el override del repositorio.
+
 ### Rutas de salida
 
 | Ruta | Qué es |
 |---|---|
 | `target\release\tidal-desktop.exe` | Binario release de `cargo build --release` en este checkout (el host ya es `x86_64-pc-windows-gnu`). Si compilás con `--target x86_64-pc-windows-gnu`, queda en `target\x86_64-pc-windows-gnu\release\tidal-desktop.exe`. |
 | `dist\tidal-desktop\tidal-desktop.exe` | Copia release junto a mpv y la documentación, lista para usar. |
-| `dist\tidal-desktop\mpv\mpv.exe` | mpv copiado desde `vendor\mpv\mpv.exe`. |
-| `dist\tidal-desktop\licenses\OFL-Inter.txt` | Copia de `assets\fonts\OFL.txt` (licencia de la fuente Inter embebida). |
+| `dist\tidal-desktop\mpv\mpv.exe` | mpv copiado desde `vendor\mpv\mpv.exe` (debe ser 0.41 o posterior). |
+| `dist\tidal-desktop\mpv\VERSION.txt` | Versión exacta de mpv empaquetada, generada por `build-release.ps1`. |
+| `dist\tidal-desktop\THIRD_PARTY_LICENSES.txt` | Avisos de copyright y textos de licencias de los 322 crates de Rust usados para compilar/empaquetar el binario. |
+| `dist\tidal-desktop\licenses\` | `OFL-Inter.txt` (fuente Inter) y `mpv-Copyright.txt`, `GPL-2.0.txt`, `LGPL-2.1.txt` (mpv). |
 
-La carpeta que arma `scripts\build-release.ps1` queda así:
+La carpeta que arma `scripts\build-release.ps1` queda así (≈171 MB; el ejecutable y mpv ocupan casi todo):
 
 ```text
 dist\tidal-desktop\
 ├─ tidal-desktop.exe
-├─ mpv\mpv.exe
+├─ mpv\
+│  ├─ mpv.exe
+│  └─ VERSION.txt
 ├─ README.md
 ├─ LICENSE
 ├─ THIRD_PARTY_NOTICES.md
-└─ licenses\OFL-Inter.txt
+├─ THIRD_PARTY_LICENSES.txt
+└─ licenses\
+   ├─ OFL-Inter.txt
+   ├─ mpv-Copyright.txt
+   ├─ GPL-2.0.txt
+   └─ LGPL-2.1.txt
 ```
 
-**mpv al ejecutar `target\release\tidal-desktop.exe`:** `cargo build --release` no copia mpv. La app busca `mpv.exe` en este orden: `<carpeta del exe>\mpv\mpv.exe`, `<carpeta del exe>\mpv.exe`, `%LOCALAPPDATA%\tidal-desktop\mpv\mpv.exe` y `PATH`. Para probar el binario de `target\release` sin armar `dist`, copiá `vendor\mpv\mpv.exe` a `target\release\mpv\mpv.exe`, o ejecutá directamente `dist\tidal-desktop\tidal-desktop.exe`, que ya incluye `mpv\mpv.exe`.
+**mpv al ejecutar `target\release\tidal-desktop.exe`:** `cargo build --release` no copia mpv, y `scripts\fetch-mpv.ps1` sólo escribe `vendor\mpv\mpv.exe`, que la app **no** busca. La app busca `mpv.exe` en este orden: `<carpeta del exe>\mpv\mpv.exe`, `<carpeta del exe>\mpv.exe`, `%LOCALAPPDATA%\tidal-desktop\mpv\mpv.exe` y `PATH`. Para probar el binario de `target\release` sin armar `dist`, copiá `vendor\mpv\mpv.exe` a `target\release\mpv\mpv.exe` (o a `%LOCALAPPDATA%\tidal-desktop\mpv\mpv.exe`); la forma recomendada es ejecutar `dist\tidal-desktop\tidal-desktop.exe`, que ya incluye `mpv\mpv.exe` (>= 0.41) y su `VERSION.txt`.
 
 ### Qué hace `scripts\build-release.ps1`
 
-- Verifica que existan `Cargo.toml`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `assets\fonts\OFL.txt` y `vendor\mpv\mpv.exe` (si falta mpv, indica ejecutar `scripts\fetch-mpv.ps1`).
-- Ejecuta `cargo build --release` desde la raíz del repo; si `CARGO_BUILD_JOBS` no está definido, usa `1`. Si el build falla, corta con error.
-- Obtiene la ruta del ejecutable desde el propio reporte de `cargo build --release` (`--message-format=json-render-diagnostics`), así respeta `[build] target` o `CARGO_BUILD_TARGET` aunque exista un `target\release\tidal-desktop.exe` viejo; verifica que el archivo exista y no esté vacío, y falla si cargo no reporta el artefacto.
-- Recrea `dist\tidal-desktop\` desde cero y copia el ejecutable, `mpv\mpv.exe`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md` y `licenses\OFL-Inter.txt`.
-- Comprueba que todos los archivos copiados existan y no estén vacíos, e imprime el árbol resultante con tamaños.
-- Se puede invocar desde cualquier directorio (resuelve la raíz del repo a partir de la ubicación del script). `dist\` y `vendor\` están en `.gitignore`: no se versionan.
+- Verifica que existan `Cargo.toml`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.txt`, `assets\fonts\OFL.txt`, `assets\licenses\mpv-Copyright.txt`, `assets\licenses\GPL-2.0.txt`, `assets\licenses\LGPL-2.1.txt` y `vendor\mpv\mpv.exe` (si falta mpv, indica ejecutar `scripts\fetch-mpv.ps1`).
+- Ejecuta `vendor\mpv\mpv.exe --version` y exige **mpv 0.41 o posterior** (si es anterior o no se puede leer, falla indicando `fetch-mpv.ps1 -Force`); imprime la versión detectada y la guarda en `mpv\VERSION.txt` de la release.
+- Ejecuta `cargo build --release --message-format=json-render-diagnostics` desde la raíz del repo con la decodificación de consola en UTF-8 (la restaura al terminar) para tolerar rutas con caracteres no ASCII; si `CARGO_BUILD_JOBS` no está definido, usa `1`. Si el build falla, corta con error.
+- Obtiene la ruta del ejecutable desde el propio reporte de cargo, así respeta `[build] target` o `CARGO_BUILD_TARGET` aunque exista un `target\release\tidal-desktop.exe` viejo y aunque el build no haya tenido que recompilar; verifica que el archivo exista y no esté vacío, y falla si cargo no reporta el artefacto.
+- Arma cada release en un directorio de *staging* único dentro de `dist\` (copia el ejecutable, `mpv\mpv.exe`, `mpv\VERSION.txt`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.txt` y `licenses\*`) y verifica que los 11 archivos existan y no estén vacíos.
+- Bajo un lock exclusivo entre procesos (`dist\.release.lock`), intercambia el staging por `dist\tidal-desktop` como una unidad: mueve la carpeta anterior a un backup temporal, instala la nueva y borra el backup; si el intercambio falla, restaura la anterior. Dos ejecuciones simultáneas no pueden mezclar archivos: la carpeta final siempre sale completa de una sola ejecución.
+- Imprime el árbol resultante con tamaños y la versión de mpv empaquetada. Se puede invocar desde cualquier directorio (resuelve la raíz del repo desde la ubicación del script y usa rutas literales, aptas para nombres con `[corchetes]` o acentos). `dist\` y `vendor\` están en `.gitignore`: no se versionan.
 
 ## Primer uso: inicio de sesión por código de dispositivo
 
@@ -143,13 +166,17 @@ Si `config.json` o `session.json` están corruptos, la app los aparta como `.cor
 
 ## Solución de problemas
 
-- **«No se encontró mpv»** (aviso al intentar reproducir): falta mpv o no está en las rutas que busca la app. Ejecutá `powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1`, o copiá `mpv.exe` a `dist\tidal-desktop\mpv\mpv.exe` (o a `%LOCALAPPDATA%\tidal-desktop\mpv\mpv.exe`), o instalá `shinchiro.mpv` y asegurate de que `mpv.exe` esté en el `PATH`. Si la app ya estaba abierta, reiniciala y volvé a intentar.
+- **«No se encontró mpv»** (aviso al intentar reproducir): falta mpv o no está en las rutas que busca la app. Ojo: `scripts\fetch-mpv.ps1` descarga mpv **0.41+** en `vendor\mpv\mpv.exe`, pero la app **no busca** en `vendor\`. Después de ejecutarlo, elegí una de estas opciones:
+  - ejecutar `powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1` y usar `dist\tidal-desktop\tidal-desktop.exe` (la release copia `mpv\mpv.exe` y su `VERSION.txt`);
+  - para el build de `target\release`, copiar `vendor\mpv\mpv.exe` a `target\release\mpv\mpv.exe` (o a `%LOCALAPPDATA%\tidal-desktop\mpv\mpv.exe`);
+  - o instalar `shinchiro.mpv` (0.41+) y asegurarte de que `mpv.exe` esté en el `PATH`.
+  Si tenías un mpv anterior a 0.41, ejecutá `scripts\fetch-mpv.ps1 -Force` (el script de fetch tampoco reutiliza versiones viejas) y reiniciá la app.
 - **Sesión expirada o rechazada:** la app vuelve a la vista de inicio de sesión; autorizá de nuevo con el código de dispositivo. Si sólo venció el *access token* y el *refresh token* sigue vigente, la renovación es automática (incluso si la app arrancó sin red y la conexión volvió después). Para cerrar sesión: **Ajustes → Cuenta → Cerrar sesión** (conserva descargas completadas y preferencias; cancela descargas pendientes y limpia la cola y la reproducción).
 - **Sin conexión:** Inicio, Buscar, Biblioteca, Playlists y streaming necesitan red; aparece el banner **Sin conexión**. **Descargas** reproduce lo descargado sin red ni sesión. Comprobá tu conexión y reintentá.
 - **«Las descargas no están disponibles. Puede que otra instancia esté usando este perfil.»:** hay otra instancia de RusTidal (o un proceso que retiene `downloads.json.worker.lock`) usando el mismo perfil. Cerrá las demás instancias y reiniciá la app.
 - **Una descarga falló o quedó cancelada:** los parciales se limpian; podés volver a encolarla desde el menú. Si cerraste la app, las descargas pendientes no se retoman solas.
 - **Caché de portadas:** en **Ajustes → Almacenamiento** se ve el tamaño usado y se puede **Borrar caché** (la app sólo borra archivos de portada propios; no toca tus descargas).
-- **`cargo` no se reconoce al compilar:** abrí una terminal nueva después de `setup-toolchain.ps1` o agregá `%USERPROFILE%\.cargo\bin` al `PATH`. Verificá que exista `.cargo\config.toml` (lo genera `setup-toolchain.ps1`; no se versiona).
+- **`cargo` no se reconoce o el build falla buscando el linker MSVC:** abrí una terminal nueva después de `setup-toolchain.ps1` o agregá `%USERPROFILE%\.cargo\bin` al `PATH`. Verificá que exista `.cargo\config.toml` (lo genera `setup-toolchain.ps1`; no se versiona) y que el repo use el host GNU: `rustc -vV` debe mostrar `host: x86_64-pc-windows-gnu` y `rustup override list` debe listar este repositorio con `stable-x86_64-pc-windows-gnu`. Si tenías Rust MSVC, volvé a correr `setup-toolchain.ps1` (instala y selecciona el toolchain GNU para el repo) o ejecutá a mano `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` y `rustup override set stable-x86_64-pc-windows-gnu` dentro del repositorio. Si `setup-toolchain.ps1` indica que hay un `cargo` sin `rustup`, instalá rustup desde <https://rustup.rs> o quitá ese `cargo` del `PATH`.
 - **Logs:** están en `%LOCALAPPDATA%\tidal-desktop\logs\tidal-desktop.log.AAAA-MM-DD`. Para más detalle, abrí una terminal de PowerShell, definí `$env:TIDAL_DESKTOP_LOG = 'debug'` (o `'info'`) y lanzá la app desde esa misma terminal, por ejemplo `& .\dist\tidal-desktop\tidal-desktop.exe` o `Start-Process .\dist\tidal-desktop\tidal-desktop.exe`. La variable sólo aplica a los procesos lanzados desde esa ventana; se quita con `Remove-Item Env:TIDAL_DESKTOP_LOG` (en `cmd.exe` sería `set TIDAL_DESKTOP_LOG=debug`). Los logs no incluyen tokens ni secretos.
 
 ## Tests y verificación (desarrollo)
@@ -158,27 +185,28 @@ Desde la raíz del repositorio:
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '1'   # opcional: limita CPU/RAM
+cargo fetch                   # con red, una vez: cachea las dependencias para poder correr offline después
 cargo fmt --all -- --check
 cargo test
 cargo clippy --all-targets
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
 
-- `cargo test` corre sin red: usa fixtures JSON y `wiremock`; si existe `vendor\mpv\mpv.exe`, también se ejecutan las pruebas de integración locales del reproductor contra mpv real (archivos de audio silenciosos generados en el momento). No hay pruebas automáticas contra TIDAL.
+- `cargo test` no usa la red durante su ejecución: usa fixtures JSON y `wiremock`; si existe `vendor\mpv\mpv.exe` (0.41+), también se ejecutan las pruebas de integración locales del reproductor contra mpv real (archivos de audio silenciosos generados en el momento). No hay pruebas automáticas contra TIDAL. **Para trabajar sin conexión**, la primera vez Cargo necesita descargar las dependencias de crates.io: ejecutá `cargo fetch` (o `cargo build` / `cargo test`) con conexión antes de desconectarte; después podés correr `cargo test --offline`.
 - `cargo fmt --all` formatea; `cargo clippy --all-targets` analiza todos los targets.
-- `scripts\build-release.ps1` compila release y arma `dist\tidal-desktop\`; después podés ejecutar `dist\tidal-desktop\tidal-desktop.exe` para la verificación manual.
+- `scripts\build-release.ps1` compila release y arma `dist\tidal-desktop\` (en staging + swap atómico bajo lock; incluye mpv verificado, `mpv\VERSION.txt`, `THIRD_PARTY_LICENSES.txt` y `licenses\*`); después podés ejecutar `dist\tidal-desktop\tidal-desktop.exe` para la verificación manual. Si cambia `Cargo.lock` o se agrega/quita una dependencia, regenerá los avisos con `python scripts\generate_third_party_licenses.py` (requiere Python 3 y las fuentes de los crates en la caché de Cargo; `--check` verifica que `THIRD_PARTY_LICENSES.txt` esté al día).
 
 ## Licencia y créditos
 
-RusTidal se publica bajo **GNU General Public License v3.0 o posterior** (`GPL-3.0-or-later`). El texto completo está en [`LICENSE`](LICENSE); los avisos y licencias de terceros están en [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+RusTidal se publica bajo **GNU General Public License v3.0 o posterior** (`GPL-3.0-or-later`). El texto completo está en [`LICENSE`](LICENSE). Los avisos y textos de terceros están en [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) (resumen y componentes no-Rust) y [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) (avisos de copyright, autores, licencias SPDX y textos completos de los 322 crates de Rust usados para compilar/empaquetar el binario, con textos deduplicados). La release copia ambos archivos y suma `licenses\OFL-Inter.txt` (Inter), `licenses\mpv-Copyright.txt`, `licenses\GPL-2.0.txt` y `licenses\LGPL-2.1.txt` (mpv).
 
 - **Riptide** (Fezzik the Giant, GPL-3.0, <https://github.com/fezzik-the-giant/riptide>): referencia de autenticación, endpoints y parsers de la API de TIDAL; este proyecto adapta esa lógica y por eso es GPL-3.0.
 - **tidalapi / tiddl**: origen de las credenciales públicas de cliente usadas por la app (no oficiales; TIDAL puede revocarlas).
-- **egui / eframe / egui_extras** (MIT OR Apache-2.0), **Inter** (SIL OFL 1.1, <https://github.com/rsms/inter>), **mpv** (GPLv2+ / LGPLv2.1+ según build, distribuido como ejecutable separado), **souvlaki**, **lofty**, **rfd**, **tokio**, **reqwest** y el resto de los crates listados en `Cargo.lock`.
+- **egui / eframe / egui_extras** (MIT OR Apache-2.0), **Inter** (SIL OFL 1.1, <https://github.com/rsms/inter>), **mpv** (0.41+; GPLv2+ / LGPLv2.1+ según build, distribuido como ejecutable separado con sus textos en `licenses\`), **souvlaki**, **lofty**, **rfd**, **tokio**, **reqwest** y el resto de los crates listados en `THIRD_PARTY_LICENSES.txt` / `Cargo.lock`.
 - Proyecto: <https://github.com/MaxiGP0/RusTidal-desktop>
 
 ## English Summary
 
 RusTidal (Tidal Desktop) is an **unofficial** native Windows 10/11 x64 desktop client for TIDAL, written in Rust with egui/eframe and audio playback handled by a separate `mpv.exe`. It is not affiliated with or endorsed by TIDAL. Sign-in uses the OAuth device-code flow in the browser (the app never asks for your TIDAL password). Features include Home mixes, search, library favorites and follows, album/artist views, editable playlists, an editable queue with synced lyrics, Windows media controls (SMTC) and media keys, keyboard shortcuts, live Spanish/English switching with a system default, and persistent window size, session and queue.
 
-Playback prefers lossless FLAC at 16-bit/44.1 kHz with AAC 320 fallback; there is no hi-res, MQA or Atmos support, and the unofficial public client credentials may be revoked by TIDAL at any time. Downloads (FLAC or AAC `.m4a`, tagged with embedded cover art) live under `<Artist>\<Album>\`, are indexed in `downloads.json`, and remain playable offline even when signed out or with an expired token. Pending downloads do **not** resume after closing the app, changing the download folder does not move existing files, and only one active download worker is allowed per profile. Downloads are for personal use only. The project is licensed under **GPL-3.0-or-later**; see `LICENSE` and `THIRD_PARTY_NOTICES.md` for licenses and credits (Riptide, egui, Inter, mpv and Rust crates).
+Playback prefers lossless FLAC at 16-bit/44.1 kHz with AAC 320 fallback; there is no hi-res, MQA or Atmos support, and the unofficial public client credentials may be revoked by TIDAL at any time. Downloads (FLAC or AAC `.m4a`, tagged with embedded cover art) live under `<Artist>\<Album>\`, are indexed in `downloads.json`, and remain playable offline even when signed out or with an expired token. Pending downloads do **not** resume after closing the app, changing the download folder does not move existing files, and only one active download worker is allowed per profile. Downloads are for personal use only. The project is licensed under **GPL-3.0-or-later**. The release bundles the complete third-party notices: `LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.txt` (copyright notices, authors, repository, SPDX licenses and full license texts for all 322 Rust crates used to build the packaged binary), the Inter OFL text and mpv's copyright/GPL-2.0/LGPL-2.1 texts, plus `mpv\VERSION.txt` recording the packaged mpv version (0.41 or newer). See those files for credits (Riptide, egui, Inter, mpv and Rust crates).

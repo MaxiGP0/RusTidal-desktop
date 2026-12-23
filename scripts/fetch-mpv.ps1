@@ -9,9 +9,13 @@
     decode the LZMA-compressed .7z), falls back to installing shinchiro.mpv
     with winget and copying the located mpv.exe (and mpv.com when present).
     Finally runs `vendor\mpv\mpv.exe --version` (stdout redirected, since
-    mpv.exe is a GUI-subsystem binary) and fails loudly if it does not work.
-    Re-running the script is a no-op when a working vendor\mpv\mpv.exe exists
-    (use -Force to re-download).
+    mpv.exe is a GUI-subsystem binary) and fails loudly if it does not work or
+    reports a version older than 0.41 (Tidal Desktop's named-pipe IPC threat
+    model relies on the restricted pipe controls introduced in mpv 0.41).
+    Re-running the script is a no-op when a working vendor\mpv\mpv.exe of
+    version 0.41 or newer already exists (use -Force to re-download). An older
+    or unreadable cached binary is never reused: the script downloads a current
+    build instead.
 #>
 [CmdletBinding()]
 param(
@@ -27,6 +31,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DestDir = Join-Path $RepoRoot 'vendor\mpv'
 $DestExe = Join-Path $DestDir 'mpv.exe'
 $DestCom = Join-Path $DestDir 'mpv.com'
+$MinimumMpvMinor = 41
 $UserAgent = 'tidal-desktop-fetch-mpv'
 $ReleasesApi = 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest'
 
@@ -37,8 +42,10 @@ function Write-Step([string]$Message) {
 # mpv.exe is linked as a Windows GUI-subsystem binary: when invoked directly
 # from PowerShell it returns immediately without attaching to the console.
 # Start-Process -Wait with redirected stdout reliably captures its output.
-function Get-MpvVersionOutput([string]$ExePath) {
-    if (-not (Test-Path -LiteralPath $ExePath)) { return $null }
+# Returns $null if the executable is missing, fails, or prints no recognizable
+# version header; otherwise an object with Full/Major/Minor/Supported.
+function Get-MpvVersionInfo([string]$ExePath) {
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $null }
     $outFile = Join-Path $env:TEMP ("tidal-mpv-version-" + [Guid]::NewGuid().ToString('N') + '.txt')
     try {
         $proc = Start-Process -FilePath $ExePath -ArgumentList '--version' -NoNewWindow -Wait -PassThru `
@@ -47,14 +54,34 @@ function Get-MpvVersionOutput([string]$ExePath) {
         if (-not (Test-Path -LiteralPath $outFile)) { return $null }
         $lines = @(Get-Content -LiteralPath $outFile -Encoding UTF8 -ErrorAction SilentlyContinue)
         if ($lines.Count -eq 0) { return $null }
-        if (($lines -join "`n") -notmatch '(?m)^mpv\b') { return $null }
-        return $lines
+        $first = ("$($lines[0])").Trim()
+        if ($first -notmatch '^mpv\s+(v?(\d+)\.(\d+)(?:\.(\d+))?)(-[^\s]+)?') { return $null }
+        $major = [int]$Matches[2]
+        $minor = [int]$Matches[3]
+        $versionToken = $Matches[1]
+        $suffix = if ($Matches[5]) { $Matches[5] } else { '' }
+        $full = if ($versionToken -match '^v') { "$versionToken$suffix" } else { "v$versionToken$suffix" }
+        return [pscustomobject]@{
+            FirstLine = $first
+            Full      = $full
+            Major     = $major
+            Minor     = $minor
+            Supported = (($major -gt 0) -or ($major -eq 0 -and $minor -ge $MinimumMpvMinor))
+            Minimum   = '0.41'
+        }
     } catch {
         return $null
     } finally {
         Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath ($outFile + '.err') -Force -ErrorAction SilentlyContinue
     }
+}
+
+function Test-UsableMpv {
+    param([string]$ExePath)
+    $info = Get-MpvVersionInfo -ExePath $ExePath
+    if ($null -eq $info) { return $false }
+    return $info.Supported
 }
 
 function Copy-MpvFromDirectory([string]$SourceExe) {
@@ -179,14 +206,18 @@ function Invoke-WingetFallback {
 }
 
 # ---------------------------------------------------------------------------
-# Already installed?
+# Already installed and supported?
 # ---------------------------------------------------------------------------
 if (-not $Force) {
-    $existing = Get-MpvVersionOutput -ExePath $DestExe
+    $existing = Get-MpvVersionInfo -ExePath $DestExe
     if ($null -ne $existing) {
-        Write-Host "mpv already present at $DestExe" -ForegroundColor Green
-        $existing | Select-Object -First 3 | ForEach-Object { Write-Host "    $_" }
-        exit 0
+        if ($existing.Supported) {
+            Write-Host "mpv already present at $DestExe" -ForegroundColor Green
+            Write-Host "    $($existing.Full) (requires $($existing.Minimum) or newer)" -ForegroundColor DarkGray
+            $existing.FirstLine | ForEach-Object { Write-Host "    $_" }
+            exit 0
+        }
+        Write-Warning "Existing mpv at $DestExe is $($existing.Full), older than $($existing.Minimum) (required for restricted named-pipe IPC). Downloading a current build."
     }
 }
 
@@ -196,7 +227,7 @@ if (-not $Force) {
 $haveExe = $false
 try {
     Invoke-ArchiveDownload
-    $haveExe = Test-Path -LiteralPath $DestExe
+    $haveExe = Test-UsableMpv -ExePath $DestExe
 } catch {
     Write-Warning "Release download/extraction failed: $($_.Exception.Message)"
 }
@@ -207,26 +238,30 @@ try {
 if (-not $haveExe) {
     try {
         Invoke-WingetFallback
-        $haveExe = Test-Path -LiteralPath $DestExe
+        $haveExe = Test-UsableMpv -ExePath $DestExe
     } catch {
         Write-Warning "winget fallback failed: $($_.Exception.Message)"
     }
 }
 
 if (-not $haveExe) {
-    throw "Failed to provide vendor\mpv\mpv.exe (tried the shinchiro release archive and the winget fallback)."
+    throw "Failed to provide a usable vendor\mpv\mpv.exe of version 0.41 or newer (tried the shinchiro release archive and the winget fallback). Run this script with network access, or install mpv 0.41+ manually and copy mpv.exe to vendor\mpv\mpv.exe."
 }
 
 # ---------------------------------------------------------------------------
-# 3) Verify that the installed binary actually runs
+# 3) Verify version and that the installed binary actually runs
 # ---------------------------------------------------------------------------
-Write-Step 'Verifying vendor\mpv\mpv.exe --version'
-$version = Get-MpvVersionOutput -ExePath $DestExe
+Write-Step 'Verifying vendor\mpv\mpv.exe --version (requires 0.41 or newer)'
+$version = Get-MpvVersionInfo -ExePath $DestExe
 if ($null -eq $version) {
     Remove-Item -LiteralPath $DestExe -Force -ErrorAction SilentlyContinue
     throw "Verification failed: '$DestExe --version' did not run correctly. Removed the broken binary."
 }
+if (-not $version.Supported) {
+    Remove-Item -LiteralPath $DestExe -Force -ErrorAction SilentlyContinue
+    throw "Verification failed: vendor\mpv\mpv.exe is mpv $($version.Full), but version $($version.Minimum) or newer is required (restricted named-pipe IPC). Removed the unsupported binary; install/share a newer mpv build and retry."
+}
 
-$version | Select-Object -First 3 | ForEach-Object { Write-Host "    $_" }
-Write-Host "mpv ready at $DestExe" -ForegroundColor Green
+$version.FirstLine
+Write-Host "mpv $($version.Full) ready at $DestExe" -ForegroundColor Green
 exit 0
