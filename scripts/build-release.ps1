@@ -13,7 +13,10 @@
          before building. After copying that binary into the staging directory,
          validates the STAGED mpv.exe again, requires mpv 0.41 or newer, and
          records that staged copy's version in mpv\VERSION.txt (version header,
-         minimum, upstream source/build URLs and the written source offer).
+         minimum, upstream source commit/tag URL, optional build provenance
+         accepted only from vendor\mpv\PROVENANCE.txt when its recorded version
+         matches the staged copy, and the written source offer). The provenance
+         sidecar itself is not copied into dist\.
       3. Runs `cargo build --release --message-format=json-render-diagnostics`
          from the repository root with UTF-8 console output decoding (restored
          afterwards). When CARGO_BUILD_JOBS is not set, defaults it to 1.
@@ -22,12 +25,14 @@
          (up-to-date) builds still work.
       5. Early on every invocation, under the exclusive release lock, recovers an
          interrupted publication from dist\.publish-backup.txt (restoring or
-         cleaning the recorded .old-* backup). Then populates and verifies a
-         unique staging directory under dist\, records the backup path in
-         dist\.publish-backup.txt BEFORE moving the previous release aside, swaps
-         staging into dist\tidal-desktop as a unit, restores the backup if the
-         swap fails, and removes the marker only after the swap and backup
-         cleanup succeed.
+         cleaning the recorded .old-* backup). If recovery cannot finish (for
+         example, a stale backup cannot be removed), it throws and stops before
+         publication so the marker still references that backup. Then populates
+         and verifies a unique staging directory under dist\, records the backup
+         path in dist\.publish-backup.txt BEFORE moving the previous release
+         aside, swaps staging into dist\tidal-desktop as a unit, restores the
+         backup if the swap fails, and removes the marker only after the swap and
+         backup cleanup succeed.
       6. Prints the resulting release tree (relative paths + sizes) and the
          packaged mpv version.
     The script resolves the repository root relative to its own location, uses
@@ -47,6 +52,7 @@ $DistRoot = Join-Path $RepoRootFull 'dist'
 $DistDirFull = [System.IO.Path]::GetFullPath((Join-Path $DistRoot 'tidal-desktop'))
 $PublishMarker = Join-Path $DistRoot '.publish-backup.txt'
 $VendorMpv = Join-Path $RepoRootFull 'vendor\mpv\mpv.exe'
+$VendorProvenance = Join-Path $RepoRootFull 'vendor\mpv\PROVENANCE.txt'
 $InterOfl = Join-Path $RepoRootFull 'assets\fonts\OFL.txt'
 $MpvCopyright = Join-Path $RepoRootFull 'assets\licenses\mpv-Copyright.txt'
 $MpvGpl = Join-Path $RepoRootFull 'assets\licenses\GPL-2.0.txt'
@@ -209,6 +215,62 @@ function Get-ManualRecoveryInstructions {
     return "Automatic recovery failed. Final: '$FinalDir'. Marker: '$MarkerPath'. Manual recovery: locate the previous release backup (dist\.old-*), restore it to '$FinalDir' if valid, and delete '$MarkerPath'; if no valid backup exists, delete '$FinalDir' and '$MarkerPath' and re-run scripts\build-release.ps1."
 }
 
+# Marker deletion failures must stop recovery/publication (never silently leave
+# an unresolved recovery reference that a later publish could overwrite).
+function Remove-PublishMarkerOrThrow {
+    param([Parameter(Mandatory = $true)][string]$MarkerPath)
+    try {
+        Remove-Item -LiteralPath $MarkerPath -Force -ErrorAction Stop
+    } catch {
+        throw "Could not remove the publication marker '$MarkerPath': $($_.Exception.Message). Publication stopped; verify dist\tidal-desktop is a valid release, remove the marker, or re-run scripts\build-release.ps1."
+    }
+}
+
+# Reads the optional fetch provenance sidecar (bounded UTF-8, single-line
+# "Key: value" fields only). Returns $null when missing, unreadable, malformed
+# or unsafe; callers then fall back to an explicit "not recorded" line.
+function Read-MpvProvenance {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try {
+        $item = Get-Item -LiteralPath $Path
+        if ($item.Length -le 0 -or $item.Length -gt 65536) { return $null }
+        $text = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+        if ($text -match '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]') { return $null }
+        $fields = @{}
+        $lineCount = 0
+        foreach ($rawLine in ($text -split "`r?`n")) {
+            $line = $rawLine.Trim()
+            if (-not $line) { continue }
+            $lineCount++
+            if ($lineCount -gt 32 -or $line.Length -gt 1536) { return $null }
+            if ($line -notmatch '^([A-Za-z][A-Za-z0-9 _/-]*):[ \t]*(.+)$') { return $null }
+            $key = $Matches[1].Trim()
+            $value = $Matches[2].Trim()
+            if (-not $value -or $fields.ContainsKey($key)) { return $null }
+            $fields[$key] = $value
+        }
+        if ($fields.Count -eq 0) { return $null }
+        return $fields
+    } catch {
+        return $null
+    }
+}
+
+# Upstream mpv source line: a -g<hash> suffix identifies the commit; a
+# suffix-free version (e.g. mpv 0.41.0) maps to the upstream tag/release.
+function Get-MpvUpstreamSourceLine {
+    param([Parameter(Mandatory = $true)]$MpvInfo)
+    $full = [string]$MpvInfo.Full
+    if ($full -match '-g([0-9a-f]{7,40})') {
+        $commit = $Matches[1].ToLowerInvariant()
+        return "Upstream mpv source: https://github.com/mpv-player/mpv/commit/$commit (commit $commit from the -g suffix in mpv version $full; repository https://github.com/mpv-player/mpv)"
+    }
+    $tag = $full
+    if ($full -match '^v?(\d+\.\d+(?:\.\d+)?)') { $tag = 'v' + $Matches[1] }
+    return "Upstream mpv source: https://github.com/mpv-player/mpv/releases/tag/$tag (upstream tag $tag for suffix-free mpv version $full; no commit hash suffix; repository https://github.com/mpv-player/mpv)"
+}
+
 # Durable recovery for an interrupted publish swap. The marker records the
 # backup directory of the previous release; it is written before the previous
 # dist\tidal-desktop is moved aside and is only removed once the new release is
@@ -258,7 +320,7 @@ function Invoke-PublishRecovery {
     if (-not $finalExists) {
         if ($backupExists -and $backupValid) {
             [System.IO.Directory]::Move($backupFromMarker, $FinalDir)
-            Remove-Item -LiteralPath $MarkerPath -Force
+            Remove-PublishMarkerOrThrow -MarkerPath $MarkerPath
             Write-Warning "Interrupted publication recovered: restored the previous release from '$backupFromMarker' to '$FinalDir' and removed '$MarkerPath'."
             return
         }
@@ -274,10 +336,10 @@ function Invoke-PublishRecovery {
             try {
                 Remove-Item -LiteralPath $backupFromMarker -Recurse -Force -ErrorAction Stop
             } catch {
-                Write-Warning "Could not remove stale backup '$backupFromMarker' during recovery: $($_.Exception.Message). Keeping '$MarkerPath' so a later run can retry."
-                return
+                $hint = Get-ManualRecoveryInstructions -FinalDir $FinalDir -MarkerPath $MarkerPath -BackupDir $backupFromMarker
+                throw "Could not remove the stale backup '$backupFromMarker' during recovery: $($_.Exception.Message). Publication stopped: the valid release at '$FinalDir' was kept and '$MarkerPath' still references that backup. Verify '$FinalDir' is complete, free any lock on the backup and remove '$backupFromMarker' (or re-run scripts\build-release.ps1 after doing so). $hint"
             }
-            Remove-Item -LiteralPath $MarkerPath -Force
+            Remove-PublishMarkerOrThrow -MarkerPath $MarkerPath
             Write-Warning "Kept the validated release at '$FinalDir'; removed stale backup '$backupFromMarker' and marker '$MarkerPath'."
             return
         }
@@ -294,7 +356,7 @@ function Invoke-PublishRecovery {
                 $hint = Get-ManualRecoveryInstructions -FinalDir $FinalDir -MarkerPath $MarkerPath -BackupDir $backupFromMarker
                 throw "Could not restore backup '$backupFromMarker' to '$FinalDir': $($_.Exception.Message). $hint"
             }
-            Remove-Item -LiteralPath $MarkerPath -Force
+            Remove-PublishMarkerOrThrow -MarkerPath $MarkerPath
             Write-Warning "Incomplete release at '$FinalDir' was replaced with the previous release from '$backupFromMarker'; removed '$MarkerPath'."
             return
         }
@@ -303,7 +365,7 @@ function Invoke-PublishRecovery {
     }
 
     if ($finalValid) {
-        Remove-Item -LiteralPath $MarkerPath -Force
+        Remove-PublishMarkerOrThrow -MarkerPath $MarkerPath
         Write-Warning "Removed stale publication marker '$MarkerPath': '$FinalDir' is a valid release and backup '$backupFromMarker' no longer exists."
         return
     }
@@ -496,16 +558,43 @@ try {
     }
     Write-Ok "staged mpv $($stagedMpvInfo.Full) (>= $($stagedMpvInfo.Minimum))"
 
+    $upstreamSourceLine = Get-MpvUpstreamSourceLine -MpvInfo $stagedMpvInfo
     $versionLines = @(
         "mpv version: $($stagedMpvInfo.Full)",
         "Minimum required by RusTidal: $($stagedMpvInfo.Minimum)",
         "Version header: $($stagedMpvInfo.FirstLine)",
         "Binary: mpv\mpv.exe (separate executable; see licenses\mpv-Copyright.txt, licenses\GPL-2.0.txt and licenses\LGPL-2.1.txt)",
         "Source: vendor\mpv\mpv.exe, fetched by scripts\fetch-mpv.ps1 (shinchiro/mpv-winbuild-cmake build)",
-        "Upstream mpv source: https://github.com/mpv-player/mpv (the suffix after -g in the version header identifies the commit)",
-        "Build recipe and dependency sources: https://github.com/shinchiro/mpv-winbuild-cmake",
-        "Corresponding source written offer (GPLv2 section 3(b), valid for at least 3 years): https://github.com/MaxiGP0/RusTidal-desktop/issues (see THIRD_PARTY_NOTICES.md)"
+        $upstreamSourceLine,
+        "Build recipe and dependency sources: https://github.com/shinchiro/mpv-winbuild-cmake"
     )
+    # Optional provenance sidecar written by fetch-mpv.ps1. It is accepted only
+    # when its version/header matches the STAGED binary; the sidecar itself is
+    # never copied into dist (the 11-file layout is unchanged).
+    $provenance = Read-MpvProvenance -Path $VendorProvenance
+    $provenanceAccepted = $false
+    if ($null -ne $provenance) {
+        $hasVersion = $provenance.ContainsKey('mpv version')
+        $hasHeader = $provenance.ContainsKey('Version header')
+        $hasFetchSource = $provenance.ContainsKey('Fetch source')
+        if ($hasFetchSource -and ($hasVersion -or $hasHeader)) {
+            $versionOk = (-not $hasVersion) -or ($provenance['mpv version'] -ceq $stagedMpvInfo.Full)
+            $headerOk = (-not $hasHeader) -or ($provenance['Version header'] -ceq $stagedMpvInfo.FirstLine)
+            if ($versionOk -and $headerOk) { $provenanceAccepted = $true }
+        }
+    }
+    if ($provenanceAccepted) {
+        foreach ($provKey in @('Fetch source', 'Shinchiro release tag', 'Shinchiro release URL', 'Shinchiro asset', 'Build recipe revision', 'Build recipe source')) {
+            if ($provenance.ContainsKey($provKey)) {
+                $versionLines += "${provKey}: $($provenance[$provKey])"
+            }
+        }
+        Write-Ok "build provenance recorded (Fetch source: $($provenance['Fetch source']))"
+    } else {
+        Write-Warning "Build provenance for staged mpv $($stagedMpvInfo.Full) is missing, invalid or does not match vendor\mpv\PROVENANCE.txt; recording an explicit not-recorded line in mpv\VERSION.txt."
+        $versionLines += 'Build provenance: not recorded for this copy (pre-existing/manual/winget copy without provenance; re-run scripts\fetch-mpv.ps1 -Force to record release tag, asset and build recipe revision)'
+    }
+    $versionLines += "Corresponding source written offer (GPLv2 section 3(b), valid for at least 3 years): https://github.com/MaxiGP0/RusTidal-desktop/issues (see THIRD_PARTY_NOTICES.md)"
     [System.IO.File]::WriteAllText((Join-Path $stagingMpv 'VERSION.txt'), (($versionLines -join "`n") + "`n"), $Utf8NoBom)
 
     Assert-ReleaseTree -Root $stagingDir

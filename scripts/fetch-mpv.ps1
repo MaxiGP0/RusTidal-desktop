@@ -17,7 +17,10 @@
     or unreadable cached binary is never reused: the script downloads a current
     build instead. Every archive or installed candidate is staged in a temporary
     directory and validated (>= 0.41) before vendor\mpv\mpv.exe is replaced, so
-    unsupported or broken binaries are never published to vendor\mpv.
+    unsupported or broken binaries are never published to vendor\mpv. A
+    PROVENANCE.txt sidecar recording the validated version/header and the fetch
+    source (shinchiro release tag, release URL, asset, build-recipe revision or
+    winget fallback) is published atomically with the binary.
 #>
 [CmdletBinding()]
 param(
@@ -33,9 +36,12 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DestDir = Join-Path $RepoRoot 'vendor\mpv'
 $DestExe = Join-Path $DestDir 'mpv.exe'
 $DestCom = Join-Path $DestDir 'mpv.com'
+$DestProv = Join-Path $DestDir 'PROVENANCE.txt'
 $MinimumMpvMinor = 41
 $UserAgent = 'tidal-desktop-fetch-mpv'
 $ReleasesApi = 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest'
+$RecipeApiBase = 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake'
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Write-Step([string]$Message) {
     Write-Host "==> $Message" -ForegroundColor Cyan
@@ -86,18 +92,72 @@ function Test-UsableMpv {
     return $info.Supported
 }
 
-function Copy-MpvFromDirectory([string]$SourceExe) {
+function ConvertTo-SingleLineField {
+    param([AllowNull()][string]$Value)
+    if ($null -eq $Value) { return '' }
+    $clean = $Value -replace '[\r\n\t]+', ' '
+    $clean = ($clean -replace '[\x00-\x1F\x7F]', '').Trim()
+    if ($clean.Length -gt 1024) { $clean = $clean.Substring(0, 1024).Trim() }
+    return $clean
+}
+
+# Best-effort build-recipe revision lookup for a shinchiro release tag:
+# lightweight refs provide the commit directly; annotated tags are dereferenced
+# via the git/tags endpoint. Failures never fail the mpv download: they record
+# "unresolved" and the release tag URL.
+function Resolve-ShinchiroRecipeRevision {
+    param([AllowNull()][string]$Tag)
+    $result = [pscustomobject]@{
+        Revision = 'unresolved'
+        Source   = 'https://github.com/shinchiro/mpv-winbuild-cmake'
+    }
+    $cleanTag = ConvertTo-SingleLineField $Tag
+    if ($cleanTag) {
+        $encoded = [Uri]::EscapeDataString($cleanTag)
+        $result.Source = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/$encoded"
+        try {
+            $headers = @{ 'User-Agent' = $UserAgent; 'Accept' = 'application/vnd.github+json' }
+            $ref = Invoke-RestMethod -Uri "$RecipeApiBase/git/ref/tags/$encoded" -UseBasicParsing -Headers $headers -TimeoutSec 15
+            $sha = ''
+            if ($ref -and $ref.object -and $ref.object.sha) {
+                if ($ref.object.type -eq 'tag') {
+                    $tagObj = Invoke-RestMethod -Uri "$RecipeApiBase/git/tags/$($ref.object.sha)" -UseBasicParsing -Headers $headers -TimeoutSec 15
+                    if ($tagObj -and $tagObj.object -and $tagObj.object.sha) { $sha = [string]$tagObj.object.sha }
+                } else {
+                    $sha = [string]$ref.object.sha
+                }
+            }
+            if ($sha -match '^[0-9a-fA-F]{7,40}$') {
+                $result.Revision = $sha.ToLowerInvariant()
+                $result.Source = "https://github.com/shinchiro/mpv-winbuild-cmake/commit/$($result.Revision)"
+            }
+        } catch {
+            # Keep tag URL + "unresolved"; never fail the download for this.
+        }
+    }
+    return $result
+}
+
+function Copy-MpvFromDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceExe,
+        [hashtable]$Provenance = @{}
+    )
+    if ($null -eq $Provenance) { $Provenance = @{} }
     $sourceDir = Split-Path -Parent $SourceExe
     $sourceCom = Join-Path $sourceDir 'mpv.com'
     $stageDir = Join-Path $env:TEMP ("tidal-mpv-candidate-" + [Guid]::NewGuid().ToString('N'))
     $tmpExe = $null
     $tmpCom = $null
+    $tmpProv = $null
     $tmpExeBak = $null
     $tmpComBak = $null
+    $tmpProvBak = $null
     try {
         New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
         $stagedExe = Join-Path $stageDir 'mpv.exe'
         $stagedCom = Join-Path $stageDir 'mpv.com'
+        $stagedProv = Join-Path $stageDir 'PROVENANCE.txt'
         Copy-Item -LiteralPath $SourceExe -Destination $stagedExe -Force
         $hasCom = Test-Path -LiteralPath $sourceCom -PathType Leaf
         if ($hasCom) {
@@ -114,42 +174,109 @@ function Copy-MpvFromDirectory([string]$SourceExe) {
             throw "Candidate mpv from '$sourceDir' is $($info.Full), older than $($info.Minimum) (required for restricted named-pipe IPC); vendor\mpv was not modified."
         }
 
+        # Build the provenance sidecar for the validated candidate. Recording
+        # the validated version/header makes stale metadata detectable later.
+        $fetchSource = ''
+        if ($Provenance.ContainsKey('Fetch source')) {
+            $fetchSource = ConvertTo-SingleLineField ([string]$Provenance['Fetch source'])
+        }
+        if (-not $fetchSource) {
+            throw "Internal error: provenance metadata for '$sourceDir' is missing 'Fetch source'; vendor\mpv was not modified."
+        }
+        $provLines = New-Object System.Collections.Generic.List[string]
+        $provLines.Add("mpv version: $($info.Full)")
+        $provLines.Add("Version header: $(ConvertTo-SingleLineField ([string]$info.FirstLine))")
+        $provLines.Add("Fetch source: $fetchSource")
+        foreach ($provKey in @('Shinchiro release tag', 'Shinchiro release URL', 'Shinchiro asset', 'Build recipe revision', 'Build recipe source')) {
+            if ($Provenance.ContainsKey($provKey)) {
+                $provValue = ConvertTo-SingleLineField ([string]$Provenance[$provKey])
+                if ($provValue) { $provLines.Add("${provKey}: $provValue") }
+            }
+        }
+        [System.IO.File]::WriteAllText($stagedProv, (($provLines -join "`n") + "`n"), $Utf8NoBom)
+
         # Copy to temporary names inside vendor\mpv, then replace the published
-        # copies so a failed copy cannot leave a partial/unsupported binary.
+        # copies so a failed copy cannot leave a partial/unsupported binary or
+        # old provenance attached to a different installed mpv.
         New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
         $token = [Guid]::NewGuid().ToString('N')
         $tmpExe = Join-Path $DestDir (".mpv.exe." + $token + '.tmp')
         Copy-Item -LiteralPath $stagedExe -Destination $tmpExe -Force
+        $tmpProv = Join-Path $DestDir (".PROVENANCE.txt." + $token + '.tmp')
+        Copy-Item -LiteralPath $stagedProv -Destination $tmpProv -Force
         if ($hasCom) {
             $tmpCom = Join-Path $DestDir (".mpv.com." + $token + '.tmp')
             Copy-Item -LiteralPath $stagedCom -Destination $tmpCom -Force
         }
-        if (Test-Path -LiteralPath $DestExe -PathType Leaf) {
-            # File.Replace needs an explicit backup path: PowerShell binds a
-            # $null string argument to '' (invalid path).
-            $tmpExeBak = Join-Path $DestDir (".mpv.exe." + $token + '.bak')
-            [System.IO.File]::Replace($tmpExe, $DestExe, $tmpExeBak)
-            $tmpExe = $null
-            Remove-Item -LiteralPath $tmpExeBak -Force -ErrorAction SilentlyContinue
-            if (-not (Test-Path -LiteralPath $tmpExeBak -PathType Leaf)) { $tmpExeBak = $null }
-        } else {
-            [System.IO.File]::Move($tmpExe, $DestExe)
-            $tmpExe = $null
-        }
-        if ($tmpCom) {
-            if (Test-Path -LiteralPath $DestCom -PathType Leaf) {
-                $tmpComBak = Join-Path $DestDir (".mpv.com." + $token + '.bak')
-                [System.IO.File]::Replace($tmpCom, $DestCom, $tmpComBak)
-                $tmpCom = $null
-                Remove-Item -LiteralPath $tmpComBak -Force -ErrorAction SilentlyContinue
-                if (-not (Test-Path -LiteralPath $tmpComBak -PathType Leaf)) { $tmpComBak = $null }
+
+        $provInstalled = $false
+        $exeInstalled = $false
+        try {
+            # Publish provenance first: once the new exe is in place the new
+            # provenance is already in place (never old provenance + new mpv).
+            # If the exe publish fails before swapping, roll provenance back.
+            if (Test-Path -LiteralPath $DestProv -PathType Leaf) {
+                $tmpProvBak = Join-Path $DestDir (".PROVENANCE.txt." + $token + '.bak')
+                [System.IO.File]::Replace($tmpProv, $DestProv, $tmpProvBak)
+                $tmpProv = $null
             } else {
-                [System.IO.File]::Move($tmpCom, $DestCom)
-                $tmpCom = $null
+                [System.IO.File]::Move($tmpProv, $DestProv)
+                $tmpProv = $null
+            }
+            $provInstalled = $true
+
+            if (Test-Path -LiteralPath $DestExe -PathType Leaf) {
+                # File.Replace needs an explicit backup path: PowerShell binds a
+                # $null string argument to '' (invalid path).
+                $tmpExeBak = Join-Path $DestDir (".mpv.exe." + $token + '.bak')
+                [System.IO.File]::Replace($tmpExe, $DestExe, $tmpExeBak)
+                $tmpExe = $null
+            } else {
+                [System.IO.File]::Move($tmpExe, $DestExe)
+                $tmpExe = $null
+            }
+            $exeInstalled = $true
+
+            if ($tmpCom) {
+                if (Test-Path -LiteralPath $DestCom -PathType Leaf) {
+                    $tmpComBak = Join-Path $DestDir (".mpv.com." + $token + '.bak')
+                    [System.IO.File]::Replace($tmpCom, $DestCom, $tmpComBak)
+                    $tmpCom = $null
+                } else {
+                    [System.IO.File]::Move($tmpCom, $DestCom)
+                    $tmpCom = $null
+                }
+            }
+        } catch {
+            if ($provInstalled -and -not $exeInstalled) {
+                try {
+                    if ($tmpProvBak -and (Test-Path -LiteralPath $tmpProvBak -PathType Leaf)) {
+                        if (Test-Path -LiteralPath $DestProv -PathType Leaf) {
+                            Remove-Item -LiteralPath $DestProv -Force -ErrorAction SilentlyContinue
+                        }
+                        [System.IO.File]::Move($tmpProvBak, $DestProv)
+                        $tmpProvBak = $null
+                    } elseif (Test-Path -LiteralPath $DestProv -PathType Leaf) {
+                        Remove-Item -LiteralPath $DestProv -Force -ErrorAction SilentlyContinue
+                    }
+                } catch { }
+            }
+            throw
+        }
+
+        # Drop backups only after all selected files are in place.
+        foreach ($bak in @($tmpProvBak, $tmpExeBak, $tmpComBak)) {
+            if ($bak -and (Test-Path -LiteralPath $bak -PathType Leaf)) {
+                Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+                if (-not (Test-Path -LiteralPath $bak -PathType Leaf)) {
+                    if ($bak -eq $tmpProvBak) { $tmpProvBak = $null }
+                    elseif ($bak -eq $tmpExeBak) { $tmpExeBak = $null }
+                    elseif ($bak -eq $tmpComBak) { $tmpComBak = $null }
+                }
             }
         }
     } finally {
-        foreach ($leftover in @($tmpExe, $tmpCom, $tmpExeBak, $tmpComBak)) {
+        foreach ($leftover in @($tmpExe, $tmpCom, $tmpProv, $tmpExeBak, $tmpComBak, $tmpProvBak)) {
             if ($leftover -and (Test-Path -LiteralPath $leftover -PathType Leaf)) {
                 Remove-Item -LiteralPath $leftover -Force -ErrorAction SilentlyContinue
             }
@@ -190,7 +317,28 @@ function Invoke-ArchiveDownload {
         if (-not $found) {
             throw 'mpv.exe was not found inside the extracted archive.'
         }
-        Copy-MpvFromDirectory -SourceExe $found.FullName
+        $releaseTag = ''
+        if ($release.PSObject.Properties['tag_name']) {
+            $releaseTag = ConvertTo-SingleLineField ([string]$release.tag_name)
+        }
+        $releaseUrl = ''
+        if ($release.PSObject.Properties['html_url'] -and $release.html_url) {
+            $releaseUrl = ConvertTo-SingleLineField ([string]$release.html_url)
+        }
+        if (-not $releaseUrl) {
+            $encodedTag = [Uri]::EscapeDataString($releaseTag)
+            $releaseUrl = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/$encodedTag"
+        }
+        $recipe = Resolve-ShinchiroRecipeRevision -Tag $releaseTag
+        $archiveProvenance = @{
+            'Fetch source'             = 'shinchiro archive'
+            'Shinchiro release tag'    = $releaseTag
+            'Shinchiro release URL'    = $releaseUrl
+            'Shinchiro asset'          = [string]$asset.name
+            'Build recipe revision'    = $recipe.Revision
+            'Build recipe source'      = $recipe.Source
+        }
+        Copy-MpvFromDirectory -SourceExe $found.FullName -Provenance $archiveProvenance
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -279,7 +427,7 @@ function Invoke-WingetFallback {
         throw 'mpv.exe could not be located after winget install.'
     }
     Write-Host "    Copying $source"
-    Copy-MpvFromDirectory -SourceExe $source
+    Copy-MpvFromDirectory -SourceExe $source -Provenance @{ 'Fetch source' = 'winget shinchiro.mpv' }
 }
 
 # ---------------------------------------------------------------------------
@@ -332,10 +480,12 @@ Write-Step 'Verifying vendor\mpv\mpv.exe --version (requires 0.41 or newer)'
 $version = Get-MpvVersionInfo -ExePath $DestExe
 if ($null -eq $version) {
     Remove-Item -LiteralPath $DestExe -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $DestProv -Force -ErrorAction SilentlyContinue
     throw "Verification failed: '$DestExe --version' did not run correctly. Removed the broken binary."
 }
 if (-not $version.Supported) {
     Remove-Item -LiteralPath $DestExe -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $DestProv -Force -ErrorAction SilentlyContinue
     throw "Verification failed: vendor\mpv\mpv.exe is mpv $($version.Full), but version $($version.Minimum) or newer is required (restricted named-pipe IPC). Removed the unsupported binary; install/share a newer mpv build and retry."
 }
 
