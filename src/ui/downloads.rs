@@ -455,14 +455,28 @@ fn entry_row(ui: &mut egui::Ui, app: &mut App, entry: &DownloadEntry, s: &'stati
     // cover + play/remove buttons + gaps
     let fixed = ENTRY_COVER_PX + 190.0 + 4.0 * 10.0;
     let text_w = (total - fixed).max(100.0);
-    widgets::show_cover(
-        &mut child,
-        app,
-        entry.cover.as_deref(),
-        CoverSize::Thumb,
-        ENTRY_COVER_PX,
-        f32::from(theme::RADIUS_SM),
-    );
+    // The signed-out/offline Downloads view is cached-only: browsing saved
+    // rows must never queue cover-art fetches or contact TIDAL. Signed-in
+    // online rows keep the normal fetch-on-miss behavior.
+    if app.signed_in() && !app.offline {
+        widgets::show_cover(
+            &mut child,
+            app,
+            entry.cover.as_deref(),
+            CoverSize::Thumb,
+            ENTRY_COVER_PX,
+            f32::from(theme::RADIUS_SM),
+        );
+    } else {
+        widgets::show_cover_cached_only(
+            &mut child,
+            app,
+            entry.cover.as_deref(),
+            CoverSize::Thumb,
+            ENTRY_COVER_PX,
+            f32::from(theme::RADIUS_SM),
+        );
+    }
     child.allocate_ui_with_layout(
         Vec2::new(text_w, 48.0),
         Layout::top_down(Align::Min),
@@ -1309,5 +1323,137 @@ mod tests {
                 .any(|cmd| matches!(cmd, WorkerCmd::Request { .. }))
         );
         assert!(dl_cmds.try_recv().is_err());
+    }
+
+    #[test]
+    fn downloads_view_cover_is_cached_only_signed_out_or_offline_and_fetches_signed_in() {
+        use crate::covers::CoverSize;
+        use crate::covers::test_support::{Reply, TestServer, encode_jpeg};
+
+        let good = encode_jpeg(8, 8, 21);
+        let server = TestServer::start({
+            let good = good.clone();
+            move |_| Reply::normal(200, good.clone())
+        });
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+
+        // Signed out, uncached cover: placeholder only, no fetch is queued.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _api_cmds, _api_tx) = test_app(&dir, false);
+        let url = server.url("/signed-out-uncached.jpg");
+        let mut entry = sample_entry(
+            &dir.path().join("music"),
+            11,
+            "Uncached Row",
+            "Band",
+            "Record",
+            StreamCodec::Flac,
+            1024,
+            "2026-01-01T00:00:00+00:00",
+        );
+        entry.cover = Some(url.clone());
+        app.downloads.index.insert(entry);
+        let cached_path = app.covers.cover_path(&url, CoverSize::Thumb);
+        let _ = render(&ctx, &mut app, 1280.0, 900.0, false).drop_without_applying_deltas();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let _ = render(&ctx, &mut app, 1280.0, 900.0, false).drop_without_applying_deltas();
+        assert_eq!(
+            server.request_count(),
+            0,
+            "signed-out Downloads must not fetch uncached cover art"
+        );
+        assert!(!cached_path.exists());
+
+        // Signed out, cached cover: renders from disk with no network request.
+        std::fs::create_dir_all(app.paths.covers_dir()).unwrap();
+        std::fs::write(&cached_path, &good).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut decoded = false;
+        loop {
+            // Inspect each single frame: the texture upload delta only appears
+            // once, so use the raw frame output instead of the two-frame render
+            // helper (which drops the first frame's deltas).
+            let output = run_input(&ctx, &mut app, screen_input(1280.0, 900.0), false);
+            if output
+                .textures_delta
+                .set
+                .values()
+                .flatten()
+                .any(|delta| delta.image.resolution() == [8, 8])
+            {
+                decoded = true;
+            }
+            output.drop_without_applying_deltas();
+            if decoded || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            decoded,
+            "cached cover must render in the signed-out Downloads view"
+        );
+        assert_eq!(
+            server.request_count(),
+            0,
+            "rendering a cached cover must not fetch"
+        );
+
+        // Signed in and online: an uncached cover queues a normal fetch.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _api2, _tx2) = test_app(&dir2, true);
+        let url2 = server.url("/signed-in-fetch.jpg");
+        let mut entry2 = sample_entry(
+            &dir2.path().join("music"),
+            12,
+            "Online Row",
+            "Band",
+            "Record",
+            StreamCodec::Flac,
+            1024,
+            "2026-01-01T00:00:00+00:00",
+        );
+        entry2.cover = Some(url2.clone());
+        app2.downloads.index.insert(entry2);
+        let target = app2.covers.cover_path(&url2, CoverSize::Thumb);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let _ = render(&ctx, &mut app2, 1280.0, 900.0, false).drop_without_applying_deltas();
+            if target.is_file() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            target.is_file(),
+            "signed-in Downloads row must still fetch uncached covers"
+        );
+        assert_eq!(server.request_count(), 1);
+
+        // Signed in but offline: cached-only again (no new request).
+        app2.offline = true;
+        let url3 = server.url("/offline-uncached.jpg");
+        let mut entry3 = sample_entry(
+            &dir2.path().join("music"),
+            13,
+            "Offline Row",
+            "Band",
+            "Record",
+            StreamCodec::Flac,
+            1024,
+            "2026-01-01T00:00:00+00:00",
+        );
+        entry3.cover = Some(url3.clone());
+        app2.downloads.index.insert(entry3);
+        let _ = render(&ctx, &mut app2, 1280.0, 900.0, false).drop_without_applying_deltas();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let _ = render(&ctx, &mut app2, 1280.0, 900.0, false).drop_without_applying_deltas();
+        assert_eq!(
+            server.request_count(),
+            1,
+            "offline Downloads must not fetch uncached cover art"
+        );
+        assert!(!app2.covers.cover_path(&url3, CoverSize::Thumb).exists());
     }
 }

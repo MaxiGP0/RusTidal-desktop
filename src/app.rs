@@ -827,6 +827,12 @@ struct PendingLoginSave {
     /// Offline state reported by the worker for this new generation while the
     /// login save was still staged (e.g. fresh-login `/sessions` timeout).
     offline: bool,
+    /// Preference-save intent tracked separately from the staged credentials:
+    /// true when Settings changed preferences while this login save was staged
+    /// (see `App::persist_prefs`). If the staged login expires/fails before
+    /// adoption, this drives a preference-only conditional save after the
+    /// credential reconciliation so the edits survive restart.
+    prefs_dirty: bool,
 }
 
 struct InFlightSessionWrite {
@@ -7166,16 +7172,27 @@ impl App {
         self.sync_session_disk();
     }
 
-    /// Copies the live preferences into a staged fresh-login snapshot.
-    /// Returns true when a pending login save absorbed the preferences.
+    /// Copies the live preferences into a staged fresh-login snapshot and
+    /// records the preference-save intent separately from the staged
+    /// credentials. Returns true when a pending login save absorbed them.
     fn merge_prefs_into_pending_login(&mut self) -> bool {
         match self.pending_login_save.as_mut() {
             Some(pending) => {
                 pending.staged_config.prefs = self.config.prefs.clone();
+                pending.prefs_dirty = true;
                 true
             }
             None => false,
         }
+    }
+
+    /// True when preferences changed while a fresh-login save was staged:
+    /// either through [`App::persist_prefs`] (`prefs_dirty`) or through a
+    /// preference mutation that only touched the live config (e.g. volume).
+    fn staged_login_has_pref_edits(&self) -> bool {
+        self.pending_login_save.as_ref().is_some_and(|pending| {
+            pending.prefs_dirty || self.config.prefs != pending.save_snapshot.prefs
+        })
     }
 
     /// Queue button in the now-playing bar: opens the queue tab, or closes the
@@ -8048,6 +8065,7 @@ impl App {
                         ack: Some(ack),
                         worker_finished: false,
                         offline: false,
+                        prefs_dirty: false,
                     });
                     self.login = LoginUiState::Saving;
                 }
@@ -8503,7 +8521,7 @@ impl App {
                         if purpose == ClearPurpose::SignOut {
                             self.sign_out_result = Some(Ok(WriteOutcome::Applied));
                         }
-                        if was_dirty {
+                        if was_dirty || self.renewal_desired {
                             self.sync_session_disk();
                         }
                     }
@@ -8520,7 +8538,7 @@ impl App {
                         if purpose == ClearPurpose::SignOut {
                             self.sign_out_result = Some(Ok(WriteOutcome::SkippedBindingMismatch));
                         }
-                        if was_dirty {
+                        if was_dirty || self.renewal_desired {
                             self.sync_session_disk();
                         }
                     }
@@ -8677,6 +8695,11 @@ impl App {
         let Some(pending) = self.pending_login_save.take() else {
             return;
         };
+        // Preference-save intent is tracked separately from the staged login
+        // credentials: Settings edits made while the login was saving must
+        // survive this expiry cleanup as a conditional preference write after
+        // credential reconciliation (never resurrecting credentials).
+        let prefs_changed = pending.prefs_dirty || self.config.prefs != pending.save_snapshot.prefs;
         // Reconcile the first snapshot that may already be on disk using its
         // exact binding (conditional clear preserves another instance's newer
         // login). If the first save is still in flight, the writer processes
@@ -8703,7 +8726,7 @@ impl App {
             self.warn_discarded_empty_save();
         }
         self.offline = false;
-        self.renewal_desired = false;
+        self.renewal_desired = prefs_changed;
         self.retry_requested = false;
         self.staged_clear_binding = Some(expected);
         self.clear_desired = Some(ClearPurpose::StagedLoginExpiry);
@@ -8722,6 +8745,11 @@ impl App {
         if self.login_attempt == Some(attempt_id) {
             self.login_attempt = None;
         }
+        // Preferences edited while this login save was staged survive the
+        // failed login: the staged credentials are discarded, but the live
+        // preference-save intent is scheduled conditionally after cleanup so
+        // the edits are not lost on restart.
+        let prefs_changed = self.staged_login_has_pref_edits();
         self.pending_login_save = None;
         let unsaved_empty_removal = self.session_empty_save_pending;
         self.config.clear_auth();
@@ -8743,6 +8771,13 @@ impl App {
             tracing::warn!(
                 "worker de API no disponible al descartar la sesión no persistida: {signout_err}"
             );
+        }
+        if prefs_changed {
+            // Credentials are cleared; persist the latest preferences through
+            // the ordered conditional writer (after any pending credential
+            // clear settles). A failure stays retryable via the storage banner.
+            self.renewal_desired = true;
+            self.sync_session_disk();
         }
         self.login = LoginUiState::Failed(i18n::strings(self.lang).login_save_failed.to_owned());
     }
@@ -28564,5 +28599,195 @@ mod tests {
                 .any(|kind| matches!(kind, PendingKind::PlayNow { .. })),
             "stale PlayNow pending entry must be released on disconnect"
         );
+    }
+
+    #[test]
+    fn staged_login_expiry_persists_prefs_edited_while_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Config::default();
+        old.prefs.volume = 44;
+        let (mut app, _rx) = test_app_with_config(&dir, old.clone());
+        config::save_config(&app.paths, &old).unwrap();
+
+        app.login = LoginUiState::Requesting;
+        app.login_attempt = Some(1);
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 7,
+            login_attempt: Some(1),
+            update: login_token_update("staged-access", "staged-refresh"),
+        });
+        wait_for_first_login_commit(&mut app);
+        assert_eq!(app.login, LoginUiState::Saving);
+        assert_eq!(
+            config::load_config(&app.paths).access_token.as_deref(),
+            Some("staged-access")
+        );
+
+        let new_dir = dir.path().join("prefs-kept-after-expiry");
+        app.set_download_dir(new_dir.clone());
+        app.set_quality_pref(QualityPref::High);
+        app.set_concurrency(4);
+        app.set_language(LanguagePref::Es);
+        assert!(
+            app.pending_login_save
+                .as_ref()
+                .expect("login save still staged")
+                .prefs_dirty
+        );
+        assert!(app.session_write.is_none());
+
+        app.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 7,
+            detail: "invalid_grant".to_owned(),
+        });
+        assert!(app.pending_login_save.is_none());
+        assert!(matches!(app.login, LoginUiState::Expired(_)));
+        assert_eq!(app.clear_desired, Some(ClearPurpose::StagedLoginExpiry));
+        // Live prefs stay in memory after credentials are cleared.
+        assert_eq!(app.config.prefs.download_dir, Some(new_dir.clone()));
+        assert!(app.config.access_token.is_none());
+        assert!(app.config.refresh_token.is_none());
+
+        app.flush_config().unwrap();
+        app.poll_persistence();
+        app.flush_config().unwrap();
+        let disk = config::load_config(&app.paths);
+        assert!(disk.access_token.is_none());
+        assert!(disk.refresh_token.is_none());
+        assert_eq!(disk.user_id, None);
+        assert_eq!(disk.country_code, "");
+        assert_eq!(disk.prefs.download_dir, Some(new_dir.clone()));
+        assert_eq!(disk.prefs.quality_pref, QualityPref::High);
+        assert_eq!(disk.prefs.concurrent_downloads, 4);
+        assert_eq!(disk.prefs.language, LanguagePref::Es);
+        assert_eq!(disk.prefs.volume, 44);
+        assert_eq!(app.lang, Language::Es);
+        assert_eq!(app.config.prefs, disk.prefs);
+        assert_eq!(app.persistence_error, None);
+        assert_eq!(app.clear_desired, None);
+        assert!(!app.signed_in());
+    }
+
+    #[test]
+    fn staged_login_expiry_before_save_ack_persists_prefs_after_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Config::default();
+        old.prefs.volume = 44;
+        let (mut app, _cmd_rx, _event_tx) = test_app_parts(&dir, old.clone());
+        config::save_config(&app.paths, &old).unwrap();
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(app.paths.config_lock_file())
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        app.login = LoginUiState::Requesting;
+        app.login_attempt = Some(1);
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 7,
+            login_attempt: Some(1),
+            update: login_token_update("staged-access", "staged-refresh"),
+        });
+        app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: 1,
+            result: Ok(()),
+        });
+        assert_eq!(app.login, LoginUiState::Saving);
+
+        let new_dir = dir.path().join("prefs-after-blocked-expiry");
+        app.set_download_dir(new_dir.clone());
+        app.set_quality_pref(QualityPref::High);
+        app.set_concurrency(3);
+        app.set_language(LanguagePref::Es);
+
+        app.handle_api_event(ApiEvent::SessionExpired {
+            session_generation: 7,
+            detail: "invalid_grant".to_owned(),
+        });
+        assert!(app.pending_login_save.is_none());
+        assert!(matches!(app.login, LoginUiState::Expired(_)));
+        assert_eq!(app.clear_desired, Some(ClearPurpose::StagedLoginExpiry));
+        assert!(app.session_write.is_some(), "expiry clear is queued");
+
+        drop(lock_file);
+        app.flush_config().unwrap();
+        app.poll_login_persistence();
+        app.flush_config().unwrap();
+        let disk = config::load_config(&app.paths);
+        assert!(disk.access_token.is_none());
+        assert!(disk.refresh_token.is_none());
+        assert_eq!(disk.user_id, None);
+        assert_eq!(disk.prefs.download_dir, Some(new_dir));
+        assert_eq!(disk.prefs.quality_pref, QualityPref::High);
+        assert_eq!(disk.prefs.concurrent_downloads, 3);
+        assert_eq!(disk.prefs.language, LanguagePref::Es);
+        assert_eq!(disk.prefs.volume, 44);
+        assert_eq!(app.persistence_error, None);
+        assert_eq!(app.clear_desired, None);
+        assert!(app.session_write.is_none());
+    }
+
+    #[test]
+    fn failed_login_persistence_persists_prefs_edited_while_saving_with_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Config::default();
+        old.prefs.volume = 44;
+        let (mut app, _cmd_rx, _event_tx) = test_app_parts(&dir, old.clone());
+        config::save_config(&app.paths, &old).unwrap();
+        let blocker = tmp_dir_blocker(&app.paths);
+        std::fs::create_dir_all(&blocker).unwrap();
+
+        app.login = LoginUiState::Requesting;
+        app.login_attempt = Some(1);
+        app.handle_api_event(ApiEvent::TokensUpdated {
+            session_generation: 7,
+            login_attempt: Some(1),
+            update: login_token_update("lost-access", "lost-refresh"),
+        });
+        let new_dir = dir.path().join("prefs-after-login-failure");
+        app.set_download_dir(new_dir.clone());
+        app.set_quality_pref(QualityPref::High);
+        app.set_concurrency(1);
+        app.set_language(LanguagePref::Es);
+        app.handle_api_event(ApiEvent::LoginFinished {
+            attempt_id: 1,
+            result: Ok(()),
+        });
+        wait_for_login_result(&mut app);
+        assert!(app.pending_login_save.is_none());
+        assert!(matches!(app.login, LoginUiState::Failed(_)));
+        assert!(!app.signed_in());
+        // Preferences stay live even though the login save failed.
+        assert_eq!(app.config.prefs.download_dir, Some(new_dir.clone()));
+        assert_eq!(app.config.prefs.quality_pref, QualityPref::High);
+        assert_eq!(app.config.prefs.concurrent_downloads, 1);
+        assert_eq!(app.config.prefs.language, LanguagePref::Es);
+
+        // The failed follow-up preference save is retryable.
+        let _ = app.flush_config();
+        assert_eq!(
+            app.persistence_error.as_ref().map(|e| e.kind),
+            Some(StorageErrorKind::Save)
+        );
+        let disk_before = config::load_config(&app.paths);
+        assert!(disk_before.access_token.is_none());
+        assert_eq!(disk_before.prefs.volume, 44);
+        assert_eq!(disk_before.prefs.download_dir, None);
+
+        std::fs::remove_dir_all(&blocker).unwrap();
+        app.retry_persistence();
+        app.flush_config().unwrap();
+        assert_eq!(app.persistence_error, None);
+        let disk = config::load_config(&app.paths);
+        assert!(disk.access_token.is_none());
+        assert!(disk.refresh_token.is_none());
+        assert_eq!(disk.prefs.download_dir, Some(new_dir));
+        assert_eq!(disk.prefs.quality_pref, QualityPref::High);
+        assert_eq!(disk.prefs.concurrent_downloads, 1);
+        assert_eq!(disk.prefs.language, LanguagePref::Es);
+        assert_eq!(disk.prefs.volume, 44);
+        assert_eq!(disk, app.config);
     }
 }
