@@ -11,14 +11,14 @@ use crate::api::{
     AddOutcome, Album, AlbumKind, ApiError, ApiEvent, ApiHandle, ApiPayload, ApiRequest, Artist,
     ArtistProfile, ClockFn, DeliveredQuality, FavoriteAlbums, FavoriteArtists, FavoriteTracks,
     INITIAL_SESSION_GENERATION, LOGIN_CANCELLED_CODE, Playlist, PlaylistKind, PlaylistPage,
-    RequestId, SearchKind, StreamCodec, StreamInfo, StreamTier, TokenUpdate, Track, cover_art_url,
+    RequestId, SearchKind, StreamCodec, StreamInfo, StreamTier, TokenUpdate, Track,
     spawn_api_worker, system_clock,
 };
 use crate::config::{
     self, Config, ConfigWriter, CredentialBinding, Paths, QualityPref, RepeatMode, RightPanelTab,
     SortKey, WriteOutcome,
 };
-use crate::covers::CoverCache;
+use crate::covers::{CoverCache, CoverSize};
 use crate::downloads::store::{DownloadEntry, DownloadIndex, file_identity};
 use crate::downloads::worker::{
     DownloadCmd, DownloadEvent, DownloadHandle, DownloadJobState, DownloadSettings,
@@ -713,6 +713,11 @@ pub struct PlaybackUi {
     /// True once the watchdog already issued its single explicit retry for the
     /// current awaited lifecycle (prevents retry loops).
     pub watchdog_retried: bool,
+    /// OS media `Pause` requested while the current attempt is still loading /
+    /// awaiting start. The first `Started` keeps the start and applies an
+    /// absolute `SetPaused(true)` (entering `Paused`); OS media `Play` cancels
+    /// it. Reset on every new track/replay/stop lifecycle.
+    pub pause_pending: bool,
 }
 
 impl Default for PlaybackUi {
@@ -739,6 +744,7 @@ impl Default for PlaybackUi {
             prefetched_attempt: 0,
             awaiting_since: None,
             watchdog_retried: false,
+            pause_pending: false,
         }
     }
 }
@@ -802,28 +808,13 @@ struct SentMediaState {
     playback: Option<MediaPlaybackState>,
 }
 
-/// Snapshot of the OS-facing metadata for `track`: 640 px cover URL via
-/// `cover_art_url`, duration only when positive. Missing title/artist/album
-/// are sent as empty strings (`Some("")`, not `None`) because souvlaki skips
-/// `None` fields on Windows and the previous track's text would otherwise
-/// remain stale in the SMTC overlay. Artwork goes through the same destination
-/// policy as the cover cache (`covers::is_trusted_cover_url`): only HTTPS
-/// `tidal.com`/`*.tidal.com` URLs without userinfo or non-default ports are
-/// handed off; anything else becomes `None` so the media bridge substitutes
-/// its neutral local thumbnail (never the untrusted URL).
-fn media_track_snapshot(track: &QueueTrack) -> SentMediaTrack {
-    SentMediaTrack {
-        id: track.id,
-        title: Some(track.title.clone()),
-        artist: Some(track.artists.clone()),
-        album: Some(track.album.clone()),
-        cover_url: track
-            .cover
-            .as_deref()
-            .map(|cover| cover_art_url(cover, 640))
-            .filter(|url| crate::covers::is_trusted_cover_url(url)),
-        duration: (track.duration > 0).then(|| Duration::from_secs(u64::from(track.duration))),
-    }
+/// Exit position captured before stopping the player, tied to the track it was
+/// captured for. If a queued error advances the queue during shutdown, the
+/// frozen value is ignored for the new entry instead of being saved beside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrozenExitPosition {
+    track_id: Option<u64>,
+    position_secs: f64,
 }
 
 /// OS playback state mapping: only Playing/Paused are distinct; Stopped,
@@ -1111,8 +1102,7 @@ pub struct App {
     artist_requests: Option<ArtistRequests>,
     /// Search view state: query text, active tab and per-tab paginated results.
     pub search: SearchState,
-    /// Current active request id per search tab, in [`SEARCH_TABS`] order
-    /// (Tracks, Albums, Artists, Playlists). Responses from superseded ids
+    /// Current active request id per search tab, in [`SEARCH_TABS`] order    /// (Tracks, Albums, Artists, Playlists). Responses from superseded ids
     /// are ignored so abandoned/replaced requests can never settle newer
     /// state.
     search_active: [Option<RequestId>; 4],
@@ -1157,6 +1147,14 @@ pub struct App {
     /// Escape is pressed, so the shortcut gate needs this to avoid stealing
     /// Escape from a text field/modal that was focused when Escape arrived.
     text_focused_last_frame: bool,
+    /// Prepared neutral placeholder `file://` thumbnail shown by the OS media
+    /// controls when a track has no cached artwork (or its cover is remote).
+    neutral_media_cover: Option<String>,
+    /// Test-only hook invoked at the exit-position capture boundary (right
+    /// before the player is stopped), so shutdown tests can assert against the
+    /// exact frozen value without sampling it earlier.
+    #[cfg(test)]
+    exit_capture_hook: Option<Box<dyn Fn(FrozenExitPosition)>>,
 }
 
 const FIRST_REQUEST_ID: RequestId = 1;
@@ -1347,6 +1345,16 @@ impl App {
             media_controls::register_window_handle(&cc.egui_ctx, hwnd);
         }
         let (media_cmds, media_events) = media_controls::spawn_media_controls(cc.egui_ctx.clone());
+        let neutral_media_cover = match media_controls::prepare_neutral_artwork_url() {
+            Ok(url) => Some(url),
+            Err(err) => {
+                tracing::warn!(
+                    reason = %err,
+                    "no se pudo preparar la portada neutra de los controles multimedia"
+                );
+                None
+            }
+        };
         let (api, api_rx) = spawn_api_worker(config.clone(), cc.egui_ctx.clone());
         let config_writer = ConfigWriter::spawn(paths.clone());
         // The player worker writes multipart manifest playlists under
@@ -1466,6 +1474,9 @@ impl App {
             media_sent: SentMediaState::default(),
             shutdown_done: false,
             text_focused_last_frame: false,
+            neutral_media_cover,
+            #[cfg(test)]
+            exit_capture_hook: None,
         };
         if app.queue.current().is_some() {
             // The downloads worker loads the index asynchronously and emits its
@@ -1600,6 +1611,9 @@ impl App {
             media_sent: SentMediaState::default(),
             shutdown_done: false,
             text_focused_last_frame: false,
+            neutral_media_cover: None,
+            #[cfg(test)]
+            exit_capture_hook: None,
         };
         app.startup_lyrics_deferred = false;
         app.request_lyrics_for_current();
@@ -6532,6 +6546,7 @@ impl App {
     fn fail_player_dispatch(&mut self) {
         self.radio_confirm_attempt = None;
         self.clear_awaiting_start();
+        self.playback.pause_pending = false;
         self.playback.play_request = None;
         self.playback.quality = None;
         self.playback.current_source = None;
@@ -6922,6 +6937,7 @@ impl App {
         }
         self.playback.play_request = None;
         self.clear_prefetch();
+        self.playback.pause_pending = false;
         self.playback.track = Some(track.clone());
         self.mark_session_dirty();
         self.playback.status = PlaybackStatus::Loading;
@@ -7106,6 +7122,9 @@ impl App {
         match self.playback.status {
             PlaybackStatus::Playing | PlaybackStatus::Paused => {
                 if self.playback.current_source.is_some() {
+                    // An explicit toggle supersedes any pending media-pause
+                    // intent from the current pending start.
+                    self.playback.pause_pending = false;
                     self.send_player(PlayerCmd::TogglePause);
                 } else if let Some(track) = self.queue.current().cloned() {
                     self.radio_intent = None;
@@ -7475,10 +7494,15 @@ impl App {
     /// exit (wired into `graceful_shutdown`). Skips clean/unarmed-empty/signed-out
     /// sessions and never exceeds the shutdown budget. An explicit removal that
     /// emptied playback (`session_empty_save_pending`) writes the empty snapshot
-    /// so the next launch does not restore removed tracks. `frozen_position`
-    /// is the exit position captured before the player was stopped, so shutdown
-    /// waits never advance the saved resume point.
-    fn save_session_on_exit(&mut self, deadline: Instant, frozen_position: Option<f64>) {
+    /// so the next launch does not restore removed tracks.
+    ///
+    /// `frozen_exit` is the exit position captured before the player was
+    /// stopped together with the track it belongs to, so shutdown waits never
+    /// advance the saved resume point. It is only used while the current track
+    /// is still the captured one: if a queued response advances the queue
+    /// during shutdown, the new entry is saved with its own `session_position()`
+    /// (including any pending `resume_at`).
+    fn save_session_on_exit(&mut self, deadline: Instant, frozen_exit: Option<FrozenExitPosition>) {
         if !self.session_dirty && !self.session_empty_save_pending {
             return;
         }
@@ -7492,13 +7516,22 @@ impl App {
             self.session_dirty = false;
             return;
         }
+        let current_track_id = self.current_playback_track_id();
+        let position_secs = if empty {
+            0.0
+        } else {
+            match frozen_exit {
+                Some(frozen)
+                    if frozen.track_id.is_some() && frozen.track_id == current_track_id =>
+                {
+                    frozen.position_secs
+                }
+                _ => self.session_position(),
+            }
+        };
         let session = SessionFile {
             queue: self.queue.snapshot(),
-            position_secs: if empty {
-                0.0
-            } else {
-                frozen_position.unwrap_or_else(|| self.session_position())
-            },
+            position_secs,
             owner_user_id: Some(owner),
         };
         match session::save_session_until(&self.paths, &session, deadline) {
@@ -7609,6 +7642,7 @@ impl App {
         let resume = self.playback.resume_at;
         let frozen = resume.unwrap_or_else(|| self.current_position());
         self.clear_awaiting_start();
+        self.playback.pause_pending = false;
         self.playback.play_request = None;
         self.clear_prefetch();
         self.playback.current_source = None;
@@ -7818,6 +7852,19 @@ impl App {
             }
             // Task 17 hooks the lyrics request for the now-playing track here.
             self.update_prefetch();
+            // A media Pause requested while this attempt was loading/awaiting
+            // start is applied now: keep the confirmed start, send the absolute
+            // pause command and enter Paused coherently (the worker's later
+            // Paused(true) event is accepted idempotently).
+            if self.playback.pause_pending {
+                self.playback.pause_pending = false;
+                self.send_player(PlayerCmd::SetPaused(true));
+                let current = self.current_position();
+                self.playback.position_base = current;
+                self.playback.position_at = None;
+                self.playback.status = PlaybackStatus::Paused;
+                self.mark_session_dirty();
+            }
             return;
         }
         // No start pending: only a media-error recovery where mpv auto-advanced
@@ -7887,6 +7934,7 @@ impl App {
         self.radio_confirm_attempt = None;
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
         self.playback.watchdog_retried = false;
+        self.playback.pause_pending = false;
         self.playback.track = Some(track.clone());
         // Adopt the exact source+quality snapshot that was submitted to mpv
         // with `SetNext`. Never re-read the downloads index here: a download
@@ -8015,6 +8063,7 @@ impl App {
         self.playback.quality = None;
         self.playback.current_source = None;
         self.clear_awaiting_start();
+        self.playback.pause_pending = false;
         let action = on_stream_failure(&mut self.queue, &mut self.playback.consecutive_failures);
         match action {
             // The failed attempt never dispatched a Play to mpv (the previous
@@ -8048,6 +8097,7 @@ impl App {
         self.playback.resume_at = None;
         self.playback.consecutive_failures = 0;
         self.playback.play_request = None;
+        self.playback.pause_pending = false;
         self.clear_prefetch();
         self.mark_session_dirty();
     }
@@ -8095,6 +8145,7 @@ impl App {
         if let Some(source) = self.playback.current_source.clone() {
             self.playback.attempt = self.playback.attempt.wrapping_add(1);
             self.clear_awaiting_start();
+            self.playback.pause_pending = false;
             if retire_current {
                 self.send_player(PlayerCmd::Stop);
                 self.send_player(PlayerCmd::ClearNext);
@@ -8122,6 +8173,7 @@ impl App {
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
         self.clear_awaiting_start();
+        self.playback.pause_pending = false;
         self.playback.status = PlaybackStatus::Stopped;
         self.playback.position_base = 0.0;
         self.playback.position_at = None;
@@ -8986,14 +9038,74 @@ impl App {
         false
     }
 
+    /// Local `file://` artwork URL for `cover` (a TIDAL image id or full URL):
+    /// 1. an existing controlled CoverCache file (640 px `Large` first, then
+    ///    `Thumb`) is served as `file://`; the remote URL is never handed to the
+    ///    OS media worker;
+    /// 2. otherwise, only for a usable signed-in online session, the
+    ///    controlled CoverCache is asked to fetch it (`covers.get`: allowlist,
+    ///    redirect checks and cooldowns live in the cache worker); the local
+    ///    file URL is picked up by a later sync once the download publishes;
+    /// 3. signed-out or offline sessions are cached-only and never queue a
+    ///    fetch;
+    /// 4. no cached file -> `None` (caller falls back to the neutral
+    ///    placeholder thumbnail).
+    fn media_cover_url(&self, cover: &str) -> Option<String> {
+        let cover = cover.trim();
+        if cover.is_empty() {
+            return None;
+        }
+        let cached = self
+            .covers
+            .get_cached(cover, CoverSize::Large)
+            .or_else(|| self.covers.get_cached(cover, CoverSize::Thumb));
+        if let Some(path) = cached.filter(|path| media_controls::is_existing_file(path)) {
+            return Some(media_controls::file_url_for_path(&path));
+        }
+        if self.session_usable() && !self.offline {
+            return self
+                .covers
+                .get(cover, CoverSize::Large)
+                .filter(|path| media_controls::is_existing_file(path))
+                .map(|path| media_controls::file_url_for_path(&path));
+        }
+        None
+    }
+
+    /// Snapshot of the OS-facing metadata for `track`: local `file://` artwork
+    /// (cached CoverCache file or the neutral placeholder) or `None` when no
+    /// local placeholder could be prepared; duration only when positive; title/
+    /// artist/album as owned strings (missing ones are sent as empty strings so
+    /// stale SMTC text is blanked). Remote `http(s)` artwork URLs are never
+    /// included: the OS worker must not become an uncontrolled artwork fetcher,
+    /// especially while signed out or offline.
+    fn media_track_snapshot(&self, track: &QueueTrack) -> SentMediaTrack {
+        let cover_url = track
+            .cover
+            .as_deref()
+            .and_then(|cover| self.media_cover_url(cover))
+            .or_else(|| self.neutral_media_cover.clone());
+        SentMediaTrack {
+            id: track.id,
+            title: Some(track.title.clone()),
+            artist: Some(track.artists.clone()),
+            album: Some(track.album.clone()),
+            cover_url,
+            duration: (track.duration > 0).then(|| Duration::from_secs(u64::from(track.duration))),
+        }
+    }
+
     /// Pushes metadata/playback changes to the OS media controls, sending only
     /// what changed since the last acknowledged command:
-    /// - current track changed -> `NowPlaying` (title, artists, album, 640 px
-    ///   cover URL, duration when positive);
+    /// - current track changed, or its controlled local artwork became cached
+    ///   -> `NowPlaying` (title, artists, album, local `file://` cover URL or
+    ///   neutral placeholder, duration when positive);
     /// - mapped playback state changed -> `Playback(Playing|Paused|Stopped)`;
     /// - no current track (empty queue / sign-out / withdrawn playback) ->
     ///   `Clear` and the cached sent state is reset.
     ///
+    /// Channel acceptance only deduplicates commands; the media worker owns
+    /// retrying failed platform applications from its latest desired state.
     /// `Loading` and `Error` mirror as `Stopped` while keeping the current
     /// track's metadata visible until another track replaces it or playback is
     /// cleared. Called at frame boundaries (after events and after UI) so every
@@ -9009,7 +9121,7 @@ impl App {
             .or_else(|| self.queue.current().cloned());
         match current {
             Some(track) => {
-                let snapshot = media_track_snapshot(&track);
+                let snapshot = self.media_track_snapshot(&track);
                 if self.media_sent.track.as_ref() != Some(&snapshot) {
                     let cmd = MediaCmd::NowPlaying {
                         title: snapshot.title.clone(),
@@ -9093,25 +9205,57 @@ impl App {
     /// `PlayerCmd::SetPaused(false/true)` (idempotent, never derived from the
     /// last reported status), so rapid OS events such as two `Pause`s or
     /// `Play` then `Pause` before a worker reply cannot toggle twice or be
-    /// dropped against a stale status. Without a live source, `Play` keeps the
-    /// existing start/retry behavior and `Pause` stays a no-op unless the app
-    /// reports `Playing`.
+    /// dropped against a stale status. During a pending start:
+    /// - `Loading` (resolving or Play dispatched, awaiting `Started`): `Pause`
+    ///   records `pause_pending` without dropping the start; the first
+    ///   `Started` sends `SetPaused(true)` and enters `Paused`;
+    /// - gapless adoption (`awaiting_start` while `Playing`): `Pause` records
+    ///   the intent and sends absolute `SetPaused(true)` immediately (never
+    ///   `TogglePause`), and the first `Started` keeps the track paused;
+    /// - `Play` clears any pending pause; it sends absolute `SetPaused(false)`
+    ///   for a live or awaiting-start source, or falls back to the existing
+    ///   start/retry path when no live source exists.
     pub fn handle_media_event(&mut self, event: MediaControlEvent) {
         if !self.has_media_target() {
             return;
         }
         match event {
             MediaControlEvent::Play => {
+                self.playback.pause_pending = false;
                 if self.media_live_playback() {
                     self.send_player(PlayerCmd::SetPaused(false));
+                } else if self.playback.awaiting_start
+                    && self.playback.status == PlaybackStatus::Playing
+                    && self.playback.current_source.is_some()
+                {
+                    // Gapless adoption waiting for its Started confirmation:
+                    // absolute resume cancels any pause already sent to mpv.
+                    self.send_player(PlayerCmd::SetPaused(false));
                 } else if self.playback.status != PlaybackStatus::Playing {
+                    // Loading continues its pending start without pause; a
+                    // restored/stopped/failed track resolves and starts here.
                     self.toggle_play_pause();
                 }
             }
             MediaControlEvent::Pause => {
                 if self.media_live_playback() {
                     self.send_player(PlayerCmd::SetPaused(true));
+                } else if self.playback.status == PlaybackStatus::Loading {
+                    // Stream still resolving or Play dispatched awaiting
+                    // Started: keep the pending start, apply pause on Started.
+                    self.playback.pause_pending = true;
+                } else if self.playback.awaiting_start
+                    && self.playback.status == PlaybackStatus::Playing
+                    && self.playback.current_source.is_some()
+                {
+                    // Gapless adoption is already playing in mpv while its
+                    // Started confirmation is pending: absolute pause now and
+                    // re-apply it when Started confirms the attempt so the
+                    // Playing state cannot overwrite the pause.
+                    self.playback.pause_pending = true;
+                    self.send_player(PlayerCmd::SetPaused(true));
                 } else if self.playback.status == PlaybackStatus::Playing {
+                    // Legacy fallback (Playing without a live source).
                     self.toggle_play_pause();
                 }
             }
@@ -9373,13 +9517,23 @@ impl App {
         }
         self.shutdown_done = true;
         self.shutting_down = true;
-        // Freeze the exit position BEFORE stopping the player:
-        // `shutdown_blocking` (and the later download/API/config waits) must
-        // not count as playback time. `session_position()` already prefers a
-        // pending `resume_at`; keep `resume_at`, queue and track untouched.
-        let exit_position = self.session_position();
+        // Freeze the exit position BEFORE stopping the player and tie it to the
+        // track it was captured for: `shutdown_blocking` (and the later
+        // download/API/config waits) must not count as playback time, and a
+        // queued response that advances the queue during shutdown must never
+        // pair this track's position with the next track. `session_position()`
+        // already prefers a pending `resume_at`; keep `resume_at`, queue and
+        // track untouched.
+        let frozen_exit = FrozenExitPosition {
+            track_id: self.current_playback_track_id(),
+            position_secs: self.session_position(),
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.exit_capture_hook.as_ref() {
+            hook(frozen_exit);
+        }
         if self.playback.status == PlaybackStatus::Playing {
-            self.playback.position_base = exit_position;
+            self.playback.position_base = frozen_exit.position_secs;
             self.playback.position_at = None;
         }
         // Stop the player first: kills mpv and cleans manifests within budget.
@@ -9436,7 +9590,7 @@ impl App {
                 .as_ref()
                 .is_none_or(|pending| pending.committed.is_some() && pending.ack.is_none());
             if self.session_write.is_none() && !self.session_write_dirty && login_done {
-                self.save_session_on_exit(deadline, Some(exit_position));
+                self.save_session_on_exit(deadline, Some(frozen_exit));
                 return;
             }
             if std::time::Instant::now() >= deadline {
@@ -9449,7 +9603,7 @@ impl App {
         // Drain any acknowledgement that landed just before the deadline.
         self.poll_persistence();
         self.poll_login_persistence();
-        self.save_session_on_exit(deadline, Some(exit_position));
+        self.save_session_on_exit(deadline, Some(frozen_exit));
     }
 }
 
@@ -9720,6 +9874,9 @@ mod tests {
             media_sent: SentMediaState::default(),
             shutdown_done: false,
             text_focused_last_frame: false,
+            neutral_media_cover: None,
+            #[cfg(test)]
+            exit_capture_hook: None,
         };
         app.startup_lyrics_deferred = false;
         app.request_lyrics_for_current();
@@ -30091,12 +30248,22 @@ mod tests {
 
     #[test]
     fn media_commands_track_metadata_playback_and_clear_without_spam() {
+        use crate::covers::CoverSize;
+
         let dir = tempfile::tempdir().unwrap();
         let mut env = test_playback_env(&dir, signed_in_config());
         let (media_rx, _media_events_tx) = env.app.install_test_media();
+        let neutral = "file:///neutral-media-placeholder.png";
+        env.app.neutral_media_cover = Some(neutral.to_owned());
 
         let mut t1 = sample_track(1, 180);
         t1.album.as_mut().unwrap().cover = Some("ab-cd-ef".to_owned());
+        // Seed the controlled CoverCache 640 px file for track 1: the OS media
+        // command carries that local file:// URL (never a remote URL).
+        let cached_path = env.app.covers.cover_path("ab-cd-ef", CoverSize::Large);
+        std::fs::create_dir_all(cached_path.parent().unwrap()).unwrap();
+        std::fs::write(&cached_path, b"cached-cover").unwrap();
+        let expected_cover = format!("file://{}", cached_path.display());
         let mut t2 = sample_track(2, 240);
         t2.artists.clear();
         t2.album = None;
@@ -30117,10 +30284,7 @@ mod tests {
                 assert_eq!(title.as_deref(), Some("Song 1"));
                 assert_eq!(artist.as_deref(), Some("Band"));
                 assert_eq!(album.as_deref(), Some("Record"));
-                assert_eq!(
-                    cover_url.as_deref(),
-                    Some("https://resources.tidal.com/images/ab/cd/ef/640x640.jpg")
-                );
+                assert_eq!(cover_url.as_deref(), Some(expected_cover.as_str()));
                 assert_eq!(*duration, Some(Duration::from_secs(180)));
             }
             other => panic!("expected NowPlaying, got {other:?}"),
@@ -30206,7 +30370,11 @@ mod tests {
                 // Windows SMTC blanks the previous track's artist/album text.
                 assert_eq!(artist.as_deref(), Some(""));
                 assert_eq!(album.as_deref(), Some(""));
-                assert_eq!(*cover_url, None);
+                assert_eq!(
+                    cover_url.as_deref(),
+                    Some(neutral),
+                    "track without artwork uses the neutral placeholder file URL"
+                );
                 assert_eq!(*duration, Some(Duration::from_secs(240)));
             }
             other => panic!("expected NowPlaying for track 2, got {other:?}"),
@@ -30472,44 +30640,384 @@ mod tests {
     }
 
     #[test]
-    fn media_now_playing_enforces_trusted_artwork_policy() {
-        let mut track = QueueTrack::from(&sample_track(1, 180));
+    fn media_cover_uses_cached_local_cover_file_never_remote_url() {
+        use crate::covers::CoverSize;
 
-        // Relative dashed cover id -> trusted TIDAL CDN 640 URL.
-        track.cover = Some("ab-cd-ef".to_owned());
+        let dir = tempfile::tempdir().unwrap();
+        // Signed out: cached-only, never a remote URL handoff.
+        let mut env = test_playback_env(&dir, Config::default());
+        let (media_rx, _tx) = env.app.install_test_media();
+        let neutral = "file:///neutral-media-placeholder.png";
+        env.app.neutral_media_cover = Some(neutral.to_owned());
+        let remote = "https://resources.tidal.com/images/ab/cd/ef/640x640.jpg";
+        let mut track = QueueTrack::from(&sample_track(1, 180));
+        track.cover = Some(remote.to_owned());
+        env.app.playback.track = Some(track);
+        env.app.sync_media_controls();
+        let cmds = drain_media_cmds(&media_rx);
+        let first_cover = match &cmds[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected NowPlaying, got {other:?}"),
+        };
         assert_eq!(
-            media_track_snapshot(&track).cover_url.as_deref(),
-            Some("https://resources.tidal.com/images/ab/cd/ef/640x640.jpg")
+            first_cover.as_deref(),
+            Some(neutral),
+            "uncached remote cover must fall back to the neutral local placeholder, never a remote URL"
         );
-        // Trusted full TIDAL HTTPS URLs pass through.
-        for trusted in [
-            "https://resources.tidal.com/images/ab/cd/ef/640x640.jpg",
-            "https://tidal.com/art.jpg",
-            "https://cdn.tidal.com/art.jpg?token=x",
-        ] {
-            track.cover = Some(trusted.to_owned());
-            assert_eq!(
-                media_track_snapshot(&track).cover_url.as_deref(),
-                Some(trusted),
-                "{trusted}"
-            );
-        }
-        // Untrusted absolute artwork never reaches the OS media handoff.
-        for evil in [
-            "http://resources.tidal.com/images/ab/cd/ef/640x640.jpg",
-            "http://evil.example/cover.jpg",
-            "https://evil.example/cover.jpg",
-            "https://resources.tidal.com@evil.example/cover.jpg",
-            "https://user:pass@resources.tidal.com/cover.jpg",
-            "https://resources.tidal.com:8443/cover.jpg",
-            "https://tidal.com.evil.example/cover.jpg",
-            "https://evil-tidal.com/cover.jpg",
-        ] {
-            track.cover = Some(evil.to_owned());
-            assert_eq!(media_track_snapshot(&track).cover_url, None, "{evil}");
-        }
-        track.cover = None;
-        assert_eq!(media_track_snapshot(&track).cover_url, None);
+        assert!(!format!("{first_cover:?}").contains("http"));
+
+        // Once a controlled CoverCache file exists for the cover (640 px Large),
+        // the snapshot switches to that local file:// URL on the next sync.
+        let cached_path = env.app.covers.cover_path(remote, CoverSize::Large);
+        std::fs::create_dir_all(cached_path.parent().unwrap()).unwrap();
+        std::fs::write(&cached_path, b"cached-cover-bytes").unwrap();
+        env.app.sync_media_controls();
+        let cmds = drain_media_cmds(&media_rx);
+        let cached_cover = match &cmds[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected updated NowPlaying, got {other:?}"),
+        };
+        let expected = format!("file://{}", cached_path.display());
+        assert_eq!(cached_cover.as_deref(), Some(expected.as_str()));
+        assert!(!format!("{cached_cover:?}").contains("http"));
+    }
+
+    #[test]
+    fn media_cover_offline_never_queues_cover_fetch() {
+        use crate::covers::CoverSize;
+        use crate::covers::test_support::{Reply, TestServer, encode_jpeg};
+
+        let jpeg = encode_jpeg(8, 8, 12);
+        let server = TestServer::start(move |_| Reply::normal(200, jpeg.clone()));
+        let url = server.url("/offline-cover.jpg");
+        let neutral = "file:///neutral-media-placeholder.png";
+        let trusted_remote = "https://resources.tidal.com/images/ab/cd/ef/640x640.jpg";
+        let dir = tempfile::tempdir().unwrap();
+
+        // Signed-in but offline: cached-only, zero CoverCache fetch/HTTP even
+        // though the test cache would allow loopback HTTP.
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (media_rx, _tx) = env.app.install_test_media();
+        env.app.neutral_media_cover = Some(neutral.to_owned());
+        env.app.offline = true;
+        let mut track = QueueTrack::from(&sample_track(2, 180));
+        track.cover = Some(trusted_remote.to_owned());
+        env.app.playback.track = Some(track.clone());
+        env.app.sync_media_controls();
+        let cmds = drain_media_cmds(&media_rx);
+        let cover = match &cmds[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected NowPlaying, got {other:?}"),
+        };
+        assert_eq!(
+            cover.as_deref(),
+            Some(neutral),
+            "offline remote artwork must resolve to the neutral local placeholder"
+        );
+        // A loopback URL that the test CoverCache could fetch if queued: the
+        // offline path must never queue it.
+        track.cover = Some(url.clone());
+        track.title = "Offline loopback cover".to_owned();
+        env.app.playback.track = Some(track);
+        env.app.sync_media_controls();
+        let cmds = drain_media_cmds(&media_rx);
+        let cover = match &cmds[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected NowPlaying, got {other:?}"),
+        };
+        assert_eq!(cover.as_deref(), Some(neutral));
+
+        // Signed-out profile behaves the same way.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, Config::default());
+        let (media_rx2, _tx2) = env2.app.install_test_media();
+        env2.app.neutral_media_cover = Some(neutral.to_owned());
+        let mut track2 = QueueTrack::from(&sample_track(3, 180));
+        track2.cover = Some(trusted_remote.to_owned());
+        env2.app.playback.track = Some(track2.clone());
+        env2.app.sync_media_controls();
+        let cmds2 = drain_media_cmds(&media_rx2);
+        let cover2 = match &cmds2[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected NowPlaying, got {other:?}"),
+        };
+        assert_eq!(cover2.as_deref(), Some(neutral));
+        track2.cover = Some(url.clone());
+        track2.title = "Signed-out loopback cover".to_owned();
+        env2.app.playback.track = Some(track2);
+        env2.app.sync_media_controls();
+        let cmds2 = drain_media_cmds(&media_rx2);
+        let cover2 = match &cmds2[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected NowPlaying, got {other:?}"),
+        };
+        assert_eq!(cover2.as_deref(), Some(neutral));
+
+        // Give a wrongly queued fetch time to reach the loopback server.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            server.request_count(),
+            0,
+            "signed-out/offline media artwork must never contact the network"
+        );
+        assert!(
+            env.app.covers.get_cached(&url, CoverSize::Large).is_none(),
+            "no cover file may be fetched while offline"
+        );
+        assert!(
+            env2.app.covers.get_cached(&url, CoverSize::Large).is_none(),
+            "no cover file may be fetched while signed out"
+        );
+    }
+
+    #[test]
+    fn media_cover_signed_in_online_fetches_through_cover_cache_then_updates() {
+        use crate::covers::CoverSize;
+        use crate::covers::test_support::{Reply, TestServer, encode_jpeg, wait_until};
+
+        let jpeg = encode_jpeg(8, 8, 12);
+        let server = TestServer::start(move |_| Reply::normal(200, jpeg.clone()));
+        let url = server.url("/online-cover.jpg");
+        let neutral = "file:///neutral-media-placeholder.png";
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (media_rx, _tx) = env.app.install_test_media();
+        env.app.neutral_media_cover = Some(neutral.to_owned());
+        let mut track = QueueTrack::from(&sample_track(4, 180));
+        track.cover = Some(url.clone());
+        env.app.playback.track = Some(track);
+        env.app.playback.status = PlaybackStatus::Paused;
+
+        // First sync: cache miss. The controlled CoverCache fetch is queued and
+        // the OS media channel only sees the neutral placeholder (never remote).
+        env.app.sync_media_controls();
+        let first = drain_media_cmds(&media_rx);
+        let first_cover = match &first[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected NowPlaying, got {other:?}"),
+        };
+        assert_eq!(
+            first_cover.as_deref(),
+            Some(neutral),
+            "cache miss must not hand the remote URL to the OS: {first_cover:?}"
+        );
+
+        // The CoverCache worker (allowlist/redirect checks) publishes the file;
+        // the next media sync picks it up as a local file:// thumbnail.
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                env.app.covers.get_cached(&url, CoverSize::Large).is_some()
+            }),
+            "signed-in online media artwork should be fetched through CoverCache"
+        );
+        let cached = env.app.covers.get_cached(&url, CoverSize::Large).unwrap();
+        env.app.sync_media_controls();
+        let second = drain_media_cmds(&media_rx);
+        let second_cover = match &second[0] {
+            MediaCmd::NowPlaying { cover_url, .. } => cover_url.clone(),
+            other => panic!("expected updated NowPlaying, got {other:?}"),
+        };
+        let expected = format!("file://{}", cached.display());
+        assert_eq!(second_cover.as_deref(), Some(expected.as_str()));
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[test]
+    fn media_pause_during_pending_start_is_applied_when_started() {
+        // Case A: track still resolving (Loading, no source yet). Pause must
+        // keep the pending start and apply an absolute pause on first Started.
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (_media_rx, media_tx) = env.app.install_test_media();
+        env.app.play_now(&[sample_track(1, 180)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "Pause while resolving must not stop/toggle anything"
+        );
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+
+        let (req, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 1, .. }
+        ));
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        let play_cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            play_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Play { track_id: 1, .. })),
+            "pending start must not be dropped: {play_cmds:?}"
+        );
+        assert!(
+            !play_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::SetPaused(_) | PlayerCmd::TogglePause)),
+            "pause must wait for the first Started: {play_cmds:?}"
+        );
+
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(
+            env.app.playback.status,
+            PlaybackStatus::Paused,
+            "first Started must leave playback paused"
+        );
+        let started_cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            started_cmds.iter().any(|cmd| cmd_is_set_paused(cmd, true)),
+            "Started must dispatch absolute SetPaused(true): {started_cmds:?}"
+        );
+        assert!(
+            !started_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::TogglePause | PlayerCmd::SetPaused(false))),
+            "pending pause must never use TogglePause or resume: {started_cmds:?}"
+        );
+
+        // Case B: gapless adoption is awaiting_start while Playing. Pause sends
+        // absolute SetPaused(true) (never TogglePause), is idempotent, and the
+        // first Started keeps the track paused.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        let (_media_rx2, media_tx2) = env2.app.install_test_media();
+        let tracks = [sample_track(1, 180), sample_track(2, 200)];
+        env2.app.play_now(&tracks, 0, false);
+        let (req, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, req, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        let (prefetch_req, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, prefetch_req, sample_stream(StreamCodec::Aac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env2.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Playing);
+        assert!(env2.app.playback.awaiting_start);
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+
+        media_tx2.send(MediaControlEvent::Pause).unwrap();
+        env2.app.poll_media_events();
+        let pause_cmds = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            matches!(&pause_cmds[..], [cmd] if cmd_is_set_paused(cmd, true)),
+            "awaiting_start Pause must send SetPaused(true), not TogglePause: {pause_cmds:?}"
+        );
+        assert!(env2.app.playback.awaiting_start, "start is still awaited");
+        media_tx2.send(MediaControlEvent::Pause).unwrap();
+        env2.app.poll_media_events();
+        let pause_cmds = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            matches!(&pause_cmds[..], [cmd] if cmd_is_set_paused(cmd, true)),
+            "repeated Pause stays idempotent absolute SetPaused(true): {pause_cmds:?}"
+        );
+
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Paused);
+        let started_cmds = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            started_cmds.iter().any(|cmd| cmd_is_set_paused(cmd, true)),
+            "Started must re-apply the pending absolute pause: {started_cmds:?}"
+        );
+        assert!(
+            !started_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::TogglePause | PlayerCmd::SetPaused(false))),
+            "{started_cmds:?}"
+        );
+    }
+
+    fn cmd_is_set_paused(cmd: &PlayerCmd, expected: bool) -> bool {
+        matches!(cmd, PlayerCmd::SetPaused(value) if *value == expected)
+    }
+
+    #[test]
+    fn media_play_cancels_pending_pause_during_start() {
+        // Case A: resolving track, Pause then Play before Started -> pending
+        // pause is cancelled, no pause command is sent, and the start completes.
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let (_media_rx, media_tx) = env.app.install_test_media();
+        env.app.play_now(&[sample_track(9, 180)], 0, false);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        media_tx.send(MediaControlEvent::Pause).unwrap();
+        env.app.poll_media_events();
+        media_tx.send(MediaControlEvent::Play).unwrap();
+        env.app.poll_media_events();
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "Play while resolving cancels the pause without extra commands"
+        );
+        let (req, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 9, .. }
+        ));
+        respond_stream(&mut env, req, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        let started_cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            !started_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::SetPaused(_) | PlayerCmd::TogglePause)),
+            "cancelled pending pause must not be applied on Started: {started_cmds:?}"
+        );
+
+        // Case B: gapless awaiting_start Playing, Pause sends SetPaused(true),
+        // then Play cancels the pending pause and sends SetPaused(false).
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        let (_media_rx2, media_tx2) = env2.app.install_test_media();
+        let tracks = [sample_track(1, 180), sample_track(2, 200)];
+        env2.app.play_now(&tracks, 0, false);
+        let (req, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, req, sample_stream(StreamCodec::Flac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        let (prefetch_req, _) = expect_api_request(&mut env2.api_cmds);
+        respond_stream(&mut env2, prefetch_req, sample_stream(StreamCodec::Aac));
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        env2.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert!(env2.app.playback.awaiting_start);
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+
+        media_tx2.send(MediaControlEvent::Pause).unwrap();
+        env2.app.poll_media_events();
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        media_tx2.send(MediaControlEvent::Play).unwrap();
+        env2.app.poll_media_events();
+        let play_cmds = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            matches!(&play_cmds[..], [cmd] if cmd_is_set_paused(cmd, false)),
+            "Play must cancel the pending pause with absolute SetPaused(false): {play_cmds:?}"
+        );
+        env2.app.handle_player_event(PlayerEvent::Started {
+            token: env2.app.playback.attempt,
+        });
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Playing);
+        let started_cmds = drain_player_cmds(&mut env2.player_cmds);
+        assert!(
+            !started_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::SetPaused(_) | PlayerCmd::TogglePause)),
+            "Play cancelled the pending pause: {started_cmds:?}"
+        );
     }
 
     #[test]
@@ -30589,6 +31097,51 @@ mod tests {
     }
 
     #[test]
+    fn graceful_shutdown_frozen_position_is_tied_to_its_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        let tracks = [sample_track(1, 180), sample_track(2, 200)];
+        start_live_playback(&mut env, &tracks, 0);
+        env.app.playback.position_base = 30.0;
+        env.app.playback.position_at = Some(Instant::now() - Duration::from_millis(500));
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+
+        // An already-queued PlayNow failure for track A (1) is only drained by
+        // shutdown after the exit position has been captured/frozen. The
+        // failure advances the queue to track B (2) and clears resume_at.
+        let stale_id = 4242;
+        env.app.playback.play_request = Some((stale_id, 1));
+        env.app
+            .pending
+            .insert(stale_id, PendingKind::PlayNow { track_id: 1 });
+        env.api_tx
+            .send(ApiEvent::Response {
+                id: stale_id,
+                session_generation: 1,
+                result: Err(ApiError::Transport("queued failure".to_owned())),
+            })
+            .unwrap();
+        let paths = env.app.paths.clone();
+
+        eframe::App::on_exit(&mut env.app);
+        assert_eq!(
+            env.app.queue.current().map(|t| t.id),
+            Some(2),
+            "the queued PlayNow failure must advance the queue during the shutdown drain"
+        );
+        let saved = session::load_session(&paths);
+        assert_eq!(saved.owner_user_id, Some(1));
+        assert_eq!(saved.queue.tracks.len(), 2);
+        assert_eq!(saved.queue.cursor, Some(1));
+        assert_eq!(
+            saved.position_secs, 0.0,
+            "track B must not inherit track A's frozen exit position"
+        );
+    }
+
+    #[test]
     fn graceful_shutdown_freezes_exit_position_before_slow_worker_waits() {
         let dir = tempfile::tempdir().unwrap();
         let mut env = test_playback_env(&dir, signed_in_config());
@@ -30597,11 +31150,12 @@ mod tests {
         env.app.playback.position_base = 30.0;
         env.app.playback.position_at = Some(Instant::now() - Duration::from_millis(500));
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
-        let expected = env.app.session_position();
-        assert!(
-            (expected - 30.5).abs() < 0.1,
-            "test setup expects ~30.5 s current position, got {expected}"
-        );
+
+        // Observe the exact value at the exit-position capture boundary instead
+        // of sampling it earlier (no scheduling tolerance needed).
+        let captured = std::rc::Rc::new(std::cell::Cell::new(None::<FrozenExitPosition>));
+        let hook_captured = captured.clone();
+        env.app.exit_capture_hook = Some(Box::new(move |frozen| hook_captured.set(Some(frozen))));
 
         // Unacknowledging download/API workers and the test player make the
         // shutdown wait ~3 × 120 ms after the exit position is captured;
@@ -30622,24 +31176,29 @@ mod tests {
             elapsed >= Duration::from_millis(300),
             "test requires real shutdown waits to prove the freeze: {elapsed:?}"
         );
+        let frozen = captured
+            .get()
+            .expect("exit capture hook must observe the frozen position");
+        assert_eq!(frozen.track_id, Some(1));
+        assert!(
+            (30.45..31.0).contains(&frozen.position_secs),
+            "test setup expects the captured position near 30.5 s, got {}",
+            frozen.position_secs
+        );
         let saved = session::load_session(&paths);
         assert_eq!(saved.owner_user_id, Some(1));
         assert_eq!(saved.queue.tracks.len(), 1);
         assert_eq!(saved.queue.tracks[0].id, 1);
-        // The pre-stop capture happens microseconds after `expected` above, so
-        // allow 5 ms (far below the ~375 ms of shutdown waits being guarded).
-        let frozen_tolerance = 5e-3;
-        assert!(
-            (saved.position_secs - expected).abs() < frozen_tolerance,
-            "saved exit position {} must equal the pre-stop frozen position {expected} (shutdown took {elapsed:?})",
-            saved.position_secs
+        assert_eq!(
+            saved.position_secs, frozen.position_secs,
+            "saved exit position must equal the captured frozen position even after {elapsed:?} of shutdown waits"
         );
-        // The playback clock itself is frozen at the same value and the
-        // pending resume point is untouched.
-        assert!(
-            (env.app.current_position() - expected).abs() < frozen_tolerance,
-            "current_position advanced during shutdown: {} vs {expected}",
-            env.app.current_position()
+        // The playback clock itself is frozen at the same captured value and
+        // the pending resume point is untouched.
+        assert_eq!(
+            env.app.current_position(),
+            frozen.position_secs,
+            "current_position advanced during shutdown"
         );
         assert_eq!(env.app.playback.resume_at, None);
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(1));
@@ -30663,12 +31222,19 @@ mod tests {
         env2.app.playback.position_base = 10.0;
         env2.app.playback.resume_at = Some(55.0);
         env2.app.session_dirty = true;
-        assert_eq!(env2.app.session_position(), 55.0);
+        let captured2 = std::rc::Rc::new(std::cell::Cell::new(None::<FrozenExitPosition>));
+        let hook_captured2 = captured2.clone();
+        env2.app.exit_capture_hook = Some(Box::new(move |frozen| hook_captured2.set(Some(frozen))));
         eframe::App::on_exit(&mut env2.app);
+        let frozen2 = captured2
+            .get()
+            .expect("exit capture hook must observe the pending resume position");
+        assert_eq!(frozen2.track_id, Some(5));
+        assert_eq!(frozen2.position_secs, 55.0);
         let saved2 = session::load_session(&env2.app.paths);
         assert_eq!(saved2.owner_user_id, Some(1));
         assert_eq!(
-            saved2.position_secs, 55.0,
+            saved2.position_secs, frozen2.position_secs,
             "pending resume_at must be the saved exit position"
         );
         assert_eq!(env2.app.playback.resume_at, Some(55.0));

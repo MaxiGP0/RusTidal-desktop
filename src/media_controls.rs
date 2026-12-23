@@ -162,7 +162,7 @@ fn run_media_thread(
     // Prepare the neutral placeholder artwork before any command can arrive;
     // if the cache directory is unusable, continue with `None` (no panic) and
     // log a sanitized warning.
-    let neutral_artwork = match prepare_neutral_artwork() {
+    let neutral_artwork = match prepare_neutral_artwork_url() {
         Ok(url) => Some(url),
         Err(err) => {
             tracing::warn!(
@@ -249,18 +249,36 @@ fn map_playback(state: MediaPlaybackState) -> souvlaki::MediaPlayback {
     }
 }
 
+/// True when `path` currently names an existing regular file.
+pub(crate) fn is_existing_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+/// True when `url` is a `file://` URL pointing at an existing regular local
+/// file. Only these local files (produced by the app's controlled CoverCache
+/// or the prepared neutral placeholder) may be handed to souvlaki.
+fn is_existing_local_artwork_url(url: &str) -> bool {
+    let Some(path) = url.strip_prefix("file://") else {
+        return false;
+    };
+    if path.is_empty() {
+        return false;
+    }
+    is_existing_file(Path::new(path))
+}
+
 /// Resolves the artwork URL handed to the OS media controls for a track:
-/// - a trusted TIDAL HTTPS URL (`covers::is_trusted_cover_url`: `tidal.com`
-///   or `*.tidal.com`, no userinfo, no non-default port) is passed unchanged;
-/// - missing or untrusted artwork (`http://`, foreign hosts, userinfo hijacks,
-///   non-default ports, local files, garbage) is never handed to souvlaki and
-///   falls back to the prepared neutral `file://` thumbnail so Windows replaces
-///   the previous track's image;
-/// - when no neutral file could be prepared, missing/untrusted artwork becomes
-///   `None` (souvlaki then skips `SetThumbnail`).
+/// - a `file://` URL for an existing local regular file is accepted unchanged;
+/// - everything else — `http://`/`https://` (even allowlisted TIDAL hosts),
+///   other schemes, relative paths and missing files — is never handed to
+///   souvlaki and falls back to the prepared neutral `file://` thumbnail so
+///   Windows replaces the previous track's image without the OS fetching
+///   artwork on its own (especially while signed out or offline);
+/// - when no neutral file could be prepared, rejected artwork becomes `None`
+///   (souvlaki then skips `SetThumbnail`).
 fn resolve_cover_url(cover_url: Option<&str>, neutral_cover_url: Option<&str>) -> Option<String> {
     match cover_url {
-        Some(url) if crate::covers::is_trusted_cover_url(url) => Some(url.to_owned()),
+        Some(url) if is_existing_local_artwork_url(url) => Some(url.to_owned()),
         _ => neutral_cover_url.map(str::to_owned),
     }
 }
@@ -268,13 +286,13 @@ fn resolve_cover_url(cover_url: Option<&str>, neutral_cover_url: Option<&str>) -
 /// `file://` URL for a local path. souvlaki's Windows backend strips the
 /// literal `file://` prefix and passes the remainder to `StorageFile`; the
 /// rest of the platforms use the same URI form for local artwork.
-fn file_url_for_path(path: &Path) -> String {
+pub(crate) fn file_url_for_path(path: &Path) -> String {
     format!("file://{}", path.display())
 }
 
 /// Writes the bundled neutral artwork into `dir` (creating it if needed,
 /// refreshing a missing/corrupt copy atomically) and returns its `file://` URL.
-fn prepare_neutral_artwork_in(dir: &Path) -> std::io::Result<String> {
+pub(crate) fn prepare_neutral_artwork_in(dir: &Path) -> std::io::Result<String> {
     let path = dir.join(NEUTRAL_ARTWORK_FILE_NAME);
     let needs_write = match std::fs::read(&path) {
         Ok(existing) => existing != NEUTRAL_ARTWORK_BYTES,
@@ -288,8 +306,10 @@ fn prepare_neutral_artwork_in(dir: &Path) -> std::io::Result<String> {
     Ok(file_url_for_path(&path))
 }
 
-/// Prepares the neutral artwork in the app cache directory (`Paths::cache_dir`).
-fn prepare_neutral_artwork() -> std::io::Result<String> {
+/// Prepares the neutral artwork in the app cache directory (`Paths::cache_dir`)
+/// and returns its `file://` URL. Shared by the media thread and the app's
+/// artwork snapshot so both refer to the same local placeholder.
+pub fn prepare_neutral_artwork_url() -> std::io::Result<String> {
     let dir: PathBuf = crate::config::Paths::detect().cache_dir;
     prepare_neutral_artwork_in(&dir)
 }
@@ -365,27 +385,186 @@ fn clear_overlay<B: MediaControlsBackend>(
     stopped && cleared
 }
 
+/// Metadata the OS overlay should currently show.
+#[derive(Clone, Debug, PartialEq)]
+enum DesiredMetadata {
+    /// Withdrawal: empty text, neutral thumbnail, zero duration.
+    Blank,
+    Track {
+        title: String,
+        artist: String,
+        album: String,
+        cover_url: Option<String>,
+        duration: Option<Duration>,
+    },
+}
+
+/// Latest requested overlay state owned by the media worker. Platform failures
+/// never discard a request: the dirty flags keep the latest desired metadata /
+/// playback state pending until the backend applies it, a newer request
+/// supersedes it, or the worker tears down. Retries always reapply this latest
+/// state, never an obsolete withdrawal.
+#[derive(Default)]
+struct DesiredMediaState {
+    metadata: Option<DesiredMetadata>,
+    metadata_dirty: bool,
+    playback: Option<MediaPlaybackState>,
+    playback_dirty: bool,
+    /// True from `Clear` until blank metadata + `Stopped` are both confirmed, a
+    /// newer `NowPlaying`/active `Playback` supersedes the withdrawal, or the
+    /// worker tears down.
+    clear_intent: bool,
+}
+
+impl DesiredMediaState {
+    fn has_pending(&self) -> bool {
+        self.metadata_dirty || self.playback_dirty || self.clear_intent
+    }
+
+    /// Applies a `NowPlaying` request as the latest desired metadata. A new
+    /// track supersedes a pending withdrawal, including its not-yet-applied
+    /// `Stopped` half (the track's own `Playback` command sets playback state).
+    fn request_now_playing(
+        &mut self,
+        title: Option<String>,
+        artist: Option<String>,
+        album: Option<String>,
+        cover_url: Option<String>,
+        duration: Option<Duration>,
+    ) {
+        if self.clear_intent {
+            self.clear_intent = false;
+            if self.playback == Some(MediaPlaybackState::Stopped) && self.playback_dirty {
+                self.playback_dirty = false;
+            }
+        }
+        self.metadata = Some(DesiredMetadata::Track {
+            title: title.unwrap_or_default(),
+            artist: artist.unwrap_or_default(),
+            album: album.unwrap_or_default(),
+            cover_url,
+            duration,
+        });
+        self.metadata_dirty = true;
+    }
+
+    /// Applies a `Playback` request. Active playback (`Playing`/`Paused`)
+    /// supersedes a pending withdrawal: the old Clear's unapplied blank
+    /// metadata is dropped so a later retry cannot blank the overlay while
+    /// local playback continues. `Stopped` is consistent with `Clear` and
+    /// keeps the withdrawal pending until both halves are confirmed.
+    fn request_playback(&mut self, state: MediaPlaybackState) {
+        if self.clear_intent
+            && matches!(
+                state,
+                MediaPlaybackState::Playing | MediaPlaybackState::Paused
+            )
+        {
+            self.clear_intent = false;
+            if matches!(self.metadata, Some(DesiredMetadata::Blank)) {
+                self.metadata_dirty = false;
+            }
+        }
+        self.playback = Some(state);
+        self.playback_dirty = true;
+    }
+
+    /// Applies a withdrawal (`Clear`): blank metadata and `Stopped`, both dirty
+    /// so both halves are attempted regardless of either failing.
+    fn request_clear(&mut self) {
+        self.metadata = Some(DesiredMetadata::Blank);
+        self.metadata_dirty = true;
+        self.playback = Some(MediaPlaybackState::Stopped);
+        self.playback_dirty = true;
+        self.clear_intent = true;
+    }
+}
+
+/// Applies every dirty part of the latest desired state. Each dirty component
+/// is attempted even when the other fails (a stop error must not skip the
+/// metadata clear and vice versa), and a component's dirty flag is cleared
+/// only when the backend accepted its latest desired value. Errors are logged
+/// with their sanitized reason only.
+fn apply_dirty<B: MediaControlsBackend>(
+    backend: &mut B,
+    desired: &mut DesiredMediaState,
+    neutral_cover_url: Option<&str>,
+) {
+    if desired.playback_dirty {
+        match desired.playback {
+            Some(state) => match backend.set_playback(map_playback(state)) {
+                Ok(()) => desired.playback_dirty = false,
+                Err(err) => {
+                    tracing::warn!(
+                        reason = %err,
+                        "no se pudo actualizar el estado de reproducción en los controles multimedia del sistema"
+                    );
+                }
+            },
+            None => desired.playback_dirty = false,
+        }
+    }
+    if desired.metadata_dirty {
+        let applied = match desired.metadata.as_ref() {
+            Some(DesiredMetadata::Blank) => backend.set_metadata(blank_metadata(neutral_cover_url)),
+            Some(DesiredMetadata::Track {
+                title,
+                artist,
+                album,
+                cover_url,
+                duration,
+            }) => {
+                let resolved_cover = resolve_cover_url(cover_url.as_deref(), neutral_cover_url);
+                backend.set_metadata(souvlaki::MediaMetadata {
+                    title: Some(title.as_str()),
+                    artist: Some(artist.as_str()),
+                    album: Some(album.as_str()),
+                    cover_url: resolved_cover.as_deref(),
+                    duration: *duration,
+                })
+            }
+            None => Ok(()),
+        };
+        match applied {
+            Ok(()) => desired.metadata_dirty = false,
+            Err(err) => {
+                tracing::warn!(
+                    reason = %err,
+                    "no se pudo actualizar la metadata de los controles multimedia del sistema"
+                );
+            }
+        }
+    }
+    if desired.clear_intent && !desired.metadata_dirty && !desired.playback_dirty {
+        // Both halves of the withdrawal are confirmed by the platform.
+        desired.clear_intent = false;
+    }
+}
+
 /// Applies [`MediaCmd`]s in order until `Shutdown` arrives or the command
 /// channel closes. Backend errors are logged (without metadata values) and
 /// never panic or stop the loop.
 ///
-/// Withdrawal reliability: `Clear` is not considered complete when queued. If
-/// either the stop or the metadata clear is rejected by the platform, the
-/// withdrawal stays pending and is retried every `clear_retry_interval` using
-/// `recv_timeout` (so new commands and `Shutdown` are still handled promptly
-/// and permanent failures never busy-spin). A successful `NowPlaying` replaces
-/// the overlay contents and drops the pending withdrawal; a new failed
-/// `NowPlaying` leaves it pending. On `Shutdown`/channel close a pending
-/// withdrawal gets one final best-effort attempt before the thread exits.
+/// Reliability model: the worker owns the latest desired overlay state
+/// (metadata + playback, with per-component dirty flags and a withdrawal
+/// intent). Channel acceptance by the app only deduplicates commands; if the
+/// platform rejects an application, the dirty component stays pending and is
+/// retried every `clear_retry_interval` using `recv_timeout` (so new commands
+/// and `Shutdown` are still handled promptly and permanent failures never
+/// busy-spin). Retries always apply the latest desired state: a newer
+/// `NowPlaying` or active `Playback` supersedes a pending `Clear` instead of
+/// reapplying stale blank/stopped values. On `Shutdown`/channel close a pending
+/// withdrawal gets one final best-effort attempt (both halves); otherwise any
+/// remaining dirty state gets one best-effort application.
 fn run_command_loop<B: MediaControlsBackend>(
     backend: &mut B,
     cmd_rx: Receiver<MediaCmd>,
     neutral_cover_url: Option<&str>,
     clear_retry_interval: Duration,
 ) {
-    let mut pending_clear = false;
+    let mut desired = DesiredMediaState::default();
     loop {
-        let next = if pending_clear {
+        let next = if desired.has_pending() {
             cmd_rx.recv_timeout(clear_retry_interval)
         } else {
             cmd_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -393,9 +572,7 @@ fn run_command_loop<B: MediaControlsBackend>(
         let cmd = match next {
             Ok(cmd) => cmd,
             Err(RecvTimeoutError::Timeout) => {
-                if clear_overlay(backend, neutral_cover_url) {
-                    pending_clear = false;
-                }
+                apply_dirty(backend, &mut desired, neutral_cover_url);
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -408,51 +585,26 @@ fn run_command_loop<B: MediaControlsBackend>(
                 cover_url,
                 duration,
             } => {
-                let resolved_cover = resolve_cover_url(cover_url.as_deref(), neutral_cover_url);
-                let metadata = souvlaki::MediaMetadata {
-                    // None text fields are sent as empty strings so a track
-                    // without a title/artist/album never keeps stale SMTC text.
-                    title: Some(title.as_deref().unwrap_or("")),
-                    artist: Some(artist.as_deref().unwrap_or("")),
-                    album: Some(album.as_deref().unwrap_or("")),
-                    cover_url: resolved_cover.as_deref(),
-                    duration,
-                };
-                match backend.set_metadata(metadata) {
-                    Ok(()) => {
-                        // A new valid track replaces the overlay contents, so a
-                        // pending withdrawal no longer needs to blank them.
-                        pending_clear = false;
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            reason = %err,
-                            "no se pudo actualizar la metadata de los controles multimedia del sistema"
-                        );
-                    }
-                }
+                desired.request_now_playing(title, artist, album, cover_url, duration);
+                apply_dirty(backend, &mut desired, neutral_cover_url);
             }
             MediaCmd::Playback(state) => {
-                if let Err(err) = backend.set_playback(map_playback(state)) {
-                    tracing::warn!(
-                        reason = %err,
-                        "no se pudo actualizar el estado de reproducción en los controles multimedia del sistema"
-                    );
-                }
+                desired.request_playback(state);
+                apply_dirty(backend, &mut desired, neutral_cover_url);
             }
             MediaCmd::Clear => {
-                pending_clear = true;
-                if clear_overlay(backend, neutral_cover_url) {
-                    pending_clear = false;
-                }
+                desired.request_clear();
+                apply_dirty(backend, &mut desired, neutral_cover_url);
             }
             MediaCmd::Shutdown => break,
         }
     }
-    if pending_clear {
-        // Teardown: one last best-effort attempt even if the platform kept
-        // rejecting the withdrawal while the channel was alive.
+    if desired.clear_intent {
+        // Teardown: one final best-effort withdrawal attempt (both halves).
         let _ = clear_overlay(backend, neutral_cover_url);
+    } else if desired.has_pending() {
+        // Teardown: best-effort final application of the latest desired state.
+        apply_dirty(backend, &mut desired, neutral_cover_url);
     }
 }
 
@@ -611,8 +763,9 @@ mod tests {
     }
 
     const TEST_NEUTRAL: &str = "file://C:/tidal-desktop/media-placeholder.png";
-    const TEST_TRUSTED_COVER: &str = "https://resources.tidal.com/images/ab/cd/ef/640x640.jpg";
+    const TEST_REMOTE_TIDAL_COVER: &str = "https://resources.tidal.com/images/ab/cd/ef/640x640.jpg";
     const FAST_RETRY: Duration = Duration::from_millis(10);
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 
     #[derive(Debug, PartialEq)]
     enum FakeCall {
@@ -626,6 +779,14 @@ mod tests {
         Playback(&'static str),
     }
 
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct FakeProgress {
+        metadata_attempts: usize,
+        metadata_ok: usize,
+        playback_attempts: usize,
+        playback_ok: usize,
+    }
+
     #[derive(Default)]
     struct FakeBackend {
         calls: Vec<FakeCall>,
@@ -637,17 +798,46 @@ mod tests {
         fail_metadata_next: usize,
         /// Reject the next N playback calls, then succeed.
         fail_playback_next: usize,
+        /// Reject metadata attempts at these 1-based attempt numbers.
+        fail_metadata_at: Vec<usize>,
+        /// Reject playback attempts at these 1-based attempt numbers.
+        fail_playback_at: Vec<usize>,
         metadata_attempts: usize,
+        metadata_ok: usize,
         playback_attempts: usize,
+        playback_ok: usize,
+        progress: Option<std::sync::mpsc::Sender<FakeProgress>>,
+    }
+
+    impl FakeBackend {
+        fn with_progress(&mut self) -> std::sync::mpsc::Receiver<FakeProgress> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.progress = Some(tx);
+            rx
+        }
+
+        fn report(&self) {
+            if let Some(tx) = &self.progress {
+                let _ = tx.send(FakeProgress {
+                    metadata_attempts: self.metadata_attempts,
+                    metadata_ok: self.metadata_ok,
+                    playback_attempts: self.playback_attempts,
+                    playback_ok: self.playback_ok,
+                });
+            }
+        }
     }
 
     impl MediaControlsBackend for FakeBackend {
         fn set_metadata(&mut self, metadata: MediaMetadata<'_>) -> Result<(), String> {
             self.metadata_attempts += 1;
-            if self.fail_metadata || self.fail_metadata_next > 0 {
-                if self.fail_metadata_next > 0 {
-                    self.fail_metadata_next -= 1;
-                }
+            let scripted_fail = self.fail_metadata_at.contains(&self.metadata_attempts);
+            let next_fail = self.fail_metadata_next > 0;
+            if next_fail {
+                self.fail_metadata_next -= 1;
+            }
+            if self.fail_metadata || next_fail || scripted_fail {
+                self.report();
                 return Err("metadata rejected".to_owned());
             }
             self.calls.push(FakeCall::Metadata {
@@ -657,15 +847,20 @@ mod tests {
                 cover_url: metadata.cover_url.map(str::to_owned),
                 duration: metadata.duration,
             });
+            self.metadata_ok += 1;
+            self.report();
             Ok(())
         }
 
         fn set_playback(&mut self, playback: souvlaki::MediaPlayback) -> Result<(), String> {
             self.playback_attempts += 1;
-            if self.fail_playback || self.fail_playback_next > 0 {
-                if self.fail_playback_next > 0 {
-                    self.fail_playback_next -= 1;
-                }
+            let scripted_fail = self.fail_playback_at.contains(&self.playback_attempts);
+            let next_fail = self.fail_playback_next > 0;
+            if next_fail {
+                self.fail_playback_next -= 1;
+            }
+            if self.fail_playback || next_fail || scripted_fail {
+                self.report();
                 return Err("playback rejected".to_owned());
             }
             let label = match playback {
@@ -674,6 +869,8 @@ mod tests {
                 souvlaki::MediaPlayback::Stopped => "stopped",
             };
             self.calls.push(FakeCall::Playback(label));
+            self.playback_ok += 1;
+            self.report();
             Ok(())
         }
     }
@@ -714,41 +911,107 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cover_url_policy_accepts_only_trusted_tidal_https_and_falls_back_to_neutral() {
-        let neutral = Some(TEST_NEUTRAL);
-        for trusted in [
-            TEST_TRUSTED_COVER,
-            "https://tidal.com/art.jpg",
-            "https://cdn.tidal.com/art.jpg?token=x",
-        ] {
-            assert_eq!(
-                resolve_cover_url(Some(trusted), neutral).as_deref(),
-                Some(trusted),
-                "{trusted}"
+    fn track_call(title: &str, cover_url: Option<&str>) -> FakeCall {
+        metadata_call(
+            Some(title),
+            Some("Band"),
+            Some("Record"),
+            cover_url,
+            Some(Duration::from_secs(180)),
+        )
+    }
+
+    /// Creates a real local file and returns its `file://` URL (the only
+    /// artwork form accepted by the media bridge).
+    fn local_artwork_fixture(dir: &std::path::Path, name: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, b"local-artwork").unwrap();
+        file_url_for_path(&path)
+    }
+
+    fn wait_for_progress(
+        rx: &std::sync::mpsc::Receiver<FakeProgress>,
+        what: &str,
+        mut done: impl FnMut(FakeProgress) -> bool,
+    ) -> FakeProgress {
+        let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for fake backend progress: {what}"
             );
+            match rx.recv_timeout(remaining) {
+                Ok(progress) if done(progress) => return progress,
+                Ok(_) => continue,
+                Err(_) => panic!("timed out waiting for fake backend progress: {what}"),
+            }
         }
+    }
+
+    /// Runs the command loop on its own thread and returns a bounded receiver
+    /// for the finished backend so a stalled loop fails the test instead of
+    /// hanging it.
+    fn spawn_loop(
+        backend: FakeBackend,
+        rx: std::sync::mpsc::Receiver<MediaCmd>,
+    ) -> (
+        std::sync::mpsc::Receiver<FakeBackend>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut backend = backend;
+            run_command_loop(&mut backend, rx, Some(TEST_NEUTRAL), FAST_RETRY);
+            let _ = done_tx.send(backend);
+        });
+        (done_rx, handle)
+    }
+
+    fn finish_loop(
+        done_rx: std::sync::mpsc::Receiver<FakeBackend>,
+        handle: std::thread::JoinHandle<()>,
+    ) -> FakeBackend {
+        let backend = done_rx
+            .recv_timeout(WAIT_TIMEOUT)
+            .expect("media command loop stalled instead of exiting on Shutdown");
+        handle.join().expect("media loop thread panicked");
+        backend
+    }
+
+    #[test]
+    fn cover_url_policy_accepts_only_existing_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_artwork_fixture(dir.path(), "cached cover.png");
+        let neutral = Some(TEST_NEUTRAL);
+
+        // Existing local file:// artwork (including paths with spaces) passes unchanged.
+        assert_eq!(
+            resolve_cover_url(Some(&local), neutral).as_deref(),
+            Some(local.as_str())
+        );
+        // Remote http(s) artwork is never handed to the OS — not even a
+        // trusted TIDAL HTTPS URL.
         for rejected in [
+            TEST_REMOTE_TIDAL_COVER,
+            "https://tidal.com/art.jpg",
             "http://resources.tidal.com/images/ab/cd/ef/640x640.jpg",
             "http://evil.example/cover.jpg",
-            "https://evil.example/cover.jpg",
             "https://resources.tidal.com@evil.example/cover.jpg",
-            "https://user:pass@resources.tidal.com/cover.jpg",
-            "https://resources.tidal.com:8443/cover.jpg",
-            "https://tidal.com.evil.example/cover.jpg",
-            "https://evil-tidal.com/cover.jpg",
-            "file:///C:/Windows/System32/secret.png",
+            "file:///C:/definitely/not/here.png",
+            "file://",
+            "C:/local/absolute.png",
             "not a url",
         ] {
             assert_eq!(
                 resolve_cover_url(Some(rejected), neutral).as_deref(),
                 Some(TEST_NEUTRAL),
-                "untrusted artwork must be replaced with the neutral thumbnail: {rejected}"
+                "non-local or missing artwork must fall back to neutral: {rejected}"
             );
             assert_eq!(
                 resolve_cover_url(Some(rejected), None),
                 None,
-                "without a prepared neutral file, untrusted artwork is never handed to souvlaki: {rejected}"
+                "without a prepared neutral file, rejected artwork becomes None: {rejected}"
             );
         }
         assert_eq!(
@@ -788,6 +1051,11 @@ mod tests {
             bytes.starts_with(&[0x89, b'P', b'N', b'G']),
             "embedded neutral artwork must be a PNG"
         );
+        // The prepared placeholder is itself accepted by the bridge policy.
+        assert_eq!(
+            resolve_cover_url(Some(&url), None).as_deref(),
+            Some(url.as_str())
+        );
 
         // A corrupt/partial file is refreshed; a repeated call is idempotent.
         std::fs::write(&path, b"corrupt").unwrap();
@@ -798,12 +1066,14 @@ mod tests {
 
     #[test]
     fn command_loop_applies_metadata_playback_clear_and_exits_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_cover = local_artwork_fixture(dir.path(), "cover.jpg");
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(MediaCmd::NowPlaying {
             title: Some("Song".to_owned()),
             artist: Some("Band".to_owned()),
             album: Some("Record".to_owned()),
-            cover_url: Some(TEST_TRUSTED_COVER.to_owned()),
+            cover_url: Some(local_cover.clone()),
             duration: Some(Duration::from_secs(180)),
         })
         .unwrap();
@@ -829,7 +1099,7 @@ mod tests {
                     Some("Song"),
                     Some("Band"),
                     Some("Record"),
-                    Some(TEST_TRUSTED_COVER),
+                    Some(&local_cover),
                     Some(Duration::from_secs(180))
                 ),
                 FakeCall::Playback("playing"),
@@ -839,10 +1109,7 @@ mod tests {
                 blank_call(Some(TEST_NEUTRAL)),
             ]
         );
-        assert_eq!(
-            backend.metadata_attempts, 2,
-            "Clear must not be retried after success"
-        );
+        assert_eq!(backend.metadata_attempts, 2);
         assert_eq!(backend.playback_attempts, 4);
     }
 
@@ -881,9 +1148,8 @@ mod tests {
         };
         run_command_loop(&mut backend, rx, Some(TEST_NEUTRAL), FAST_RETRY);
 
-        // Failed metadata calls are logged and skipped; playback updates for
-        // every following command are still applied. The failed Clear stays
-        // pending and gets one best-effort teardown attempt on Shutdown.
+        // Failed metadata is retried on every command/teardown opportunity;
+        // playback updates are still applied though metadata keeps failing.
         assert_eq!(
             backend.calls,
             vec![
@@ -892,26 +1158,28 @@ mod tests {
                 FakeCall::Playback("stopped"),
             ]
         );
-        assert_eq!(backend.metadata_attempts, 3);
+        assert_eq!(backend.metadata_attempts, 4);
         assert_eq!(backend.playback_attempts, 3);
     }
 
     #[test]
-    fn command_loop_applies_trusted_cover_and_neutral_thumbnail_when_missing_or_untrusted() {
+    fn command_loop_substitutes_neutral_for_remote_missing_and_nonexistent_local_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_cover = local_artwork_fixture(dir.path(), "valid-cover.jpg");
+        let missing_local = file_url_for_path(&dir.path().join("missing-cover.jpg"));
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(now_playing("No art", None)).unwrap();
-        tx.send(now_playing("Trusted art", Some(TEST_TRUSTED_COVER)))
+        tx.send(now_playing("Local art", Some(&local_cover)))
+            .unwrap();
+        tx.send(now_playing("Trusted https", Some(TEST_REMOTE_TIDAL_COVER)))
             .unwrap();
         tx.send(now_playing(
             "Plain http",
             Some("http://evil.example/cover.jpg"),
         ))
         .unwrap();
-        tx.send(now_playing(
-            "Userinfo hijack",
-            Some("https://resources.tidal.com@evil.example/cover.jpg"),
-        ))
-        .unwrap();
+        tx.send(now_playing("Missing file", Some(&missing_local)))
+            .unwrap();
+        tx.send(now_playing("No art", None)).unwrap();
         tx.send(MediaCmd::Clear).unwrap();
         tx.send(MediaCmd::Shutdown).unwrap();
 
@@ -929,26 +1197,37 @@ mod tests {
         assert_eq!(
             covers,
             vec![
+                Some(local_cover.clone()),
                 Some(TEST_NEUTRAL.to_owned()),
-                Some(TEST_TRUSTED_COVER.to_owned()),
+                Some(TEST_NEUTRAL.to_owned()),
                 Some(TEST_NEUTRAL.to_owned()),
                 Some(TEST_NEUTRAL.to_owned()),
                 Some(TEST_NEUTRAL.to_owned()),
             ],
-            "missing/untrusted art and Clear must send the neutral file:// thumbnail; trusted art passes unchanged"
+            "only existing local file:// artwork passes; remote/missing/none and Clear use the neutral thumbnail"
         );
         let debug = format!("{:?}", backend.calls);
         assert!(
-            !debug.contains("evil.example"),
-            "untrusted URL leaked to souvlaki: {debug}"
+            !debug.contains("http://"),
+            "remote URL leaked to souvlaki: {debug}"
+        );
+        assert!(
+            !debug.contains("https://"),
+            "remote URL leaked to souvlaki: {debug}"
+        );
+        assert!(
+            !debug.contains("missing-cover"),
+            "missing local file leaked: {debug}"
         );
 
-        // Without a prepared neutral file, missing/untrusted art is sent as
-        // None (never as the untrusted URL).
+        // Without a prepared neutral file: existing local artwork still passes,
+        // everything else becomes None (never a remote URL).
         let (tx2, rx2) = std::sync::mpsc::channel();
-        tx2.send(now_playing("No art", None)).unwrap();
-        tx2.send(now_playing("Evil", Some("http://evil.example/cover.jpg")))
+        tx2.send(now_playing("Local art", Some(&local_cover)))
             .unwrap();
+        tx2.send(now_playing("Trusted https", Some(TEST_REMOTE_TIDAL_COVER)))
+            .unwrap();
+        tx2.send(now_playing("No art", None)).unwrap();
         tx2.send(MediaCmd::Shutdown).unwrap();
         let mut backend2 = FakeBackend::default();
         run_command_loop(&mut backend2, rx2, None, FAST_RETRY);
@@ -960,13 +1239,65 @@ mod tests {
                 FakeCall::Playback(_) => None,
             })
             .collect();
-        assert_eq!(covers2, vec![None, None]);
+        assert_eq!(covers2, vec![Some(local_cover), None, None]);
     }
 
     #[test]
-    fn clear_sends_metadata_even_when_stop_fails_and_completes_on_retry() {
-        // Pre-queued: Clear (stop fails, metadata succeeds) -> unrelated
-        // Playback command -> Shutdown triggers the pending best-effort clear.
+    fn now_playing_retries_after_backend_failure_without_new_command() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut backend = FakeBackend {
+            fail_metadata_next: 1,
+            ..Default::default()
+        };
+        let progress_rx = backend.with_progress();
+        let producer = std::thread::spawn(move || {
+            tx.send(now_playing("Song", None)).unwrap();
+            wait_for_progress(&progress_rx, "NowPlaying retry succeeded", |p| {
+                p.metadata_ok == 1
+            });
+            tx.send(MediaCmd::Shutdown).unwrap();
+        });
+        let (done_rx, handle) = spawn_loop(backend, rx);
+        producer.join().unwrap();
+        let backend = finish_loop(done_rx, handle);
+
+        assert_eq!(backend.calls, vec![track_call("Song", Some(TEST_NEUTRAL))]);
+        assert_eq!(backend.metadata_attempts, 2);
+        assert_eq!(backend.metadata_ok, 1);
+        assert_eq!(backend.playback_attempts, 0);
+    }
+
+    #[test]
+    fn playback_retries_after_backend_failure_without_new_command() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut backend = FakeBackend {
+            fail_playback_next: 1,
+            ..Default::default()
+        };
+        let progress_rx = backend.with_progress();
+        let producer = std::thread::spawn(move || {
+            tx.send(MediaCmd::Playback(MediaPlaybackState::Playing))
+                .unwrap();
+            wait_for_progress(&progress_rx, "Playback retry succeeded", |p| {
+                p.playback_ok == 1
+            });
+            tx.send(MediaCmd::Shutdown).unwrap();
+        });
+        let (done_rx, handle) = spawn_loop(backend, rx);
+        producer.join().unwrap();
+        let backend = finish_loop(done_rx, handle);
+
+        assert_eq!(backend.calls, vec![FakeCall::Playback("playing")]);
+        assert_eq!(backend.playback_attempts, 2);
+        assert_eq!(backend.playback_ok, 1);
+        assert_eq!(backend.metadata_attempts, 0);
+    }
+
+    #[test]
+    fn clear_sends_metadata_even_when_stop_fails_and_newer_playback_supersedes_it() {
+        // Clear: stop fails, metadata blank succeeds (withdrawal stays pending).
+        // A newer active Playback(Playing) supersedes the withdrawal: the old
+        // stop is not retried and playback is applied.
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(MediaCmd::Clear).unwrap();
         tx.send(MediaCmd::Playback(MediaPlaybackState::Playing))
@@ -982,88 +1313,169 @@ mod tests {
         assert_eq!(
             backend.calls,
             vec![
-                // Metadata is attempted although the stop call failed.
                 blank_call(Some(TEST_NEUTRAL)),
                 FakeCall::Playback("playing"),
-                // Teardown retry finishes the pending withdrawal.
-                FakeCall::Playback("stopped"),
-                blank_call(Some(TEST_NEUTRAL)),
             ]
         );
-        assert_eq!(backend.playback_attempts, 3);
-        assert_eq!(backend.metadata_attempts, 2);
+        assert_eq!(backend.playback_attempts, 2);
+        assert_eq!(backend.metadata_attempts, 1);
     }
 
     #[test]
-    fn clear_retries_stop_until_both_halves_succeed_without_extra_retries() {
+    fn clear_retries_stop_until_succeeded_without_extra_retries() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let producer = std::thread::spawn(move || {
-            tx.send(MediaCmd::Clear).unwrap();
-            // Let the retry timer tick until both halves succeed, then prove
-            // no further retries happen while idle.
-            std::thread::sleep(Duration::from_millis(200));
-            tx.send(MediaCmd::Playback(MediaPlaybackState::Playing))
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(40));
-            tx.send(MediaCmd::Shutdown).unwrap();
-        });
         let mut backend = FakeBackend {
             fail_playback_next: 2,
             ..Default::default()
         };
-        run_command_loop(&mut backend, rx, Some(TEST_NEUTRAL), FAST_RETRY);
+        let progress_rx = backend.with_progress();
+        let producer = std::thread::spawn(move || {
+            tx.send(MediaCmd::Clear).unwrap();
+            // Two failed stop attempts, then the third succeeds; blank metadata
+            // was already applied once and is not re-sent for stop retries.
+            let done =
+                wait_for_progress(&progress_rx, "Clear stop confirmed", |p| p.playback_ok == 1);
+            assert_eq!(done.metadata_attempts, 1);
+            assert_eq!(done.metadata_ok, 1);
+            // Newer playback works and does not trigger further clear retries.
+            tx.send(MediaCmd::Playback(MediaPlaybackState::Playing))
+                .unwrap();
+            wait_for_progress(&progress_rx, "marker playback applied", |p| {
+                p.playback_ok == 2
+            });
+            tx.send(MediaCmd::Shutdown).unwrap();
+        });
+        let (done_rx, handle) = spawn_loop(backend, rx);
         producer.join().unwrap();
+        let backend = finish_loop(done_rx, handle);
 
-        // Attempt 1: stop fails, metadata sent. Attempt 2: stop fails,
-        // metadata sent. Attempt 3: both succeed -> pending cleared. Then only
-        // the marker Playback(Playing) arrives: no extra clear retries.
         assert_eq!(
             backend.calls,
             vec![
                 blank_call(Some(TEST_NEUTRAL)),
-                blank_call(Some(TEST_NEUTRAL)),
                 FakeCall::Playback("stopped"),
-                blank_call(Some(TEST_NEUTRAL)),
                 FakeCall::Playback("playing"),
             ]
         );
         assert_eq!(backend.playback_attempts, 4);
-        assert_eq!(backend.metadata_attempts, 3);
+        assert_eq!(backend.playback_ok, 2);
+        assert_eq!(backend.metadata_attempts, 1);
+        assert_eq!(backend.metadata_ok, 1);
     }
 
     #[test]
-    fn clear_retries_metadata_until_both_halves_succeed() {
+    fn clear_retries_metadata_until_succeeded_without_extra_retries() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let producer = std::thread::spawn(move || {
-            tx.send(MediaCmd::Clear).unwrap();
-            std::thread::sleep(Duration::from_millis(200));
-            tx.send(MediaCmd::Shutdown).unwrap();
-        });
         let mut backend = FakeBackend {
             fail_metadata_next: 2,
             ..Default::default()
         };
-        run_command_loop(&mut backend, rx, Some(TEST_NEUTRAL), FAST_RETRY);
+        let progress_rx = backend.with_progress();
+        let producer = std::thread::spawn(move || {
+            tx.send(MediaCmd::Clear).unwrap();
+            let done = wait_for_progress(&progress_rx, "Clear metadata confirmed", |p| {
+                p.metadata_ok == 1
+            });
+            assert_eq!(done.playback_attempts, 1);
+            assert_eq!(done.playback_ok, 1);
+            tx.send(MediaCmd::Shutdown).unwrap();
+        });
+        let (done_rx, handle) = spawn_loop(backend, rx);
         producer.join().unwrap();
+        let backend = finish_loop(done_rx, handle);
 
         assert_eq!(
             backend.calls,
             vec![
                 FakeCall::Playback("stopped"),
-                FakeCall::Playback("stopped"),
-                FakeCall::Playback("stopped"),
                 blank_call(Some(TEST_NEUTRAL)),
             ]
         );
         assert_eq!(backend.metadata_attempts, 3);
-        assert_eq!(backend.playback_attempts, 3);
+        assert_eq!(backend.metadata_ok, 1);
+        assert_eq!(backend.playback_attempts, 1);
+        assert_eq!(backend.playback_ok, 1);
+    }
+
+    #[test]
+    fn clear_pending_then_new_track_failure_and_playing_retries_latest_desired_state() {
+        // Review scenario (pre-queued so no retry race is possible): Clear
+        // stays pending (stop failed, blank applied), a new track's metadata
+        // fails, then Playback(Playing) succeeds. The retry must apply the new
+        // track metadata (never the stale Clear) and must not stop/blank.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(MediaCmd::Clear).unwrap();
+        tx.send(now_playing("New track", Some(TEST_REMOTE_TIDAL_COVER)))
+            .unwrap();
+        tx.send(MediaCmd::Playback(MediaPlaybackState::Playing))
+            .unwrap();
+        tx.send(MediaCmd::Shutdown).unwrap();
+
+        let mut backend = FakeBackend {
+            fail_playback_at: vec![1],
+            fail_metadata_at: vec![2],
+            ..Default::default()
+        };
+        run_command_loop(&mut backend, rx, Some(TEST_NEUTRAL), FAST_RETRY);
+
+        assert_eq!(
+            backend.calls,
+            vec![
+                blank_call(Some(TEST_NEUTRAL)),
+                FakeCall::Playback("playing"),
+                track_call("New track", Some(TEST_NEUTRAL)),
+            ],
+            "retry must apply the newer track metadata/Playing, never blank or stop"
+        );
+        assert!(
+            !backend
+                .calls
+                .iter()
+                .any(|call| matches!(call, FakeCall::Playback("stopped"))),
+            "stale Clear stop must not be applied after the newer Playing: {:?}",
+            backend.calls
+        );
+        assert_eq!(
+            backend
+                .calls
+                .iter()
+                .filter(|call| matches!(call, FakeCall::Metadata { title, .. } if title.as_deref() == Some("")))
+                .count(),
+            1,
+            "only the original Clear blanked metadata"
+        );
+        assert_eq!(backend.playback_attempts, 2);
+        assert_eq!(backend.metadata_attempts, 3);
+        assert_eq!(backend.metadata_ok, 2);
+    }
+
+    #[test]
+    fn playback_supersedes_pending_clear_without_blanking_or_stopping() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(MediaCmd::Clear).unwrap();
+        tx.send(MediaCmd::Playback(MediaPlaybackState::Playing))
+            .unwrap();
+        tx.send(MediaCmd::Shutdown).unwrap();
+
+        let mut backend = FakeBackend {
+            fail_playback_at: vec![1],
+            fail_metadata_at: vec![1],
+            ..Default::default()
+        };
+        run_command_loop(&mut backend, rx, Some(TEST_NEUTRAL), FAST_RETRY);
+
+        assert_eq!(backend.calls, vec![FakeCall::Playback("playing")]);
+        assert_eq!(backend.metadata_attempts, 1);
+        assert_eq!(backend.metadata_ok, 0);
+        assert_eq!(backend.playback_attempts, 2);
+        assert_eq!(backend.playback_ok, 1);
     }
 
     #[test]
     fn clear_pending_is_replaced_by_new_now_playing_without_retries() {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(MediaCmd::Clear).unwrap();
-        tx.send(now_playing("New track", Some(TEST_TRUSTED_COVER)))
+        tx.send(now_playing("New track", Some(TEST_REMOTE_TIDAL_COVER)))
             .unwrap();
         tx.send(MediaCmd::Shutdown).unwrap();
 
@@ -1080,13 +1492,7 @@ mod tests {
             backend.calls,
             vec![
                 FakeCall::Playback("stopped"),
-                metadata_call(
-                    Some("New track"),
-                    Some("Band"),
-                    Some("Record"),
-                    Some(TEST_TRUSTED_COVER),
-                    Some(Duration::from_secs(180))
-                ),
+                track_call("New track", Some(TEST_NEUTRAL)),
             ]
         );
         assert_eq!(backend.metadata_attempts, 2);
@@ -1120,33 +1526,42 @@ mod tests {
     #[test]
     fn permanent_clear_failures_retry_at_interval_and_shutdown_promptly() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let producer = std::thread::spawn(move || {
-            tx.send(MediaCmd::Clear).unwrap();
-            std::thread::sleep(Duration::from_millis(120));
-            tx.send(MediaCmd::Shutdown).unwrap();
-        });
         let mut backend = FakeBackend {
             fail_playback: true,
             fail_metadata: true,
             ..Default::default()
         };
+        let progress_rx = backend.with_progress();
+        let producer = std::thread::spawn(move || {
+            tx.send(MediaCmd::Clear).unwrap();
+            // Wait for the initial attempt plus at least two interval retries
+            // (signalled by the fake backend; no sleeps), then request Shutdown
+            // and measure how promptly the loop exits.
+            wait_for_progress(&progress_rx, "at least two Clear retry ticks", |p| {
+                p.playback_attempts >= 3 && p.metadata_attempts >= 3
+            });
+            let shutdown_sent = std::time::Instant::now();
+            tx.send(MediaCmd::Shutdown).unwrap();
+            shutdown_sent
+        });
         let started = std::time::Instant::now();
-        run_command_loop(&mut backend, rx, Some(TEST_NEUTRAL), FAST_RETRY);
-        let elapsed = started.elapsed();
-        producer.join().unwrap();
+        let (done_rx, handle) = spawn_loop(backend, rx);
+        let shutdown_sent = producer.join().unwrap();
+        let backend = finish_loop(done_rx, handle);
+        let shutdown_wait = shutdown_sent.elapsed();
 
         assert!(backend.calls.is_empty(), "every call failed");
-        // One initial attempt + at least two interval retries + one teardown
-        // attempt, but far from a busy spin during the 120 ms window.
         assert_eq!(backend.playback_attempts, backend.metadata_attempts);
+        // Initial + >= 2 retries + one teardown attempt, far from a busy spin.
         assert!(
-            backend.playback_attempts >= 4 && backend.playback_attempts <= 40,
-            "unexpected retry count {} in {elapsed:?}",
-            backend.playback_attempts
+            backend.playback_attempts >= 4 && backend.playback_attempts <= 60,
+            "unexpected retry count {} (total {:?})",
+            backend.playback_attempts,
+            started.elapsed()
         );
         assert!(
-            elapsed < Duration::from_millis(800),
-            "Shutdown must interrupt the retry wait promptly: {elapsed:?}"
+            shutdown_wait < Duration::from_millis(800),
+            "Shutdown must interrupt the retry wait promptly: {shutdown_wait:?}"
         );
     }
 
