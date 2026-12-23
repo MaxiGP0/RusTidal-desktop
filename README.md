@@ -60,7 +60,7 @@ dist\tidal-desktop\
 
 - Verifica que existan `Cargo.toml`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `assets\fonts\OFL.txt` y `vendor\mpv\mpv.exe` (si falta mpv, indica ejecutar `scripts\fetch-mpv.ps1`).
 - Ejecuta `cargo build --release` desde la raíz del repo; si `CARGO_BUILD_JOBS` no está definido, usa `1`. Si el build falla, corta con error.
-- Busca el ejecutable en `target\release\tidal-desktop.exe` y, como alternativa, en `target\x86_64-pc-windows-gnu\release\tidal-desktop.exe`; si no existe ninguno, falla.
+- Obtiene la ruta del ejecutable desde el propio reporte de `cargo build --release` (`--message-format=json-render-diagnostics`), así respeta `[build] target` o `CARGO_BUILD_TARGET` aunque exista un `target\release\tidal-desktop.exe` viejo; verifica que el archivo exista y no esté vacío, y falla si cargo no reporta el artefacto.
 - Recrea `dist\tidal-desktop\` desde cero y copia el ejecutable, `mpv\mpv.exe`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md` y `licenses\OFL-Inter.txt`.
 - Comprueba que todos los archivos copiados existan y no estén vacíos, e imprime el árbol resultante con tamaños.
 - Se puede invocar desde cualquier directorio (resuelve la raíz del repo a partir de la ubicación del script). `dist\` y `vendor\` están en `.gitignore`: no se versionan.
@@ -85,7 +85,7 @@ La aplicación **nunca pide la contraseña de TIDAL**: sólo se escribe en el na
 - **Cola y letras (panel derecho):** pestañas **Cola** y **Letras**. La cola muestra "Sonando ahora" y "A continuación", con subir/bajar, quitar, vaciar próximas y clic para saltar. Las letras sincronizadas (LRC) resaltan la línea activa y permiten clic para buscar esa posición; si sólo hay letra plana, se muestra seleccionable.
 - **Barra Now Playing:** play/pausa, anterior/siguiente, aleatorio, repetir (desactivado / cola / pista), volumen con silencio, barra de progreso con seek y badge de calidad (`FLAC 16-bit · 44.1 kHz` o `AAC 320`). El *gapless* está siempre activo.
 - **Descargas:** descargar pistas, álbumes y playlists desde los menús; estados (en cola, resolviendo, descargando, etiquetando, fallida, cancelada), progreso y cancelación; filtro por título, artista o álbum; secciones **En curso** y **Descargadas**; reproducir, borrar con confirmación, abrir o cambiar la carpeta. Ver [Descargas y reproducción sin conexión](#descargas-y-reproducción-sin-conexión).
-- **Ajustes:** cuenta (ID, país, cerrar sesión con confirmación), reproducción (calidad preferida y gapless), descargas (carpeta y concurrencia 1–4), apariencia (idioma y tema oscuro), almacenamiento (tamaño de la caché de portadas y borrarla) y acerca de (versión, licencia, atribución y avisos).
+- **Ajustes:** cuenta (ID, país, cerrar sesión con confirmación), reproducción (calidad preferida y estado de gapless: siempre activo, no configurable), descargas (carpeta y concurrencia 1–4), apariencia (idioma y tema oscuro), almacenamiento (tamaño de la caché de portadas y borrarla) y acerca de (versión, licencia, atribución y avisos).
 - **Integración con Windows:** controles multimedia SMTC (overlay de "Ahora suena" con título, artista, álbum y portada desde caché local), teclas multimedia (play/pausa, siguiente, anterior, detener) y avance/retroceso de 10 s cuando el sistema envía *seek*.
 - **Persistencia y cierre:** se guardan prefs, sesión, cola y posición, índice de descargas y tamaño de ventana; al cerrar se detiene mpv y los workers y se vuelcan los cambios pendientes en forma acotada, sin dejar `mpv.exe` huérfano.
 
@@ -107,7 +107,7 @@ La interfaz está disponible en **español** e **inglés**. En **Ajustes → Apa
 ## Descargas y reproducción sin conexión
 
 - **Formatos:** FLAC lossless (16-bit/44.1 kHz, una o varias URLs) cuando la pista y la cuenta lo permiten; si no, AAC 320 en `.m4a`. La preferencia **Calidad preferida** de Ajustes decide si se intenta lossless primero (`Lossless preferido (FLAC)`) o se usa directamente AAC (`Alta eficiencia (AAC 320)`).
-- **Organización:** cada pista se guarda en `<carpeta de descargas>\<Artista>\<Álbum>\<NN> - <Título>.<ext>`; en álbumes multidisco el archivo lleva el prefijo `D-NN`. Si el nombre ya existe, se agrega ` (<track_id>)` (y un contador si hace falta).
+- **Organización:** cada pista se guarda en `<carpeta de descargas>\<Artista>\<Álbum>\<NN> - <Título>.<ext>`; en álbumes multidisco el archivo lleva el prefijo `<disco>-<NN>` (por ejemplo `2-05 - Título.flac`). Si el nombre ya existe, se agrega ` (<track_id>)` (y un contador si hace falta).
 - **Etiquetas y portada:** al finalizar se incrustan título, artista, artista del álbum, álbum, número de pista/disco y año con `lofty`, más la portada descargada si está disponible.
 - **Índice:** las descargas completadas se registran en `%APPDATA%\tidal-desktop\downloads.json`. Cada entrada guarda la carpeta (`root`) en la que se descargó, así que **cambiar la carpeta de descargas no migra ni invalida lo ya descargado**: sólo afecta a los trabajos nuevos. Los archivos se escriben como `.part` y se renombran al publicarse; los parciales huérfanos se limpian al iniciar.
 - **Sin conexión ni sesión:** **Descargas** y **Ajustes** siguen accesibles aunque no haya sesión válida (por ejemplo, token vencido sin red) o no haya red. Reproducir una descarga usa el archivo local y no necesita red ni login; las portadas de descargados se leen sólo de la caché local. Al volver la red y si el *refresh token* sigue siendo válido, la sesión se renueva sin volver a iniciar sesión.
@@ -150,7 +150,7 @@ Si `config.json` o `session.json` están corruptos, la app los aparta como `.cor
 - **Una descarga falló o quedó cancelada:** los parciales se limpian; podés volver a encolarla desde el menú. Si cerraste la app, las descargas pendientes no se retoman solas.
 - **Caché de portadas:** en **Ajustes → Almacenamiento** se ve el tamaño usado y se puede **Borrar caché** (la app sólo borra archivos de portada propios; no toca tus descargas).
 - **`cargo` no se reconoce al compilar:** abrí una terminal nueva después de `setup-toolchain.ps1` o agregá `%USERPROFILE%\.cargo\bin` al `PATH`. Verificá que exista `.cargo\config.toml` (lo genera `setup-toolchain.ps1`; no se versiona).
-- **Logs:** están en `%LOCALAPPDATA%\tidal-desktop\logs\tidal-desktop.log.AAAA-MM-DD`. Para más detalle, abrí una terminal con `TIDAL_DESKTOP_LOG=debug` (o `info`) y ejecutá la app desde ahí. Los logs no incluyen tokens ni secretos.
+- **Logs:** están en `%LOCALAPPDATA%\tidal-desktop\logs\tidal-desktop.log.AAAA-MM-DD`. Para más detalle, abrí una terminal de PowerShell, definí `$env:TIDAL_DESKTOP_LOG = 'debug'` (o `'info'`) y lanzá la app desde esa misma terminal, por ejemplo `& .\dist\tidal-desktop\tidal-desktop.exe` o `Start-Process .\dist\tidal-desktop\tidal-desktop.exe`. La variable sólo aplica a los procesos lanzados desde esa ventana; se quita con `Remove-Item Env:TIDAL_DESKTOP_LOG` (en `cmd.exe` sería `set TIDAL_DESKTOP_LOG=debug`). Los logs no incluyen tokens ni secretos.
 
 ## Tests y verificación (desarrollo)
 

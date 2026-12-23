@@ -2,7 +2,7 @@
 
 RusTidal / Tidal Desktop (`tidal-desktop` 0.1.0) se distribuye bajo la **GNU General Public License v3.0 o posterior** (`GPL-3.0-or-later`); el texto completo está en [`LICENSE`](LICENSE).
 
-Este documento enumera los componentes de terceros usados por la aplicación, su licencia y su origen. Las versiones de los crates de Rust corresponden a `Cargo.lock` y su licencia se tomó de los metadatos publicados en crates.io. Los textos completos de cada licencia están en el repositorio y en el paquete de cada componente; si hubiera alguna discrepancia, prevalece la licencia del componente original.
+Este documento enumera los componentes de terceros usados por la aplicación, su licencia y su origen. Las versiones de los crates de Rust corresponden a `Cargo.lock` y su licencia se tomó de los metadatos publicados en crates.io. El texto completo de la GPLv3 está en [`LICENSE`](LICENSE) y el de la SIL OFL 1.1 de la fuente Inter en [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt) (copia en `licenses/OFL-Inter.txt` dentro de la carpeta de release). Los textos completos del resto de las licencias (MIT, Apache-2.0, BSD, ISC, GPL/LGPL de mpv, etc.) no se reproducen en este repositorio: están en el paquete o repositorio upstream de cada componente (ver los enlaces y las licencias SPDX indicadas). Si hubiera alguna discrepancia, prevalece la licencia del componente original.
 
 RusTidal es un cliente **no oficial** y no está afiliado, patrocinado ni respaldado por TIDAL. «TIDAL» es una marca de sus respectivos titulares.
 
@@ -87,7 +87,7 @@ Todas se obtienen de crates.io. Las licencias son las declaradas en los metadato
 
 | Crate | Versión | Licencia | Origen | Uso |
 |---|---|---|---|---|
-| `wiremock` | 0.6.5 | MIT/Apache-2.0 | <https://github.com/LukeMathWalker/wiremock-rs> | Servidor HTTP simulado en tests; no forma parte del binario release. |
+| `wiremock` | 0.6.5 | MIT OR Apache-2.0 | <https://github.com/LukeMathWalker/wiremock-rs> | Servidor HTTP simulado en tests; no forma parte del binario release. |
 | `tempfile` | 3.27.0 | MIT OR Apache-2.0 | <https://github.com/Stebalien/tempfile> | Directorios temporales en tests; no forma parte del binario release. |
 
 ## Dependencias transitivas

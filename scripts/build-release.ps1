@@ -6,16 +6,19 @@
     Steps:
       1. Verifies required repository files (Cargo.toml, README.md, LICENSE,
          THIRD_PARTY_NOTICES.md, assets\fonts\OFL.txt, vendor\mpv\mpv.exe).
-      2. Runs `cargo build --release` from the repository root. When
-         CARGO_BUILD_JOBS is not set, defaults it to 1 to limit CPU/RAM usage.
-      3. Locates the real release executable: target\release\tidal-desktop.exe
-         (or target\x86_64-pc-windows-gnu\release\tidal-desktop.exe as fallback).
+      2. Runs `cargo build --release --message-format=json-render-diagnostics`
+         from the repository root. When CARGO_BUILD_JOBS is not set, defaults
+         it to 1 to limit CPU/RAM usage.
+      3. Derives the release executable from the executable artifact reported by
+         cargo (--message-format=json-render-diagnostics), so a configured
+         [build] target or CARGO_BUILD_TARGET is respected even when a stale
+         target\release\tidal-desktop.exe exists. Fails if cargo reports none.
       4. Recreates dist\tidal-desktop\ and copies the executable, mpv\mpv.exe,
          README.md, LICENSE, THIRD_PARTY_NOTICES.md and licenses\OFL-Inter.txt.
       5. Verifies every copied file exists and is non-empty, then prints the tree.
     The script resolves the repository root relative to its own location, so it
-    can be invoked from any current directory. It does not commit or touch
-    ignored folders other than dist\.
+    can be invoked from any current directory. Apart from cargo's own target
+    directory, the script only writes under dist\.
 #>
 [CmdletBinding()]
 param()
@@ -103,9 +106,12 @@ Write-Step "Building release binary (CARGO_BUILD_JOBS=$($env:CARGO_BUILD_JOBS))"
 Push-Location -Path $RepoRootFull
 $previousErrorAction = $ErrorActionPreference
 $buildExit = 1
+$cargoOutput = @()
 try {
     $ErrorActionPreference = 'Continue'
-    & $cargoExe build --release
+    # stdout carries cargo's JSON artifact messages; rendered diagnostics and
+    # progress still go to stderr in real time.
+    $cargoOutput = @(& $cargoExe build --release --message-format=json-render-diagnostics)
     $buildExit = $LASTEXITCODE
 } finally {
     $ErrorActionPreference = $previousErrorAction
@@ -116,22 +122,36 @@ if ($buildExit -ne 0) {
 }
 
 # ---------------------------------------------------------------------------
-# 3. Locate the release executable
+# 3. Locate the release executable reported by cargo
 # ---------------------------------------------------------------------------
+# Using cargo's own compiler-artifact message (instead of fixed target paths)
+# guarantees the copied binary belongs to this build even when [build] target
+# or CARGO_BUILD_TARGET changes the output directory and a stale
+# target\release\tidal-desktop.exe exists. Cargo reports fresh (up-to-date)
+# artifacts too, so repeated no-op builds keep working.
 Write-Step 'Locating release executable'
-$exeCandidates = @(
-    (Join-Path $RepoRootFull 'target\release\tidal-desktop.exe'),
-    (Join-Path $RepoRootFull 'target\x86_64-pc-windows-gnu\release\tidal-desktop.exe')
-)
 $releaseExe = $null
-foreach ($candidate in $exeCandidates) {
-    if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and ((Get-Item -LiteralPath $candidate).Length -gt 0)) {
-        $releaseExe = $candidate
-        break
+foreach ($line in $cargoOutput) {
+    if ($line -notmatch '"reason"\s*:\s*"compiler-artifact"') { continue }
+    if ($line -notmatch '"name"\s*:\s*"tidal-desktop"') { continue }
+    try {
+        $message = $line | ConvertFrom-Json
+    } catch {
+        continue
     }
+    if ($message.reason -ne 'compiler-artifact') { continue }
+    if ($message.target.name -ne 'tidal-desktop') { continue }
+    if (@($message.target.kind) -notcontains 'bin') { continue }
+    if (-not $message.PSObject.Properties['executable']) { continue }
+    if ([string]::IsNullOrWhiteSpace([string]$message.executable)) { continue }
+    $releaseExe = [string]$message.executable
 }
 if (-not $releaseExe) {
-    throw ('Release executable not found. Checked: ' + ($exeCandidates -join '; '))
+    throw 'Cargo did not report a release executable artifact for tidal-desktop.'
+}
+$releaseExe = [System.IO.Path]::GetFullPath($releaseExe)
+if (-not (Test-Path -LiteralPath $releaseExe -PathType Leaf) -or ((Get-Item -LiteralPath $releaseExe).Length -le 0)) {
+    throw "Cargo reported a release executable that is missing or empty: $releaseExe"
 }
 Write-Ok $releaseExe
 
