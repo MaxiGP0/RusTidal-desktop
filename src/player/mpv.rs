@@ -374,7 +374,7 @@ pub(crate) fn verify_socket_peer_is_pid(
         ));
     }
     match cred.pid() {
-        Some(pid) if pid == expected_pid => Ok(()),
+        Some(pid) if u32::try_from(pid).ok() == Some(expected_pid) => Ok(()),
         Some(pid) => Err(format!(
             "el socket IPC de mpv pertenece al PID {pid}, se esperaba el hijo lanzado {expected_pid}"
         )),
