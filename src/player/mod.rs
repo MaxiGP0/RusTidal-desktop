@@ -467,13 +467,6 @@ async fn launch_session(
             mpv_path.display()
         )));
     }
-    // Preparar/validar el endpoint en cada intento real de lanzamiento: si una
-    // sesion previa limpio el directorio privado (o fallo el lanzamiento), el
-    // siguiente Play debe recrearlo y revalidar permisos/propietario.
-    if let Err(message) = mpv::prepare_ipc_endpoint(pipe_name) {
-        return Err(LaunchError::Message(message));
-    }
-
     let mut command = Command::new(mpv_path);
     command
         .args(mpv::mpv_args(pipe_name))
@@ -500,6 +493,39 @@ async fn launch_session(
             });
         }
     };
+
+    #[cfg(unix)]
+    {
+        let skip_peer_check = {
+            #[cfg(test)]
+            {
+                mpv::is_fake_test_endpoint(pipe_name)
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        if !skip_peer_check {
+            let expected_pid = match child.id() {
+                Some(pid) => pid,
+                None => {
+                    return Err(LaunchError::ChildNotConnected {
+                        message:
+                            "no se pudo obtener el PID del proceso mpv para validar el socket IPC"
+                                .to_owned(),
+                        child: Box::new(child),
+                    });
+                }
+            };
+            if let Err(message) = mpv::verify_socket_peer_is_pid(&client, expected_pid) {
+                return Err(LaunchError::ChildNotConnected {
+                    message,
+                    child: Box::new(child),
+                });
+            }
+        }
+    }
 
     let (read_half, write_half) = tokio::io::split(client);
     let (ipc_tx, ipc_rx) = unbounded_channel();
@@ -681,6 +707,8 @@ enum SendOutcome {
 struct Worker {
     mpv_path: PathBuf,
     pipe_name: String,
+    /// True once this worker successfully prepared its IPC endpoint at least once.
+    endpoint_prepared: bool,
     connect_timeout: Duration,
     manifests: Option<ManifestServer>,
     event_tx: UnboundedSender<PlayerEvent>,
@@ -761,6 +789,7 @@ impl Worker {
         Self {
             mpv_path,
             pipe_name,
+            endpoint_prepared: false,
             connect_timeout,
             manifests,
             event_tx,
@@ -1477,6 +1506,25 @@ impl Worker {
         if self.session.is_some() {
             return Ok(());
         }
+        if self.mpv_path.as_os_str().is_empty() {
+            return Err(format!(
+                "no se encontró mpv; instalá mpv o colocá {} en la carpeta de la app",
+                mpv::mpv_binary_name()
+            ));
+        }
+        if !self.mpv_path.is_file() {
+            return Err(format!(
+                "no se encontró el ejecutable de mpv en {}",
+                self.mpv_path.display()
+            ));
+        }
+        // Preparar/validar el endpoint en cada intento real de lanzamiento: el
+        // directorio privado se conserva durante la vida del worker, pero si
+        // falta (o quedó un socket viejo) se recrea/revalida antes de lanzar.
+        if let Err(message) = mpv::prepare_ipc_endpoint(&self.pipe_name) {
+            return Err(message);
+        }
+        self.endpoint_prepared = true;
         #[cfg(test)]
         {
             self.launch_attempts += 1;
@@ -1544,7 +1592,9 @@ impl Worker {
                 Err(message)
             }
         };
-        mpv::cleanup_ipc_endpoint(&self.pipe_name);
+        if self.endpoint_prepared {
+            mpv::cleanup_ipc_endpoint(&self.pipe_name);
+        }
         outcome
     }
 
@@ -1746,7 +1796,9 @@ impl Worker {
                 error: err,
             });
         }
-        mpv::cleanup_ipc_endpoint(&self.pipe_name);
+        if self.endpoint_prepared {
+            mpv::cleanup_ipc_endpoint(&self.pipe_name);
+        }
     }
 
     async fn terminate_child(&self, child: &mut Child) -> Result<(), String> {
@@ -1802,8 +1854,9 @@ impl Worker {
                 }
             }
         }
-        if self.unconfirmed_children.is_empty() {
+        if self.endpoint_prepared && self.unconfirmed_children.is_empty() {
             mpv::cleanup_ipc_endpoint(&self.pipe_name);
+            mpv::remove_ipc_endpoint_dir(&self.pipe_name);
         }
         if let Some(manifests) = self.manifests.take()
             && let Err(err) = manifests.cleanup_checked()
@@ -1979,8 +2032,10 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let wav = cache.path().join("silencio.wav");
         write_silent_wav(&wav, 0.3, 8_000);
-        let (handle, mut events) = spawn_player_with_mpv(
+        let endpoint = unique_test_endpoint("wav");
+        let (handle, mut events) = spawn_player_with_options(
             mpv,
+            endpoint.clone(),
             Duration::from_secs(8),
             cache.path().to_path_buf(),
             egui::Context::default(),
@@ -2030,8 +2085,8 @@ mod tests {
         assert!(shutdown_started.elapsed() < Duration::from_secs(3));
         #[cfg(unix)]
         assert!(
-            !Path::new(&mpv::default_pipe_name()).exists(),
-            "el socket IPC por defecto debe limpiarse al apagar"
+            !Path::new(&endpoint).exists(),
+            "el socket IPC del test debe limpiarse al apagar"
         );
     }
 

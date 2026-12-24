@@ -281,17 +281,18 @@ pub(crate) fn prepare_ipc_endpoint(endpoint: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Limpia el endpoint IPC al cerrar la sesión (mejor esfuerzo). En Windows es
-/// no-op. En Unix borra solo nuestro socket si sigue existiendo. Si la carpeta
-/// contenedora es privada de este proceso (`tidal-desktop-mpv-*` o `td-mpv-*`),
-/// la retira cuando quedó vacía; la carpeta compartida de XDG
+/// Limpia el socket IPC de la sesión actual (mejor esfuerzo). En Windows es
+/// no-op. En Unix valida que el directorio padre sea un directorio real (no un
+/// symlink) propiedad del usuario efectivo antes de desenlazar el socket; no
+/// borra el directorio privado, que queda reservado para el worker hasta su
+/// apagado final (`remove_ipc_endpoint_dir`). La carpeta compartida de XDG
 /// (`$XDG_RUNTIME_DIR/tidal-desktop`) nunca se borra.
 #[cfg(windows)]
 pub(crate) fn cleanup_ipc_endpoint(_endpoint: &str) {}
 
 #[cfg(unix)]
 pub(crate) fn cleanup_ipc_endpoint(endpoint: &str) {
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     let path = Path::new(endpoint);
     let Some(parent) = path
@@ -300,10 +301,48 @@ pub(crate) fn cleanup_ipc_endpoint(endpoint: &str) {
     else {
         return;
     };
+    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+        return;
+    };
+    let expected_uid = unsafe { libc::geteuid() };
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || parent_meta.uid() != expected_uid
+    {
+        return;
+    }
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_socket()
     {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Retira el directorio privado por proceso al apagar el worker (Windows no-op).
+/// La carpeta compartida de XDG (`tidal-desktop`) nunca se elimina.
+#[cfg(windows)]
+pub(crate) fn remove_ipc_endpoint_dir(_endpoint: &str) {}
+
+#[cfg(unix)]
+pub(crate) fn remove_ipc_endpoint_dir(endpoint: &str) {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = Path::new(endpoint);
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return;
+    };
+    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+        return;
+    };
+    let expected_uid = unsafe { libc::geteuid() };
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || parent_meta.uid() != expected_uid
+    {
+        return;
     }
     let dir_name = parent
         .file_name()
@@ -313,6 +352,44 @@ pub(crate) fn cleanup_ipc_endpoint(endpoint: &str) {
     if per_process {
         let _ = std::fs::remove_dir(parent);
     }
+}
+
+/// Verifica que el extremo servidor del socket Unix pertenezca al proceso hijo
+/// mpv que acabamos de lanzar (PID y UID efectivo). Linux y macOS exponen el
+/// PID vía `peer_cred` (SO_PEERCRED / LOCAL_PEEREPID).
+#[cfg(unix)]
+pub(crate) fn verify_socket_peer_is_pid(
+    stream: &tokio::net::UnixStream,
+    expected_pid: u32,
+) -> Result<(), String> {
+    let cred = stream.peer_cred().map_err(|err| {
+        format!("no se pudieron leer las credenciales del socket IPC de mpv: {err}")
+    })?;
+    let expected_uid = unsafe { libc::geteuid() };
+    if cred.uid() != expected_uid {
+        return Err(format!(
+            "el socket IPC de mpv pertenece al uid {}, se esperaba {}",
+            cred.uid(),
+            expected_uid
+        ));
+    }
+    match cred.pid() {
+        Some(pid) if pid == expected_pid => Ok(()),
+        Some(pid) => Err(format!(
+            "el socket IPC de mpv pertenece al PID {pid}, se esperaba el hijo lanzado {expected_pid}"
+        )),
+        None => {
+            Err("no se pudo verificar el PID del proceso mpv conectado al socket IPC".to_owned())
+        }
+    }
+}
+
+/// Solo en tests: los listeners falsos corren en el proceso de test (no en el
+/// hijo `fake_child_exe`), así que se exime la verificación de PID a esos
+/// endpoints sintéticos de `fake_mpv`. Los tests con mpv real sí la ejercitan.
+#[cfg(all(unix, test))]
+pub(crate) fn is_fake_test_endpoint(endpoint: &str) -> bool {
+    endpoint.contains("/td-mpv-test-") || endpoint.contains("/td-mpv-t-")
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -1159,8 +1236,13 @@ mod tests {
         cleanup_ipc_endpoint(&endpoint);
         assert!(!path.exists(), "cleanup debe borrar el socket");
         assert!(
+            parent.exists(),
+            "cleanup de sesión no debe liberar el directorio privado del worker"
+        );
+        remove_ipc_endpoint_dir(&endpoint);
+        assert!(
             !parent.exists(),
-            "cleanup debe retirar el directorio privado vacío del proceso"
+            "remove_ipc_endpoint_dir debe retirar el directorio privado al apagar"
         );
 
         // Nunca se borra un archivo común que no sea un socket.
@@ -1193,7 +1275,7 @@ mod tests {
         // La carpeta compartida de XDG no se retira en cleanup; el socket sí.
         let xdg = tempfile::Builder::new()
             .prefix("td-xdg-")
-            .tempdir()
+            .tempdir_in(base.path())
             .unwrap();
         let xdg_endpoint = choose_unix_endpoint(pid, Some(xdg.path()), base.path(), &token)
             .to_string_lossy()
@@ -1209,6 +1291,35 @@ mod tests {
             xdg_shared_dir.is_dir(),
             "cleanup no debe borrar la carpeta XDG compartida"
         );
+        remove_ipc_endpoint_dir(&xdg_endpoint);
+        assert!(
+            xdg_shared_dir.is_dir(),
+            "el apagado final tampoco debe borrar la carpeta XDG compartida"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn unix_socket_peer_pid_must_match_child_process() {
+        let peer_dir = tempfile::Builder::new()
+            .prefix("td-peer-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let peer_socket = peer_dir.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&peer_socket).unwrap();
+        let (client, accepted) = tokio::join!(
+            tokio::net::UnixStream::connect(&peer_socket),
+            listener.accept()
+        );
+        let client = client.unwrap();
+        let _server = accepted.unwrap().0;
+        verify_socket_peer_is_pid(&client, std::process::id()).unwrap();
+        assert!(
+            verify_socket_peer_is_pid(&client, std::process::id().wrapping_add(1)).is_err(),
+            "un PID distinto debe rechazarse"
+        );
+        assert!(is_fake_test_endpoint("/tmp/td-mpv-test-x/s"));
+        assert!(!is_fake_test_endpoint("/tmp/td-mpv-1234-deadbeef/s"));
     }
 
     #[test]
