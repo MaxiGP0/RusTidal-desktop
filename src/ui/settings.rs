@@ -331,7 +331,8 @@ fn updates_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let busy = app.updater.is_busy();
-            let check_enabled = !busy && app.updater.handle.is_some();
+            let check_enabled =
+                !busy && (app.updater.handle.is_some() || app.updater.worker_config.is_some());
             let check_color = if check_enabled {
                 theme::TEXT
             } else {
@@ -339,7 +340,7 @@ fn updates_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             };
             let check = secondary_button(s.updater_check, check_color);
             if ui.add_enabled(check_enabled, check).clicked() {
-                app.check_for_updates();
+                app.check_for_updates(ui.ctx());
             }
             let available_url = match &app.updater.status {
                 UpdaterStatus::Available { releases_url, .. } => Some(releases_url.clone()),
@@ -1234,6 +1235,8 @@ mod tests {
             .send(UpdaterEvent::Ready {
                 version: "0.2.0".to_owned(),
                 installer_path: installer.clone(),
+                installer_size: 1,
+                installer_sha256: "0".repeat(64),
                 auto_install: false,
             })
             .unwrap();
@@ -1291,6 +1294,8 @@ mod tests {
             .send(UpdaterEvent::Ready {
                 version: "0.3.0".to_owned(),
                 installer_path: installer.clone(),
+                installer_size: 1,
+                installer_sha256: "0".repeat(64),
                 auto_install: true,
             })
             .unwrap();
@@ -1326,7 +1331,7 @@ mod tests {
 
         let (manual_tx, mut manual_rx) = unbounded_channel();
         app2.updater.handle = Some(UpdaterHandle { cmds: manual_tx });
-        app2.check_for_updates();
+        app2.check_for_updates(&ctx2);
         assert!(matches!(
             manual_rx.try_recv(),
             Ok(UpdaterCommand::Check { auto: false })

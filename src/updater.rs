@@ -19,7 +19,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use ed25519_dalek::{Signature, VerifyingKey};
 use futures::StreamExt;
-use reqwest::Client;
+use reqwest::redirect::Policy as RedirectPolicy;
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -173,6 +174,8 @@ pub enum UpdaterError {
     SizeOutOfBounds,
     #[error("installer download failed")]
     Download,
+    #[error("installer download returned HTTP status {0}")]
+    DownloadStatus(u16),
     #[error("installer checksum mismatch")]
     ChecksumMismatch,
     #[error("installer size mismatch")]
@@ -192,7 +195,7 @@ impl UpdaterError {
             | UpdaterError::ChecksumFormat
             | UpdaterError::SizeOutOfBounds => "manifest",
             UpdaterError::SignatureInvalid => "signature",
-            UpdaterError::Download => "download",
+            UpdaterError::Download | UpdaterError::DownloadStatus(_) => "download",
             UpdaterError::ChecksumMismatch | UpdaterError::SizeMismatch => "integrity",
             UpdaterError::Io => "io",
             UpdaterError::Config(_) => "config",
@@ -225,6 +228,8 @@ pub enum UpdaterEvent {
     Ready {
         version: String,
         installer_path: PathBuf,
+        installer_size: u64,
+        installer_sha256: String,
         auto_install: bool,
     },
     Failed(String),
@@ -343,6 +348,7 @@ async fn run_worker(
             return;
         }
     };
+    sweep_updates_dir(&config.cache_dir.join("updates"), None);
     loop {
         let auto = match cmd_rx.recv().await {
             Some(UpdaterCommand::Check { auto }) => auto,
@@ -373,10 +379,18 @@ async fn run_worker(
 }
 
 fn build_client() -> Result<Client, UpdaterError> {
+    let redirects = RedirectPolicy::custom(|attempt| {
+        if attempt.previous().len() >= 8 || !is_allowed_redirect_url(attempt.url()) {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    });
     Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(MANIFEST_TIMEOUT)
+        .redirect(redirects)
         .build()
         .map_err(|_| UpdaterError::Config("http client"))
 }
@@ -443,6 +457,8 @@ async fn check_for_update(
         UpdaterEvent::Ready {
             version: info.version,
             installer_path,
+            installer_size: info.installer_size,
+            installer_sha256: info.installer_sha256,
             auto_install: auto,
         },
     );
@@ -554,10 +570,118 @@ pub fn validate_manifest(
 }
 
 fn is_allowed_asset_url(url: &str, prefix: &str) -> bool {
-    !prefix.is_empty()
-        && url.starts_with(prefix)
-        && url.len() > prefix.len()
-        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let (Ok(parsed), Ok(base)) = (Url::parse(url), Url::parse(prefix)) else {
+        return false;
+    };
+    if !base.path().ends_with('/') {
+        return false;
+    }
+    if parsed.scheme() != base.scheme()
+        || parsed.host_str() != base.host_str()
+        || parsed.port_or_known_default() != base.port_or_known_default()
+    {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+    let base_path = base.path();
+    let path = parsed.path();
+    if !path.starts_with(base_path) || path.len() <= base_path.len() {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    !lower.contains("%2e")
+        && !lower.contains("%2f")
+        && !path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+}
+
+/// Redirects are followed only to HTTPS GitHub hosts (GitHub release assets
+/// redirect to `*.githubusercontent.com`). Anything else is treated as a
+/// non-success response instead of being fetched.
+fn is_allowed_redirect_url(url: &Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if url.port().is_some() && url.port_or_known_default() != Some(443) {
+        return false;
+    }
+    match url.host_str() {
+        Some("github.com") => true,
+        Some(host) => host.ends_with(".githubusercontent.com"),
+        None => false,
+    }
+}
+
+/// Re-verifies a cached installer's exact byte size and SHA-256 before launch.
+pub fn verify_installer_file(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), UpdaterError> {
+    if expected_size == 0
+        || expected_size > MAX_INSTALLER_BYTES
+        || !is_valid_sha256(expected_sha256)
+    {
+        return Err(UpdaterError::ManifestInvalid);
+    }
+    let metadata = std::fs::metadata(path).map_err(|_| UpdaterError::Io)?;
+    if !metadata.is_file() {
+        return Err(UpdaterError::Io);
+    }
+    if metadata.len() != expected_size {
+        return Err(UpdaterError::SizeMismatch);
+    }
+    let mut file = std::fs::File::open(path).map_err(|_| UpdaterError::Io)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        use std::io::Read as _;
+        let read = file.read(&mut buffer).map_err(|_| UpdaterError::Io)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > expected_size {
+            return Err(UpdaterError::SizeMismatch);
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if total != expected_size {
+        return Err(UpdaterError::SizeMismatch);
+    }
+    if hex_lower(&hasher.finalize()) != expected_sha256.to_ascii_lowercase() {
+        return Err(UpdaterError::ChecksumMismatch);
+    }
+    Ok(())
+}
+
+/// Removes stale `.part` files and old updater installers from `updates_dir`,
+/// keeping only `keep` (the freshly verified installer file name, if any).
+fn sweep_updates_dir(updates_dir: &Path, keep: Option<&str>) {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let is_part = name.ends_with(".part");
+        let is_installer = name.starts_with("RusTidal-Setup-") && name.ends_with(".exe");
+        if is_part || (is_installer && Some(name) != keep) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn is_valid_sha256(value: &str) -> bool {
@@ -607,7 +731,7 @@ async fn download_installer(
         .await
         .map_err(|_| UpdaterError::Download)?;
     if !response.status().is_success() {
-        return Err(UpdaterError::HttpStatus(response.status().as_u16()));
+        return Err(UpdaterError::DownloadStatus(response.status().as_u16()));
     }
     if let Some(length) = response.content_length()
         && length != info.installer_size
@@ -669,6 +793,7 @@ async fn download_installer(
         .await
         .map_err(|_| UpdaterError::Io)?;
     guard.armed = false;
+    sweep_updates_dir(&updates_dir, Some(&file_name));
     Ok(target)
 }
 
@@ -1198,6 +1323,8 @@ mod tests {
             Some(&UpdaterEvent::Ready {
                 version: "0.2.0".to_owned(),
                 installer_path: expected_path.clone(),
+                installer_size: bytes.len() as u64,
+                installer_sha256: hex_lower(&Sha256::digest(&bytes)),
                 auto_install: true,
             })
         );
@@ -1218,6 +1345,8 @@ mod tests {
             Some(&UpdaterEvent::Ready {
                 version: "0.2.0".to_owned(),
                 installer_path: expected_path,
+                installer_size: bytes.len() as u64,
+                installer_sha256: hex_lower(&Sha256::digest(&bytes)),
                 auto_install: false,
             })
         );
@@ -1467,6 +1596,158 @@ mod tests {
             events.last(),
             Some(UpdaterEvent::Available { version, .. }) if version == "0.2.0"
         ));
+        handle.shutdown();
+    }
+
+    #[test]
+    fn asset_url_allowlist_rejects_traversal_credentials_queries_and_other_hosts() {
+        let prefix = ASSET_URL_PREFIX;
+        assert!(is_allowed_asset_url(
+            "https://github.com/MaxiGP0/RusTidal-desktop/releases/download/v0.2.0/RusTidal-Setup-0.2.0.exe",
+            prefix
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://github.com/MaxiGP0/RusTidal-desktop/releases/download/../../../../MaxiGP0/other/releases/download/v0.2.0/x.exe",
+            prefix
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://github.com/MaxiGP0/RusTidal-desktop/releases/download/%2e%2e/x.exe",
+            prefix
+        ));
+        assert!(!is_allowed_asset_url(
+            "http://github.com/MaxiGP0/RusTidal-desktop/releases/download/v0.2.0/x.exe",
+            prefix
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://user@github.com/MaxiGP0/RusTidal-desktop/releases/download/v0.2.0/x.exe",
+            prefix
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://github.com/MaxiGP0/RusTidal-desktop/releases/download/v0.2.0/x.exe?download=1",
+            prefix
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://github.com.evil.example/MaxiGP0/RusTidal-desktop/releases/download/v0.2.0/x.exe",
+            prefix
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://github.com/MaxiGP0/RusTidal-desktop/releases/download/",
+            prefix
+        ));
+    }
+
+    #[test]
+    fn redirects_are_restricted_to_https_github_hosts() {
+        assert!(is_allowed_redirect_url(
+            &Url::parse(
+                "https://github.com/MaxiGP0/RusTidal-desktop/releases/download/v0.2.0/x.exe"
+            )
+            .unwrap()
+        ));
+        assert!(is_allowed_redirect_url(
+            &Url::parse("https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sig=x").unwrap()
+        ));
+        assert!(!is_allowed_redirect_url(
+            &Url::parse("http://release-assets.githubusercontent.com/x").unwrap()
+        ));
+        assert!(!is_allowed_redirect_url(
+            &Url::parse("https://evil.example/x").unwrap()
+        ));
+        assert!(!is_allowed_redirect_url(
+            &Url::parse("https://github.com.evil.example/x").unwrap()
+        ));
+    }
+
+    #[test]
+    fn verify_installer_file_rechecks_size_and_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("RusTidal-Setup-0.2.0.exe");
+        let bytes = b"verified installer bytes";
+        std::fs::write(&path, bytes).unwrap();
+        let sha = hex_lower(&Sha256::digest(bytes));
+        verify_installer_file(&path, bytes.len() as u64, &sha).unwrap();
+        assert!(matches!(
+            verify_installer_file(&path, bytes.len() as u64 + 1, &sha),
+            Err(UpdaterError::SizeMismatch)
+        ));
+        assert!(matches!(
+            verify_installer_file(&path, bytes.len() as u64, &"0".repeat(64)),
+            Err(UpdaterError::ChecksumMismatch)
+        ));
+        assert!(matches!(
+            verify_installer_file(&dir.path().join("missing.exe"), 1, &sha),
+            Err(UpdaterError::Io)
+        ));
+        std::fs::write(&path, b"tampered installer bytes").unwrap();
+        assert!(matches!(
+            verify_installer_file(&path, bytes.len() as u64, &sha),
+            Err(UpdaterError::ChecksumMismatch) | Err(UpdaterError::SizeMismatch)
+        ));
+    }
+
+    #[test]
+    fn sweep_updates_dir_keeps_only_the_fresh_installer_and_removes_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(dir.path().join("RusTidal-Setup-0.1.0.exe"), b"old").unwrap();
+        std::fs::write(dir.path().join("RusTidal-Setup-0.2.0.exe"), b"new").unwrap();
+        std::fs::write(dir.path().join("RusTidal-Setup-0.2.0.exe.part"), b"part").unwrap();
+        std::fs::write(dir.path().join("unrelated.txt"), b"keep").unwrap();
+        sweep_updates_dir(dir.path(), Some("RusTidal-Setup-0.2.0.exe"));
+        assert!(!dir.path().join("RusTidal-Setup-0.1.0.exe").exists());
+        assert!(dir.path().join("RusTidal-Setup-0.2.0.exe").exists());
+        assert!(!dir.path().join("RusTidal-Setup-0.2.0.exe.part").exists());
+        assert!(dir.path().join("unrelated.txt").exists());
+        sweep_updates_dir(dir.path(), None);
+        assert!(!dir.path().join("RusTidal-Setup-0.2.0.exe").exists());
+        assert!(dir.path().join("unrelated.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn installer_download_http_error_maps_to_download_failure_code() {
+        let server = MockServer::start().await;
+        let signing = signing_key();
+        let cache = tempfile::tempdir().unwrap();
+        let asset_path = "/releases/download/v0.2.0/RusTidal-Setup-0.2.0.exe";
+        let asset_url = format!("{}{}", server.uri(), asset_path);
+        let bytes = b"installer-bytes";
+        let manifest = test_manifest_json(
+            "0.2.0",
+            &asset_url,
+            &hex_lower(&Sha256::digest(bytes)),
+            bytes.len() as u64,
+            "",
+        );
+        mount_manifest(&server, &manifest, &signing).await;
+        Mock::given(method("GET"))
+            .and(path(asset_path))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = test_config(&server, cache.path(), "0.1.0", true, &signing);
+        let (handle, mut rx) = spawn_updater(config, egui::Context::default());
+        handle.check(true);
+        let events = collect_until_terminal(&mut rx).await;
+        assert_eq!(
+            events.last(),
+            Some(&UpdaterEvent::Failed("download".to_owned()))
+        );
+        assert!(
+            !cache
+                .path()
+                .join("updates")
+                .join("RusTidal-Setup-0.2.0.exe")
+                .exists()
+        );
+        assert!(
+            !cache
+                .path()
+                .join("updates")
+                .join("RusTidal-Setup-0.2.0.exe.part")
+                .exists()
+        );
         handle.shutdown();
     }
 }
