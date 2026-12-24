@@ -87,10 +87,13 @@ jobs:
       - name: Build installer
         run: powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version $env:RELEASE_VERSION
 
+      - name: Build manifest signer
+        run: cargo build --release --locked --bin sign_release_manifest
+
       - name: Build and sign update manifest
         env:
           UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
-        run: cargo run --release --locked --bin sign_release_manifest -- --installer "dist\RusTidal-Setup-$($env:RELEASE_VERSION).exe" --version "$env:RELEASE_VERSION" --tag "$env:RELEASE_TAG" --out-dir "dist\release-assets"
+        run: .\target\release\sign_release_manifest.exe --installer "dist\RusTidal-Setup-$($env:RELEASE_VERSION).exe" --version "$env:RELEASE_VERSION" --tag "$env:RELEASE_TAG" --out-dir "dist\release-assets"
 
       - name: Smoke-test installer silently
         shell: pwsh
