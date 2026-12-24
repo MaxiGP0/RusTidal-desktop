@@ -547,15 +547,58 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    fn lock_file_exclusively(path: &Path) -> std::fs::File {
-        use std::os::windows::fs::OpenOptionsExt;
-        // share_mode(0): sin FILE_SHARE_DELETE, el borrado falla mientras siga abierto.
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(path)
-            .expect("abrir archivo en exclusiva")
+    #[cfg(any(windows, unix))]
+    struct CleanupLock {
+        #[cfg(windows)]
+        _file: std::fs::File,
+        #[cfg(unix)]
+        dir: PathBuf,
+        #[cfg(unix)]
+        original_permissions: std::fs::Permissions,
+    }
+
+    #[cfg(unix)]
+    impl Drop for CleanupLock {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.dir, self.original_permissions.clone());
+        }
+    }
+
+    /// Impide borrar `path` hasta soltar el guard: en Windows mantiene el
+    /// archivo abierto sin `FILE_SHARE_DELETE`; en Unix quita el permiso de
+    /// escritura a la carpeta contenedora (restaurado en `Drop`).
+    #[cfg(any(windows, unix))]
+    fn lock_file_exclusively(path: &Path) -> CleanupLock {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // share_mode(0): sin FILE_SHARE_DELETE, el borrado falla mientras siga abierto.
+            CleanupLock {
+                _file: std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(path)
+                    .expect("abrir archivo en exclusiva"),
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = path
+                .parent()
+                .expect("el archivo bloqueado debe tener carpeta")
+                .to_path_buf();
+            let original_permissions = std::fs::metadata(&dir)
+                .expect("metadata de carpeta de manifiestos")
+                .permissions();
+            let mut locked = original_permissions.clone();
+            locked.set_mode(0o555);
+            std::fs::set_permissions(&dir, locked).expect("bloquear carpeta de manifiestos");
+            CleanupLock {
+                dir,
+                original_permissions,
+            }
+        }
     }
 
     fn segments(prefix: &str) -> Vec<String> {
@@ -780,7 +823,7 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn manifest_server_start_ignores_locked_stale_files_from_other_scopes() {
         let cache = tempfile::tempdir().unwrap();
@@ -810,7 +853,7 @@ mod tests {
         drop(lock);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn cleanup_checked_reports_locked_manifest_and_retries_after_unlock() {
         let cache = tempfile::tempdir().unwrap();
@@ -820,7 +863,8 @@ mod tests {
         let file = server.scope_dir().join(format!("{}.m3u8", registration.id));
         assert!(file.is_file());
 
-        // En Windows un archivo abierto sin FILE_SHARE_DELETE no se puede borrar.
+        // Bloqueado: en Windows un archivo abierto sin FILE_SHARE_DELETE no se
+        // puede borrar; en Unix una carpeta sin permiso de escritura tampoco.
         let lock = lock_file_exclusively(&file);
         let error = server
             .cleanup_checked()
@@ -842,7 +886,7 @@ mod tests {
         assert!(!server.scope_dir().exists(), "el scope vacío se retira");
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn failed_unregistration_stays_pending_and_retries_at_cleanup() {
         let cache = tempfile::tempdir().unwrap();

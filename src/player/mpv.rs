@@ -1,6 +1,6 @@
-﻿//! Integración con el proceso `mpv`: búsqueda del ejecutable, named pipe de
-//! IPC en Windows, argumentos de lanzamiento y codificación/decodificación de
-//! mensajes JSON por línea.
+//! Integración con el proceso `mpv`: búsqueda del ejecutable, transporte IPC
+//! (named pipe en Windows; socket Unix en Linux/macOS), argumentos de
+//! lanzamiento y codificación/decodificación de mensajes JSON por línea.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -8,14 +8,30 @@ use std::time::Duration;
 
 use crate::player::PlayerEvent;
 
-/// Cliente del named pipe de mpv (en Windows, `NamedPipeClient` de tokio).
+/// Cliente IPC de mpv: `NamedPipeClient` de tokio en Windows y `UnixStream`
+/// en Linux/macOS (ambos implementan `AsyncRead + AsyncWrite + Unpin`).
 #[cfg(windows)]
 pub(crate) type PipeClient = tokio::net::windows::named_pipe::NamedPipeClient;
 
-/// En plataformas no Windows el reproductor no está soportado; este alias
-/// mantiene el módulo compilable sin `tokio::net::windows`.
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub(crate) type PipeClient = tokio::net::UnixStream;
+
+/// Fallback compilable para plataformas exóticas distintas de Windows/Unix.
+#[cfg(not(any(windows, unix)))]
 pub(crate) type PipeClient = tokio::io::DuplexStream;
+
+/// Nombre del ejecutable de mpv en la plataforma actual (`mpv.exe` en Windows,
+/// `mpv` en Unix). Se usa en la búsqueda y en los mensajes de error.
+pub(crate) fn mpv_binary_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "mpv.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "mpv"
+    }
+}
 
 /// Property ids usados como `request_id` en las consultas `get_property`.
 pub(crate) const PROP_TIME_POS: u64 = 1;
@@ -65,62 +81,313 @@ fn is_load_request_id(request_id: u64) -> bool {
     request_id >= CMD_LOAD_BASE
 }
 
-/// Nombre por defecto del pipe: `\\.\pipe\tidal-desktop-mpv-{pid}` (incluye el
-/// PID de la app para permitir varias instancias simultáneas; el nombre está
-/// fijado por contrato).
+/// Nombre/ruta por defecto del endpoint IPC de mpv. Incluye el PID de la app
+/// para permitir varias instancias simultáneas.
 ///
-/// Modelo de amenaza (v1): el aislamiento del pipe NO depende del DACL por
-/// defecto de Windows (que no está restringido a la cuenta creadora), ni del
-/// nombre basado en PID, ni de cuán rápido el worker abra el pipe. Depende de
-/// los controles de seguridad que aplique el binario de mpv seleccionado al
-/// crear el servidor de named pipe (mpv 0.41+ usa un descriptor restringido y
-/// rechaza clientes remotos). El worker sólo lanza el mpv elegido y se conecta
-/// como cliente local; si se reemplaza `mpv.exe` por otro binario, esa garantía
-/// pasa a ser responsabilidad de ese binario.
+/// - Windows: `\\.\pipe\tidal-desktop-mpv-{pid}` (contrato existente).
+/// - Unix (Linux/macOS): socket Unix dentro de un directorio privado del
+///   usuario (0700). Se prefiere `$XDG_RUNTIME_DIR/tidal-desktop/mpv-{pid}.sock`
+///   si `XDG_RUNTIME_DIR` está definido y la ruta entra en el límite de
+///   `sockaddr_un` (se usa un tope conservador de 100 bytes). Si no, se usa un
+///   directorio privado por proceso bajo `std::env::temp_dir()` (modo 0700)
+///   con el socket `mpv.sock` (o nombres más cortos si el `TMPDIR` de macOS es
+///   largo).
+///
+/// Modelo de amenaza (v1):
+/// - Windows: el aislamiento del named pipe NO depende del DACL por defecto
+///   (que no está restringido a la cuenta creadora), ni del nombre basado en
+///   PID, ni de cuán rápido el worker abra el pipe. Depende de los controles de
+///   seguridad que aplique el binario de mpv seleccionado al crear el servidor
+///   de named pipe (mpv 0.41+ usa un descriptor restringido y rechaza clientes
+///   remotos). El worker sólo lanza el mpv elegido y se conecta como cliente
+///   local; si se reemplaza `mpv.exe` por otro binario, esa garantía pasa a ser
+///   responsabilidad de ese binario.
+/// - Unix: el aislamiento depende de que el socket viva en un directorio
+///   privado del usuario con permisos 0700 (`XDG_RUNTIME_DIR/tidal-desktop` o
+///   un directorio temporal creado por nosotros con
+///   `DirBuilderExt::mode(0o700)`), de modo que otros usuarios no puedan
+///   conectarse al socket. Se mantiene el mismo requisito de binario mpv
+///   >= 0.41 verificado por el packaging.
 pub(crate) fn default_pipe_name() -> String {
     pipe_name_for(std::process::id())
 }
 
+#[cfg(windows)]
 pub(crate) fn pipe_name_for(pid: u32) -> String {
     format!(r"\\.\pipe\tidal-desktop-mpv-{pid}")
 }
 
-/// Busca `mpv.exe` en el orden documentado: `<exe_dir>\mpv\mpv.exe`,
+#[cfg(unix)]
+pub(crate) fn pipe_name_for(pid: u32) -> String {
+    unix_endpoint_path(pid).to_string_lossy().into_owned()
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn pipe_name_for(pid: u32) -> String {
+    format!("tidal-desktop-mpv-{pid}")
+}
+
+#[cfg(unix)]
+const UNIX_SOCKET_PATH_LIMIT: usize = 100;
+
+#[cfg(unix)]
+fn unix_path_len(path: &Path) -> usize {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().len()
+}
+
+#[cfg(unix)]
+fn unix_process_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| format!("{:08x}", rand::random::<u32>()))
+}
+
+#[cfg(unix)]
+fn choose_unix_endpoint(
+    pid: u32,
+    xdg_runtime_dir: Option<&Path>,
+    temp_dir: &Path,
+    token: &str,
+) -> PathBuf {
+    if let Some(xdg) = xdg_runtime_dir {
+        if !xdg.as_os_str().is_empty() {
+            let candidate = xdg.join("tidal-desktop").join(format!("mpv-{pid}.sock"));
+            if unix_path_len(&candidate) <= UNIX_SOCKET_PATH_LIMIT {
+                return candidate;
+            }
+        }
+    }
+    let candidates = [
+        temp_dir
+            .join(format!("tidal-desktop-mpv-{pid}-{token}"))
+            .join("mpv.sock"),
+        temp_dir.join(format!("td-mpv-{pid}-{token}")).join("s"),
+    ];
+    for candidate in &candidates {
+        if unix_path_len(candidate) <= UNIX_SOCKET_PATH_LIMIT {
+            return candidate.clone();
+        }
+    }
+    candidates[1].clone()
+}
+
+#[cfg(unix)]
+fn unix_endpoint_path(pid: u32) -> PathBuf {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    choose_unix_endpoint(
+        pid,
+        xdg.as_deref(),
+        &std::env::temp_dir(),
+        unix_process_token(),
+    )
+}
+
+/// Prepara el endpoint IPC antes de lanzar mpv. En Windows es no-op.
+/// En Unix crea (0700) el directorio privado si falta, asegura sus permisos y
+/// elimina un socket viejo en el endpoint (sólo si es un socket; nunca borra un
+/// archivo común ajeno). Un socket de una ejecución caída no impide relanzar.
+#[cfg(windows)]
+pub(crate) fn prepare_ipc_endpoint(_endpoint: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn prepare_ipc_endpoint(endpoint: &str) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+
+    let path = Path::new(endpoint);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| format!("endpoint IPC inválido para mpv (sin carpeta): '{endpoint}'"))?;
+    match std::fs::metadata(parent) {
+        Ok(meta) if meta.is_dir() => {
+            if (meta.permissions().mode() & 0o777) != 0o700 {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |err| {
+                        format!(
+                            "no se pudo asegurar el modo 0700 en la carpeta IPC '{}': {err}",
+                            parent.display()
+                        )
+                    },
+                )?;
+            }
+        }
+        Ok(_) => {
+            return Err(format!(
+                "la carpeta del endpoint IPC '{}' no es un directorio",
+                parent.display()
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent).map_err(|err| {
+                format!(
+                    "no se pudo crear la carpeta privada del endpoint IPC '{}': {err}",
+                    parent.display()
+                )
+            })?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                |err| {
+                    format!(
+                        "no se pudo asegurar el modo 0700 en la carpeta IPC '{}': {err}",
+                        parent.display()
+                    )
+                },
+            )?;
+        }
+        Err(err) => {
+            return Err(format!(
+                "no se pudo inspeccionar la carpeta del endpoint IPC '{}': {err}",
+                parent.display()
+            ));
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            std::fs::remove_file(path).map_err(|err| {
+                format!(
+                    "no se pudo eliminar el socket IPC viejo '{}': {err}",
+                    path.display()
+                )
+            })?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "el endpoint IPC '{}' existe pero no es un socket Unix",
+                path.display()
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "no se pudo inspeccionar el endpoint IPC '{}': {err}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Limpia el endpoint IPC al cerrar la sesión (mejor esfuerzo). En Windows es
+/// no-op. En Unix borra el socket si sigue existiendo y, si el directorio es
+/// uno de los nuestros y quedó vacío, lo retira (con `XDG_RUNTIME_DIR` puede
+/// haber sockets de otras instancias: `remove_dir` sólo funciona si está vacío).
+#[cfg(windows)]
+pub(crate) fn cleanup_ipc_endpoint(_endpoint: &str) {}
+
+#[cfg(unix)]
+pub(crate) fn cleanup_ipc_endpoint(endpoint: &str) {
+    use std::os::unix::fs::FileTypeExt;
+
+    let path = Path::new(endpoint);
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return;
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    let dir_name = parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let ours = dir_name == "tidal-desktop"
+        || dir_name.starts_with("tidal-desktop-mpv-")
+        || dir_name.starts_with("td-mpv-");
+    if ours {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn prepare_ipc_endpoint(_endpoint: &str) -> Result<(), String> {
+    Err("el IPC de mpv sólo está soportado en Windows y Unix".to_owned())
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn cleanup_ipc_endpoint(_endpoint: &str) {}
+
+/// Busca el ejecutable de mpv.
+///
+/// Windows (orden fijado por contrato): `<exe_dir>\mpv\mpv.exe`,
 /// `<exe_dir>\mpv.exe`, `%LOCALAPPDATA%\tidal-desktop\mpv\mpv.exe` y `PATH`.
+///
+/// Unix (Linux/macOS): `<exe_dir>/mpv/mpv`, `<exe_dir>/mpv`,
+/// `<data_local_dir>/tidal-desktop/mpv/mpv` (p. ej. `~/.local/share` o
+/// `~/Library/Application Support`), `PATH` (ignorando entradas vacías) y,
+/// como fallback para apps macOS lanzadas con `PATH` mínimo,
+/// `/opt/homebrew/bin/mpv`, `/usr/local/bin/mpv` y `/usr/bin/mpv`.
 pub fn find_mpv() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();
     let exe_dir = exe.as_deref().and_then(Path::parent);
-    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(windows)]
+    let managed_root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(unix)]
+    let managed_root = dirs::data_local_dir();
+    #[cfg(not(any(windows, unix)))]
+    let managed_root: Option<PathBuf> = None;
     let path_var = std::env::var_os("PATH");
-    find_mpv_search(exe_dir, local_app_data.as_deref(), path_var.as_deref())
+    find_mpv_search(exe_dir, managed_root.as_deref(), path_var.as_deref())
 }
 
 #[allow(dead_code)] // Seam testeable de `find_mpv`; lo ejercitan los tests unitarios.
 pub(crate) fn find_mpv_in(
     exe_dir: &Path,
-    local_app_data: Option<&Path>,
+    managed_root: Option<&Path>,
     path_var: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    find_mpv_search(Some(exe_dir), local_app_data, path_var)
+    find_mpv_search(Some(exe_dir), managed_root, path_var)
+}
+
+#[cfg(unix)]
+const UNIX_FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+
+fn platform_fallback_dirs() -> &'static [&'static str] {
+    #[cfg(unix)]
+    {
+        UNIX_FALLBACK_DIRS
+    }
+    #[cfg(not(unix))]
+    {
+        &[]
+    }
 }
 
 fn find_mpv_search(
     exe_dir: Option<&Path>,
-    local_app_data: Option<&Path>,
+    managed_root: Option<&Path>,
     path_var: Option<&OsStr>,
 ) -> Option<PathBuf> {
+    find_mpv_search_in(exe_dir, managed_root, path_var, platform_fallback_dirs())
+}
+
+fn find_mpv_search_in(
+    exe_dir: Option<&Path>,
+    managed_root: Option<&Path>,
+    path_var: Option<&OsStr>,
+    fallback_dirs: &[&str],
+) -> Option<PathBuf> {
+    let binary = mpv_binary_name();
     if let Some(dir) = exe_dir {
-        let bundled = dir.join("mpv").join("mpv.exe");
+        let bundled = dir.join("mpv").join(binary);
         if bundled.is_file() {
             return Some(bundled);
         }
-        let beside = dir.join("mpv.exe");
+        let beside = dir.join(binary);
         if beside.is_file() {
             return Some(beside);
         }
     }
-    if let Some(local) = local_app_data {
-        let managed = local.join("tidal-desktop").join("mpv").join("mpv.exe");
+    if let Some(root) = managed_root {
+        let managed = root.join("tidal-desktop").join("mpv").join(binary);
         if managed.is_file() {
             return Some(managed);
         }
@@ -131,10 +398,16 @@ fn find_mpv_search(
             if entry.as_os_str().is_empty() {
                 continue;
             }
-            let candidate = entry.join("mpv.exe");
+            let candidate = entry.join(binary);
             if candidate.is_file() {
                 return Some(candidate);
             }
+        }
+    }
+    for dir in fallback_dirs {
+        let candidate = Path::new(dir).join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     None
@@ -160,7 +433,8 @@ pub(crate) fn mpv_args(pipe_name: &str) -> Vec<String> {
     ]
 }
 
-/// Conecta al named pipe de mpv reintentando cada 100 ms hasta `total_timeout`.
+/// Conecta al named pipe (Windows) o socket Unix de mpv reintentando cada
+/// 100 ms hasta `total_timeout`.
 #[cfg(windows)]
 pub(crate) async fn connect_pipe(
     pipe: &str,
@@ -186,12 +460,35 @@ pub(crate) async fn connect_pipe(
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub(crate) async fn connect_pipe(
+    pipe: &str,
+    total_timeout: Duration,
+) -> Result<PipeClient, String> {
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let mut last_error: String;
+    loop {
+        match tokio::net::UnixStream::connect(pipe).await {
+            Ok(client) => return Ok(client),
+            Err(err) => last_error = err.to_string(),
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "no se pudo conectar al socket IPC de mpv ({pipe}) en {} ms: {last_error}",
+                total_timeout.as_millis()
+            ));
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(100))).await;
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 pub(crate) async fn connect_pipe(
     _pipe: &str,
     _total_timeout: Duration,
 ) -> Result<PipeClient, String> {
-    Err("los named pipes solo están disponibles en Windows".to_owned())
+    Err("el IPC de mpv sólo está soportado en Windows y Unix".to_owned())
 }
 
 fn encode_command(command: serde_json::Value) -> String {
@@ -429,6 +726,8 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::path::Path;
+    #[cfg(unix)]
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     fn touch(path: &Path) {
@@ -451,10 +750,11 @@ mod tests {
         fs::create_dir_all(&path_dir_a).unwrap();
         fs::create_dir_all(&path_dir_b).unwrap();
 
-        let bundled = exe_dir.join("mpv").join("mpv.exe");
-        let beside = exe_dir.join("mpv.exe");
-        let managed = local.join("tidal-desktop").join("mpv").join("mpv.exe");
-        let on_path = path_dir_b.join("mpv.exe");
+        let binary = mpv_binary_name();
+        let bundled = exe_dir.join("mpv").join(binary);
+        let beside = exe_dir.join(binary);
+        let managed = local.join("tidal-desktop").join("mpv").join(binary);
+        let on_path = path_dir_b.join(binary);
         let path_var = std::env::join_paths([&path_dir_a, &path_dir_b]).unwrap();
         let path_os = path_var.as_os_str();
 
@@ -468,7 +768,7 @@ mod tests {
             find_mpv_in(&exe_dir, Some(local.as_path()), Some(path_os)),
             Some(on_path.clone())
         );
-        // PATH vacío no debe resolver `mpv.exe` relativo al directorio actual.
+        // PATH vacío no debe resolver el binario relativo al directorio actual.
         assert_eq!(
             find_mpv_in(&exe_dir, Some(local.as_path()), Some(OsStr::new(""))),
             None
@@ -650,17 +950,32 @@ mod tests {
 
     #[tokio::test]
     async fn connect_pipe_times_out_when_pipe_absent() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        #[cfg(windows)]
         let pipe = format!(
-            r"\\.\pipe\tidal-desktop-inexistente-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            r"\\.\pipe\tidal-desktop-inexistente-{}-{nanos}",
+            std::process::id()
         );
+        #[cfg(unix)]
+        let pipe = {
+            let candidate =
+                std::env::temp_dir().join(format!("td-miss-{}-{nanos}.sock", std::process::id()));
+            if unix_path_len(&candidate) <= UNIX_SOCKET_PATH_LIMIT {
+                candidate.to_string_lossy().into_owned()
+            } else {
+                format!("/tmp/td-miss-{}-{nanos}.sock", std::process::id())
+            }
+        };
         let started = Instant::now();
         let result = connect_pipe(&pipe, Duration::from_millis(300)).await;
-        assert!(result.is_err(), "un pipe inexistente no debe conectar");
+        let error = result.expect_err("un endpoint inexistente no debe conectar");
+        assert!(
+            error.contains(&pipe),
+            "el error debe incluir el endpoint {pipe}: {error}"
+        );
         let elapsed = started.elapsed();
         assert!(
             elapsed >= Duration::from_millis(250),
@@ -696,9 +1011,165 @@ mod tests {
         .map(str::to_owned)
         .collect();
         assert_eq!(args, expected);
+        let default_endpoint = default_pipe_name();
+        #[cfg(windows)]
         assert_eq!(
-            default_pipe_name(),
+            default_endpoint,
             format!(r"\\.\pipe\tidal-desktop-mpv-{}", std::process::id())
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(default_endpoint, pipe_name_for(std::process::id()));
+            assert!(
+                default_endpoint.len() <= UNIX_SOCKET_PATH_LIMIT,
+                "el socket Unix debe entrar en sockaddr_un: {} bytes ({default_endpoint})",
+                default_endpoint.len()
+            );
+            let pid_text = std::process::id().to_string();
+            assert!(
+                default_endpoint.contains(pid_text.as_str()),
+                "el endpoint debe incluir el PID: {default_endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_choose_endpoint_prefers_xdg_and_shortens_long_paths() {
+        let xdg = Path::new("/run/user/1000");
+        let chosen = choose_unix_endpoint(4242, Some(xdg), Path::new("/tmp"), "deadbeef");
+        assert_eq!(
+            chosen.as_path(),
+            Path::new("/run/user/1000/tidal-desktop/mpv-4242.sock")
+        );
+        assert!(unix_path_len(&chosen) <= UNIX_SOCKET_PATH_LIMIT);
+
+        // Un XDG_RUNTIME_DIR demasiado largo cae al directorio temporal privado.
+        let long_xdg = format!("/run/user/{}", "x".repeat(120));
+        let chosen = choose_unix_endpoint(
+            4242,
+            Some(Path::new(long_xdg.as_str())),
+            Path::new("/tmp"),
+            "deadbeef",
+        );
+        assert_eq!(
+            chosen.as_path(),
+            Path::new("/tmp/tidal-desktop-mpv-4242-deadbeef/mpv.sock")
+        );
+        assert!(unix_path_len(&chosen) <= UNIX_SOCKET_PATH_LIMIT);
+
+        // Un TMPDIR largo (p. ej. macOS) usa el nombre corto alternativo.
+        let long_temp = format!("/var/folders/{}", "y".repeat(90));
+        let chosen = choose_unix_endpoint(
+            4242,
+            Some(Path::new(long_xdg.as_str())),
+            Path::new(long_temp.as_str()),
+            "deadbeef",
+        );
+        assert_eq!(
+            chosen,
+            Path::new(long_temp.as_str()).join("td-mpv-4242-deadbeef/s")
+        );
+        assert!(unix_path_len(&chosen) <= UNIX_SOCKET_PATH_LIMIT);
+        // Sin XDG_RUNTIME_DIR se usa temp_dir.
+        let chosen = choose_unix_endpoint(4242, None, Path::new("/tmp"), "deadbeef");
+        assert_eq!(
+            chosen.as_path(),
+            Path::new("/tmp/tidal-desktop-mpv-4242-deadbeef/mpv.sock")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_prepare_and_cleanup_ipc_endpoint_private_socket_dir() {
+        use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        // Path temporal único (sin depender de XDG_RUNTIME_DIR) y con PID
+        // ficticio alto para no chocar con el endpoint por defecto de los
+        // tests reales que corren en paralelo.
+        let endpoint = choose_unix_endpoint(987_654_321, None, &std::env::temp_dir(), "deadbeef")
+            .to_string_lossy()
+            .into_owned();
+        assert!(endpoint.len() <= UNIX_SOCKET_PATH_LIMIT, "{endpoint}");
+        let path = PathBuf::from(endpoint.as_str());
+        let parent = path.parent().unwrap().to_path_buf();
+        cleanup_ipc_endpoint(&endpoint);
+        assert!(!parent.exists());
+
+        prepare_ipc_endpoint(&endpoint).unwrap();
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "el directorio del socket debe ser privado 0700"
+        );
+
+        // Un socket viejo (simula un mpv caído) se elimina y permite re-bindear.
+        let stale = UnixListener::bind(&path).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        drop(stale);
+        prepare_ipc_endpoint(&endpoint).unwrap();
+        assert!(!path.exists(), "prepare debe borrar el socket viejo");
+        let fresh = UnixListener::bind(&path).unwrap();
+        drop(fresh);
+        assert!(path.exists());
+
+        cleanup_ipc_endpoint(&endpoint);
+        assert!(!path.exists(), "cleanup debe borrar el socket");
+        assert!(
+            !parent.exists(),
+            "cleanup debe retirar el directorio privado vacío"
+        );
+
+        // Nunca se borra un archivo común que no sea un socket.
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(&parent).unwrap();
+        std::fs::write(&path, b"no soy un socket").unwrap();
+        assert!(prepare_ipc_endpoint(&endpoint).is_err());
+        assert!(path.exists(), "prepare no debe borrar un archivo común");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_find_mpv_in_falls_back_to_standard_dirs_and_ignores_empty_path() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let exe_dir = root.join("exe");
+        let managed = root.join("managed");
+        let fallback = root.join("fallback");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&managed).unwrap();
+        fs::create_dir_all(&fallback).unwrap();
+        let fallback_str = fallback.to_str().unwrap().to_owned();
+        let fallbacks: Vec<&str> = vec![fallback_str.as_str()];
+
+        assert_eq!(
+            find_mpv_search_in(
+                Some(&exe_dir),
+                Some(&managed),
+                Some(OsStr::new("")),
+                &fallbacks
+            ),
+            None
+        );
+        let on_fallback = fallback.join("mpv");
+        touch(&on_fallback);
+        assert_eq!(
+            find_mpv_search_in(
+                Some(&exe_dir),
+                Some(&managed),
+                Some(OsStr::new("")),
+                &fallbacks
+            ),
+            Some(on_fallback)
         );
     }
 

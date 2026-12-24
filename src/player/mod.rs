@@ -1,6 +1,6 @@
 //! Reproductor de audio: worker dedicado que controla un proceso `mpv` por
-//! named pipe (JSON por línea) y sirve manifiestos HLS locales para FLAC
-//! multiparte.
+//! IPC local (named pipe en Windows, socket Unix en Linux/macOS; JSON por
+//! línea) y sirve manifiestos HLS locales para FLAC multiparte.
 //!
 //! El worker corre en su propio hilo con un runtime tokio propio. La UI sólo
 //! envía [`PlayerCmd`] por el canal de comandos y recibe [`PlayerEvent`] por el
@@ -456,15 +456,19 @@ async fn launch_session(
     shutdown_control: &ShutdownControl,
 ) -> Result<Session, LaunchError> {
     if mpv_path.as_os_str().is_empty() {
-        return Err(LaunchError::Message(
-            "no se encontró mpv; instalá mpv o colocá mpv.exe en la carpeta de la app".to_owned(),
-        ));
+        return Err(LaunchError::Message(format!(
+            "no se encontró mpv; instalá mpv o colocá {} en la carpeta de la app",
+            mpv::mpv_binary_name()
+        )));
     }
     if !mpv_path.is_file() {
         return Err(LaunchError::Message(format!(
             "no se encontró el ejecutable de mpv en {}",
             mpv_path.display()
         )));
+    }
+    if let Err(message) = mpv::prepare_ipc_endpoint(pipe_name) {
+        return Err(LaunchError::Message(message));
     }
 
     let mut command = Command::new(mpv_path);
@@ -478,6 +482,7 @@ async fn launch_session(
     command.creation_flags(CREATE_NO_WINDOW);
 
     let child = command.spawn().map_err(|err| {
+        mpv::cleanup_ipc_endpoint(pipe_name);
         LaunchError::Message(format!(
             "no se pudo iniciar mpv ({}): {err}",
             mpv_path.display()
@@ -1791,6 +1796,9 @@ impl Worker {
                 }
             }
         }
+        if self.unconfirmed_children.is_empty() {
+            mpv::cleanup_ipc_endpoint(&self.pipe_name);
+        }
         if let Some(manifests) = self.manifests.take()
             && let Err(err) = manifests.cleanup_checked()
         {
@@ -1830,6 +1838,39 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
+    fn vendor_mpv_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("vendor")
+            .join("mpv")
+            .join(mpv::mpv_binary_name())
+    }
+
+    /// Endpoint único y corto para tests que usan mpv real (varios tests
+    /// pueden correr en paralelo en el mismo proceso).
+    fn unique_test_endpoint(tag: &str) -> String {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        #[cfg(windows)]
+        {
+            format!(r"\\.\pipe\tidal-desktop-test-{tag}-{pid}-{n}")
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let candidates = [
+                std::env::temp_dir().join(format!("td-mpv-real-{tag}-{pid}-{n}")),
+                PathBuf::from("/tmp").join(format!("td-mpv-r-{tag}-{pid}-{n}")),
+            ];
+            let dir = candidates
+                .iter()
+                .find(|dir| dir.join("s").as_os_str().as_bytes().len() <= 100)
+                .cloned()
+                .unwrap_or_else(|| candidates[1].clone());
+            dir.join("s").to_string_lossy().into_owned()
+        }
+    }
+
     async fn wait_event(
         rx: &mut UnboundedReceiver<PlayerEvent>,
         timeout: Duration,
@@ -1850,7 +1891,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_with_missing_binary_emits_unavailable() {
         let cache = tempfile::tempdir().unwrap();
-        let missing = cache.path().join("no-existe").join("mpv.exe");
+        let missing = cache.path().join("no-existe").join(mpv::mpv_binary_name());
         let (handle, mut events) = spawn_player_with_mpv(
             missing,
             Duration::from_millis(200),
@@ -1871,7 +1912,13 @@ mod tests {
             matches!(event, PlayerEvent::Unavailable(_))
         })
         .await;
-        assert!(matches!(event, PlayerEvent::Unavailable(_)));
+        match &event {
+            PlayerEvent::Unavailable(message) => assert!(
+                message.contains(mpv::mpv_binary_name()),
+                "el mensaje debe nombrar el binario de la plataforma: {message}"
+            ),
+            other => panic!("se esperaba Unavailable, llegó {other:?}"),
+        }
         assert!(started.elapsed() < Duration::from_secs(2));
 
         // Un nuevo Play con mpv todavía ausente vuelve a informar Unavailable.
@@ -1917,10 +1964,7 @@ mod tests {
 
     #[tokio::test]
     async fn plays_local_wav_through_real_mpv_and_reports_started_then_ended() {
-        let mpv = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("vendor")
-            .join("mpv")
-            .join("mpv.exe");
+        let mpv = vendor_mpv_path();
         if !mpv.is_file() {
             eprintln!("omitiendo prueba con mpv real: no existe {}", mpv.display());
             return;
@@ -1978,14 +2022,16 @@ mod tests {
         let outcome = handle.shutdown_blocking(Duration::from_secs(3));
         assert_eq!(outcome, Ok(()));
         assert!(shutdown_started.elapsed() < Duration::from_secs(3));
+        #[cfg(unix)]
+        assert!(
+            !Path::new(&mpv::default_pipe_name()).exists(),
+            "el socket IPC por defecto debe limpiarse al apagar"
+        );
     }
 
     #[tokio::test]
     async fn plays_local_m3u_through_real_mpv_and_reports_started_then_ended() {
-        let mpv = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("vendor")
-            .join("mpv")
-            .join("mpv.exe");
+        let mpv = vendor_mpv_path();
         if !mpv.is_file() {
             eprintln!("omitiendo prueba con mpv real: no existe {}", mpv.display());
             return;
@@ -2000,16 +2046,10 @@ mod tests {
             format!("#EXTM3U\n#EXTINF:1,prueba\n{}\n", wav.display()),
         )
         .unwrap();
+        let m3u_endpoint = unique_test_endpoint("m3u");
         let (handle, mut events) = spawn_player_with_options(
             mpv,
-            format!(
-                r"\\.\pipe\tidal-desktop-m3u-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ),
+            m3u_endpoint.clone(),
             Duration::from_secs(8),
             cache.path().to_path_buf(),
             egui::Context::default(),
@@ -2057,20 +2097,33 @@ mod tests {
 
         let outcome = handle.shutdown_blocking(Duration::from_secs(3));
         assert_eq!(outcome, Ok(()));
+        #[cfg(unix)]
+        assert!(
+            !Path::new(&m3u_endpoint).exists(),
+            "el socket IPC único debe limpiarse al apagar"
+        );
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     mod fake_mpv {
         use super::*;
         use serde_json::json;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+        #[cfg(windows)]
         use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
+        #[cfg(windows)]
+        type FakeStream = NamedPipeServer;
+        #[cfg(unix)]
+        type FakeStream = tokio::net::UnixStream;
+
+        #[cfg(windows)]
         pub struct FakePipe {
             pub pipe: String,
             pub server: NamedPipeServer,
         }
 
+        #[cfg(windows)]
         impl FakePipe {
             pub fn new(tag: &str) -> Self {
                 Self::new_with_in_buffer(tag, 65_536)
@@ -2108,9 +2161,101 @@ mod tests {
             }
         }
 
+        /// Socket Unix falso. El listener se crea recién en `accept()` (así
+        /// `prepare_ipc_endpoint` del worker no lo confunde con un socket
+        /// viejo); el path mide <= 100 bytes para `sockaddr_un`.
+        #[cfg(unix)]
+        pub struct FakePipe {
+            pub pipe: String,
+            cleanup_dir: Option<PathBuf>,
+        }
+
+        #[cfg(unix)]
+        impl FakePipe {
+            pub fn new(tag: &str) -> Self {
+                Self::new_with_in_buffer(tag, 65_536)
+            }
+
+            /// En Unix no se puede achicar el buffer del socket sin FFI; se
+            /// ignora `in_buffer` y los tests de escritura bloqueada llenan el
+            /// buffer por defecto. El path se mantiene corto (<= 100 bytes).
+            pub fn new_with_in_buffer(tag: &str, _in_buffer: u32) -> Self {
+                use std::os::unix::ffi::OsStrExt;
+                use std::os::unix::fs::DirBuilderExt;
+
+                static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let pid = std::process::id();
+                let candidates = [
+                    std::env::temp_dir().join(format!("td-mpv-test-{tag}-{pid}-{n}-{nanos}")),
+                    PathBuf::from("/tmp").join(format!("td-mpv-t-{tag}-{pid}-{n}-{nanos}")),
+                ];
+                let dir = candidates
+                    .iter()
+                    .find(|dir| dir.join("s").as_os_str().as_bytes().len() <= 100)
+                    .cloned()
+                    .unwrap_or_else(|| candidates[1].clone());
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => panic!("crear directorio de socket falso: {err}"),
+                }
+                let pipe = dir.join("s").to_string_lossy().into_owned();
+                Self {
+                    pipe,
+                    cleanup_dir: Some(dir),
+                }
+            }
+
+            /// Listener en un path existente (para probar relanzamiento con el
+            /// mismo endpoint). El directorio lo administra el worker.
+            pub fn at_path(pipe: &str) -> Self {
+                Self {
+                    pipe: pipe.to_owned(),
+                    cleanup_dir: None,
+                }
+            }
+
+            pub async fn accept(self) -> FakeConn {
+                if let Some(parent) = Path::new(self.pipe.as_str()).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let listener =
+                    tokio::net::UnixListener::bind(self.pipe.as_str()).expect("crear socket falso");
+                let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                    .await
+                    .expect("timeout esperando conexión del worker")
+                    .expect("accept del socket falso");
+                drop(listener);
+                // Desenlazar el path apenas aceptado: la conexión establecida
+                // sigue viva y un relanzamiento ve el endpoint ausente/viejo.
+                let _ = std::fs::remove_file(self.pipe.as_str());
+                let (read_half, write_half) = tokio::io::split(stream);
+                FakeConn {
+                    reader: BufReader::new(read_half),
+                    writer: write_half,
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        impl Drop for FakePipe {
+            fn drop(&mut self) {
+                if let Some(dir) = &self.cleanup_dir {
+                    let _ = std::fs::remove_dir_all(dir.as_path());
+                }
+            }
+        }
+
         pub struct FakeConn {
-            pub reader: BufReader<ReadHalf<NamedPipeServer>>,
-            pub writer: WriteHalf<NamedPipeServer>,
+            pub reader: BufReader<ReadHalf<FakeStream>>,
+            pub writer: WriteHalf<FakeStream>,
         }
 
         impl FakeConn {
@@ -2255,10 +2400,33 @@ mod tests {
             }
         }
 
+        #[cfg(windows)]
         pub fn fake_child_exe() -> PathBuf {
             std::env::var_os("COMSPEC")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"))
+        }
+
+        /// Script ejecutable cacheado por proceso que ignora los argumentos de
+        /// mpv y queda vivo hasta que el worker lo mata. Evita re-ejecutar el
+        /// binario de tests recursivamente.
+        #[cfg(unix)]
+        pub fn fake_child_exe() -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::OnceLock;
+
+            static PATH: OnceLock<PathBuf> = OnceLock::new();
+            PATH.get_or_init(|| {
+                let path =
+                    std::env::temp_dir().join(format!("td-fake-mpv-{}.sh", std::process::id()));
+                std::fs::write(&path, "#!/bin/sh\nexec sleep 30\n")
+                    .expect("crear fake mpv de prueba");
+                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+                permissions.set_mode(0o755);
+                std::fs::set_permissions(&path, permissions).expect("chmod fake mpv de prueba");
+                path
+            })
+            .clone()
         }
 
         pub async fn read_poll_batch(
@@ -2341,27 +2509,45 @@ mod tests {
             (request_id, uri)
         }
 
-        /// Cliente de pipe desconectado desde el lado servidor: las escrituras
+        /// Cliente de IPC desconectado desde el lado servidor: las escrituras
         /// del worker fallan de inmediato (sesión obsoleta).
         pub async fn disconnected_writer(tag: &str) -> WriteHalf<PipeClient> {
-            let dead = FakePipe::new(tag);
-            let dead_pipe = dead.pipe.clone();
-            let server = dead.server;
-            let (client, ()) = tokio::join!(
-                mpv::connect_pipe(&dead_pipe, Duration::from_secs(1)),
-                async {
-                    server.connect().await.expect("connect del pipe muerto");
-                }
-            );
-            server.disconnect().expect("desconectar pipe muerto");
-            drop(server);
-            let client = client.expect("conectar pipe muerto");
-            let (read_half, write_half) = tokio::io::split(client);
-            drop(read_half);
-            write_half
+            #[cfg(windows)]
+            {
+                let dead = FakePipe::new(tag);
+                let dead_pipe = dead.pipe.clone();
+                let server = dead.server;
+                let (client, ()) = tokio::join!(
+                    mpv::connect_pipe(&dead_pipe, Duration::from_secs(1)),
+                    async {
+                        server.connect().await.expect("connect del pipe muerto");
+                    }
+                );
+                server.disconnect().expect("desconectar pipe muerto");
+                drop(server);
+                let client = client.expect("conectar pipe muerto");
+                let (read_half, write_half) = tokio::io::split(client);
+                drop(read_half);
+                write_half
+            }
+            #[cfg(unix)]
+            {
+                let dead = FakePipe::new(tag);
+                let dead_pipe = dead.pipe.clone();
+                let (client, conn) = tokio::join!(
+                    mpv::connect_pipe(&dead_pipe, Duration::from_secs(1)),
+                    dead.accept()
+                );
+                let client = client.expect("conectar socket muerto");
+                drop(conn);
+                let (read_half, write_half) = tokio::io::split(client);
+                drop(read_half);
+                write_half
+            }
         }
 
         /// Hijo de prueba que sigue vivo hasta que lo matan (ping por ~29 s).
+        #[cfg(windows)]
         pub fn spawn_sleeper_child() -> Child {
             let ping = std::env::var_os("SystemRoot")
                 .map(PathBuf::from)
@@ -2378,6 +2564,19 @@ mod tests {
             #[cfg(windows)]
             command.creation_flags(CREATE_NO_WINDOW);
             command.spawn().expect("spawn ping de prueba")
+        }
+
+        /// Hijo de prueba Unix que sigue vivo hasta que lo matan (~30 s).
+        #[cfg(unix)]
+        pub fn spawn_sleeper_child() -> Child {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command
+                .args(["-c", "sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            command.spawn().expect("spawn sleep de prueba")
         }
 
         fn walk_files(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -2439,10 +2638,10 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     use fake_mpv::*;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_round_trips_commands_and_polls_only_when_active_and_playing() {
         use serde_json::json;
@@ -2661,19 +2860,16 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_reports_eof_as_error_and_relaunches_on_next_play() {
-        use tokio::io::BufReader;
-        use tokio::net::windows::named_pipe::ServerOptions;
-
         let cache = tempfile::tempdir().unwrap();
         let fake = FakePipe::new("relaunch");
         let pipe = fake.pipe.clone();
         let (handle, mut events) = spawn_player_with_options(
             fake_child_exe(),
             pipe.clone(),
-            Duration::from_millis(800),
+            Duration::from_millis(1500),
             cache.path().to_path_buf(),
             egui::Context::default(),
         );
@@ -2730,26 +2926,48 @@ mod tests {
 
         // Otro Play con el pipe disponible relanza mpv y reconecta; el token
         // original del comando se conserva a través del relanzamiento.
-        let server2 = ServerOptions::new()
-            .create(&pipe)
-            .expect("crear segunda instancia del pipe");
-        handle
-            .cmds
-            .send(PlayerCmd::Play {
-                token: 77,
-                track_id: 3,
-                source: PlaySource::Local(PathBuf::from(r"C:\music\c.wav")),
-            })
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), server2.connect())
-            .await
-            .expect("timeout esperando reconexión")
-            .expect("connect de la segunda instancia");
-        let (read_half, write_half) = tokio::io::split(server2);
-        let mut conn2 = FakeConn {
-            reader: BufReader::new(read_half),
-            writer: write_half,
-        };
+        let mut conn2;
+        #[cfg(windows)]
+        {
+            use tokio::io::BufReader;
+            use tokio::net::windows::named_pipe::ServerOptions;
+            let server2 = ServerOptions::new()
+                .create(&pipe)
+                .expect("crear segunda instancia del pipe");
+            handle
+                .cmds
+                .send(PlayerCmd::Play {
+                    token: 77,
+                    track_id: 3,
+                    source: PlaySource::Local(PathBuf::from(r"C:\music\c.wav")),
+                })
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), server2.connect())
+                .await
+                .expect("timeout esperando reconexión")
+                .expect("connect de la segunda instancia");
+            let (read_half, write_half) = tokio::io::split(server2);
+            conn2 = FakeConn {
+                reader: BufReader::new(read_half),
+                writer: write_half,
+            };
+        }
+        #[cfg(unix)]
+        {
+            handle
+                .cmds
+                .send(PlayerCmd::Play {
+                    token: 77,
+                    track_id: 3,
+                    source: PlaySource::Local(PathBuf::from(r"C:\music\c.wav")),
+                })
+                .unwrap();
+            // El worker debe ejecutar `prepare_ipc_endpoint` (borra sockets
+            // viejos) antes de que exista el segundo listener; se crea apenas
+            // después y `connect_pipe` reintenta cada 100 ms.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            conn2 = FakePipe::at_path(&pipe).accept().await;
+        }
         let (_rid, uri) = read_play_commands(&mut conn2, Duration::from_secs(2)).await;
         assert_eq!(uri, r"C:\music\c.wav");
         conn2.send_event("file-loaded").await;
@@ -2769,7 +2987,7 @@ mod tests {
         assert!(shutdown_started.elapsed() < Duration::from_secs(3));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn shutdown_during_pipe_connect_is_acknowledged_promptly() {
         let cache = tempfile::tempdir().unwrap();
@@ -2880,7 +3098,7 @@ mod tests {
         assert!(handle.shutdown_control.is_requested());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     fn multipart_stream(urls: &[&str]) -> StreamInfo {
         use crate::api::models::{DeliveredQuality, StreamCodec, StreamTier};
         StreamInfo {
@@ -2891,30 +3109,73 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     fn multipart_source(prefix: &str) -> PlaySource {
         let a = format!("https://cdn.example/{prefix}a.flac");
         let b = format!("https://cdn.example/{prefix}b.flac");
         PlaySource::Stream(multipart_stream(&[a.as_str(), b.as_str()]))
     }
 
-    #[cfg(windows)]
-    fn lock_file_exclusively(path: &Path) -> std::fs::File {
-        use std::os::windows::fs::OpenOptionsExt;
-        // share_mode(0): sin FILE_SHARE_DELETE, el borrado falla mientras siga abierto.
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(path)
-            .expect("abrir archivo en exclusiva")
+    #[cfg(any(windows, unix))]
+    struct CleanupLock {
+        #[cfg(windows)]
+        _file: std::fs::File,
+        #[cfg(unix)]
+        dir: PathBuf,
+        #[cfg(unix)]
+        original_permissions: std::fs::Permissions,
     }
 
-    #[cfg(windows)]
+    #[cfg(unix)]
+    impl Drop for CleanupLock {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.dir, self.original_permissions.clone());
+        }
+    }
+
+    /// Impide borrar `path` hasta soltar el guard: en Windows mantiene el
+    /// archivo abierto sin `FILE_SHARE_DELETE`; en Unix quita el permiso de
+    /// escritura a la carpeta contenedora (restaurado en `Drop`).
+    #[cfg(any(windows, unix))]
+    fn lock_file_exclusively(path: &Path) -> CleanupLock {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // share_mode(0): sin FILE_SHARE_DELETE, el borrado falla mientras siga abierto.
+            CleanupLock {
+                _file: std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(path)
+                    .expect("abrir archivo en exclusiva"),
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = path
+                .parent()
+                .expect("el archivo bloqueado debe tener carpeta")
+                .to_path_buf();
+            let original_permissions = std::fs::metadata(&dir)
+                .expect("metadata de carpeta de manifiestos")
+                .permissions();
+            let mut locked = original_permissions.clone();
+            locked.set_mode(0o555);
+            std::fs::set_permissions(&dir, locked).expect("bloquear carpeta de manifiestos");
+            CleanupLock {
+                dir,
+                original_permissions,
+            }
+        }
+    }
+
+    #[cfg(any(windows, unix))]
     async fn manifest_status(uri: &str) -> reqwest::StatusCode {
         reqwest::get(uri).await.expect("GET manifiesto").status()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_maps_end_file_reasons_and_ignores_started_after_stop() {
         use serde_json::json;
@@ -3053,7 +3314,7 @@ mod tests {
         assert_eq!(outcome, Ok(()));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_reports_play_and_next_failures_from_command_replies() {
         let cache = tempfile::tempdir().unwrap();
@@ -3165,7 +3426,7 @@ mod tests {
         assert_eq!(outcome, Ok(()));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_retires_manifests_on_stop_eof_replace_and_failure() {
         use serde_json::json;
@@ -3409,7 +3670,7 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn shutdown_blocking_reports_manifest_cleanup_failure() {
         let cache = tempfile::tempdir().unwrap();
@@ -3438,7 +3699,8 @@ mod tests {
         let file_name = file.file_name().unwrap().to_string_lossy().into_owned();
         assert!(file.is_file());
 
-        // Bloquear el archivo impide el borrado en Windows.
+        // Bloquear el archivo/carpeta impide el borrado (Windows: handle sin
+        // FILE_SHARE_DELETE; Unix: carpeta sin permiso de escritura).
         let lock = lock_file_exclusively(&file);
         let result = handle.shutdown_blocking(Duration::from_secs(3));
         let message = result.expect_err("el apagado debe informar el error de limpieza");
@@ -3450,7 +3712,7 @@ mod tests {
         drop(lock);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn play_retries_once_after_stale_session_write_failure() {
         let cache = tempfile::tempdir().unwrap();
@@ -3486,13 +3748,14 @@ mod tests {
         });
         worker.active = true;
 
-        let keep_going = worker
-            .handle_cmd(PlayerCmd::Play {
+        let (keep_going, mut conn) = tokio::join!(
+            worker.handle_cmd(PlayerCmd::Play {
                 token: 0,
                 track_id: 1,
                 source: PlaySource::Local(PathBuf::from(r"C:\music\a.wav")),
-            })
-            .await;
+            }),
+            pipe.accept()
+        );
         assert!(keep_going);
         assert!(
             worker.session.is_some(),
@@ -3510,7 +3773,6 @@ mod tests {
 
         // El reintento llegó al pipe nuevo con un único Play (no se bombea IPC
         // en este test unitario: `handle_cmd` se llama directo sobre el Worker).
-        let mut conn = pipe.accept().await;
         let (_rid, uri) = read_play_commands(&mut conn, Duration::from_secs(2)).await;
         assert_eq!(uri, r"C:\music\a.wav");
 
@@ -3533,7 +3795,7 @@ mod tests {
         assert_eq!(worker.cleanup().await, Ok(()));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_ignores_stale_end_file_after_play_replacement() {
         let cache = tempfile::tempdir().unwrap();
@@ -3658,7 +3920,7 @@ mod tests {
         assert!(manifest_files_under(&cache_path).is_empty());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_reports_error_for_promoted_next_before_started() {
         let cache = tempfile::tempdir().unwrap();
@@ -3747,7 +4009,7 @@ mod tests {
         assert!(manifest_files_under(&cache_path).is_empty());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn play_rejection_keeps_queued_next_manifest() {
         let cache = tempfile::tempdir().unwrap();
@@ -3829,7 +4091,7 @@ mod tests {
         assert!(manifest_files_under(&cache_path).is_empty());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_ignores_stale_next_failure_after_newer_prefetch() {
         let cache = tempfile::tempdir().unwrap();
@@ -3955,7 +4217,7 @@ mod tests {
         assert_eq!(outcome, Ok(()));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_same_track_current_and_next_get_distinct_manifest_registrations() {
         let cache = tempfile::tempdir().unwrap();
@@ -4051,7 +4313,7 @@ mod tests {
         assert_eq!(outcome, Ok(()));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn clear_next_lingers_next_manifest_when_mpv_already_advanced() {
         use serde_json::json;
@@ -4218,7 +4480,7 @@ mod tests {
         assert!(manifest_files_under(&cache_path).is_empty());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn set_next_after_mpv_advanced_lingers_replaced_entry_and_promotes_it() {
         let cache = tempfile::tempdir().unwrap();
@@ -4357,7 +4619,7 @@ mod tests {
         assert_eq!(outcome, Ok(()));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn play_attempt_replies_are_matched_to_their_own_attempt() {
         let cache = tempfile::tempdir().unwrap();
@@ -4494,7 +4756,7 @@ mod tests {
         assert!(manifest_files_under(&cache_path).is_empty());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_ignores_delayed_file_loaded_of_superseded_entry() {
         let cache = tempfile::tempdir().unwrap();
@@ -4571,7 +4833,7 @@ mod tests {
         assert_eq!(outcome, Ok(()));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_ignores_stale_start_file_arriving_after_play_replacement() {
         let cache = tempfile::tempdir().unwrap();
@@ -4638,7 +4900,7 @@ mod tests {
         assert_eq!(outcome, Ok(()));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_keeps_stale_start_hint_across_another_play_replacement() {
         let cache = tempfile::tempdir().unwrap();
@@ -4746,7 +5008,7 @@ mod tests {
         assert_eq!(outcome, Ok(()));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_follows_redirect_of_current_entry_and_ignores_stale_redirect() {
         let cache = tempfile::tempdir().unwrap();
@@ -4813,7 +5075,7 @@ mod tests {
         assert_eq!(outcome, Ok(()));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn write_deadline_governs_success_and_expired_batch_never_succeeds() {
         let fake = FakePipe::new("write-deadline");
@@ -4847,7 +5109,7 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn play_canceled_by_shutdown_is_not_retried() {
         let cache = tempfile::tempdir().unwrap();
@@ -4889,7 +5151,7 @@ mod tests {
         assert_eq!(worker.cleanup().await, Ok(()));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn failed_startup_child_exit_is_retained_until_confirmed() {
         let cache = tempfile::tempdir().unwrap();
@@ -4947,7 +5209,7 @@ mod tests {
         assert!(worker.unconfirmed_children.is_empty());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_bounds_pipe_writes_on_shutdown() {
         let cache = tempfile::tempdir().unwrap();
@@ -4974,7 +5236,7 @@ mod tests {
         // confirme que una escritura quedó efectivamente pendiente (buffer lleno).
         let fill_started = Instant::now();
         while handle.shutdown_control.pending_writes() == 0 {
-            for _ in 0..64 {
+            for _ in 0..256 {
                 let _ = handle.cmds.send(PlayerCmd::SetVolume(50));
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -5002,7 +5264,7 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_times_out_blocked_pipe_write_and_reports_error() {
         let cache = tempfile::tempdir().unwrap();
@@ -5026,7 +5288,7 @@ mod tests {
         // Esperar (con hook) a que una escritura quede realmente pendiente.
         let fill_started = Instant::now();
         while handle.shutdown_control.pending_writes() == 0 {
-            for _ in 0..64 {
+            for _ in 0..256 {
                 let _ = handle.cmds.send(PlayerCmd::SetVolume(50));
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -5056,7 +5318,7 @@ mod tests {
         assert_eq!(outcome, Ok(()));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn unconfirmed_child_exit_is_carried_into_checked_shutdown() {
         let cache = tempfile::tempdir().unwrap();
@@ -5124,7 +5386,7 @@ mod tests {
         assert!(worker.unconfirmed_children.is_empty());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[tokio::test]
     async fn worker_echoes_originating_play_and_setnext_tokens_on_started() {
         let cache = tempfile::tempdir().unwrap();
