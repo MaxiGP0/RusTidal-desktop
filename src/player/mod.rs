@@ -321,10 +321,6 @@ pub(crate) fn spawn_player_with_options(
     let shutdown_control = Arc::new(ShutdownControl::default());
     let ack = Arc::clone(&shutdown);
     let shutdown_flag = Arc::clone(&shutdown_control);
-    // El endpoint se prepara una sola vez de forma sincrona antes de lanzar el
-    // worker: las pruebas Unix pueden crear su listener falso justo despues sin
-    // que el worker lo confunda con un socket viejo y lo borre.
-    let prepare_error = mpv::prepare_ipc_endpoint(&pipe_name).err();
     std::thread::Builder::new()
         .name("tidal-player-worker".to_owned())
         .spawn(move || {
@@ -338,7 +334,6 @@ pub(crate) fn spawn_player_with_options(
                 ctx,
                 ack,
                 shutdown_flag,
-                prepare_error,
             )
         })
         .expect("failed to spawn player worker thread");
@@ -363,7 +358,6 @@ fn worker_thread(
     ctx: egui::Context,
     ack: Arc<ShutdownAck>,
     shutdown_control: Arc<ShutdownControl>,
-    prepare_error: Option<String>,
 ) {
     // Se declara antes que `runtime` para publicar el resultado recién cuando
     // el runtime ya se apagó (limpieza completa).
@@ -391,7 +385,6 @@ fn worker_thread(
             event_tx,
             ctx,
             shutdown_control,
-            prepare_error,
         );
         worker.run(cmd_rx).await
     });
@@ -473,6 +466,12 @@ async fn launch_session(
             "no se encontró el ejecutable de mpv en {}",
             mpv_path.display()
         )));
+    }
+    // Preparar/validar el endpoint en cada intento real de lanzamiento: si una
+    // sesion previa limpio el directorio privado (o fallo el lanzamiento), el
+    // siguiente Play debe recrearlo y revalidar permisos/propietario.
+    if let Err(message) = mpv::prepare_ipc_endpoint(pipe_name) {
+        return Err(LaunchError::Message(message));
     }
 
     let mut command = Command::new(mpv_path);
@@ -733,8 +732,6 @@ struct Worker {
     unconfirmed_children: Vec<UnconfirmedChild>,
     /// Bandera de apagado compartida (y hook de escrituras pendientes en tests).
     shutdown_control: Arc<ShutdownControl>,
-    /// Error al preparar el endpoint IPC, calculado una vez al crear el worker.
-    endpoint_prepare_error: Option<String>,
     /// Hook de test: hace fallar una única confirmación de salida de hijo.
     #[cfg(test)]
     fail_next_termination: AtomicBool,
@@ -753,7 +750,6 @@ impl Worker {
         event_tx: UnboundedSender<PlayerEvent>,
         ctx: egui::Context,
         shutdown_control: Arc<ShutdownControl>,
-        endpoint_prepare_error: Option<String>,
     ) -> Self {
         let manifests = match ManifestServer::start(cache_dir) {
             Ok(server) => Some(server),
@@ -788,7 +784,6 @@ impl Worker {
             stale_entries: HashSet::new(),
             unconfirmed_children: Vec::new(),
             shutdown_control,
-            endpoint_prepare_error,
             #[cfg(test)]
             fail_next_termination: AtomicBool::new(false),
             #[cfg(test)]
@@ -1481,9 +1476,6 @@ impl Worker {
     async fn ensure_session(&mut self) -> Result<(), String> {
         if self.session.is_some() {
             return Ok(());
-        }
-        if let Some(message) = &self.endpoint_prepare_error {
-            return Err(message.clone());
         }
         #[cfg(test)]
         {
@@ -2458,13 +2450,33 @@ mod tests {
         /// binario de tests recursivamente.
         #[cfg(unix)]
         pub fn fake_child_exe() -> PathBuf {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
             use std::sync::OnceLock;
 
             static PATH: OnceLock<PathBuf> = OnceLock::new();
+            static DIR: OnceLock<PathBuf> = OnceLock::new();
+            extern "C" fn cleanup_dir() {
+                if let Some(dir) = DIR.get() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
             PATH.get_or_init(|| {
-                let path =
-                    std::env::temp_dir().join(format!("td-fake-mpv-{}.sh", std::process::id()));
+                let dir = std::env::temp_dir().join(format!(
+                    "td-fake-mpv-{}-{:08x}",
+                    std::process::id(),
+                    rand::random::<u32>()
+                ));
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder
+                    .create(&dir)
+                    .expect("crear directorio fake mpv de prueba");
+                let _ = DIR.set(dir.clone());
+                if unsafe { libc::atexit(cleanup_dir) } != 0 {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    panic!("registrar cleanup de fake mpv de prueba");
+                }
+                let path = dir.join("mpv");
                 std::fs::write(&path, "#!/bin/sh\nexec sleep 30\n")
                     .expect("crear fake mpv de prueba");
                 let mut permissions = std::fs::metadata(&path).unwrap().permissions();
@@ -3774,7 +3786,6 @@ mod tests {
             event_tx,
             egui::Context::default(),
             Arc::new(ShutdownControl::default()),
-            None,
         );
 
         // Sesión obsoleta: el pipe fue desconectado del lado servidor, pero el
@@ -5172,7 +5183,6 @@ mod tests {
             event_tx,
             egui::Context::default(),
             Arc::clone(&control),
-            None,
         );
 
         // Apagado ya pedido: el Play lanza mpv, su escritura se cancela en el
@@ -5215,7 +5225,6 @@ mod tests {
             event_tx,
             egui::Context::default(),
             Arc::new(ShutdownControl::default()),
-            None,
         );
 
         // 1) Fallo de conexión en `launch_session`: el hijo lanzado se termina
@@ -5382,7 +5391,6 @@ mod tests {
             event_tx,
             egui::Context::default(),
             Arc::new(ShutdownControl::default()),
-            None,
         );
         let (_ipc_tx, ipc_rx) = unbounded_channel();
 

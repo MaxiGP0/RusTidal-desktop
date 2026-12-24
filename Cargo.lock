@@ -4286,6 +4286,7 @@ dependencies = [
  "egui_extras",
  "futures",
  "image",
+ "libc",
  "lofty",
  "open",
  "rand 0.8.8",
