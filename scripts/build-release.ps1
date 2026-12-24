@@ -4,7 +4,7 @@
     Builds the release binary and assembles the distributable dist\tidal-desktop\ folder.
 .DESCRIPTION
     Steps:
-      1. Verifies required repository files (Cargo.toml, README.md, LICENSE,
+      1. Verifies required repository files (Cargo.toml, README.md, README.es.md, LICENSE,
          THIRD_PARTY_NOTICES.md, THIRD_PARTY_LICENSES.txt, assets\fonts\OFL.txt,
          assets\licenses\mpv-Copyright.txt, GPL-2.0.txt, LGPL-2.1.txt and
          vendor\mpv\mpv.exe), rejecting a missing vendor mpv with fetch instructions.
@@ -149,6 +149,7 @@ function Assert-ReleaseTree {
         'mpv\mpv.exe',
         'mpv\VERSION.txt',
         'README.md',
+        'README.es.md',
         'LICENSE',
         'THIRD_PARTY_NOTICES.md',
         'THIRD_PARTY_LICENSES.txt',
@@ -394,6 +395,7 @@ try {
 Write-Step 'Checking required source files'
 Assert-RequiredFile (Join-Path $RepoRootFull 'Cargo.toml')
 Assert-RequiredFile (Join-Path $RepoRootFull 'README.md')
+Assert-RequiredFile (Join-Path $RepoRootFull 'README.es.md')
 Assert-RequiredFile (Join-Path $RepoRootFull 'LICENSE')
 Assert-RequiredFile (Join-Path $RepoRootFull 'THIRD_PARTY_NOTICES.md')
 Assert-RequiredFile $ThirdPartyLicenses
@@ -531,6 +533,7 @@ try {
         @{ Source = $releaseExe; Destination = (Join-Path $stagingDir 'tidal-desktop.exe') },
         @{ Source = $VendorMpv; Destination = (Join-Path $stagingMpv 'mpv.exe') },
         @{ Source = (Join-Path $RepoRootFull 'README.md'); Destination = (Join-Path $stagingDir 'README.md') },
+        @{ Source = (Join-Path $RepoRootFull 'README.es.md'); Destination = (Join-Path $stagingDir 'README.es.md') },
         @{ Source = (Join-Path $RepoRootFull 'LICENSE'); Destination = (Join-Path $stagingDir 'LICENSE') },
         @{ Source = (Join-Path $RepoRootFull 'THIRD_PARTY_NOTICES.md'); Destination = (Join-Path $stagingDir 'THIRD_PARTY_NOTICES.md') },
         @{ Source = $ThirdPartyLicenses; Destination = (Join-Path $stagingDir 'THIRD_PARTY_LICENSES.txt') },
@@ -570,7 +573,7 @@ try {
     )
     # Optional provenance sidecar written by fetch-mpv.ps1. It is accepted only
     # when its version/header matches the STAGED binary; the sidecar itself is
-    # never copied into dist (the 11-file layout is unchanged).
+    # never copied into dist (the 12-file layout is unchanged).
     $provenance = Read-MpvProvenance -Path $VendorProvenance
     $provenanceAccepted = $false
     if ($null -ne $provenance) {
