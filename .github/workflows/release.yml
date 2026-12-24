@@ -87,13 +87,10 @@ jobs:
       - name: Build installer
         run: powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version $env:RELEASE_VERSION
 
-      - name: Install Python cryptography
-        run: python -m pip install --disable-pip-version-check --quiet cryptography
-
       - name: Build and sign update manifest
         env:
           UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
-        run: python scripts\sign-release-manifest.py --installer "dist\RusTidal-Setup-$($env:RELEASE_VERSION).exe" --version "$env:RELEASE_VERSION" --tag "$env:RELEASE_TAG" --out-dir "dist\release-assets"
+        run: cargo run --release --locked --bin sign_release_manifest -- --installer "dist\RusTidal-Setup-$($env:RELEASE_VERSION).exe" --version "$env:RELEASE_VERSION" --tag "$env:RELEASE_TAG" --out-dir "dist\release-assets"
 
       - name: Smoke-test installer silently
         shell: pwsh

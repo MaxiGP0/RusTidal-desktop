@@ -274,6 +274,7 @@ pub struct Strings {
     pub settings_updates: &'static str,
     pub settings_auto_update: &'static str,
     pub settings_updates_note: &'static str,
+    pub settings_updates_save_failed: &'static str,
     pub updater_check: &'static str,
     pub updater_open_releases: &'static str,
     pub updater_restart_install: &'static str,
@@ -584,6 +585,7 @@ pub static STRINGS_ES: Strings = Strings {
     settings_updates: "Actualizaciones",
     settings_auto_update: "Buscar actualizaciones automáticamente",
     settings_updates_note: "Si está activado, la app busca actualizaciones al iniciar; en la versión instalada para Windows descarga una versión nueva y cierra la app para instalarla automáticamente. Las builds portables, Linux y macOS sólo abren la página de versiones.",
+    settings_updates_save_failed: "No se pudo guardar la preferencia de actualizaciones.",
     updater_check: "Buscar actualizaciones",
     updater_open_releases: "Abrir página de versiones",
     updater_restart_install: "Reiniciar e instalar",
@@ -857,6 +859,7 @@ pub static STRINGS_EN: Strings = Strings {
     settings_updates: "Updates",
     settings_auto_update: "Check for updates automatically",
     settings_updates_note: "When enabled, the app checks for updates on startup; in the installed Windows build it downloads a newer version and closes the app to install it automatically. Portable, Linux and macOS builds only open the releases page.",
+    settings_updates_save_failed: "Could not save the updates preference.",
     updater_check: "Check for updates",
     updater_open_releases: "Open releases page",
     updater_restart_install: "Restart and install",
@@ -1163,6 +1166,7 @@ mod tests {
             settings_updates,
             settings_auto_update,
             settings_updates_note,
+            settings_updates_save_failed,
             updater_check,
             updater_open_releases,
             updater_restart_install,
@@ -1447,6 +1451,7 @@ mod tests {
             ("settings_updates", settings_updates),
             ("settings_auto_update", settings_auto_update),
             ("settings_updates_note", settings_updates_note),
+            ("settings_updates_save_failed", settings_updates_save_failed),
             ("updater_check", updater_check),
             ("updater_open_releases", updater_open_releases),
             ("updater_restart_install", updater_restart_install),
@@ -1473,7 +1478,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 270, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 271, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

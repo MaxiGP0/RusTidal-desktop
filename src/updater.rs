@@ -710,6 +710,14 @@ fn sweep_updates_dir(updates_dir: &Path, keep: Option<&str>) {
     }
 }
 
+/// Refreshes a cache-hit installer's modification time so another instance's
+/// age-based startup sweep does not immediately prune a recently verified file.
+fn refresh_installer_retention(path: &Path) {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+}
+
 fn is_valid_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -820,6 +828,7 @@ async fn download_installer(
     // keep it (our .part is removed by the guard) instead of replacing a file
     // that instance may be about to launch.
     if verify_installer_file(&target, info.installer_size, &info.installer_sha256).is_ok() {
+        refresh_installer_retention(&target);
         return Ok(target);
     }
     // Windows rename fails if the destination exists; remove any stale/invalid copy.
@@ -828,6 +837,7 @@ async fn download_installer(
         // Another instance may have won the same rename race with an identical
         // verified installer; accept it and let the guard drop our `.part`.
         if verify_installer_file(&target, info.installer_size, &info.installer_sha256).is_ok() {
+            refresh_installer_retention(&target);
             return Ok(target);
         }
         return Err(UpdaterError::Io);
@@ -1837,5 +1847,18 @@ mod tests {
                 .exists()
         );
         handle.shutdown();
+    }
+
+    #[test]
+    fn cache_hit_retention_refreshes_modified_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("RusTidal-Setup-0.2.0.exe");
+        std::fs::write(&path, b"installer").unwrap();
+        set_age(&path, OLD_INSTALLER_MAX_AGE + Duration::from_secs(60));
+        refresh_installer_retention(&path);
+        let age = std::time::SystemTime::now()
+            .duration_since(std::fs::metadata(&path).unwrap().modified().unwrap())
+            .unwrap_or(Duration::ZERO);
+        assert!(age < Duration::from_secs(60), "age={age:?}");
     }
 }

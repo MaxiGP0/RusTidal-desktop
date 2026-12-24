@@ -467,6 +467,9 @@ pub struct DownloadsUiState {
     /// `track_id -> (title, state)` for queued/in-flight and recent terminal
     /// (failed/cancelled) jobs. Completed/removed tracks are dropped.
     pub jobs: BTreeMap<u64, (String, DownloadJobState)>,
+    /// Short grace window after a successful enqueue command so an automatic
+    /// update cannot close the app before the worker reports the queued job.
+    pub enqueue_guard_until: Option<Instant>,
     /// `Some` after `App::new` spawns the worker; cleared on fatal worker error.
     pub handle: Option<DownloadHandle>,
     /// Filter text of the Downloads view's «Descargadas» list.
@@ -2109,6 +2112,23 @@ impl App {
         false
     }
 
+    /// True while download work exists that an exit would abort (queued,
+    /// resolving, downloading, tagging, or just enqueued to the worker).
+    fn has_active_download_work(&self) -> bool {
+        self.downloads
+            .enqueue_guard_until
+            .is_some_and(|until| Instant::now() < until)
+            || self.downloads.jobs.values().any(|(_, state)| {
+                matches!(
+                    state,
+                    DownloadJobState::Queued
+                        | DownloadJobState::Resolving
+                        | DownloadJobState::Downloading { .. }
+                        | DownloadJobState::Tagging
+                )
+            })
+    }
+
     /// Enqueues `tracks` for download in the worker (`album_id` labels the
     /// collection for tracks whose metadata lacks an album id). Signed-out
     /// profiles get the localized login-required toast; an unavailable worker
@@ -2138,7 +2158,10 @@ impl App {
             }
         };
         match result {
-            Ok(()) => self.toast(ToastLevel::Info, strings.toast_download_started),
+            Ok(()) => {
+                self.downloads.enqueue_guard_until = Some(Instant::now() + Duration::from_secs(15));
+                self.toast(ToastLevel::Info, strings.toast_download_started);
+            }
             Err(_) => {
                 self.downloads.unavailable = true;
                 self.downloads.handle = None;
@@ -6525,19 +6548,38 @@ impl App {
     // Installer auto-updater
     // -----------------------------------------------------------------
 
-    /// Persists the automatic update-check preference.
+    /// Persists the automatic update-check preference. Enabling is accepted
+    /// only after removing the sidecar opt-out marker succeeded; otherwise the
+    /// preference stays disabled (consistent with `load_config`).
     pub fn set_auto_update(&mut self, enabled: bool) {
         if self.config.prefs.auto_update == enabled {
             return;
         }
-        self.config.prefs.auto_update = enabled;
-        if let Err(err) = crate::config::set_updates_opt_out_marker(&self.paths, !enabled) {
-            tracing::warn!(
-                reason = %err,
-                "no se pudo actualizar el marcador de autoactualización"
-            );
-        }
-        if !enabled {
+        if enabled {
+            if let Err(err) = crate::config::set_updates_opt_out_marker(&self.paths, false) {
+                tracing::warn!(
+                    reason = %err,
+                    "no se pudo quitar el marcador de autoactualización"
+                );
+                let message = i18n::strings(self.lang)
+                    .settings_updates_save_failed
+                    .to_owned();
+                self.toast(ToastLevel::Error, message);
+                return;
+            }
+            self.config.prefs.auto_update = true;
+        } else {
+            if let Err(err) = crate::config::set_updates_opt_out_marker(&self.paths, true) {
+                tracing::warn!(
+                    reason = %err,
+                    "no se pudo crear el marcador de autoactualización"
+                );
+                let message = i18n::strings(self.lang)
+                    .settings_updates_save_failed
+                    .to_owned();
+                self.toast(ToastLevel::Error, message);
+            }
+            self.config.prefs.auto_update = false;
             self.updater.pending_auto_close = false;
             if self.updater.launch_on_exit && !self.updater.armed_manually {
                 self.updater.launch_on_exit = false;
@@ -6656,6 +6698,31 @@ impl App {
             return;
         }
         self.updater.pending_auto_close = false;
+        if self.has_active_download_work()
+            && !self.updater.armed_manually
+            && self.updater.launch_on_exit
+        {
+            // A download started in the same frame (or is already active):
+            // do not close automatically and abort it. Keep the verified
+            // update as a manual "Restart and install" offer instead.
+            self.updater.launch_on_exit = false;
+            let version = if let Some(ready) = self.updater.ready.as_mut() {
+                ready.auto_install = false;
+                Some(ready.version.clone())
+            } else {
+                None
+            };
+            if let UpdaterStatus::Ready { auto_install, .. } = &mut self.updater.status {
+                *auto_install = false;
+            }
+            if let Some(version) = version {
+                let message = i18n::strings(self.lang)
+                    .updater_status_ready
+                    .replace("{version}", &version);
+                self.toast(ToastLevel::Success, message);
+            }
+            return;
+        }
         if self.updater.launch_on_exit
             && !self.updater.armed_manually
             && self.config.prefs.auto_update
@@ -6769,7 +6836,9 @@ impl App {
                 // The automatic close/install only applies while the preference
                 // is still enabled; turning it off mid-download turns a Ready
                 // result into the manual "Restart and install" flow.
-                let auto_install = auto_install && self.config.prefs.auto_update;
+                let auto_install = auto_install
+                    && self.config.prefs.auto_update
+                    && !self.has_active_download_work();
                 let already_auto_armed = self.updater.launch_on_exit
                     && !self.updater.armed_manually
                     && self.updater.auto_close_issued;
@@ -6847,7 +6916,25 @@ impl App {
 
     /// Launches the verified installer at most once, after graceful shutdown
     /// finished worker cleanup, config flush and session save.
-    fn launch_pending_installer(&mut self) {
+    fn launch_pending_installer(&mut self, work_preserved: bool, had_active_downloads: bool) {
+        // Never hand off to the installer unless configuration/session writes
+        // were preserved, and never auto-install while downloads were active.
+        if !work_preserved {
+            tracing::error!(
+                "no se lanza el instalador de actualización: no se confirmó el guardado de configuración/sesión"
+            );
+            self.updater.launch_on_exit = false;
+            self.updater.pending_auto_close = false;
+            return;
+        }
+        if had_active_downloads && !self.updater.armed_manually {
+            tracing::warn!(
+                "no se lanza la actualización automática: había descargas activas al salir"
+            );
+            self.updater.launch_on_exit = false;
+            self.updater.pending_auto_close = false;
+            return;
+        }
         // An automatic launch only stays valid while the preference is enabled;
         // a manual "Restart and install" remains valid regardless of the toggle.
         if !self.updater.armed_manually && !self.config.prefs.auto_update {
@@ -7995,19 +8082,27 @@ impl App {
     /// is still the captured one: if a queued response advances the queue
     /// during shutdown, the new entry is saved with its own `session_position()`
     /// (including any pending `resume_at`).
-    fn save_session_on_exit(&mut self, deadline: Instant, frozen_exit: Option<FrozenExitPosition>) {
+    /// Saves the owner-checked session snapshot on exit. Returns `true` when no
+    /// session write remains pending (including deliberate skips for another
+    /// owner/snapshot), and `false` when a lock-busy/IO error left the session
+    /// unsaved so an update installer must not be handed off.
+    fn save_session_on_exit(
+        &mut self,
+        deadline: Instant,
+        frozen_exit: Option<FrozenExitPosition>,
+    ) -> bool {
         if !self.session_dirty && !self.session_empty_save_pending {
-            return;
+            return true;
         }
         let Some(owner) = session_owner(&self.config) else {
             self.session_dirty = false;
             self.session_empty_save_pending = false;
-            return;
+            return true;
         };
         let empty = self.queue.is_empty() && self.playback.track.is_none();
         if empty && !self.session_empty_save_pending {
             self.session_dirty = false;
-            return;
+            return true;
         }
         let current_track_id = self.current_playback_track_id();
         let position_secs = if empty {
@@ -8027,15 +8122,17 @@ impl App {
             position_secs,
             owner_user_id: Some(owner),
         };
-        match session::save_session_until(&self.paths, &session, deadline) {
+        let saved = match session::save_session_until(&self.paths, &session, deadline) {
             Ok(session::SaveOutcome::Saved) => {
                 self.session_dirty = false;
                 self.session_empty_save_pending = false;
+                true
             }
             Ok(session::SaveOutcome::SkippedOwnerMismatch) => {
                 tracing::info!(
                     "session.json no se guarda al salir: config.json en disco pertenece a otra cuenta"
                 );
+                true
             }
             Ok(session::SaveOutcome::SkippedForeignSnapshot) => {
                 tracing::info!(
@@ -8043,15 +8140,19 @@ impl App {
                 );
                 self.session_dirty = false;
                 self.session_empty_save_pending = false;
+                true
             }
             Ok(session::SaveOutcome::SkippedBusy) => {
                 tracing::warn!("session.lock ocupado al salir; sesión sin guardar");
+                false
             }
             Err(err) => {
                 tracing::error!(reason = %err, "no se pudo guardar la sesión al salir");
+                false
             }
-        }
+        };
         self.last_session_save = Instant::now();
+        saved
     }
 
     /// Time until the next session autosave wakeup, or `None` when there is
@@ -10047,6 +10148,7 @@ impl App {
         // Stop the updater worker non-blockingly (cancels any in-flight check
         // or download; a verified installer already armed stays pending).
         self.shutdown_updater();
+        let had_active_downloads = self.has_active_download_work();
         // Stop the download worker: aborts active transfers, removes its
         // own `.part` files and releases the profile ownership lock.
         self.shutdown_download_worker(self.shutdown_timeout);
@@ -10065,7 +10167,6 @@ impl App {
                 "el worker de API no confirmó el cierre; puede faltar una renovación de sesión"
             );
         }
-        let mut reported_error = false;
         for _ in 0..8 {
             while let Ok(ev) = self.api_rx.try_recv() {
                 self.handle_api_event(ev);
@@ -10077,31 +10178,39 @@ impl App {
             let flush_result = self.config_writer.flush_until(deadline);
             self.poll_persistence();
             self.poll_login_persistence();
+            let flush_ok = flush_result.is_ok();
             if let Err(err) = flush_result {
                 tracing::error!(reason = %err, "no se pudo persistir la configuración al salir");
-                reported_error = true;
             }
             let login_done = self
                 .pending_login_save
                 .as_ref()
                 .is_none_or(|pending| pending.committed.is_some() && pending.ack.is_none());
             if self.session_write.is_none() && !self.session_write_dirty && login_done {
-                self.save_session_on_exit(deadline, Some(frozen_exit));
-                self.launch_pending_installer();
+                let session_ok = self.save_session_on_exit(deadline, Some(frozen_exit));
+                self.launch_pending_installer(flush_ok && session_ok, had_active_downloads);
                 return;
             }
             if std::time::Instant::now() >= deadline {
                 break;
             }
         }
-        if !reported_error && let Err(err) = self.config_writer.flush_until(deadline) {
+        let final_flush = self.config_writer.flush_until(deadline);
+        if let Err(err) = &final_flush {
             tracing::error!(reason = %err, "no se pudo persistir la configuración al salir");
         }
         // Drain any acknowledgement that landed just before the deadline.
         self.poll_persistence();
         self.poll_login_persistence();
-        self.save_session_on_exit(deadline, Some(frozen_exit));
-        self.launch_pending_installer();
+        let login_done = self
+            .pending_login_save
+            .as_ref()
+            .is_none_or(|pending| pending.committed.is_some() && pending.ack.is_none());
+        let session_ok = self.save_session_on_exit(deadline, Some(frozen_exit));
+        self.launch_pending_installer(
+            final_flush.is_ok() && login_done && session_ok,
+            had_active_downloads,
+        );
     }
 }
 
@@ -32442,5 +32551,176 @@ mod tests {
         assert!(app.updater.handle.is_none());
         assert!(app.updater.rx.is_none());
         assert!(app.toasts.items.is_empty());
+    }
+
+    #[test]
+    fn enabling_auto_update_keeps_disabled_when_marker_removal_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        app.set_auto_update(false);
+        app.flush_config().unwrap();
+        assert!(!app.config.prefs.auto_update);
+        let marker = app.paths.updates_disabled_file();
+        assert!(marker.is_file());
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::write(marker.join("busy"), b"x").unwrap();
+
+        app.set_auto_update(true);
+        assert!(
+            !app.config.prefs.auto_update,
+            "si no se puede quitar el marcador, la preferencia debe seguir desactivada"
+        );
+        assert_eq!(
+            app.toasts
+                .items
+                .last()
+                .map(|toast| (toast.level, toast.text.as_str())),
+            Some((
+                ToastLevel::Error,
+                i18n::strings(app.lang).settings_updates_save_failed
+            ))
+        );
+        assert!(marker.is_dir());
+    }
+
+    #[test]
+    fn active_downloads_disable_automatic_update_close_and_install() {
+        // Active download already present when automatic Ready arrives.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        let installer = dir
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        app.downloads.jobs.insert(
+            7,
+            (
+                "Downloading".to_owned(),
+                DownloadJobState::Downloading {
+                    received: 1,
+                    total: Some(10),
+                },
+            ),
+        );
+        up_events
+            .send(test_ready_event("0.2.0", &installer, true))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(!app.updater.launch_on_exit);
+        assert!(!app.updater.pending_auto_close);
+        assert_eq!(
+            app.updater.ready.as_ref().map(|r| r.auto_install),
+            Some(false)
+        );
+        assert!(matches!(
+            app.updater.status,
+            UpdaterStatus::Ready {
+                auto_install: false,
+                ..
+            }
+        ));
+        let commands = run_pass(&ctx, egui::RawInput::default(), |ui| {
+            app.flush_pending_auto_close(ui.ctx());
+        });
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+        app.graceful_shutdown();
+        assert!(app.updater.test_spawned_installers.is_empty());
+
+        // Download started in the same frame before the deferred close flushes.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _cmds2, _tx2) = test_app_parts(&dir2, Config::default());
+        let (_up_cmds2, up_events2) = install_fake_updater(&mut app2);
+        let ctx2 = egui::Context::default();
+        let installer2 = dir2
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events2
+            .send(test_ready_event("0.2.0", &installer2, true))
+            .unwrap();
+        app2.poll_updater_events(&ctx2);
+        assert!(app2.updater.pending_auto_close);
+        app2.downloads.enqueue_guard_until = Some(Instant::now() + Duration::from_secs(15));
+        let commands = run_pass(&ctx2, egui::RawInput::default(), |ui| {
+            app2.flush_pending_auto_close(ui.ctx());
+        });
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+        assert!(!app2.updater.launch_on_exit);
+        assert!(!app2.updater.pending_auto_close);
+        assert_eq!(
+            app2.updater.ready.as_ref().map(|r| r.auto_install),
+            Some(false)
+        );
+        assert!(matches!(
+            app2.updater.status,
+            UpdaterStatus::Ready {
+                auto_install: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn installer_handoff_requires_preserved_work_and_blocks_auto_with_active_downloads() {
+        // Unpreserved work blocks even an armed automatic update.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        let installer = dir
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events
+            .send(test_ready_event("0.2.0", &installer, true))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(app.updater.launch_on_exit);
+        app.launch_pending_installer(false, false);
+        assert!(app.updater.test_spawned_installers.is_empty());
+        assert!(!app.updater.launch_on_exit);
+
+        // Active downloads block the automatic handoff even if work was flushed.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _cmds2, _tx2) = test_app_parts(&dir2, Config::default());
+        let (_up_cmds2, up_events2) = install_fake_updater(&mut app2);
+        let ctx2 = egui::Context::default();
+        let installer2 = dir2
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events2
+            .send(test_ready_event("0.2.0", &installer2, true))
+            .unwrap();
+        app2.poll_updater_events(&ctx2);
+        app2.launch_pending_installer(true, true);
+        assert!(app2.updater.test_spawned_installers.is_empty());
+
+        // The explicit manual "Restart and install" path still installs when
+        // work was preserved, even if downloads were active at shutdown.
+        let dir3 = tempfile::tempdir().unwrap();
+        let (mut app3, _cmds3, _tx3) = test_app_parts(&dir3, Config::default());
+        let (_up_cmds3, up_events3) = install_fake_updater(&mut app3);
+        let ctx3 = egui::Context::default();
+        let installer3 = dir3
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events3
+            .send(test_ready_event("0.2.0", &installer3, false))
+            .unwrap();
+        app3.poll_updater_events(&ctx3);
+        app3.restart_to_install_update(&ctx3);
+        assert!(app3.updater.armed_manually);
+        app3.launch_pending_installer(true, true);
+        assert_eq!(app3.updater.test_spawned_installers, vec![installer3]);
     }
 }
