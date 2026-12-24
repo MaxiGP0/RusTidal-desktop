@@ -162,13 +162,16 @@ fn choose_unix_endpoint(
             .join(format!("tidal-desktop-mpv-{pid}-{token}"))
             .join("mpv.sock"),
         temp_dir.join(format!("td-mpv-{pid}-{token}")).join("s"),
+        PathBuf::from("/tmp")
+            .join(format!("td-mpv-{pid}-{token}"))
+            .join("s"),
     ];
     for candidate in &candidates {
         if unix_path_len(candidate) <= UNIX_SOCKET_PATH_LIMIT {
             return candidate.clone();
         }
     }
-    candidates[1].clone()
+    candidates[2].clone()
 }
 
 #[cfg(unix)]
@@ -786,6 +789,13 @@ mod tests {
             Some(beside.clone())
         );
 
+        #[cfg(unix)]
+        {
+            // En Unix `<exe_dir>/mpv` no puede ser a la vez el archivo de al
+            // lado del ejecutable y la carpeta del mpv empaquetado; se prueba
+            // primero el archivo y luego se reemplaza por la carpeta.
+            fs::remove_file(&beside).unwrap();
+        }
         touch(&bundled);
         assert_eq!(
             find_mpv_in(&exe_dir, Some(local.as_path()), Some(path_os)),
@@ -1059,7 +1069,7 @@ mod tests {
         assert!(unix_path_len(&chosen) <= UNIX_SOCKET_PATH_LIMIT);
 
         // Un TMPDIR largo (p. ej. macOS) usa el nombre corto alternativo.
-        let long_temp = format!("/var/folders/{}", "y".repeat(90));
+        let long_temp = format!("/var/folders/{}", "y".repeat(50));
         let chosen = choose_unix_endpoint(
             4242,
             Some(Path::new(long_xdg.as_str())),
@@ -1070,6 +1080,17 @@ mod tests {
             chosen,
             Path::new(long_temp.as_str()).join("td-mpv-4242-deadbeef/s")
         );
+        assert!(unix_path_len(&chosen) <= UNIX_SOCKET_PATH_LIMIT);
+
+        // Si hasta el nombre corto bajo temp_dir supera el limite, cae a /tmp.
+        let huge_temp = format!("/var/folders/{}", "z".repeat(90));
+        let chosen = choose_unix_endpoint(
+            4242,
+            Some(Path::new(long_xdg.as_str())),
+            Path::new(huge_temp.as_str()),
+            "deadbeef",
+        );
+        assert_eq!(chosen, Path::new("/tmp/td-mpv-4242-deadbeef/s"));
         assert!(unix_path_len(&chosen) <= UNIX_SOCKET_PATH_LIMIT);
         // Sin XDG_RUNTIME_DIR se usa temp_dir.
         let chosen = choose_unix_endpoint(4242, None, Path::new("/tmp"), "deadbeef");

@@ -321,6 +321,10 @@ pub(crate) fn spawn_player_with_options(
     let shutdown_control = Arc::new(ShutdownControl::default());
     let ack = Arc::clone(&shutdown);
     let shutdown_flag = Arc::clone(&shutdown_control);
+    // El endpoint se prepara una sola vez de forma sincrona antes de lanzar el
+    // worker: las pruebas Unix pueden crear su listener falso justo despues sin
+    // que el worker lo confunda con un socket viejo y lo borre.
+    let prepare_error = mpv::prepare_ipc_endpoint(&pipe_name).err();
     std::thread::Builder::new()
         .name("tidal-player-worker".to_owned())
         .spawn(move || {
@@ -334,6 +338,7 @@ pub(crate) fn spawn_player_with_options(
                 ctx,
                 ack,
                 shutdown_flag,
+                prepare_error,
             )
         })
         .expect("failed to spawn player worker thread");
@@ -358,6 +363,7 @@ fn worker_thread(
     ctx: egui::Context,
     ack: Arc<ShutdownAck>,
     shutdown_control: Arc<ShutdownControl>,
+    prepare_error: Option<String>,
 ) {
     // Se declara antes que `runtime` para publicar el resultado recién cuando
     // el runtime ya se apagó (limpieza completa).
@@ -385,6 +391,7 @@ fn worker_thread(
             event_tx,
             ctx,
             shutdown_control,
+            prepare_error,
         );
         worker.run(cmd_rx).await
     });
@@ -466,9 +473,6 @@ async fn launch_session(
             "no se encontró el ejecutable de mpv en {}",
             mpv_path.display()
         )));
-    }
-    if let Err(message) = mpv::prepare_ipc_endpoint(pipe_name) {
-        return Err(LaunchError::Message(message));
     }
 
     let mut command = Command::new(mpv_path);
@@ -729,6 +733,8 @@ struct Worker {
     unconfirmed_children: Vec<UnconfirmedChild>,
     /// Bandera de apagado compartida (y hook de escrituras pendientes en tests).
     shutdown_control: Arc<ShutdownControl>,
+    /// Error al preparar el endpoint IPC, calculado una vez al crear el worker.
+    endpoint_prepare_error: Option<String>,
     /// Hook de test: hace fallar una única confirmación de salida de hijo.
     #[cfg(test)]
     fail_next_termination: AtomicBool,
@@ -747,6 +753,7 @@ impl Worker {
         event_tx: UnboundedSender<PlayerEvent>,
         ctx: egui::Context,
         shutdown_control: Arc<ShutdownControl>,
+        endpoint_prepare_error: Option<String>,
     ) -> Self {
         let manifests = match ManifestServer::start(cache_dir) {
             Ok(server) => Some(server),
@@ -781,6 +788,7 @@ impl Worker {
             stale_entries: HashSet::new(),
             unconfirmed_children: Vec::new(),
             shutdown_control,
+            endpoint_prepare_error,
             #[cfg(test)]
             fail_next_termination: AtomicBool::new(false),
             #[cfg(test)]
@@ -1474,6 +1482,9 @@ impl Worker {
         if self.session.is_some() {
             return Ok(());
         }
+        if let Some(message) = &self.endpoint_prepare_error {
+            return Err(message.clone());
+        }
         #[cfg(test)]
         {
             self.launch_attempts += 1;
@@ -1531,7 +1542,7 @@ impl Worker {
     /// conexión o de volumen inicial). Si la salida no se confirma, retiene el
     /// hijo y el error para que el apagado verificado lo reintente e informe.
     async fn dispose_failed_child(&mut self, mut child: Child) -> Result<(), String> {
-        match self.terminate_child(&mut child).await {
+        let outcome = match self.terminate_child(&mut child).await {
             Ok(()) => Ok(()),
             Err(err) => {
                 tracing::warn!("{err}");
@@ -1540,7 +1551,9 @@ impl Worker {
                     .push(UnconfirmedChild { child, error: err });
                 Err(message)
             }
-        }
+        };
+        mpv::cleanup_ipc_endpoint(&self.pipe_name);
+        outcome
     }
 
     /// Resuelve la URI reproducible y, si es FLAC multiparte, registra un
@@ -1741,6 +1754,7 @@ impl Worker {
                 error: err,
             });
         }
+        mpv::cleanup_ipc_endpoint(&self.pipe_name);
     }
 
     async fn terminate_child(&self, child: &mut Child) -> Result<(), String> {
@@ -3728,6 +3742,7 @@ mod tests {
             event_tx,
             egui::Context::default(),
             Arc::new(ShutdownControl::default()),
+            None,
         );
 
         // Sesión obsoleta: el pipe fue desconectado del lado servidor, pero el
@@ -5125,6 +5140,7 @@ mod tests {
             event_tx,
             egui::Context::default(),
             Arc::clone(&control),
+            None,
         );
 
         // Apagado ya pedido: el Play lanza mpv, su escritura se cancela en el
@@ -5167,6 +5183,7 @@ mod tests {
             event_tx,
             egui::Context::default(),
             Arc::new(ShutdownControl::default()),
+            None,
         );
 
         // 1) Fallo de conexión en `launch_session`: el hijo lanzado se termina
@@ -5333,6 +5350,7 @@ mod tests {
             event_tx,
             egui::Context::default(),
             Arc::new(ShutdownControl::default()),
+            None,
         );
         let (_ipc_tx, ipc_rx) = unbounded_channel();
 

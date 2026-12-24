@@ -2445,11 +2445,15 @@ mod tests {
 
     #[test]
     fn part_path_appends_part_extension() {
+        #[cfg(windows)]
         let target = Path::new(r"C:\Music\Tidal\Artist\Album\01 - Title.flac");
-        assert_eq!(
-            part_path(target),
-            PathBuf::from(r"C:\Music\Tidal\Artist\Album\01 - Title.flac.part")
-        );
+        #[cfg(unix)]
+        let target = Path::new("/Music/Tidal/Artist/Album/01 - Title.flac");
+        #[cfg(windows)]
+        let expected_target = PathBuf::from(r"C:\Music\Tidal\Artist\Album\01 - Title.flac.part");
+        #[cfg(unix)]
+        let expected_target = PathBuf::from("/Music/Tidal/Artist/Album/01 - Title.flac.part");
+        assert_eq!(part_path(target), expected_target);
         assert_eq!(
             part_path(Path::new("song.m4a")),
             PathBuf::from("song.m4a.part")
