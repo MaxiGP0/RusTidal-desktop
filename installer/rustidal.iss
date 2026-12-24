@@ -63,3 +63,18 @@ Name: "{autodesktop}\RusTidal"; Filename: "{app}\tidal-desktop.exe"; WorkingDir:
 
 [Run]
 Filename: "{app}\tidal-desktop.exe"; Description: "{cm:LaunchProgram,RusTidal}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\tidal-desktop.exe"; Flags: nowait; Check: IsAutoUpdate
+
+[Code]
+function IsAutoUpdate: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/AUTOUPDATE=1') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+end;

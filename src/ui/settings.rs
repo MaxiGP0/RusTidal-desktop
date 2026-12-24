@@ -1302,13 +1302,21 @@ mod tests {
         app.poll_updater_events(&ctx);
         assert!(app.updater.auto_close_issued);
         assert!(app.updater.launch_on_exit);
-        let commands = run_shell_with_commands(&ctx, &mut app, screen_input(1280.0, 1700.0));
+        assert!(app.updater.pending_auto_close);
+        let output = ctx.run_ui(screen_input(1280.0, 1700.0), |ui| {
+            crate::ui::show(ui, &mut app);
+            app.flush_pending_auto_close(ui.ctx());
+        });
+        let commands = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands.clone())
+            .unwrap_or_default();
+        let texts = rendered_texts(&output);
         assert!(
             commands.contains(&egui::ViewportCommand::Close),
             "expected Close viewport command, got {commands:?}"
         );
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
-        let texts = rendered_texts(&output);
         assert!(
             texts
                 .iter()

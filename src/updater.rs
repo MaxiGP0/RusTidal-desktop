@@ -59,6 +59,12 @@ pub const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// Progress events are coalesced to at most one per this many bytes.
 const PROGRESS_STEP_BYTES: u64 = 512 * 1024;
+/// Stale partial downloads older than this are cleaned up at worker startup.
+const STALE_PART_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Completed installers older than this are pruned, except the freshly
+/// verified one. Recent installers are kept because another running desktop
+/// instance may have a pending verified update waiting to launch.
+const OLD_INSTALLER_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Windows `CREATE_NO_WINDOW` process creation flag.
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -665,12 +671,16 @@ pub fn verify_installer_file(
     Ok(())
 }
 
-/// Removes stale `.part` files and old updater installers from `updates_dir`,
-/// keeping only `keep` (the freshly verified installer file name, if any).
+/// Removes stale `.part` files and old updater installers from `updates_dir`.
+/// Only files older than [`STALE_PART_MAX_AGE`] / [`OLD_INSTALLER_MAX_AGE`] are
+/// removed, and `keep` (the freshly verified installer file name) is never
+/// deleted. Recent installers may belong to another instance's pending update
+/// so worker startup must not delete them.
 fn sweep_updates_dir(updates_dir: &Path, keep: Option<&str>) {
     let Ok(entries) = std::fs::read_dir(updates_dir) else {
         return;
     };
+    let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -678,7 +688,23 @@ fn sweep_updates_dir(updates_dir: &Path, keep: Option<&str>) {
         };
         let is_part = name.ends_with(".part");
         let is_installer = name.starts_with("RusTidal-Setup-") && name.ends_with(".exe");
-        if is_part || (is_installer && Some(name) != keep) {
+        if !is_part && !is_installer {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let age = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .unwrap_or(Duration::ZERO);
+        let stale = if is_part {
+            age >= STALE_PART_MAX_AGE
+        } else {
+            Some(name) != keep && age >= OLD_INSTALLER_MAX_AGE
+        };
+        if stale {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -718,7 +744,10 @@ async fn download_installer(
         .map_err(|_| UpdaterError::Io)?;
     let file_name = format!("RusTidal-Setup-{version}.exe");
     let target = updates_dir.join(&file_name);
-    let part_path = updates_dir.join(format!("{file_name}.part"));
+    // Per-process partial name: another instance downloading the same version
+    // must not truncate or delete this instance's in-flight file.
+    let part_name = format!("{file_name}.{}.part", std::process::id());
+    let part_path = updates_dir.join(&part_name);
     let _ = tokio::fs::remove_file(&part_path).await;
     let mut guard = PartGuard {
         path: part_path.clone(),
@@ -787,7 +816,13 @@ async fn download_installer(
     if digest != info.installer_sha256 {
         return Err(UpdaterError::ChecksumMismatch);
     }
-    // Windows rename fails if the destination exists; remove any stale copy.
+    // Another instance may already have produced the same verified installer:
+    // keep it (our .part is removed by the guard) instead of replacing a file
+    // that instance may be about to launch.
+    if verify_installer_file(&target, info.installer_size, &info.installer_sha256).is_ok() {
+        return Ok(target);
+    }
+    // Windows rename fails if the destination exists; remove any stale/invalid copy.
     let _ = tokio::fs::remove_file(&target).await;
     tokio::fs::rename(&part_path, &target)
         .await
@@ -1082,7 +1117,10 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, expected);
-        assert_eq!(USER_AGENT, "tidal-desktop-updater/0.1.0");
+        assert_eq!(
+            USER_AGENT,
+            format!("tidal-desktop-updater/{}", env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[test]
@@ -1329,12 +1367,15 @@ mod tests {
             })
         );
         assert_eq!(std::fs::read(&expected_path).unwrap(), bytes);
+        let leftover_parts: Vec<_> = std::fs::read_dir(cache.path().join("updates"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".part"))
+            .collect();
         assert!(
-            !cache
-                .path()
-                .join("updates")
-                .join("RusTidal-Setup-0.2.0.exe.part")
-                .exists()
+            leftover_parts.is_empty(),
+            "no debe quedar ningún .part tras verificar: {leftover_parts:?}"
         );
 
         // A manual check emits Ready with auto_install = false.
@@ -1350,6 +1391,13 @@ mod tests {
                 auto_install: false,
             })
         );
+        let leftover_parts: Vec<_> = std::fs::read_dir(cache.path().join("updates"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".part"))
+            .collect();
+        assert!(leftover_parts.is_empty(), "{leftover_parts:?}");
         handle.shutdown();
     }
 
@@ -1685,22 +1733,57 @@ mod tests {
         ));
     }
 
+    fn set_age(path: &Path, age: Duration) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
     #[test]
-    fn sweep_updates_dir_keeps_only_the_fresh_installer_and_removes_parts() {
+    fn sweep_updates_dir_only_prunes_stale_files_and_protects_recent_installers() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path()).unwrap();
-        std::fs::write(dir.path().join("RusTidal-Setup-0.1.0.exe"), b"old").unwrap();
-        std::fs::write(dir.path().join("RusTidal-Setup-0.2.0.exe"), b"new").unwrap();
-        std::fs::write(dir.path().join("RusTidal-Setup-0.2.0.exe.part"), b"part").unwrap();
-        std::fs::write(dir.path().join("unrelated.txt"), b"keep").unwrap();
-        sweep_updates_dir(dir.path(), Some("RusTidal-Setup-0.2.0.exe"));
-        assert!(!dir.path().join("RusTidal-Setup-0.1.0.exe").exists());
-        assert!(dir.path().join("RusTidal-Setup-0.2.0.exe").exists());
-        assert!(!dir.path().join("RusTidal-Setup-0.2.0.exe.part").exists());
-        assert!(dir.path().join("unrelated.txt").exists());
-        sweep_updates_dir(dir.path(), None);
-        assert!(!dir.path().join("RusTidal-Setup-0.2.0.exe").exists());
-        assert!(dir.path().join("unrelated.txt").exists());
+        let updates = dir.path();
+        let old_installer = updates.join("RusTidal-Setup-0.1.0.exe");
+        let fresh_installer = updates.join("RusTidal-Setup-0.2.0.exe");
+        let old_part = updates.join("RusTidal-Setup-0.2.0.exe.111.part");
+        let fresh_part = updates.join("RusTidal-Setup-0.2.0.exe.222.part");
+        let unrelated = updates.join("unrelated.txt");
+        std::fs::write(&old_installer, b"old").unwrap();
+        std::fs::write(&fresh_installer, b"new").unwrap();
+        std::fs::write(&old_part, b"old part").unwrap();
+        std::fs::write(&fresh_part, b"fresh part").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+        set_age(
+            &old_installer,
+            OLD_INSTALLER_MAX_AGE + Duration::from_secs(60),
+        );
+        set_age(&old_part, STALE_PART_MAX_AGE + Duration::from_secs(60));
+
+        // Startup sweep (keep = None) must protect a recent installer that
+        // another running instance may still launch, and recent partials.
+        sweep_updates_dir(updates, None);
+        assert!(!old_installer.exists());
+        assert!(fresh_installer.exists());
+        assert!(!old_part.exists());
+        assert!(fresh_part.exists());
+        assert!(unrelated.exists());
+
+        set_age(
+            &fresh_installer,
+            OLD_INSTALLER_MAX_AGE + Duration::from_secs(60),
+        );
+        set_age(&fresh_part, STALE_PART_MAX_AGE + Duration::from_secs(60));
+        sweep_updates_dir(updates, None);
+        assert!(!fresh_installer.exists());
+        assert!(!fresh_part.exists());
+        assert!(unrelated.exists());
+
+        // A freshly verified installer is kept even if its timestamp is old.
+        let keep = "RusTidal-Setup-0.2.0.exe";
+        std::fs::write(updates.join(keep), b"new").unwrap();
+        sweep_updates_dir(updates, Some(keep));
+        assert!(updates.join(keep).exists());
+        assert!(unrelated.exists());
     }
 
     #[tokio::test]

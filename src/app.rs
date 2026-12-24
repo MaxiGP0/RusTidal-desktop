@@ -421,6 +421,9 @@ pub struct UpdaterUiState {
     pub armed_manually: bool,
     /// One-shot per session guard for the automatic close after `Ready`.
     pub auto_close_issued: bool,
+    /// True when an automatic `Close` must be emitted after the frame's UI
+    /// actions (so disabling automatic updates in Settings cancels it first).
+    pub pending_auto_close: bool,
     /// Test seam: installers that graceful shutdown would have spawned.
     #[cfg(test)]
     pub test_spawned_installers: Vec<std::path::PathBuf>,
@@ -6528,7 +6531,14 @@ impl App {
             return;
         }
         self.config.prefs.auto_update = enabled;
+        if let Err(err) = crate::config::set_updates_opt_out_marker(&self.paths, !enabled) {
+            tracing::warn!(
+                reason = %err,
+                "no se pudo actualizar el marcador de autoactualización"
+            );
+        }
         if !enabled {
+            self.updater.pending_auto_close = false;
             if self.updater.launch_on_exit && !self.updater.armed_manually {
                 self.updater.launch_on_exit = false;
             }
@@ -6575,6 +6585,7 @@ impl App {
             self.updater.ready = None;
             self.updater.launch_on_exit = false;
             self.updater.armed_manually = false;
+            self.updater.pending_auto_close = false;
         } else {
             self.updater.handle = None;
             self.updater.status = UpdaterStatus::Failed("unavailable".to_owned());
@@ -6633,12 +6644,29 @@ impl App {
         }
         self.updater.launch_on_exit = true;
         self.updater.armed_manually = true;
+        self.updater.pending_auto_close = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Emits the pending automatic `Close` after the frame's UI actions have
+    /// been handled, rechecking that the automatic launch is still armed and
+    /// enabled. Called from `eframe::App::ui` after `ui::show`.
+    pub(crate) fn flush_pending_auto_close(&mut self, ctx: &egui::Context) {
+        if !self.updater.pending_auto_close {
+            return;
+        }
+        self.updater.pending_auto_close = false;
+        if self.updater.launch_on_exit
+            && !self.updater.armed_manually
+            && self.config.prefs.auto_update
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     /// Drains queued updater-worker events. Called every frame from
     /// [`eframe::App::ui`]; tests call it directly with injected channels.
-    pub fn poll_updater_events(&mut self, ctx: &egui::Context) {
+    pub fn poll_updater_events(&mut self, _ctx: &egui::Context) {
         let mut events = Vec::new();
         let mut disconnected = false;
         if let Some(rx) = self.updater.rx.as_mut() {
@@ -6654,7 +6682,7 @@ impl App {
             }
         }
         for event in events {
-            self.handle_updater_event(event, ctx);
+            self.handle_updater_event(event);
         }
         if disconnected {
             self.updater.rx = None;
@@ -6664,6 +6692,7 @@ impl App {
             self.updater.ready = None;
             self.updater.launch_on_exit = false;
             self.updater.armed_manually = false;
+            self.updater.pending_auto_close = false;
             self.updater.status = UpdaterStatus::Failed("unavailable".to_owned());
             if manual {
                 let message = i18n::strings(self.lang)
@@ -6676,12 +6705,13 @@ impl App {
         }
     }
 
-    fn handle_updater_event(&mut self, event: UpdaterEvent, ctx: &egui::Context) {
+    fn handle_updater_event(&mut self, event: UpdaterEvent) {
         match event {
             UpdaterEvent::Checking => {
                 self.updater.ready = None;
                 self.updater.launch_on_exit = false;
                 self.updater.armed_manually = false;
+                self.updater.pending_auto_close = false;
                 self.updater.status = UpdaterStatus::Checking;
             }
             UpdaterEvent::UpToDate => {
@@ -6689,6 +6719,7 @@ impl App {
                 self.updater.ready = None;
                 self.updater.launch_on_exit = false;
                 self.updater.armed_manually = false;
+                self.updater.pending_auto_close = false;
                 self.updater.status = UpdaterStatus::UpToDate;
                 if manual {
                     let message = i18n::strings(self.lang)
@@ -6705,6 +6736,7 @@ impl App {
                 self.updater.ready = None;
                 self.updater.launch_on_exit = false;
                 self.updater.armed_manually = false;
+                self.updater.pending_auto_close = false;
                 self.updater.status = UpdaterStatus::Available {
                     version: version.clone(),
                     releases_url,
@@ -6741,9 +6773,11 @@ impl App {
                 let already_auto_armed = self.updater.launch_on_exit
                     && !self.updater.armed_manually
                     && self.updater.auto_close_issued;
+                let pending_was_set = self.updater.pending_auto_close;
                 self.updater.manual_check_pending = false;
                 self.updater.launch_on_exit = false;
                 self.updater.armed_manually = false;
+                self.updater.pending_auto_close = false;
                 self.updater.ready = Some(ReadyUpdate {
                     version: version.clone(),
                     installer_path,
@@ -6763,9 +6797,13 @@ impl App {
                     if !self.updater.auto_close_issued {
                         self.updater.auto_close_issued = true;
                         self.updater.launch_on_exit = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        // Deferred until after this frame's UI actions so the
+                        // user can disable automatic updates in Settings and
+                        // cancel the pending close/install.
+                        self.updater.pending_auto_close = true;
                     } else if already_auto_armed {
                         self.updater.launch_on_exit = true;
+                        self.updater.pending_auto_close = pending_was_set;
                     }
                 } else {
                     let message = i18n::strings(self.lang)
@@ -6779,6 +6817,7 @@ impl App {
                 self.updater.ready = None;
                 self.updater.launch_on_exit = false;
                 self.updater.armed_manually = false;
+                self.updater.pending_auto_close = false;
                 if manual {
                     self.updater.status = UpdaterStatus::Failed(code.clone());
                     let message =
@@ -10177,6 +10216,9 @@ impl eframe::App for App {
             ui.ctx().request_repaint_after(delay);
         }
         ui::show(ui, self);
+        // Automatic update close is emitted only after UI actions (such as
+        // disabling automatic updates in Settings) have been processed.
+        self.flush_pending_auto_close(ui.ctx());
         // UI actions (play/pause, next/previous, sign-out, queue clears) can
         // change the current track or playback state during the frame: mirror
         // them immediately so SMTC never lags a frame behind.
@@ -31914,9 +31956,11 @@ mod tests {
         assert!(app.config.prefs.auto_update);
         app.set_auto_update(false);
         app.flush_config().unwrap();
+        assert!(app.paths.updates_disabled_file().is_file());
         assert!(!config::load_config(&app.paths).prefs.auto_update);
         app.set_auto_update(true);
         app.flush_config().unwrap();
+        assert!(!app.paths.updates_disabled_file().exists());
         assert!(config::load_config(&app.paths).prefs.auto_update);
     }
 
@@ -31993,6 +32037,7 @@ mod tests {
         app.poll_updater_events(&ctx);
         assert!(app.updater.auto_close_issued);
         assert!(app.updater.launch_on_exit);
+        assert!(app.updater.pending_auto_close);
         assert_eq!(
             app.updater.status,
             UpdaterStatus::Ready {
@@ -32002,18 +32047,26 @@ mod tests {
         );
         assert!(!app.updater.manual_check_pending);
         assert!(app.toasts.items.is_empty());
-        let commands = run_pass(&ctx, egui::RawInput::default(), |_ui| {});
+        let commands = run_pass(&ctx, egui::RawInput::default(), |ui| {
+            app.flush_pending_auto_close(ui.ctx());
+        });
         assert!(
             commands.contains(&egui::ViewportCommand::Close),
-            "auto Ready must request window close: {commands:?}"
+            "auto Ready must request window close after UI actions: {commands:?}"
         );
+        assert!(!app.updater.pending_auto_close);
 
-        // One-shot per session: a second automatic Ready never re-closes.
+        // One-shot per session: a second automatic Ready never re-closes,
+        // and it preserves the already armed automatic launch.
         up_events
             .send(test_ready_event("0.2.0", &installer, true))
             .unwrap();
         app.poll_updater_events(&ctx);
-        let commands = run_pass(&ctx, egui::RawInput::default(), |_ui| {});
+        assert!(app.updater.launch_on_exit);
+        assert!(!app.updater.pending_auto_close);
+        let commands = run_pass(&ctx, egui::RawInput::default(), |ui| {
+            app.flush_pending_auto_close(ui.ctx());
+        });
         assert!(!commands.contains(&egui::ViewportCommand::Close));
 
         // Graceful shutdown flushes state and then spawns the verified
@@ -32300,6 +32353,37 @@ mod tests {
         assert!(app.updater.armed_manually);
         app.graceful_shutdown();
         assert_eq!(app.updater.test_spawned_installers, vec![installer]);
+    }
+
+    #[test]
+    fn disabling_auto_update_before_deferred_close_cancels_close_and_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        let installer = dir
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events
+            .send(test_ready_event("0.2.0", &installer, true))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(app.updater.pending_auto_close);
+        assert!(app.updater.launch_on_exit);
+
+        // Same-frame Settings click that disables automatic updates before the
+        // deferred close is emitted must cancel both the Close and the install.
+        app.set_auto_update(false);
+        assert!(!app.updater.pending_auto_close);
+        assert!(!app.updater.launch_on_exit);
+        let commands = run_pass(&ctx, egui::RawInput::default(), |ui| {
+            app.flush_pending_auto_close(ui.ctx());
+        });
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+        app.graceful_shutdown();
+        assert!(app.updater.test_spawned_installers.is_empty());
     }
 
     #[test]

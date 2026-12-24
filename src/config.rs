@@ -106,6 +106,13 @@ impl Paths {
         self.config_dir.join("config.lock")
     }
 
+    /// Sidecar marker recording that the user disabled automatic updates.
+    /// Kept outside `config.json` so older clients that rewrite the typed
+    /// config cannot silently drop the opt-out when rolling back.
+    pub fn updates_disabled_file(&self) -> PathBuf {
+        self.config_dir.join("updates.disabled")
+    }
+
     pub fn session_file(&self) -> PathBuf {
         self.config_dir.join("session.json")
     }
@@ -404,7 +411,7 @@ pub fn load_config(paths: &Paths) -> Config {
             None
         }
     };
-    match read_config_file(paths) {
+    let mut config = match read_config_file(paths) {
         Ok(Some(cfg)) => cfg,
         Ok(None) => Config::default(),
         Err(reason) => {
@@ -416,6 +423,32 @@ pub fn load_config(paths: &Paths) -> Config {
                 let _ = quarantine(&paths.config_file());
             }
             Config::default()
+        }
+    };
+    if updates_disabled_by_marker(paths) {
+        config.prefs.auto_update = false;
+    }
+    config
+}
+
+/// True when the profile has the sidecar opt-out marker for automatic updates.
+pub fn updates_disabled_by_marker(paths: &Paths) -> bool {
+    paths.updates_disabled_file().is_file()
+}
+
+/// Creates or removes the sidecar opt-out marker in the profile config dir.
+pub(crate) fn set_updates_opt_out_marker(paths: &Paths, disabled: bool) -> anyhow::Result<()> {
+    let marker = paths.updates_disabled_file();
+    if disabled {
+        atomic_write(&marker, b"auto_update=false\n")
+    } else {
+        match std::fs::remove_file(&marker) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(anyhow::Error::new(err).context(format!(
+                "no se pudo quitar el marcador {}",
+                marker.display()
+            ))),
         }
     }
 }
@@ -1785,5 +1818,41 @@ mod tests {
         let waiting = shutdown_timeout_message(false);
         assert!(waiting.contains("sin guardar"), "{waiting}");
         assert!(!waiting.contains("indeterminado"), "{waiting}");
+    }
+
+    #[test]
+    fn updates_opt_out_marker_survives_old_client_config_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("config"), dir.path().join("cache"));
+        let mut cfg = Config::default();
+        cfg.prefs.auto_update = true;
+        save_config(&paths, &cfg).unwrap();
+        set_updates_opt_out_marker(&paths, true).unwrap();
+        assert!(updates_disabled_by_marker(&paths));
+        assert!(!load_config(&paths).prefs.auto_update);
+
+        // Simulate an older client: it rewrites config.json with its typed
+        // schema (no auto_update field), but leaves the sidecar marker alone.
+        let legacy = r#"{
+  "prefs": {
+    "language": "system"
+  }
+}"#;
+        std::fs::write(paths.config_file(), legacy).unwrap();
+        assert!(
+            !std::fs::read_to_string(paths.config_file())
+                .unwrap()
+                .contains("auto_update")
+        );
+        assert!(
+            !load_config(&paths).prefs.auto_update,
+            "el marcador debe conservar el opt-out tras un cliente viejo"
+        );
+
+        // Enabling again removes the marker and honors config.json.
+        save_config(&paths, &cfg).unwrap();
+        set_updates_opt_out_marker(&paths, false).unwrap();
+        assert!(!updates_disabled_by_marker(&paths));
+        assert!(load_config(&paths).prefs.auto_update);
     }
 }

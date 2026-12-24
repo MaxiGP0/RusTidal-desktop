@@ -1,0 +1,8 @@
+{
+  "tag": "20261210",
+  "asset": "mpv-x86_64-20261210-git-afd386480c.7z",
+  "archive_size": 34578079,
+  "archive_sha256": "f91b579ecbbf620c7dcd4de100e5a79589fb5ea224e9d2e95c78c792d5eea63a",
+  "mpv_exe_sha256": "96339a3869bdbaeb4dde87bd38bada73dfdd7ac36a9b8b3139a27d947e5dc1f0",
+  "mpv_version": "v0.42.0-269-gafd386480"
+}

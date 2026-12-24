@@ -21,10 +21,15 @@
     PROVENANCE.txt sidecar recording the validated version/header and the fetch
     source (shinchiro release tag, release URL, asset, build-recipe revision or
     winget fallback) is published atomically with the binary.
+    -PinFile <path> uses a pinned release JSON (tag, asset, archive_size,
+    archive_sha256, mpv_exe_sha256): the archive and extracted mpv.exe are
+    verified by SHA-256 before extraction/execution, and no latest lookup or
+    winget fallback is allowed (used by the release workflow).
 #>
 [CmdletBinding()]
 param(
-    [switch]$Force
+    [switch]$Force,
+    [string]$PinFile = ''
 )
 
 Set-StrictMode -Version Latest
@@ -42,6 +47,34 @@ $UserAgent = 'tidal-desktop-fetch-mpv'
 $ReleasesApi = 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest'
 $RecipeApiBase = 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake'
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+# Optional pinned release (release workflow): exact shinchiro asset + SHA-256.
+$PinnedTag = ''
+$PinnedAsset = ''
+$PinnedArchiveSize = 0
+$PinnedArchiveSha256 = ''
+$PinnedExeSha256 = ''
+if ($PinFile) {
+    $pinPath = $PinFile
+    if (-not [System.IO.Path]::IsPathRooted($pinPath)) {
+        $pinPath = Join-Path (Get-Location).Path $pinPath
+    }
+    if (-not (Test-Path -LiteralPath $pinPath -PathType Leaf)) {
+        throw "mpv pin file not found: $pinPath"
+    }
+    $pin = Get-Content -LiteralPath $pinPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $PinnedTag = [string]$pin.tag
+    $PinnedAsset = [string]$pin.asset
+    $PinnedArchiveSize = [int64]$pin.archive_size
+    $PinnedArchiveSha256 = ([string]$pin.archive_sha256).ToLowerInvariant()
+    $PinnedExeSha256 = ([string]$pin.mpv_exe_sha256).ToLowerInvariant()
+    if ($PinnedTag -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') { throw "Invalid pinned mpv tag: '$PinnedTag'" }
+    if ($PinnedAsset -notmatch '^mpv-x86_64-[A-Za-z0-9._-]+\.7z$') { throw "Invalid pinned mpv asset: '$PinnedAsset'" }
+    if ($PinnedArchiveSize -le 0) { throw 'Invalid pinned mpv archive_size.' }
+    if ($PinnedArchiveSha256 -notmatch '^[0-9a-f]{64}$') { throw 'Invalid pinned mpv archive_sha256.' }
+    if ($PinnedExeSha256 -notmatch '^[0-9a-f]{64}$') { throw 'Invalid pinned mpv mpv_exe_sha256.' }
+    Write-Host "Pinned mpv release: $PinnedTag / $PinnedAsset" -ForegroundColor DarkGray
+}
 
 function Write-Step([string]$Message) {
     Write-Host "==> $Message" -ForegroundColor Cyan
@@ -141,7 +174,8 @@ function Resolve-ShinchiroRecipeRevision {
 function Copy-MpvFromDirectory {
     param(
         [Parameter(Mandatory = $true)][string]$SourceExe,
-        [hashtable]$Provenance = @{}
+        [hashtable]$Provenance = @{},
+        [string]$ExpectedExeSha256 = ''
     )
     if ($null -eq $Provenance) { $Provenance = @{} }
     $sourceDir = Split-Path -Parent $SourceExe
@@ -162,6 +196,12 @@ function Copy-MpvFromDirectory {
         $hasCom = Test-Path -LiteralPath $sourceCom -PathType Leaf
         if ($hasCom) {
             Copy-Item -LiteralPath $sourceCom -Destination $stagedCom -Force
+        }
+        if ($ExpectedExeSha256) {
+            $actualExeHash = (Get-FileHash -LiteralPath $stagedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualExeHash -ne $ExpectedExeSha256.ToLowerInvariant()) {
+                throw "Pinned mpv.exe SHA-256 mismatch (expected $ExpectedExeSha256, got $actualExeHash); candidate was not executed or published."
+            }
         }
 
         # Validate the staged candidate before touching vendor\mpv so an
@@ -285,38 +325,37 @@ function Copy-MpvFromDirectory {
     }
 }
 
-function Invoke-ArchiveDownload {
-    Write-Step 'Downloading latest shinchiro mpv build (x86_64)'
-    $release = Invoke-RestMethod -Uri $ReleasesApi -UseBasicParsing -Headers @{ 'User-Agent' = $UserAgent }
-    $asset = @($release.assets | Where-Object { $_.name -match '^mpv-x86_64-\d[^/]*\.7z$' }) | Select-Object -First 1
-    if (-not $asset) {
-        throw 'No mpv-x86_64-*.7z asset found in the latest shinchiro/mpv-winbuild-cmake release.'
+function Find-SevenZip {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $cmd = Get-Command '7z.exe' -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { $candidates.Add($cmd.Source) }
+    if ($env:ProgramFiles) { $candidates.Add((Join-Path $env:ProgramFiles '7-Zip\7z.exe')) }
+    if (${env:ProgramFiles(x86)}) { $candidates.Add((Join-Path ${env:ProgramFiles(x86)} '7-Zip\7z.exe')) }
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
     }
-    Write-Host "    Release $($release.tag_name): $($asset.name) ($([math]::Round($asset.size / 1MB, 1)) MB)"
+    return $null
+}
 
-    $work = Join-Path $env:TEMP ("tidal-mpv-" + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Force -Path $work | Out-Null
-    try {
-        $archive = Join-Path $work $asset.name
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive -UseBasicParsing -Headers @{ 'User-Agent' = $UserAgent }
-        $size = (Get-Item -LiteralPath $archive).Length
-        if ([int64]$asset.size -gt 0 -and $size -ne [int64]$asset.size) {
-            throw "Downloaded archive size mismatch: expected $($asset.size) bytes, got $size bytes."
+function Invoke-ArchiveDownload {
+    $release = $null
+    if ($PinnedTag) {
+        Write-Step "Downloading pinned shinchiro mpv build ($PinnedTag)"
+        $assetName = $PinnedAsset
+        $assetUrl = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/$PinnedTag/$PinnedAsset"
+        $assetSize = [int64]$PinnedArchiveSize
+        $releaseTag = $PinnedTag
+        $releaseUrl = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/$([Uri]::EscapeDataString($PinnedTag))"
+    } else {
+        Write-Step 'Downloading latest shinchiro mpv build (x86_64)'
+        $release = Invoke-RestMethod -Uri $ReleasesApi -UseBasicParsing -Headers @{ 'User-Agent' = $UserAgent }
+        $asset = @($release.assets | Where-Object { $_.name -match '^mpv-x86_64-\d[^/]*\.7z$' }) | Select-Object -First 1
+        if (-not $asset) {
+            throw 'No mpv-x86_64-*.7z asset found in the latest shinchiro/mpv-winbuild-cmake release.'
         }
-
-        $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
-        if (-not (Test-Path -LiteralPath $tar)) { $tar = 'tar.exe' }
-        $extractDir = Join-Path $work 'extract'
-        New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
-        Write-Step 'Extracting archive with Windows tar.exe'
-        $tarOutput = & $tar -xf $archive -C $extractDir 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw "tar.exe could not extract $($asset.name) (exit $LASTEXITCODE): $($tarOutput -join ' ')"
-        }
-        $found = Get-ChildItem -LiteralPath $extractDir -Recurse -File -Filter 'mpv.exe' | Select-Object -First 1
-        if (-not $found) {
-            throw 'mpv.exe was not found inside the extracted archive.'
-        }
+        $assetName = [string]$asset.name
+        $assetUrl = [string]$asset.browser_download_url
+        $assetSize = [int64]$asset.size
         $releaseTag = ''
         if ($release.PSObject.Properties['tag_name']) {
             $releaseTag = ConvertTo-SingleLineField ([string]$release.tag_name)
@@ -329,16 +368,58 @@ function Invoke-ArchiveDownload {
             $encodedTag = [Uri]::EscapeDataString($releaseTag)
             $releaseUrl = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/$encodedTag"
         }
+    }
+    Write-Host "    Release ${releaseTag}: $assetName ($([math]::Round($assetSize / 1MB, 1)) MB)"
+
+    $work = Join-Path $env:TEMP ("tidal-mpv-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    try {
+        $archive = Join-Path $work $assetName
+        Invoke-WebRequest -Uri $assetUrl -OutFile $archive -UseBasicParsing -Headers @{ 'User-Agent' = $UserAgent }
+        $size = (Get-Item -LiteralPath $archive).Length
+        if ($assetSize -gt 0 -and $size -ne $assetSize) {
+            throw "Downloaded archive size mismatch: expected $assetSize bytes, got $size bytes."
+        }
+        if ($PinnedTag) {
+            $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($archiveHash -ne $PinnedArchiveSha256) {
+                throw "Pinned mpv archive SHA-256 mismatch for $assetName (expected $PinnedArchiveSha256, got $archiveHash); archive was not extracted."
+            }
+        }
+
+        $extractDir = Join-Path $work 'extract'
+        New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+        $sevenZip = Find-SevenZip
+        if ($sevenZip) {
+            Write-Step 'Extracting archive with 7-Zip'
+            $extractOutput = & $sevenZip x -y "-o$extractDir" $archive 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                throw "7z.exe could not extract $assetName (exit $LASTEXITCODE): $($extractOutput -join ' ')"
+            }
+        } else {
+            $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+            if (-not (Test-Path -LiteralPath $tar)) { $tar = 'tar.exe' }
+            Write-Step 'Extracting archive with Windows tar.exe'
+            $tarOutput = & $tar -xf $archive -C $extractDir 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                throw "tar.exe could not extract $assetName (exit $LASTEXITCODE): $($tarOutput -join ' ')"
+            }
+        }
+        $found = Get-ChildItem -LiteralPath $extractDir -Recurse -File -Filter 'mpv.exe' | Select-Object -First 1
+        if (-not $found) {
+            throw 'mpv.exe was not found inside the extracted archive.'
+        }
         $recipe = Resolve-ShinchiroRecipeRevision -Tag $releaseTag
+        $fetchSource = if ($PinnedTag) { 'pinned shinchiro archive' } else { 'shinchiro archive' }
         $archiveProvenance = @{
-            'Fetch source'             = 'shinchiro archive'
+            'Fetch source'             = $fetchSource
             'Shinchiro release tag'    = $releaseTag
             'Shinchiro release URL'    = $releaseUrl
-            'Shinchiro asset'          = [string]$asset.name
+            'Shinchiro asset'          = $assetName
             'Build recipe revision'    = $recipe.Revision
             'Build recipe source'      = $recipe.Source
         }
-        Copy-MpvFromDirectory -SourceExe $found.FullName -Provenance $archiveProvenance
+        Copy-MpvFromDirectory -SourceExe $found.FullName -Provenance $archiveProvenance -ExpectedExeSha256 $PinnedExeSha256
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -433,7 +514,7 @@ function Invoke-WingetFallback {
 # ---------------------------------------------------------------------------
 # Already installed and supported?
 # ---------------------------------------------------------------------------
-if (-not $Force) {
+if (-not $Force -and -not $PinnedTag) {
     $existing = Get-MpvVersionInfo -ExePath $DestExe
     if ($null -ne $existing) {
         if ($existing.Supported) {
@@ -454,13 +535,20 @@ try {
     Invoke-ArchiveDownload
     $haveExe = Test-UsableMpv -ExePath $DestExe
 } catch {
+    if ($PinnedTag) {
+        throw "Pinned mpv fetch failed: $($_.Exception.Message)"
+    }
     Write-Warning "Release download/extraction failed: $($_.Exception.Message)"
 }
 
+if ($PinnedTag -and -not $haveExe) {
+    throw 'Pinned mpv verification failed; refusing fallback to an unpinned build.'
+}
+
 # ---------------------------------------------------------------------------
-# 2) Fallback: winget shinchiro.mpv
+# 2) Fallback: winget shinchiro.mpv (never used in pinned mode)
 # ---------------------------------------------------------------------------
-if (-not $haveExe) {
+if (-not $haveExe -and -not $PinnedTag) {
     try {
         Invoke-WingetFallback
         $haveExe = Test-UsableMpv -ExePath $DestExe

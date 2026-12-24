@@ -49,8 +49,22 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
-      - name: Fetch portable mpv
-        run: powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1
+      - name: Ensure 7-Zip
+        shell: pwsh
+        run: |
+          $sevenZip = @(
+            "$env:ProgramFiles\7-Zip\7z.exe",
+            "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $sevenZip) {
+            choco install 7zip -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install 7zip failed with exit code $LASTEXITCODE"
+            }
+          }
+
+      - name: Fetch pinned portable mpv
+        run: powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1 -PinFile scripts\mpv-pin.json
 
       - name: Assemble release bundle
         run: powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
@@ -89,7 +103,7 @@ jobs:
           if (Test-Path -LiteralPath $installDir) {
             throw "Unexpected pre-existing install: $installDir"
           }
-          $proc = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/AUTOUPDATE=1' -Wait -PassThru
+          $proc = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS' -Wait -PassThru
           if ($proc.ExitCode -ne 0) {
             throw "Installer exited with code $($proc.ExitCode)"
           }
@@ -111,6 +125,82 @@ jobs:
           if (Test-Path -LiteralPath $installDir) {
             throw "Uninstaller did not remove $installDir"
           }
+
+      - name: Smoke-test auto-update relaunch deterministically
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $iscc) {
+            throw 'ISCC.exe not found for relaunch smoke test'
+          }
+          $smokeRoot = Join-Path $env:TEMP ("rustidal-relaunch-" + [Guid]::NewGuid().ToString('N'))
+          $fakeSrc = Join-Path $smokeRoot 'src'
+          $fakeOut = Join-Path $smokeRoot 'out'
+          $installDir = Join-Path $smokeRoot 'installed'
+          $marker = Join-Path $smokeRoot 'relaunched.txt'
+          New-Item -ItemType Directory -Force -Path $fakeSrc, $fakeOut | Out-Null
+          $code = @'
+          using System;
+          using System.IO;
+          public static class RelaunchProbe {
+              public static void Main() {
+                  var path = Environment.GetEnvironmentVariable("RUSTIDAL_RELAUNCH_MARKER");
+                  if (!String.IsNullOrEmpty(path)) {
+                      File.WriteAllText(path, "relaunched");
+                  }
+              }
+          }
+          '@
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) {
+            $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+          }
+          if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) {
+            throw 'csc.exe not found for relaunch smoke probe'
+          }
+          $csFile = Join-Path $smokeRoot 'probe.cs'
+          [System.IO.File]::WriteAllText($csFile, $code, (New-Object System.Text.UTF8Encoding($false)))
+          & $csc /nologo /target:exe "/out:$fakeSrc\tidal-desktop.exe" $csFile
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $fakeSrc 'tidal-desktop.exe') -PathType Leaf)) {
+            throw "Could not build relaunch smoke probe (csc exit $LASTEXITCODE)"
+          }
+          & $iscc '/DAppVersion=0.0.1' "/DRusTidalSourceDir=$fakeSrc" "/DRusTidalOutputDir=$fakeOut" 'installer\rustidal.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed for relaunch smoke installer (exit $LASTEXITCODE)"
+          }
+          $probeInstaller = Join-Path $fakeOut 'RusTidal-Setup-0.0.1.exe'
+          if (-not (Test-Path -LiteralPath $probeInstaller -PathType Leaf)) {
+            throw 'Relaunch smoke installer missing'
+          }
+          $env:RUSTIDAL_RELAUNCH_MARKER = $marker
+          $proc = Start-Process -FilePath $probeInstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/AUTOUPDATE=1', "/DIR=$installDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Relaunch smoke installer exited with $($proc.ExitCode)"
+          }
+          $deadline = (Get-Date).AddSeconds(30)
+          while (-not (Test-Path -LiteralPath $marker -PathType Leaf) -and ((Get-Date) -lt $deadline)) {
+            Start-Sleep -Milliseconds 250
+          }
+          if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            throw 'Installer did not relaunch the app after /AUTOUPDATE=1 silent update'
+          }
+          $uninstaller = Join-Path $installDir 'unins000.exe'
+          if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
+            throw 'Relaunch smoke uninstaller missing'
+          }
+          Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' | Out-Null
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path -LiteralPath $installDir) -and ((Get-Date) -lt $deadline)) {
+            Start-Sleep -Milliseconds 500
+          }
+          if (Test-Path -LiteralPath $installDir) {
+            throw "Relaunch smoke uninstaller did not remove $installDir"
+          }
+          Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Publish GitHub release
         shell: pwsh
