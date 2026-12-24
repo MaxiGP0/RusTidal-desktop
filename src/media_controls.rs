@@ -1,10 +1,12 @@
-//! Windows System Media Transport Controls (SMTC) and OS media-key bridge.
+//! OS media controls and media-key bridge for Windows, Linux and macOS.
 //!
-//! Production spawns one dedicated thread that owns `souvlaki::MediaControls`
-//! (created for the main window HWND), applies [`MediaCmd`] updates on a std
-//! channel and forwards OS media events back to the egui app through a tokio
-//! unbounded channel. Unit tests exercise the pure mapping and the command
-//! loop with an in-memory fake backend; no real OS media controls are created.
+//! Production spawns one dedicated thread that owns `souvlaki::MediaControls`:
+//! Windows SMTC (created for the main window HWND), Linux MPRIS on the session
+//! D-Bus (souvlaki built with the pure-Rust `use_zbus` feature) and the macOS
+//! platform backend. The thread applies [`MediaCmd`] updates on a std channel
+//! and forwards OS media events back to the egui app through a tokio unbounded
+//! channel. Unit tests exercise the pure mapping and the command loop with an
+//! in-memory fake backend; no real OS media controls are created.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -72,10 +74,11 @@ pub enum MediaControlEvent {
 }
 
 /// Registers the main window's native handle (HWND on Windows) in `ctx` so the
-/// next [`spawn_media_controls`] call can create SMTC controls for that window.
-/// Windows requires an HWND; `souvlaki::MediaControls::new` panics without one,
-/// so the handle is passed explicitly instead of letting the media thread
-/// create controls for no window.
+/// next [`spawn_media_controls`] call can create media controls. Windows SMTC
+/// requires an HWND (`souvlaki::MediaControls::new` panics without one), so the
+/// handle is passed explicitly instead of letting the media thread create
+/// controls for no window; Linux MPRIS and the macOS platform backend do not
+/// require it.
 pub fn register_window_handle(ctx: &egui::Context, hwnd: isize) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique(MEDIA_HWND_KEY), hwnd));
 }
@@ -83,8 +86,10 @@ pub fn register_window_handle(ctx: &egui::Context, hwnd: isize) {
 /// Spawns the dedicated OS media-controls thread and returns the command
 /// sender for the app plus the receiver of mapped OS media events.
 ///
+/// The thread creates the platform `souvlaki::MediaControls` (Windows SMTC,
+/// Linux MPRIS via `zbus` on the session D-Bus, or the macOS platform backend).
 /// If the main window handle was registered with [`register_window_handle`]
-/// the thread creates `souvlaki::MediaControls` for it and attaches the event
+/// (required on Windows), the thread creates controls for it and attaches the event
 /// callback (which maps events, forwards them on the tokio channel and calls
 /// `ctx.request_repaint()`). Any failure to create or attach the platform
 /// controls is logged as a warning and ends the thread gracefully; the
@@ -174,7 +179,11 @@ fn run_media_thread(
     };
 
     tracing::info!("controles multimedia del sistema iniciados");
-    let mut backend = SouvlakiBackend { controls };
+    let mut backend = SouvlakiBackend {
+        controls,
+        #[cfg(all(unix, not(target_os = "macos")))]
+        terminal_error: false,
+    };
     run_command_loop(
         &mut backend,
         cmd_rx,
@@ -333,23 +342,52 @@ fn blank_metadata<'a>(neutral_cover_url: Option<&'a str>) -> souvlaki::MediaMeta
 trait MediaControlsBackend {
     fn set_metadata(&mut self, metadata: souvlaki::MediaMetadata<'_>) -> Result<(), String>;
     fn set_playback(&mut self, playback: souvlaki::MediaPlayback) -> Result<(), String>;
+    /// True when the backend reported a terminal failure (for example, the
+    /// Linux zbus service thread died/disconnected) and retrying cannot help.
+    fn is_terminal(&self) -> bool {
+        false
+    }
 }
 
 struct SouvlakiBackend {
     controls: souvlaki::MediaControls,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    terminal_error: bool,
+}
+
+impl SouvlakiBackend {
+    fn map_error(&mut self, err: souvlaki::Error) -> String {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if matches!(
+            err,
+            souvlaki::Error::ThreadNotRunning | souvlaki::Error::ThreadPanicked
+        ) {
+            self.terminal_error = true;
+        }
+        err.to_string()
+    }
 }
 
 impl MediaControlsBackend for SouvlakiBackend {
     fn set_metadata(&mut self, metadata: souvlaki::MediaMetadata<'_>) -> Result<(), String> {
-        self.controls
-            .set_metadata(metadata)
-            .map_err(|err| err.to_string())
+        let result = self.controls.set_metadata(metadata);
+        result.map_err(|err| self.map_error(err))
     }
 
     fn set_playback(&mut self, playback: souvlaki::MediaPlayback) -> Result<(), String> {
-        self.controls
-            .set_playback(playback)
-            .map_err(|err| err.to_string())
+        let result = self.controls.set_playback(playback);
+        result.map_err(|err| self.map_error(err))
+    }
+
+    fn is_terminal(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            self.terminal_error
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            false
+        }
     }
 }
 
@@ -573,6 +611,12 @@ fn run_command_loop<B: MediaControlsBackend>(
             Ok(cmd) => cmd,
             Err(RecvTimeoutError::Timeout) => {
                 apply_dirty(backend, &mut desired, neutral_cover_url);
+                if backend.is_terminal() {
+                    tracing::warn!(
+                        "el backend de controles multimedia falló de forma terminal; se detienen los reintentos"
+                    );
+                    break;
+                }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -598,6 +642,17 @@ fn run_command_loop<B: MediaControlsBackend>(
             }
             MediaCmd::Shutdown => break,
         }
+        if backend.is_terminal() {
+            tracing::warn!(
+                "el backend de controles multimedia falló de forma terminal; se detienen los reintentos"
+            );
+            break;
+        }
+    }
+    if backend.is_terminal() {
+        // Backend permanently unavailable (zbus service thread dead): one
+        // final call would only log another failure and can never recover.
+        return;
     }
     if desired.clear_intent {
         // Teardown: one final best-effort withdrawal attempt (both halves).
@@ -802,6 +857,10 @@ mod tests {
         fail_metadata_at: Vec<usize>,
         /// Reject playback attempts at these 1-based attempt numbers.
         fail_playback_at: Vec<usize>,
+        /// When a call fails, mark the backend as permanently terminal (like
+        /// the Linux zbus service thread dying).
+        terminal_on_failure: bool,
+        terminal: bool,
         metadata_attempts: usize,
         metadata_ok: usize,
         playback_attempts: usize,
@@ -837,6 +896,9 @@ mod tests {
                 self.fail_metadata_next -= 1;
             }
             if self.fail_metadata || next_fail || scripted_fail {
+                if self.terminal_on_failure {
+                    self.terminal = true;
+                }
                 self.report();
                 return Err("metadata rejected".to_owned());
             }
@@ -860,6 +922,9 @@ mod tests {
                 self.fail_playback_next -= 1;
             }
             if self.fail_playback || next_fail || scripted_fail {
+                if self.terminal_on_failure {
+                    self.terminal = true;
+                }
                 self.report();
                 return Err("playback rejected".to_owned());
             }
@@ -872,6 +937,10 @@ mod tests {
             self.playback_ok += 1;
             self.report();
             Ok(())
+        }
+
+        fn is_terminal(&self) -> bool {
+            self.terminal
         }
     }
 
@@ -1562,6 +1631,35 @@ mod tests {
         assert!(
             shutdown_wait < Duration::from_millis(800),
             "Shutdown must interrupt the retry wait promptly: {shutdown_wait:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_backend_error_stops_retries_instead_of_spinning() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut backend = FakeBackend {
+            fail_playback: true,
+            fail_metadata: true,
+            terminal_on_failure: true,
+            ..Default::default()
+        };
+        let progress_rx = backend.with_progress();
+        tx.send(MediaCmd::Clear).unwrap();
+        let (done_rx, handle) = spawn_loop(backend, rx);
+        let backend = finish_loop(done_rx, handle);
+        // One attempt per half; the loop detected the terminal failure and
+        // exited without retrying every CLEAR_RETRY_INTERVAL forever.
+        assert_eq!(backend.playback_attempts, 1);
+        assert_eq!(backend.metadata_attempts, 1);
+        assert!(backend.terminal);
+        assert!(backend.calls.is_empty());
+        // Give a hypothetical retry thread a chance to run before asserting no
+        // extra progress event arrives after the initial two failures.
+        while progress_rx.try_recv().is_ok() {}
+        std::thread::sleep(FAST_RETRY * 2);
+        assert!(
+            progress_rx.try_recv().is_err(),
+            "no debe reintentar el backend terminal"
         );
     }
 

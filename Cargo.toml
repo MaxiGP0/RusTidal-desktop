@@ -22,7 +22,7 @@ dirs = "7"
 open = "5"
 lofty = "0.26"
 rfd = "0.18"
-souvlaki = "0.9"
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
 raw-window-handle = "0.6"
 sys-locale = "0.3"
 tracing = "0.1"
@@ -33,3 +33,6 @@ rand = "0.8"
 [dev-dependencies]
 wiremock = "0.6"
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

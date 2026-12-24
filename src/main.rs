@@ -1,5 +1,8 @@
-// Hide the console window in release builds; debug builds keep it for logs.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Hide the console window in release builds on Windows; debug builds keep it for logs.
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 mod api;
 mod app;
