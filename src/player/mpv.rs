@@ -2,7 +2,13 @@
 //! (named pipe en Windows; socket Unix en Linux/macOS), argumentos de
 //! lanzamiento y codificación/decodificación de mensajes JSON por línea.
 
+#[cfg(unix)]
+use std::ffi::CString;
 use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -187,24 +193,133 @@ fn unix_endpoint_path(pid: u32) -> PathBuf {
     )
 }
 
-/// Prepara el endpoint IPC antes de lanzar mpv. En Windows es no-op.
-/// En Unix crea (0700) el directorio privado si falta, asegura sus permisos y
-/// elimina un socket viejo en el endpoint (sólo si es un socket; nunca borra un
-/// archivo común ajeno). Un socket de una ejecución caída no impide relanzar.
-#[cfg(windows)]
-pub(crate) fn prepare_ipc_endpoint(_endpoint: &str) -> Result<(), String> {
-    Ok(())
+/// Identidad del directorio privado preparado para el endpoint IPC Unix.
+/// Las operaciones posteriores (cleanup/retiro del directorio) verifican esta
+/// identidad abriendo el directorio con `O_NOFOLLOW` y operando por descriptor,
+/// de modo que nunca actúan sobre otro socket si un componente de la ruta fue
+/// reemplazado tras la preparación.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreparedIpcDir {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PreparedIpcDir;
+
+#[cfg(unix)]
+fn cstring_from_bytes(bytes: &[u8]) -> Option<CString> {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    CString::new(bytes).ok()
 }
 
 #[cfg(unix)]
-pub(crate) fn prepare_ipc_endpoint(endpoint: &str) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+fn open_dir_nofollow(path: &Path) -> std::io::Result<OwnedFd> {
+    let c_path = cstring_from_bytes(path.as_os_str().as_bytes())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "ruta inválida"))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Abre un directorio permitiendo symlinks en componentes ancestros (por
+/// ejemplo `/tmp` -> `/private/tmp` en macOS). La identidad del objetivo se
+/// valida siempre por `fstatat(..., AT_SYMLINK_NOFOLLOW)` antes de operar.
+#[cfg(unix)]
+fn open_dir_following_ancestors(path: &Path) -> std::io::Result<OwnedFd> {
+    let c_path = cstring_from_bytes(path.as_os_str().as_bytes())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "ruta inválida"))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn stat_is_dir_owned_by_us(stat: &libc::stat) -> bool {
+    let expected_uid = unsafe { libc::geteuid() } as u32;
+    (stat.st_uid as u32) == expected_uid
+        && (stat.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFDIR as u32
+}
+
+#[cfg(unix)]
+fn stat_is_socket(stat: &libc::stat) -> bool {
+    (stat.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFSOCK as u32
+}
+
+#[cfg(unix)]
+fn stat_prepared_dir(stat: &libc::stat) -> PreparedIpcDir {
+    PreparedIpcDir {
+        dev: stat.st_dev as u64,
+        ino: stat.st_ino as u64,
+    }
+}
+
+/// Abre el directorio padre real del endpoint sin seguir symlinks y verifica que
+/// sea el mismo directorio (dev+ino) que se preparó y que pertenezca al usuario.
+#[cfg(unix)]
+fn open_prepared_parent(endpoint: &str, expected: &PreparedIpcDir) -> Option<(OwnedFd, CString)> {
+    let path = Path::new(endpoint);
+    let file_name = path.file_name()?;
+    let name_bytes = file_name.as_bytes();
+    if name_bytes == b"." || name_bytes == b".." || name_bytes.contains(&b'/') {
+        return None;
+    }
+    let c_name = cstring_from_bytes(name_bytes)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())?;
+    let fd = open_dir_nofollow(parent).ok()?;
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+        return None;
+    }
+    if !stat_is_dir_owned_by_us(&stat) || stat_prepared_dir(&stat) != *expected {
+        return None;
+    }
+    Some((fd, c_name))
+}
+
+/// Prepara el endpoint IPC antes de lanzar mpv. En Windows es no-op.
+/// En Unix crea (0700) el directorio privado si falta, asegura sus permisos y
+/// elimina un socket viejo en el endpoint (sólo si es un socket; nunca borra un
+/// archivo común ajeno). Devuelve la identidad del directorio preparado para
+/// que cleanup y el retiro del directorio operen sólo sobre ese directorio.
+#[cfg(windows)]
+pub(crate) fn prepare_ipc_endpoint(_endpoint: &str) -> Result<PreparedIpcDir, String> {
+    Ok(PreparedIpcDir)
+}
+
+#[cfg(unix)]
+pub(crate) fn prepare_ipc_endpoint(endpoint: &str) -> Result<PreparedIpcDir, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     let path = Path::new(endpoint);
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| format!("endpoint IPC inválido para mpv (sin carpeta): '{endpoint}'"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| cstring_from_bytes(name.as_bytes()))
+        .ok_or_else(|| format!("endpoint IPC inválido para mpv: '{endpoint}'"))?;
     let expected_uid = unsafe { libc::geteuid() };
     let parent_meta = match std::fs::symlink_metadata(parent) {
         Ok(meta) => meta,
@@ -255,78 +370,119 @@ pub(crate) fn prepare_ipc_endpoint(endpoint: &str) -> Result<(), String> {
             },
         )?;
     }
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => {
-            std::fs::remove_file(path).map_err(|err| {
-                format!(
-                    "no se pudo eliminar el socket IPC viejo '{}': {err}",
-                    path.display()
-                )
-            })?;
+    let dir_fd = open_dir_nofollow(parent).map_err(|err| {
+        format!(
+            "no se pudo abrir la carpeta del endpoint IPC '{}' sin seguir symlinks: {err}",
+            parent.display()
+        )
+    })?;
+    let mut dir_stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_stat) } != 0 {
+        return Err(format!(
+            "no se pudo inspeccionar la carpeta del endpoint IPC '{}': {}",
+            parent.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    if !stat_is_dir_owned_by_us(&dir_stat) {
+        return Err(format!(
+            "la carpeta del endpoint IPC '{}' debe ser un directorio propio",
+            parent.display()
+        ));
+    }
+    if (dir_stat.st_mode as u32 & 0o777) != 0o700 {
+        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+            return Err(format!(
+                "no se pudo asegurar el modo 0700 en la carpeta IPC '{}': {}",
+                parent.display(),
+                std::io::Error::last_os_error()
+            ));
         }
-        Ok(_) => {
+        if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_stat) } != 0 {
+            return Err(format!(
+                "no se pudo revalidar la carpeta del endpoint IPC '{}': {}",
+                parent.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    let mut entry = unsafe { std::mem::zeroed::<libc::stat>() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            file_name.as_ptr(),
+            &mut entry,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        if !stat_is_socket(&entry) {
             return Err(format!(
                 "el endpoint IPC '{}' existe pero no es un socket Unix",
                 path.display()
             ));
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), file_name.as_ptr(), 0) } != 0 {
+            return Err(format!(
+                "no se pudo eliminar el socket IPC viejo '{}': {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::NotFound {
             return Err(format!(
                 "no se pudo inspeccionar el endpoint IPC '{}': {err}",
                 path.display()
             ));
         }
     }
-    Ok(())
+    Ok(stat_prepared_dir(&dir_stat))
 }
 
 /// Limpia el socket IPC de la sesión actual (mejor esfuerzo). En Windows es
-/// no-op. En Unix valida que el directorio padre sea un directorio real (no un
-/// symlink) propiedad del usuario efectivo antes de desenlazar el socket; no
-/// borra el directorio privado, que queda reservado para el worker hasta su
-/// apagado final (`remove_ipc_endpoint_dir`). La carpeta compartida de XDG
-/// (`$XDG_RUNTIME_DIR/tidal-desktop`) nunca se borra.
+/// no-op. En Unix opera por descriptor sobre el directorio previamente
+/// preparado (verificando su identidad dev+ino) y desenlaza el socket sólo si
+/// sigue siendo un socket; no borra el directorio privado (eso lo hace
+/// `remove_ipc_endpoint_dir` al apagar el worker) ni la carpeta XDG compartida.
 #[cfg(windows)]
-pub(crate) fn cleanup_ipc_endpoint(_endpoint: &str) {}
+pub(crate) fn cleanup_ipc_endpoint(_endpoint: &str, _prepared: Option<&PreparedIpcDir>) {}
 
 #[cfg(unix)]
-pub(crate) fn cleanup_ipc_endpoint(endpoint: &str) {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-    let path = Path::new(endpoint);
-    let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    else {
+pub(crate) fn cleanup_ipc_endpoint(endpoint: &str, prepared: Option<&PreparedIpcDir>) {
+    let Some(expected) = prepared else {
         return;
     };
-    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+    let Some((dir_fd, c_name)) = open_prepared_parent(endpoint, expected) else {
         return;
     };
-    let expected_uid = unsafe { libc::geteuid() };
-    if parent_meta.file_type().is_symlink()
-        || !parent_meta.is_dir()
-        || parent_meta.uid() != expected_uid
+    let mut entry = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut entry,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+        && stat_is_socket(&entry)
     {
-        return;
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_socket()
-    {
-        let _ = std::fs::remove_file(path);
+        let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
     }
 }
 
 /// Retira el directorio privado por proceso al apagar el worker (Windows no-op).
-/// La carpeta compartida de XDG (`tidal-desktop`) nunca se elimina.
+/// Verifica por descriptor que sea el mismo directorio preparado (dev+ino) y
+/// nunca elimina la carpeta compartida de XDG (`tidal-desktop`).
 #[cfg(windows)]
-pub(crate) fn remove_ipc_endpoint_dir(_endpoint: &str) {}
+pub(crate) fn remove_ipc_endpoint_dir(_endpoint: &str, _prepared: Option<&PreparedIpcDir>) {}
 
 #[cfg(unix)]
-pub(crate) fn remove_ipc_endpoint_dir(endpoint: &str) {
-    use std::os::unix::fs::MetadataExt;
-
+pub(crate) fn remove_ipc_endpoint_dir(endpoint: &str, prepared: Option<&PreparedIpcDir>) {
+    let Some(expected) = prepared else {
+        return;
+    };
     let path = Path::new(endpoint);
     let Some(parent) = path
         .parent()
@@ -334,29 +490,62 @@ pub(crate) fn remove_ipc_endpoint_dir(endpoint: &str) {
     else {
         return;
     };
-    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+    let Some(dir_name) = parent.file_name() else {
         return;
     };
-    let expected_uid = unsafe { libc::geteuid() };
-    if parent_meta.file_type().is_symlink()
-        || !parent_meta.is_dir()
-        || parent_meta.uid() != expected_uid
+    let name_bytes = dir_name.as_bytes();
+    let Some(c_dir_name) = cstring_from_bytes(name_bytes) else {
+        return;
+    };
+    let Some(dir_name_str) = dir_name.to_str() else {
+        return;
+    };
+    let per_process =
+        dir_name_str.starts_with("tidal-desktop-mpv-") || dir_name_str.starts_with("td-mpv-");
+    if !per_process {
+        return;
+    }
+    let Some(grandparent) = parent
+        .parent()
+        .filter(|grand| !grand.as_os_str().is_empty())
+    else {
+        return;
+    };
+    let Ok(grand_fd) = open_dir_following_ancestors(grandparent) else {
+        return;
+    };
+    let mut entry = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe {
+        libc::fstatat(
+            grand_fd.as_raw_fd(),
+            c_dir_name.as_ptr(),
+            &mut entry,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
     {
         return;
     }
-    let dir_name = parent
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    let per_process = dir_name.starts_with("tidal-desktop-mpv-") || dir_name.starts_with("td-mpv-");
-    if per_process {
-        let _ = std::fs::remove_dir(parent);
+    if !stat_is_dir_owned_by_us(&entry) || stat_prepared_dir(&entry) != *expected {
+        return;
     }
+    let _ = unsafe {
+        libc::unlinkat(
+            grand_fd.as_raw_fd(),
+            c_dir_name.as_ptr(),
+            libc::AT_REMOVEDIR,
+        )
+    };
 }
 
 /// Verifica que el extremo servidor del socket Unix pertenezca al proceso hijo
 /// mpv que acabamos de lanzar (PID y UID efectivo). Linux y macOS exponen el
 /// PID vía `peer_cred` (SO_PEERCRED / LOCAL_PEEREPID).
+///
+/// Requiere que mpv se lance directo (o mediante un wrapper que haga `exec`):
+/// si un wrapper lanza a mpv como proceso hijo separado, el PID del listener no
+/// coincide con el hijo y la conexión se rechaza (el grupo de procesos del hijo
+/// se mata al fallar para no dejar mpv huérfano).
 #[cfg(unix)]
 pub(crate) fn verify_socket_peer_is_pid(
     stream: &tokio::net::UnixStream,
@@ -393,12 +582,34 @@ pub(crate) fn is_fake_test_endpoint(endpoint: &str) -> bool {
 }
 
 #[cfg(not(any(windows, unix)))]
-pub(crate) fn prepare_ipc_endpoint(_endpoint: &str) -> Result<(), String> {
+pub(crate) fn prepare_ipc_endpoint(_endpoint: &str) -> Result<PreparedIpcDir, String> {
     Err("el IPC de mpv sólo está soportado en Windows y Unix".to_owned())
 }
 
 #[cfg(not(any(windows, unix)))]
-pub(crate) fn cleanup_ipc_endpoint(_endpoint: &str) {}
+pub(crate) fn cleanup_ipc_endpoint(_endpoint: &str, _prepared: Option<&PreparedIpcDir>) {}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn remove_ipc_endpoint_dir(_endpoint: &str, _prepared: Option<&PreparedIpcDir>) {}
+
+/// True si `path` es un archivo regular y, en Unix, tiene algún bit de
+/// ejecución (los candidatos de `PATH` no ejecutables se ignoran).
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
 
 /// Busca el ejecutable de mpv.
 ///
@@ -463,17 +674,17 @@ fn find_mpv_search_in(
     let binary = mpv_binary_name();
     if let Some(dir) = exe_dir {
         let bundled = dir.join("mpv").join(binary);
-        if bundled.is_file() {
+        if is_executable_file(&bundled) {
             return Some(bundled);
         }
         let beside = dir.join(binary);
-        if beside.is_file() {
+        if is_executable_file(&beside) {
             return Some(beside);
         }
     }
     if let Some(root) = managed_root {
         let managed = root.join("tidal-desktop").join("mpv").join(binary);
-        if managed.is_file() {
+        if is_executable_file(&managed) {
             return Some(managed);
         }
     }
@@ -484,14 +695,14 @@ fn find_mpv_search_in(
                 continue;
             }
             let candidate = entry.join(binary);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
     }
     for dir in fallback_dirs {
         let candidate = Path::new(dir).join(binary);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -820,6 +1031,13 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(path, permissions).unwrap();
+        }
     }
 
     #[test]
@@ -1206,10 +1424,10 @@ mod tests {
             parent.starts_with(base.path()),
             "el endpoint debe quedar aislado bajo el tempdir del test: {endpoint}"
         );
-        cleanup_ipc_endpoint(&endpoint);
+        cleanup_ipc_endpoint(&endpoint, None);
         assert!(!parent.exists());
 
-        prepare_ipc_endpoint(&endpoint).unwrap();
+        let prepared = prepare_ipc_endpoint(&endpoint).unwrap();
         let meta = std::fs::symlink_metadata(&parent).unwrap();
         assert!(meta.is_dir());
         assert_eq!(
@@ -1233,13 +1451,13 @@ mod tests {
         drop(fresh);
         assert!(path.exists());
 
-        cleanup_ipc_endpoint(&endpoint);
+        cleanup_ipc_endpoint(&endpoint, Some(&prepared));
         assert!(!path.exists(), "cleanup debe borrar el socket");
         assert!(
             parent.exists(),
             "cleanup de sesión no debe liberar el directorio privado del worker"
         );
-        remove_ipc_endpoint_dir(&endpoint);
+        remove_ipc_endpoint_dir(&endpoint, Some(&prepared));
         assert!(
             !parent.exists(),
             "remove_ipc_endpoint_dir debe retirar el directorio privado al apagar"
@@ -1282,20 +1500,53 @@ mod tests {
             .into_owned();
         let xdg_socket = PathBuf::from(xdg_endpoint.as_str());
         let xdg_shared_dir = xdg.path().join("tidal-desktop");
-        prepare_ipc_endpoint(&xdg_endpoint).unwrap();
+        let xdg_prepared = prepare_ipc_endpoint(&xdg_endpoint).unwrap();
         let listener = UnixListener::bind(&xdg_socket).unwrap();
         drop(listener);
-        cleanup_ipc_endpoint(&xdg_endpoint);
+        cleanup_ipc_endpoint(&xdg_endpoint, Some(&xdg_prepared));
         assert!(!xdg_socket.exists());
         assert!(
             xdg_shared_dir.is_dir(),
             "cleanup no debe borrar la carpeta XDG compartida"
         );
-        remove_ipc_endpoint_dir(&xdg_endpoint);
+        remove_ipc_endpoint_dir(&xdg_endpoint, Some(&xdg_prepared));
         assert!(
             xdg_shared_dir.is_dir(),
             "el apagado final tampoco debe borrar la carpeta XDG compartida"
         );
+
+        // Si el directorio preparado se reemplaza por otro en la misma ruta,
+        // cleanup/retiro no deben tocar el socket ni el directorio ajenos:
+        // la identidad dev+ino preparada no coincide.
+        let swap_base = tempfile::Builder::new()
+            .prefix("td-ipc-swap-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let swap_endpoint = choose_unix_endpoint(pid, None, swap_base.path(), &token)
+            .to_string_lossy()
+            .into_owned();
+        let swap_path = PathBuf::from(swap_endpoint.as_str());
+        let swap_parent = swap_path.parent().unwrap().to_path_buf();
+        let prepared_swap = prepare_ipc_endpoint(&swap_endpoint).unwrap();
+        let displaced = swap_parent.with_extension("displaced");
+        std::fs::rename(&swap_parent, &displaced).unwrap();
+        std::fs::create_dir(&swap_parent).unwrap();
+        std::fs::set_permissions(&swap_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let replacement = UnixListener::bind(&swap_path).unwrap();
+        drop(replacement);
+        cleanup_ipc_endpoint(&swap_endpoint, Some(&prepared_swap));
+        assert!(
+            swap_path.exists(),
+            "cleanup no debe borrar el socket de un directorio reemplazado"
+        );
+        remove_ipc_endpoint_dir(&swap_endpoint, Some(&prepared_swap));
+        assert!(
+            swap_parent.exists() && displaced.exists(),
+            "el retiro no debe borrar ni el reemplazo ni el directorio desplazado"
+        );
+        std::fs::remove_file(&swap_path).unwrap();
+        std::fs::remove_dir(&swap_parent).unwrap();
+        std::fs::remove_dir(&displaced).unwrap();
     }
 
     #[tokio::test]
@@ -1320,6 +1571,49 @@ mod tests {
         );
         assert!(is_fake_test_endpoint("/tmp/td-mpv-test-x/s"));
         assert!(!is_fake_test_endpoint("/tmp/td-mpv-1234-deadbeef/s"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_find_mpv_skips_non_executable_candidates() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let exe_dir = root.join("exe");
+        let path_a = root.join("path_a");
+        let path_b = root.join("path_b");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&path_a).unwrap();
+        fs::create_dir_all(&path_b).unwrap();
+        let binary = mpv_binary_name();
+
+        // Un archivo no ejecutable en una ruta anterior no debe seleccionarse.
+        let non_exec = path_a.join(binary);
+        fs::write(&non_exec, b"").unwrap();
+        let mut permissions = fs::metadata(&non_exec).unwrap().permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(&non_exec, permissions).unwrap();
+
+        let executable = path_b.join(binary);
+        touch(&executable);
+        let path_var = std::env::join_paths([&path_a, &path_b]).unwrap();
+        assert_eq!(
+            find_mpv_in(&exe_dir, None, Some(path_var.as_os_str())),
+            Some(executable)
+        );
+
+        // Si el único candidato no es ejecutable, el lanzamiento se rechaza y
+        // la búsqueda no lo devuelve.
+        assert!(!is_executable_file(&non_exec));
+        assert_eq!(find_mpv_in(&exe_dir, None, Some(path_a.as_os_str())), None);
+        assert!(is_executable_file(&touch_path(&exe_dir, binary)));
+    }
+
+    fn touch_path(dir: &Path, binary: &str) -> PathBuf {
+        let path = dir.join(binary);
+        touch(&path);
+        path
     }
 
     #[test]

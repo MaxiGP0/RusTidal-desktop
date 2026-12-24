@@ -454,6 +454,7 @@ async fn launch_session(
     pipe_name: &str,
     connect_timeout: Duration,
     shutdown_control: &ShutdownControl,
+    prepared_ipc_dir: Option<mpv::PreparedIpcDir>,
 ) -> Result<Session, LaunchError> {
     if mpv_path.as_os_str().is_empty() {
         return Err(LaunchError::Message(format!(
@@ -461,7 +462,7 @@ async fn launch_session(
             mpv::mpv_binary_name()
         )));
     }
-    if !mpv_path.is_file() {
+    if !mpv::is_executable_file(mpv_path) {
         return Err(LaunchError::Message(format!(
             "no se encontró el ejecutable de mpv en {}",
             mpv_path.display()
@@ -474,11 +475,18 @@ async fn launch_session(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Grupo propio para poder terminar también a hijos de wrappers que no
+        // hacen exec de mpv cuando falla la verificación del peer.
+        command.process_group(0);
+    }
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
 
     let child = command.spawn().map_err(|err| {
-        mpv::cleanup_ipc_endpoint(pipe_name);
+        mpv::cleanup_ipc_endpoint(pipe_name, prepared_ipc_dir.as_ref());
         LaunchError::Message(format!(
             "no se pudo iniciar mpv ({}): {err}",
             mpv_path.display()
@@ -707,8 +715,8 @@ enum SendOutcome {
 struct Worker {
     mpv_path: PathBuf,
     pipe_name: String,
-    /// True once this worker successfully prepared its IPC endpoint at least once.
-    endpoint_prepared: bool,
+    /// Identidad del directorio IPC preparado por este worker (None hasta prepararlo).
+    prepared_ipc_dir: Option<mpv::PreparedIpcDir>,
     connect_timeout: Duration,
     manifests: Option<ManifestServer>,
     event_tx: UnboundedSender<PlayerEvent>,
@@ -789,7 +797,7 @@ impl Worker {
         Self {
             mpv_path,
             pipe_name,
-            endpoint_prepared: false,
+            prepared_ipc_dir: None,
             connect_timeout,
             manifests,
             event_tx,
@@ -1512,7 +1520,7 @@ impl Worker {
                 mpv::mpv_binary_name()
             ));
         }
-        if !self.mpv_path.is_file() {
+        if !mpv::is_executable_file(&self.mpv_path) {
             return Err(format!(
                 "no se encontró el ejecutable de mpv en {}",
                 self.mpv_path.display()
@@ -1521,10 +1529,11 @@ impl Worker {
         // Preparar/validar el endpoint en cada intento real de lanzamiento: el
         // directorio privado se conserva durante la vida del worker, pero si
         // falta (o quedó un socket viejo) se recrea/revalida antes de lanzar.
-        if let Err(message) = mpv::prepare_ipc_endpoint(&self.pipe_name) {
-            return Err(message);
-        }
-        self.endpoint_prepared = true;
+        let prepared_ipc_dir = match mpv::prepare_ipc_endpoint(&self.pipe_name) {
+            Ok(prepared) => prepared,
+            Err(message) => return Err(message),
+        };
+        self.prepared_ipc_dir = Some(prepared_ipc_dir);
         #[cfg(test)]
         {
             self.launch_attempts += 1;
@@ -1534,6 +1543,7 @@ impl Worker {
             &self.pipe_name,
             self.connect_timeout,
             &self.shutdown_control,
+            self.prepared_ipc_dir,
         )
         .await
         {
@@ -1592,8 +1602,8 @@ impl Worker {
                 Err(message)
             }
         };
-        if self.endpoint_prepared {
-            mpv::cleanup_ipc_endpoint(&self.pipe_name);
+        if let Some(prepared) = self.prepared_ipc_dir.as_ref() {
+            mpv::cleanup_ipc_endpoint(&self.pipe_name, Some(prepared));
         }
         outcome
     }
@@ -1796,8 +1806,8 @@ impl Worker {
                 error: err,
             });
         }
-        if self.endpoint_prepared {
-            mpv::cleanup_ipc_endpoint(&self.pipe_name);
+        if let Some(prepared) = self.prepared_ipc_dir.as_ref() {
+            mpv::cleanup_ipc_endpoint(&self.pipe_name, Some(prepared));
         }
     }
 
@@ -1854,9 +1864,12 @@ impl Worker {
                 }
             }
         }
-        if self.endpoint_prepared && self.unconfirmed_children.is_empty() {
-            mpv::cleanup_ipc_endpoint(&self.pipe_name);
-            mpv::remove_ipc_endpoint_dir(&self.pipe_name);
+        if let Some(prepared) = self.prepared_ipc_dir
+            && self.unconfirmed_children.is_empty()
+        {
+            mpv::cleanup_ipc_endpoint(&self.pipe_name, Some(&prepared));
+            mpv::remove_ipc_endpoint_dir(&self.pipe_name, Some(&prepared));
+            self.prepared_ipc_dir = None;
         }
         if let Some(manifests) = self.manifests.take()
             && let Err(err) = manifests.cleanup_checked()
@@ -1875,6 +1888,18 @@ impl Worker {
 /// Mata y espera al hijo verificando su salida: `Ok(())` sólo si el proceso
 /// terminó (o ya había terminado antes del kill).
 async fn terminate_and_wait(child: &mut Child) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let pgid = pid as libc::pid_t;
+        if pgid > 0 {
+            // El hijo se lanzó como líder de su propio grupo (process_group(0)
+            // en launch_session): matar el grupo alcanza también a hijos de
+            // wrappers que no hicieron exec de mpv.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
     let kill_error = child.start_kill().err();
     match tokio::time::timeout(CHILD_EXIT_TIMEOUT, child.wait()).await {
         Ok(Ok(_status)) => Ok(()),
