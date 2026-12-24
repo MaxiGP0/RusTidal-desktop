@@ -6,7 +6,7 @@ Este documento enumera los componentes de terceros usados por la aplicación, su
 
 - [`LICENSE`](LICENSE): texto completo de la GPLv3 (licencia del proyecto).
 - [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt) (en la release: [`licenses/OFL-Inter.txt`](licenses/OFL-Inter.txt)): texto completo de la SIL OFL 1.1 de la fuente Inter.
-- [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt): avisos de copyright, autores, licencias SPDX y textos completos de las licencias/avisos de los **322 crates de Rust** usados para compilar y empaquetar `tidal-desktop.exe` (dependencias directas y transitivas de runtime y build para `x86_64-pc-windows-gnu`), con textos idénticos deduplicados. Se genera con `scripts/generate_third_party_licenses.py` a partir de `cargo metadata` y de los archivos `LICENSE*`/`COPYING*`/`NOTICE*` de cada paquete; los crates que no traen archivo de licencia usan el texto canónico SPDX correspondiente. Los crates sólo de desarrollo/pruebas no se distribuyen y no se incluyen.
+- [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt): avisos de copyright, autores, licencias SPDX y textos completos de las licencias/avisos de los **341 crates de Rust** usados para compilar y empaquetar `tidal-desktop.exe` (dependencias directas y transitivas de runtime y build para `x86_64-pc-windows-gnu`), con textos idénticos deduplicados. Se genera con `scripts/generate_third_party_licenses.py` a partir de `cargo metadata` y de los archivos `LICENSE*`/`COPYING*`/`NOTICE*` de cada paquete; los crates que no traen archivo de licencia usan el texto canónico SPDX correspondiente. Los crates sólo de desarrollo/pruebas no se distribuyen y no se incluyen.
 - [`assets/licenses/`](assets/licenses/) (en la release: `licenses/`): `mpv-Copyright.txt`, `GPL-2.0.txt` y `LGPL-2.1.txt` (textos completos upstream de mpv), que acompañan al ejecutable separado `mpv\mpv.exe`; `scripts/build-release.ps1` valida la copia de mpv en staging y registra la versión empaquetada en `mpv\VERSION.txt`. La oferta escrita de código fuente correspondiente (GPLv2 §3(b)) para mpv está en la sección dedicada de este documento.
 
 Los componentes que no se distribuyen como código (Riptide como referencia, tidalapi/tiddl como origen de credenciales) se documentan en este archivo con sus enlaces. Si hubiera alguna discrepancia, prevalece la licencia del componente original.
@@ -69,7 +69,7 @@ Fuentes correspondientes y ubicaciones:
 
 ## Dependencias de Rust (runtime y build)
 
-Todas se obtienen de crates.io. Las licencias de la tabla son las declaradas en los metadatos de cada crate directo; los avisos de copyright, autores, repositorio y textos completos de todos los crates empaquetados (directos y transitivos, 322 paquetes) están en [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt).
+Todas se obtienen de crates.io. Las licencias de la tabla son las declaradas en los metadatos de cada crate directo; los avisos de copyright, autores, repositorio y textos completos de todos los crates empaquetados (directos y transitivos, 341 paquetes) están en [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt).
 
 | Crate | Versión | Licencia (SPDX) | Origen |
 |---|---|---|---|
@@ -94,6 +94,8 @@ Todas se obtienen de crates.io. Las licencias de la tabla son las declaradas en 
 | `tracing-subscriber` | 0.3.24 | MIT | <https://github.com/tokio-rs/tracing> |
 | `tracing-appender` | 0.2.6 | MIT | <https://github.com/tokio-rs/tracing> |
 | `rand` | 0.8.8 | MIT OR Apache-2.0 | <https://github.com/rust-random/rand> |
+| `ed25519-dalek` | 2.2.0 | BSD-3-Clause | <https://github.com/dalek-cryptography/ed25519-dalek> |
+| `sha2` | 0.10.9 | MIT OR Apache-2.0 | <https://github.com/RustCrypto/hashes> |
 
 **Notas de uso:**
 
@@ -103,6 +105,7 @@ Todas se obtienen de crates.io. Las licencias de la tabla son las declaradas en 
 - `reqwest` (con `rustls`): cliente HTTP; arrastra dependencias criptográficas transitivas (por ejemplo `rustls`, `ring`/`aws-lc-rs`) con sus propias licencias permisivas (ISC, OpenSSL, MIT, Apache-2.0, BSD).
 - `tokio`: runtime asíncrono de los workers de API y descargas.
 - `raw-window-handle`: obtención del HWND de la ventana principal para SMTC.
+- `ed25519-dalek`: verificación Ed25519 (`verify_strict`) de la firma del manifiesto de actualizaciones `latest.json` publicado en las releases; `sha2`: SHA-256 del instalador descargado y de otros hashes internos.
 
 ### Sólo para desarrollo y pruebas (no se distribuyen)
 
@@ -115,7 +118,7 @@ Estos crates no forman parte del binario release ni de `THIRD_PARTY_LICENSES.txt
 
 ## Dependencias transitivas
 
-Además de las dependencias directas, el binario release incluye crates transitivos resueltos en `Cargo.lock` (el lockfile lista 560 paquetes de crates.io, incluidos los de compilación, tests y plataformas que no son Windows). Para `x86_64-pc-windows-gnu`, `THIRD_PARTY_LICENSES.txt` cubre los 322 paquetes de runtime y build efectivamente resueltos (excluye los 9 paquetes sólo de desarrollo/pruebas), con textos deduplicados: predominan MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, Unlicense, CC0 y BSL-1.0; también hay componentes bajo MPL-2.0 (`option-ext`, transitiva de `dirs`) y la pila criptográfica de `rustls`. Para el detalle exacto de cada crate, versión y licencia, ver `THIRD_PARTY_LICENSES.txt` y `Cargo.lock`.
+Además de las dependencias directas, el binario release incluye crates transitivos resueltos en `Cargo.lock` (el lockfile lista 576 paquetes de crates.io, incluidos los de compilación, tests y plataformas que no son Windows). Para `x86_64-pc-windows-gnu`, `THIRD_PARTY_LICENSES.txt` cubre los 341 paquetes de runtime y build efectivamente resueltos (excluye los 9 paquetes sólo de desarrollo/pruebas), con textos deduplicados: predominan MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, Unlicense, CC0 y BSL-1.0; también hay componentes bajo MPL-2.0 (`option-ext`, transitiva de `dirs`) y la pila criptográfica de `rustls`. Para el detalle exacto de cada crate, versión y licencia, ver `THIRD_PARTY_LICENSES.txt` y `Cargo.lock`.
 
 ## Marcas y contenido
 
