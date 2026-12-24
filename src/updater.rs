@@ -824,9 +824,14 @@ async fn download_installer(
     }
     // Windows rename fails if the destination exists; remove any stale/invalid copy.
     let _ = tokio::fs::remove_file(&target).await;
-    tokio::fs::rename(&part_path, &target)
-        .await
-        .map_err(|_| UpdaterError::Io)?;
+    if tokio::fs::rename(&part_path, &target).await.is_err() {
+        // Another instance may have won the same rename race with an identical
+        // verified installer; accept it and let the guard drop our `.part`.
+        if verify_installer_file(&target, info.installer_size, &info.installer_sha256).is_ok() {
+            return Ok(target);
+        }
+        return Err(UpdaterError::Io);
+    }
     guard.armed = false;
     sweep_updates_dir(&updates_dir, Some(&file_name));
     Ok(target)
