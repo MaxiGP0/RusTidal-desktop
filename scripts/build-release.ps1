@@ -25,14 +25,16 @@
          (up-to-date) builds still work.
       5. Early on every invocation, under the exclusive release lock, recovers an
          interrupted publication from dist\.publish-backup.txt (restoring or
-         cleaning the recorded .old-* backup). If recovery cannot finish (for
-         example, a stale backup cannot be removed), it throws and stops before
-         publication so the marker still references that backup. Then populates
-         and verifies a unique staging directory under dist\, records the backup
-         path in dist\.publish-backup.txt BEFORE moving the previous release
-         aside, swaps staging into dist\tidal-desktop as a unit, restores the
-         backup if the swap fails, and removes the marker only after the swap and
-         backup cleanup succeed.
+         cleaning the recorded .old-* backup). Recovery accepts intact backups
+         from the previous 11-file layout as well as the current 12-file layout;
+         newly staged and published releases must contain all 12 files. If
+         recovery cannot finish (for example, a stale backup cannot be removed),
+         it throws and stops before publication so the marker still references
+         that backup. Then populates and verifies a unique staging directory
+         under dist\, records the backup path in dist\.publish-backup.txt BEFORE
+         moving the previous release aside, swaps staging into
+         dist\tidal-desktop as a unit, restores the backup if the swap fails,
+         and removes the marker only after the swap and backup cleanup succeed.
       6. Prints the resulting release tree (relative paths + sizes) and the
          packaged mpv version.
     The script resolves the repository root relative to its own location, uses
@@ -143,13 +145,20 @@ function Get-MpvVersionInfo {
 }
 
 function Assert-ReleaseTree {
-    param([Parameter(Mandatory = $true)][string]$Root)
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [switch]$AllowLegacyLayout
+    )
     $expected = @(
         'tidal-desktop.exe',
         'mpv\mpv.exe',
         'mpv\VERSION.txt',
-        'README.md',
-        'README.es.md',
+        'README.md'
+    )
+    if (-not $AllowLegacyLayout) {
+        $expected += 'README.es.md'
+    }
+    $expected += @(
         'LICENSE',
         'THIRD_PARTY_NOTICES.md',
         'THIRD_PARTY_LICENSES.txt',
@@ -194,10 +203,13 @@ function Enter-ReleaseLock {
     }
 }
 
+# Recovery/orphan-marker checks accept intact releases from the previous
+# 11-file layout (without README.es.md) as well as the current 12-file layout.
+# New staging and newly published releases still use strict Assert-ReleaseTree.
 function Test-ReleaseTreeQuiet {
     param([Parameter(Mandatory = $true)][string]$Root)
     try {
-        Assert-ReleaseTree -Root $Root
+        Assert-ReleaseTree -Root $Root -AllowLegacyLayout
         return $true
     } catch {
         return $false
