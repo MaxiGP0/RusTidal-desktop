@@ -198,32 +198,16 @@ pub(crate) fn prepare_ipc_endpoint(_endpoint: &str) -> Result<(), String> {
 
 #[cfg(unix)]
 pub(crate) fn prepare_ipc_endpoint(endpoint: &str) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 
     let path = Path::new(endpoint);
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| format!("endpoint IPC inválido para mpv (sin carpeta): '{endpoint}'"))?;
-    match std::fs::metadata(parent) {
-        Ok(meta) if meta.is_dir() => {
-            if (meta.permissions().mode() & 0o777) != 0o700 {
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
-                    |err| {
-                        format!(
-                            "no se pudo asegurar el modo 0700 en la carpeta IPC '{}': {err}",
-                            parent.display()
-                        )
-                    },
-                )?;
-            }
-        }
-        Ok(_) => {
-            return Err(format!(
-                "la carpeta del endpoint IPC '{}' no es un directorio",
-                parent.display()
-            ));
-        }
+    let expected_uid = unsafe { libc::geteuid() };
+    let parent_meta = match std::fs::symlink_metadata(parent) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let mut builder = std::fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
@@ -233,14 +217,12 @@ pub(crate) fn prepare_ipc_endpoint(endpoint: &str) -> Result<(), String> {
                     parent.display()
                 )
             })?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
-                |err| {
-                    format!(
-                        "no se pudo asegurar el modo 0700 en la carpeta IPC '{}': {err}",
-                        parent.display()
-                    )
-                },
-            )?;
+            std::fs::symlink_metadata(parent).map_err(|err| {
+                format!(
+                    "no se pudo inspeccionar la carpeta del endpoint IPC '{}': {err}",
+                    parent.display()
+                )
+            })?
         }
         Err(err) => {
             return Err(format!(
@@ -248,6 +230,30 @@ pub(crate) fn prepare_ipc_endpoint(endpoint: &str) -> Result<(), String> {
                 parent.display()
             ));
         }
+    };
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(format!(
+            "la carpeta del endpoint IPC '{}' debe ser un directorio real (se rechazan symlinks)",
+            parent.display()
+        ));
+    }
+    if parent_meta.uid() != expected_uid {
+        return Err(format!(
+            "la carpeta del endpoint IPC '{}' pertenece al uid {}, se esperaba {}",
+            parent.display(),
+            parent_meta.uid(),
+            expected_uid
+        ));
+    }
+    if (parent_meta.permissions().mode() & 0o777) != 0o700 {
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+            |err| {
+                format!(
+                    "no se pudo asegurar el modo 0700 en la carpeta IPC '{}': {err}",
+                    parent.display()
+                )
+            },
+        )?;
     }
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => {
@@ -275,16 +281,18 @@ pub(crate) fn prepare_ipc_endpoint(endpoint: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Limpia el endpoint IPC al cerrar la sesión (mejor esfuerzo). En Windows es
-/// no-op. En Unix borra el socket si sigue existiendo y, si el directorio es
-/// uno de los nuestros y quedó vacío, lo retira (con `XDG_RUNTIME_DIR` puede
-/// haber sockets de otras instancias: `remove_dir` sólo funciona si está vacío).
+/// Limpia el socket IPC de la sesión actual (mejor esfuerzo). En Windows es
+/// no-op. En Unix valida que el directorio padre sea un directorio real (no un
+/// symlink) propiedad del usuario efectivo antes de desenlazar el socket; no
+/// borra el directorio privado, que queda reservado para el worker hasta su
+/// apagado final (`remove_ipc_endpoint_dir`). La carpeta compartida de XDG
+/// (`$XDG_RUNTIME_DIR/tidal-desktop`) nunca se borra.
 #[cfg(windows)]
 pub(crate) fn cleanup_ipc_endpoint(_endpoint: &str) {}
 
 #[cfg(unix)]
 pub(crate) fn cleanup_ipc_endpoint(endpoint: &str) {
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     let path = Path::new(endpoint);
     let Some(parent) = path
@@ -293,21 +301,95 @@ pub(crate) fn cleanup_ipc_endpoint(endpoint: &str) {
     else {
         return;
     };
+    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+        return;
+    };
+    let expected_uid = unsafe { libc::geteuid() };
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || parent_meta.uid() != expected_uid
+    {
+        return;
+    }
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_socket()
     {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Retira el directorio privado por proceso al apagar el worker (Windows no-op).
+/// La carpeta compartida de XDG (`tidal-desktop`) nunca se elimina.
+#[cfg(windows)]
+pub(crate) fn remove_ipc_endpoint_dir(_endpoint: &str) {}
+
+#[cfg(unix)]
+pub(crate) fn remove_ipc_endpoint_dir(endpoint: &str) {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = Path::new(endpoint);
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return;
+    };
+    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+        return;
+    };
+    let expected_uid = unsafe { libc::geteuid() };
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || parent_meta.uid() != expected_uid
+    {
+        return;
+    }
     let dir_name = parent
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    let ours = dir_name == "tidal-desktop"
-        || dir_name.starts_with("tidal-desktop-mpv-")
-        || dir_name.starts_with("td-mpv-");
-    if ours {
+    let per_process = dir_name.starts_with("tidal-desktop-mpv-") || dir_name.starts_with("td-mpv-");
+    if per_process {
         let _ = std::fs::remove_dir(parent);
     }
+}
+
+/// Verifica que el extremo servidor del socket Unix pertenezca al proceso hijo
+/// mpv que acabamos de lanzar (PID y UID efectivo). Linux y macOS exponen el
+/// PID vía `peer_cred` (SO_PEERCRED / LOCAL_PEEREPID).
+#[cfg(unix)]
+pub(crate) fn verify_socket_peer_is_pid(
+    stream: &tokio::net::UnixStream,
+    expected_pid: u32,
+) -> Result<(), String> {
+    let cred = stream.peer_cred().map_err(|err| {
+        format!("no se pudieron leer las credenciales del socket IPC de mpv: {err}")
+    })?;
+    let expected_uid = unsafe { libc::geteuid() };
+    if cred.uid() != expected_uid {
+        return Err(format!(
+            "el socket IPC de mpv pertenece al uid {}, se esperaba {}",
+            cred.uid(),
+            expected_uid
+        ));
+    }
+    match cred.pid() {
+        Some(pid) if u32::try_from(pid).ok() == Some(expected_pid) => Ok(()),
+        Some(pid) => Err(format!(
+            "el socket IPC de mpv pertenece al PID {pid}, se esperaba el hijo lanzado {expected_pid}"
+        )),
+        None => {
+            Err("no se pudo verificar el PID del proceso mpv conectado al socket IPC".to_owned())
+        }
+    }
+}
+
+/// Solo en tests: los listeners falsos corren en el proceso de test (no en el
+/// hijo `fake_child_exe`), así que se exime la verificación de PID a esos
+/// endpoints sintéticos de `fake_mpv`. Los tests con mpv real sí la ejercitan.
+#[cfg(all(unix, test))]
+pub(crate) fn is_fake_test_endpoint(endpoint: &str) -> bool {
+    endpoint.contains("/td-mpv-test-") || endpoint.contains("/td-mpv-t-")
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -347,7 +429,7 @@ pub(crate) fn find_mpv_in(
     managed_root: Option<&Path>,
     path_var: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    find_mpv_search(Some(exe_dir), managed_root, path_var)
+    find_mpv_search_in(Some(exe_dir), managed_root, path_var, &[])
 }
 
 #[cfg(unix)]
@@ -1106,22 +1188,33 @@ mod tests {
         use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
         use std::os::unix::net::UnixListener;
 
-        // Path temporal único (sin depender de XDG_RUNTIME_DIR) y con PID
-        // ficticio alto para no chocar con el endpoint por defecto de los
-        // tests reales que corren en paralelo.
-        let endpoint = choose_unix_endpoint(987_654_321, None, &std::env::temp_dir(), "deadbeef")
+        // Directorio temporal aislado y corto (bajo /tmp) con limpieza
+        // automática: nunca usa un PID/token fijo compartido entre checkouts.
+        let base = tempfile::Builder::new()
+            .prefix("td-ipc-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let pid = 987_654_321u32;
+        let token = format!("{:08x}", rand::random::<u32>());
+        let endpoint = choose_unix_endpoint(pid, None, base.path(), &token)
             .to_string_lossy()
             .into_owned();
         assert!(endpoint.len() <= UNIX_SOCKET_PATH_LIMIT, "{endpoint}");
         let path = PathBuf::from(endpoint.as_str());
         let parent = path.parent().unwrap().to_path_buf();
+        assert!(
+            parent.starts_with(base.path()),
+            "el endpoint debe quedar aislado bajo el tempdir del test: {endpoint}"
+        );
         cleanup_ipc_endpoint(&endpoint);
         assert!(!parent.exists());
 
         prepare_ipc_endpoint(&endpoint).unwrap();
-        let mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        let meta = std::fs::symlink_metadata(&parent).unwrap();
+        assert!(meta.is_dir());
         assert_eq!(
-            mode, 0o700,
+            meta.permissions().mode() & 0o777,
+            0o700,
             "el directorio del socket debe ser privado 0700"
         );
 
@@ -1143,8 +1236,13 @@ mod tests {
         cleanup_ipc_endpoint(&endpoint);
         assert!(!path.exists(), "cleanup debe borrar el socket");
         assert!(
+            parent.exists(),
+            "cleanup de sesión no debe liberar el directorio privado del worker"
+        );
+        remove_ipc_endpoint_dir(&endpoint);
+        assert!(
             !parent.exists(),
-            "cleanup debe retirar el directorio privado vacío"
+            "remove_ipc_endpoint_dir debe retirar el directorio privado al apagar"
         );
 
         // Nunca se borra un archivo común que no sea un socket.
@@ -1156,6 +1254,72 @@ mod tests {
         assert!(path.exists(), "prepare no debe borrar un archivo común");
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&parent).unwrap();
+
+        // Un directorio padre symlink se rechaza (no se sigue ni se cambia su modo).
+        let real_parent = base.path().join("real-parent");
+        let link_parent = base.path().join("link-parent");
+        std::fs::create_dir(&real_parent).unwrap();
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let link_endpoint = link_parent.join("mpv.sock");
+        assert!(
+            prepare_ipc_endpoint(&link_endpoint.to_string_lossy()).is_err(),
+            "un padre symlink debe rechazarse"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link_parent)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // La carpeta compartida de XDG no se retira en cleanup; el socket sí.
+        let xdg = tempfile::Builder::new()
+            .prefix("td-xdg-")
+            .tempdir_in(base.path())
+            .unwrap();
+        let xdg_endpoint = choose_unix_endpoint(pid, Some(xdg.path()), base.path(), &token)
+            .to_string_lossy()
+            .into_owned();
+        let xdg_socket = PathBuf::from(xdg_endpoint.as_str());
+        let xdg_shared_dir = xdg.path().join("tidal-desktop");
+        prepare_ipc_endpoint(&xdg_endpoint).unwrap();
+        let listener = UnixListener::bind(&xdg_socket).unwrap();
+        drop(listener);
+        cleanup_ipc_endpoint(&xdg_endpoint);
+        assert!(!xdg_socket.exists());
+        assert!(
+            xdg_shared_dir.is_dir(),
+            "cleanup no debe borrar la carpeta XDG compartida"
+        );
+        remove_ipc_endpoint_dir(&xdg_endpoint);
+        assert!(
+            xdg_shared_dir.is_dir(),
+            "el apagado final tampoco debe borrar la carpeta XDG compartida"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn unix_socket_peer_pid_must_match_child_process() {
+        let peer_dir = tempfile::Builder::new()
+            .prefix("td-peer-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let peer_socket = peer_dir.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&peer_socket).unwrap();
+        let (client, accepted) = tokio::join!(
+            tokio::net::UnixStream::connect(&peer_socket),
+            listener.accept()
+        );
+        let client = client.unwrap();
+        let _server = accepted.unwrap().0;
+        verify_socket_peer_is_pid(&client, std::process::id()).unwrap();
+        assert!(
+            verify_socket_peer_is_pid(&client, std::process::id().wrapping_add(1)).is_err(),
+            "un PID distinto debe rechazarse"
+        );
+        assert!(is_fake_test_endpoint("/tmp/td-mpv-test-x/s"));
+        assert!(!is_fake_test_endpoint("/tmp/td-mpv-1234-deadbeef/s"));
     }
 
     #[test]
