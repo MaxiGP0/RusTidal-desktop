@@ -1,10 +1,12 @@
-//! Windows System Media Transport Controls (SMTC) and OS media-key bridge.
+//! OS media controls and media-key bridge for Windows, Linux and macOS.
 //!
-//! Production spawns one dedicated thread that owns `souvlaki::MediaControls`
-//! (created for the main window HWND), applies [`MediaCmd`] updates on a std
-//! channel and forwards OS media events back to the egui app through a tokio
-//! unbounded channel. Unit tests exercise the pure mapping and the command
-//! loop with an in-memory fake backend; no real OS media controls are created.
+//! Production spawns one dedicated thread that owns `souvlaki::MediaControls`:
+//! Windows SMTC (created for the main window HWND), Linux MPRIS on the session
+//! D-Bus (souvlaki built with the pure-Rust `use_zbus` feature) and the macOS
+//! platform backend. The thread applies [`MediaCmd`] updates on a std channel
+//! and forwards OS media events back to the egui app through a tokio unbounded
+//! channel. Unit tests exercise the pure mapping and the command loop with an
+//! in-memory fake backend; no real OS media controls are created.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -72,10 +74,11 @@ pub enum MediaControlEvent {
 }
 
 /// Registers the main window's native handle (HWND on Windows) in `ctx` so the
-/// next [`spawn_media_controls`] call can create SMTC controls for that window.
-/// Windows requires an HWND; `souvlaki::MediaControls::new` panics without one,
-/// so the handle is passed explicitly instead of letting the media thread
-/// create controls for no window.
+/// next [`spawn_media_controls`] call can create media controls. Windows SMTC
+/// requires an HWND (`souvlaki::MediaControls::new` panics without one), so the
+/// handle is passed explicitly instead of letting the media thread create
+/// controls for no window; Linux MPRIS and the macOS platform backend do not
+/// require it.
 pub fn register_window_handle(ctx: &egui::Context, hwnd: isize) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique(MEDIA_HWND_KEY), hwnd));
 }
@@ -83,8 +86,10 @@ pub fn register_window_handle(ctx: &egui::Context, hwnd: isize) {
 /// Spawns the dedicated OS media-controls thread and returns the command
 /// sender for the app plus the receiver of mapped OS media events.
 ///
+/// The thread creates the platform `souvlaki::MediaControls` (Windows SMTC,
+/// Linux MPRIS via `zbus` on the session D-Bus, or the macOS platform backend).
 /// If the main window handle was registered with [`register_window_handle`]
-/// the thread creates `souvlaki::MediaControls` for it and attaches the event
+/// (required on Windows), the thread creates controls for it and attaches the event
 /// callback (which maps events, forwards them on the tokio channel and calls
 /// `ctx.request_repaint()`). Any failure to create or attach the platform
 /// controls is logged as a warning and ends the thread gracefully; the

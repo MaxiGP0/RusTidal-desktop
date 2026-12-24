@@ -1,10 +1,20 @@
 //! Persistent configuration, preferences, on-disk paths and atomic file writes.
 //!
-//! Layout (Windows):
-//! - `%APPDATA%\tidal-desktop\` ([`Paths::config_dir`]): `config.json`, `session.json`,
-//!   `downloads.json`.
-//! - `%LOCALAPPDATA%\tidal-desktop\` ([`Paths::cache_dir`]): `cache\covers`,
-//!   `cache\manifests`, `logs`.
+//! Layout (resolved from `dirs::config_dir()` / `dirs::cache_dir()`):
+//! - Configuration directory ([`Paths::config_dir`]):
+//!   - Windows: `%APPDATA%\tidal-desktop\`
+//!   - Linux: `~/.config/tidal-desktop/`
+//!   - macOS: `~/Library/Application Support/tidal-desktop/`
+//!
+//!   Contains `config.json`, `session.json`, `downloads.json` and `*.lock`.
+//! - Cache directory ([`Paths::cache_dir`]):
+//!   - Windows: `%LOCALAPPDATA%\tidal-desktop\`
+//!   - Linux: `~/.cache/tidal-desktop/`
+//!   - macOS: `~/Library/Caches/tidal-desktop/`
+//!
+//!   Contains `cache/covers`, `cache/manifests` and `logs`.
+//! - Default downloads folder: `%USERPROFILE%\Music\Tidal Desktop` on Windows,
+//!   `~/Music/Tidal Desktop` (or the localized XDG/OS music directory) on Unix.
 //!
 //! Every persisted state write goes through [`atomic_write`] (temp file in the same
 //! directory + rename). Corrupt state files are moved aside with [`quarantine`] so
@@ -60,7 +70,11 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// `%APPDATA%\tidal-desktop` and `%LOCALAPPDATA%\tidal-desktop`.
+    /// Per-OS configuration/cache directories from `dirs`:
+    /// `%APPDATA%\tidal-desktop` / `%LOCALAPPDATA%\tidal-desktop` on Windows,
+    /// `~/.config/tidal-desktop` / `~/.cache/tidal-desktop` on Linux, and
+    /// `~/Library/Application Support/tidal-desktop` /
+    /// `~/Library/Caches/tidal-desktop` on macOS.
     pub fn detect() -> Self {
         let config_dir = dirs::config_dir()
             .or_else(|| dirs::home_dir().map(|home| home.join("AppData").join("Roaming")))
@@ -286,8 +300,9 @@ impl Config {
     }
 }
 
-/// Default downloads folder: `%USERPROFILE%\Music\Tidal Desktop` (or the
-/// localized audio directory when known), never touching the filesystem.
+/// Default downloads folder: `%USERPROFILE%\Music\Tidal Desktop` on Windows or
+/// `~/Music/Tidal Desktop` on Linux/macOS (or the localized audio directory
+/// from `dirs::audio_dir()` when known), never touching the filesystem.
 pub fn default_download_dir() -> PathBuf {
     dirs::audio_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join("Music")))
