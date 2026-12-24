@@ -2237,23 +2237,51 @@ mod tests {
             }
 
             pub async fn accept(self) -> FakeConn {
-                if let Some(parent) = Path::new(self.pipe.as_str()).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let listener =
-                    tokio::net::UnixListener::bind(self.pipe.as_str()).expect("crear socket falso");
-                let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
-                    .await
-                    .expect("timeout esperando conexión del worker")
-                    .expect("accept del socket falso");
-                drop(listener);
-                // Desenlazar el path apenas aceptado: la conexión establecida
-                // sigue viva y un relanzamiento ve el endpoint ausente/viejo.
-                let _ = std::fs::remove_file(self.pipe.as_str());
-                let (read_half, write_half) = tokio::io::split(stream);
-                FakeConn {
-                    reader: BufReader::new(read_half),
-                    writer: write_half,
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    if let Some(parent) = Path::new(self.pipe.as_str()).parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let listener = match tokio::net::UnixListener::bind(self.pipe.as_str()) {
+                        Ok(listener) => listener,
+                        Err(_) => {
+                            // Un socket viejo o un cleanup en carrera pudo
+                            // dejar el path; se libera y se reintenta.
+                            let _ = std::fs::remove_file(self.pipe.as_str());
+                            if tokio::time::Instant::now() >= deadline {
+                                panic!("timeout creando socket falso");
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                    };
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        panic!("timeout esperando conexion del worker");
+                    }
+                    let poll = remaining.min(Duration::from_millis(20));
+                    tokio::select! {
+                        res = listener.accept() => {
+                            let (stream, _) = res.expect("accept del socket falso");
+                            drop(listener);
+                            // Desenlazar el path apenas aceptado: la conexion
+                            // establecida sigue viva y un relanzamiento ve el
+                            // endpoint ausente/viejo.
+                            let _ = std::fs::remove_file(self.pipe.as_str());
+                            let (read_half, write_half) = tokio::io::split(stream);
+                            return FakeConn {
+                                reader: BufReader::new(read_half),
+                                writer: write_half,
+                            };
+                        }
+                        _ = tokio::time::sleep(poll) => {
+                            // Si prepare/cleanup desenlazo nuestro socket
+                            // mientras esperabamos, se re-bindea el mismo path.
+                            if !Path::new(self.pipe.as_str()).exists() {
+                                drop(listener);
+                            }
+                        }
+                    }
                 }
             }
         }
