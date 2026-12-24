@@ -207,6 +207,8 @@ pub struct Prefs {
     pub concurrent_downloads: u8,
     pub window_size: Option<[f32; 2]>,
     pub sorts: SortsPrefs,
+    /// Check for updates automatically on startup (default true).
+    pub auto_update: bool,
 }
 
 impl Prefs {
@@ -232,6 +234,7 @@ impl Default for Prefs {
             concurrent_downloads: 2,
             window_size: None,
             sorts: SortsPrefs::default(),
+            auto_update: true,
         }
     }
 }
@@ -1024,6 +1027,7 @@ mod tests {
         assert_eq!(p.quality_pref, QualityPref::LosslessPreferred);
         assert_eq!(p.concurrent_downloads, 2);
         assert!(p.window_size.is_none());
+        assert!(p.auto_update);
         assert_eq!(
             p.sorts,
             SortsPrefs {
@@ -1092,6 +1096,7 @@ mod tests {
                 quality_pref: QualityPref::High,
                 concurrent_downloads: 4,
                 window_size: Some([1024.0, 680.0]),
+                auto_update: false,
                 sorts: SortsPrefs {
                     tracks: SortKey::Date,
                     albums: SortKey::Artist,
@@ -1264,6 +1269,7 @@ mod tests {
         assert_eq!(cfg.prefs.volume, 55);
         assert_eq!(cfg.prefs.language, LanguagePref::Es);
         assert_eq!(cfg.prefs.concurrent_downloads, 2);
+        assert!(cfg.prefs.auto_update);
         assert_eq!(cfg.prefs.sorts.tracks, SortKey::Alpha);
         assert_eq!(cfg.country_code, "US");
         assert_eq!(cfg.refresh_token.as_deref(), Some("r"));
