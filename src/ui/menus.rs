@@ -22,12 +22,8 @@ fn menu_item(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
 /// from `ArtistRef` counts. Display-name matches are never used because two
 /// different artists can share a name and the opened profile is actionable
 /// (Follow/Unfollow mutates that id).
-fn track_artist_target(track: &Track) -> Option<(u64, String)> {
-    track
-        .artists
-        .iter()
-        .chain(track.artist.iter())
-        .find_map(|artist| artist.artist_id().map(|id| (id, artist.name.clone())))
+pub(crate) fn track_artist_target(track: &Track) -> Option<(u64, String)> {
+    track.artist_target()
 }
 
 fn album_artist_target(album: &Album) -> Option<(u64, String)> {
@@ -73,6 +69,10 @@ pub fn track_context_menu(ui: &mut egui::Ui, app: &mut App, track: &Track) {
     let is_downloaded = app.downloads.index.get(track.id).is_some();
     let share_url = track.share_url();
 
+    if menu_item(ui, s.track_info_tooltip, true) {
+        app.open_track(track.id);
+        ui.close();
+    }
     if menu_item(ui, s.play, true) {
         app.play_now(std::slice::from_ref(track), 0, false);
         ui.close();

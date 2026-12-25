@@ -18,7 +18,7 @@ use crate::config::{
     self, Config, ConfigWriter, CredentialBinding, Paths, QualityPref, RepeatMode, RightPanelTab,
     SortKey, WriteOutcome,
 };
-use crate::covers::{CoverCache, CoverSize};
+use crate::covers::{ArtworkPalette, CoverCache, CoverSize};
 use crate::downloads::store::{DownloadEntry, DownloadIndex, file_identity};
 use crate::downloads::worker::{
     DownloadCmd, DownloadEvent, DownloadHandle, DownloadJobState, DownloadSettings,
@@ -170,6 +170,25 @@ pub struct AlbumDetailState {
     pub tracks_error: Option<String>,
 }
 
+/// Loaded state of the song info view (`View::Track`).
+#[derive(Clone, Debug, Default)]
+pub struct TrackDetailState {
+    pub id: u64,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub track: Option<Track>,
+    pub cover: Option<String>,
+}
+
+/// Last resolved `TrackDetails` payload, retained so opening the song info
+/// view for the currently playing track needs no duplicate request.
+#[derive(Clone, Debug)]
+struct ResolvedTrackDetails {
+    id: u64,
+    track: Track,
+    cover: Option<String>,
+}
+
 /// Loaded state of the playlist/mix detail view (`View::Playlist`).
 #[derive(Clone, Debug, Default)]
 pub struct PlaylistDetailState {
@@ -181,11 +200,39 @@ pub struct PlaylistDetailState {
     pub total: u32,
     pub tracks: Vec<Track>,
     pub next: Option<String>,
+    /// True when pagination stopped because the server repeated an already
+    /// visited continuation link. Whole-playlist actions and boundary edits
+    /// stay blocked until a fresh first-page reload succeeds.
+    pub pagination_incomplete: bool,
     pub loading: bool,
     pub loading_more: bool,
     pub error: Option<String>,
     pub owned: bool,
     pub saved: bool,
+}
+
+/// Whole-playlist action waiting for remaining pages to load before running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaylistPendingAction {
+    Play {
+        uuid: String,
+        start: usize,
+        shuffle: bool,
+    },
+    AddToQueue {
+        uuid: String,
+    },
+    Download {
+        uuid: String,
+    },
+}
+
+impl PlaylistPendingAction {
+    pub fn uuid(&self) -> &str {
+        match self {
+            Self::Play { uuid, .. } | Self::AddToQueue { uuid } | Self::Download { uuid } => uuid,
+        }
+    }
 }
 
 /// State of the add-to-playlist picker modal.
@@ -309,6 +356,7 @@ pub enum View {
     Downloads,
     Settings,
     Album(u64),
+    Track(u64),
     Artist {
         id: u64,
         name: String,
@@ -522,6 +570,11 @@ pub enum PendingKind {
     Lyrics {
         track_id: u64,
     },
+    /// `TrackDetails` for the Track info view (`View::Track`).
+    TrackDetail(u64),
+    /// Optional `TrackDetails` enriching the now-playing dock with cover and
+    /// primary artist metadata; failures never affect connectivity.
+    PlaybackTrackDetails(u64),
     FavoriteTracks,
     FavoriteAlbums,
     FavoriteArtists,
@@ -1139,6 +1192,17 @@ pub struct App {
     pub album_detail: AlbumDetailState,
     /// Artist detail view state (`View::Artist`).
     pub artist_detail: ArtistDetailState,
+    /// Track info view state (`View::Track`).
+    pub track_detail: TrackDetailState,
+    /// Active `TrackDetails` request for the info view: (request id, track id).
+    track_detail_request: Option<(RequestId, u64)>,
+    /// Active optional `TrackDetails` request enriching the dock: (request id, track id).
+    playback_details_request: Option<(RequestId, u64)>,
+    /// Track id for which the dock enrichment was already attempted, so a
+    /// failure never re-requests it every frame.
+    playback_details_tried: Option<u64>,
+    /// Last resolved TrackDetails payload (single-slot cache).
+    track_details_cache: Option<ResolvedTrackDetails>,
     /// Track waiting for the Task 16 "add to playlist" picker.
     pub pending_add_to_playlist: Option<u64>,
     /// Playlist/mix detail view state (`View::Playlist`).
@@ -1160,6 +1224,15 @@ pub struct App {
     /// a fresh full tracks page succeeds for that uuid, never on failure,
     /// disconnect or reopen.
     playlist_tracks_stale: HashSet<String>,
+    /// Whole-playlist action (play/shuffle/add/download) deferred while the
+    /// remaining pages are loaded automatically.
+    playlist_pending_action: Option<PlaylistPendingAction>,
+    /// Continuation link sent by the in-flight load-more request, used to stop
+    /// auto-draining when a server repeats the same cursor forever.
+    playlist_more_requested_next: Option<String>,
+    /// Continuation links whose pages were already applied during the current
+    /// playlist load/refresh; a link seen again is a pagination cycle.
+    playlist_more_seen: HashSet<String>,
     /// Request id owning `playlist_picker.busy` (create+add or picker add).
     playlist_picker_request: Option<RequestId>,
     /// Owned playlists whose deletion outcome was unknown and await an
@@ -1550,6 +1623,11 @@ impl App {
             home_active: [None; 3],
             library: LibraryState::default(),
             album_detail: AlbumDetailState::default(),
+            track_detail: TrackDetailState::default(),
+            track_detail_request: None,
+            playback_details_request: None,
+            playback_details_tried: None,
+            track_details_cache: None,
             artist_detail: ArtistDetailState::default(),
             pending_add_to_playlist: None,
             playlist_detail: PlaylistDetailState::default(),
@@ -1566,6 +1644,9 @@ impl App {
             playlist_tracks_revs: HashMap::new(),
             playlist_tracks_load_rev: 0,
             playlist_tracks_stale: HashSet::new(),
+            playlist_pending_action: None,
+            playlist_more_requested_next: None,
+            playlist_more_seen: HashSet::new(),
             playlists_collection_loaded: false,
             playlists_meta_request: None,
             playlists_load_discarded: false,
@@ -1696,6 +1777,11 @@ impl App {
             home_active: [None; 3],
             library: LibraryState::default(),
             album_detail: AlbumDetailState::default(),
+            track_detail: TrackDetailState::default(),
+            track_detail_request: None,
+            playback_details_request: None,
+            playback_details_tried: None,
+            track_details_cache: None,
             artist_detail: ArtistDetailState::default(),
             pending_add_to_playlist: None,
             playlist_detail: PlaylistDetailState::default(),
@@ -1712,6 +1798,9 @@ impl App {
             playlist_tracks_revs: HashMap::new(),
             playlist_tracks_load_rev: 0,
             playlist_tracks_stale: HashSet::new(),
+            playlist_pending_action: None,
+            playlist_more_requested_next: None,
+            playlist_more_seen: HashSet::new(),
             playlists_collection_loaded: false,
             playlists_meta_request: None,
             playlists_load_discarded: false,
@@ -2250,6 +2339,8 @@ impl App {
             id: entry.track_id,
             title: entry.title.clone(),
             artists: entry.artists.clone(),
+            artist: entry.artists.clone(),
+            artist_id: None,
             album: entry.album.clone(),
             album_id: entry.album_id,
             cover: entry.cover.clone(),
@@ -2515,6 +2606,11 @@ impl App {
                     self.load_album(id);
                 }
             }
+            View::Track(id) => {
+                if self.track_detail.id != id {
+                    self.load_track_detail(id);
+                }
+            }
             View::Artist { id, name } => {
                 if self.artist_detail.id != id {
                     self.load_artist(id, name);
@@ -2699,6 +2795,21 @@ impl App {
                 };
             }
         }
+        if let Some(PendingKind::TrackDetail(track_id)) = kind
+            && self.track_detail_request == Some((id, *track_id))
+        {
+            self.track_detail_request = None;
+            if self.track_detail.id == *track_id {
+                self.track_detail.loading = false;
+                self.track_detail.error =
+                    Some(i18n::strings(self.lang).track_load_failed.to_owned());
+            }
+        }
+        if let Some(PendingKind::PlaybackTrackDetails(track_id)) = kind
+            && self.playback_details_request == Some((id, *track_id))
+        {
+            self.playback_details_request = None;
+        }
         let section = match kind {
             Some(PendingKind::DailyMixes) => HomeSection::Daily,
             Some(PendingKind::DiscoveryMixes) => HomeSection::Discovery,
@@ -2782,6 +2893,253 @@ impl App {
     /// True when `artist_detail` holds the state loaded for `id`.
     pub fn artist_detail_matches(&self, id: u64) -> bool {
         self.artist_detail.id == id
+    }
+
+    /// True when `track_detail` holds the state loaded for `id`.
+    pub fn track_detail_matches(&self, id: u64) -> bool {
+        self.track_detail.id == id
+    }
+
+    /// Opens `View::Track(id)` (song info); entering loads its details unless
+    /// the retained state already belongs to this track.
+    pub fn open_track(&mut self, id: u64) {
+        if self.view == View::Track(id) {
+            self.load_track_detail(id);
+        } else {
+            self.open_view(View::Track(id));
+        }
+    }
+
+    /// Retries loading the song info shown by the current `View::Track`.
+    pub fn retry_track(&mut self, id: u64) {
+        if self.track_detail.id == id {
+            self.load_track_detail(id);
+        }
+    }
+
+    fn load_track_detail(&mut self, id: u64) {
+        self.ensure_membership_loaded(LibraryTab::Tracks);
+        if let Some(cached) = self
+            .track_details_cache
+            .as_ref()
+            .filter(|cached| cached.id == id)
+            .cloned()
+        {
+            self.track_detail_request = None;
+            self.track_detail = TrackDetailState {
+                id,
+                loading: false,
+                error: None,
+                cover: cached
+                    .cover
+                    .clone()
+                    .or_else(|| cached.track.cover().map(str::to_owned)),
+                track: Some(cached.track),
+            };
+            return;
+        }
+        let strings = i18n::strings(self.lang);
+        self.track_detail = TrackDetailState {
+            id,
+            loading: true,
+            ..TrackDetailState::default()
+        };
+        match self.try_send(
+            ApiRequest::TrackDetails { id },
+            PendingKind::TrackDetail(id),
+        ) {
+            Some(request_id) => self.track_detail_request = Some((request_id, id)),
+            None => {
+                self.track_detail.loading = false;
+                self.track_detail.error = Some(strings.track_load_failed.to_owned());
+            }
+        }
+    }
+
+    /// Lazily fetches `TrackDetails` for the currently playing track when its
+    /// queue metadata lacks the artwork or primary artist id, so the dock can
+    /// show the real cover and make the artist clickable. Skipped while signed
+    /// out/unusable and attempted at most once per track start.
+    pub fn ensure_playback_details(&mut self) {
+        let Some(track) = self.playback.track.clone() else {
+            return;
+        };
+        if track.id == 0 || (track.cover.is_some() && track.artist_id.is_some()) {
+            return;
+        }
+        if self.playback_details_tried == Some(track.id) {
+            return;
+        }
+        if !self.session_usable() {
+            return;
+        }
+        if let Some(cached) = self
+            .track_details_cache
+            .as_ref()
+            .filter(|cached| cached.id == track.id)
+            .cloned()
+        {
+            self.playback_details_tried = Some(track.id);
+            self.apply_track_details_to_playback(track.id, &cached.track, cached.cover.as_deref());
+            return;
+        }
+        match self.try_send(
+            ApiRequest::TrackDetails { id: track.id },
+            PendingKind::PlaybackTrackDetails(track.id),
+        ) {
+            Some(request_id) => {
+                self.playback_details_request = Some((request_id, track.id));
+                self.playback_details_tried = Some(track.id);
+            }
+            None => {
+                self.playback_details_tried = Some(track.id);
+            }
+        }
+    }
+
+    /// Applies resolved `TrackDetails` metadata to the dock when `track_id` is
+    /// still the current track; display fields already present are completed or
+    /// refreshed while unrelated state stays untouched.
+    fn apply_track_details_to_playback(
+        &mut self,
+        track_id: u64,
+        track: &Track,
+        cover: Option<&str>,
+    ) {
+        if self.current_playback_track_id() != Some(track_id) {
+            return;
+        }
+        let Some(current) = self.playback.track.as_mut() else {
+            return;
+        };
+        if let Some(url) = cover
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+            .or_else(|| track.cover().map(str::to_owned))
+        {
+            current.cover = Some(url);
+        }
+        // The navigable name and id must come from the same artist credit.
+        match track.artist_target() {
+            Some((artist_id, name)) => {
+                current.artist_id = Some(artist_id);
+                current.artist = name;
+            }
+            None => {
+                if current.artist.trim().is_empty() {
+                    let fallback = track.artist_name();
+                    if !fallback.is_empty() {
+                        current.artist = fallback.to_owned();
+                    }
+                }
+            }
+        }
+        let names = track.artist_names();
+        if !names.is_empty() {
+            current.artists = names;
+        }
+        let album = track.album_title();
+        if !album.is_empty() {
+            current.album = album.to_owned();
+        }
+        if let Some(album_id) = track.album_id() {
+            current.album_id = Some(album_id);
+        }
+        if track.duration > 0 {
+            current.duration = track.duration;
+        }
+        if let Some(badge) = track.quality_badge() {
+            current.quality_badge = Some(badge.to_owned());
+        }
+        if !track.title.trim().is_empty() {
+            current.title = track.title.clone();
+        }
+    }
+
+    fn handle_track_detail_response(
+        &mut self,
+        id: RequestId,
+        track_id: u64,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        if self.track_detail_request != Some((id, track_id)) {
+            return;
+        }
+        self.track_detail_request = None;
+        let strings = i18n::strings(self.lang);
+        match result {
+            Ok(ApiPayload::TrackDetail { track, cover }) => {
+                self.track_details_cache = Some(ResolvedTrackDetails {
+                    id: track_id,
+                    track: track.clone(),
+                    cover: cover.clone(),
+                });
+                self.apply_track_details_to_playback(track_id, &track, cover.as_deref());
+                if self.track_detail.id == track_id {
+                    self.track_detail.loading = false;
+                    self.track_detail.error = None;
+                    self.track_detail.cover = cover.or_else(|| track.cover().map(str::to_owned));
+                    self.track_detail.track = Some(track);
+                }
+            }
+            Ok(_) => {
+                tracing::debug!("respuesta inesperada de detalles de pista");
+                if self.track_detail.id == track_id {
+                    self.track_detail.loading = false;
+                    self.track_detail.error = Some(strings.track_load_failed.to_owned());
+                }
+            }
+            Err(err) => {
+                tracing::debug!(reason = %err, "no se pudo cargar la información de la canción");
+                if self.track_detail.id == track_id {
+                    self.track_detail.loading = false;
+                    self.track_detail.error = Some(strings.track_load_failed.to_owned());
+                }
+            }
+        }
+    }
+
+    fn handle_playback_track_details_response(
+        &mut self,
+        id: RequestId,
+        track_id: u64,
+        result: Result<ApiPayload, ApiError>,
+    ) {
+        if self.playback_details_request != Some((id, track_id)) {
+            return;
+        }
+        self.playback_details_request = None;
+        match result {
+            Ok(ApiPayload::TrackDetail { track, cover }) => {
+                self.track_details_cache = Some(ResolvedTrackDetails {
+                    id: track_id,
+                    track: track.clone(),
+                    cover: cover.clone(),
+                });
+                self.apply_track_details_to_playback(track_id, &track, cover.as_deref());
+            }
+            Ok(_) => {
+                tracing::debug!(track_id, "respuesta inesperada de detalles de pista");
+            }
+            Err(err) => {
+                tracing::debug!(reason = %err, track_id, "no se pudieron enriquecer los datos del dock");
+            }
+        }
+    }
+
+    /// Settles the track info request when the API worker disappears.
+    fn settle_track_detail_on_worker_disconnect(&mut self) {
+        let strings = i18n::strings(self.lang);
+        if let Some((_, track_id)) = self.track_detail_request.take()
+            && self.track_detail.id == track_id
+        {
+            self.track_detail.loading = false;
+            if self.track_detail.error.is_none() {
+                self.track_detail.error = Some(strings.track_load_failed.to_owned());
+            }
+        }
+        self.playback_details_request = None;
     }
 
     /// Opens `View::Album(id)` and dispatches the album header + tracks
@@ -3272,6 +3630,7 @@ impl App {
     /// Starts a track radio station (`RadioTrack` -> `PendingKind::RadioTracks`).
     /// A newer radio request supersedes any earlier pending one.
     pub fn start_radio_track(&mut self, track_id: u64) {
+        self.cancel_pending_playlist_play();
         self.radio_intent = None;
         // A new radio request supersedes the previous station's pending
         // confirmation (existing playback keeps going; only the stale success
@@ -3289,6 +3648,7 @@ impl App {
     /// Starts an artist radio station (`RadioArtist` -> `PendingKind::RadioTracks`).
     /// A newer radio request supersedes any earlier pending one.
     pub fn start_radio_artist(&mut self, artist_id: u64) {
+        self.cancel_pending_playlist_play();
         self.radio_intent = None;
         // See `start_radio_track`: cancel any obsolete pending confirmation.
         self.radio_confirm_attempt = None;
@@ -3363,6 +3723,11 @@ impl App {
         self.radio_confirm_attempt = None;
         self.album_detail = AlbumDetailState::default();
         self.artist_detail = ArtistDetailState::default();
+        self.track_detail = TrackDetailState::default();
+        self.track_detail_request = None;
+        self.playback_details_request = None;
+        self.playback_details_tried = None;
+        self.track_details_cache = None;
         self.pending_add_to_playlist = None;
         self.clear_playlist_state();
         self.album_detail_id = 0;
@@ -3374,6 +3739,8 @@ impl App {
                 kind,
                 PendingKind::AlbumDetail(_)
                     | PendingKind::AlbumTracks(_)
+                    | PendingKind::TrackDetail(_)
+                    | PendingKind::PlaybackTrackDetails(_)
                     | PendingKind::ArtistProfile(_)
                     | PendingKind::ArtistTopTracks(_)
                     | PendingKind::ArtistAlbums { .. }
@@ -3435,11 +3802,14 @@ impl App {
         if self.artist_detail.loading {
             self.artist_detail.loading = false;
         }
+        self.settle_track_detail_on_worker_disconnect();
         self.pending.retain(|_, kind| {
             !matches!(
                 kind,
                 PendingKind::AlbumDetail(_)
                     | PendingKind::AlbumTracks(_)
+                    | PendingKind::TrackDetail(_)
+                    | PendingKind::PlaybackTrackDetails(_)
                     | PendingKind::ArtistProfile(_)
                     | PendingKind::ArtistTopTracks(_)
                     | PendingKind::ArtistAlbums { .. }
@@ -3471,15 +3841,20 @@ impl App {
         self.playlist_tracks_revs.clear();
         self.playlist_tracks_load_rev = 0;
         self.playlist_tracks_stale.clear();
+        self.playlist_pending_action = None;
+        self.playlist_more_requested_next = None;
+        self.playlist_more_seen.clear();
         self.pending
             .retain(|_, kind| !is_playlist_pending_kind(kind));
     }
 
     /// True when the open playlist's retained tracks must not be consumed by
-    /// playback/queue actions: a confirmed edit awaits its authoritative
-    /// refresh, a track mutation is still in flight, or a refresh failed.
+    /// playback/queue/edit actions: a confirmed edit awaits its authoritative
+    /// refresh, a track mutation is still in flight, a refresh failed, or
+    /// pagination stopped on a continuation cycle until a fresh reload.
     pub fn playlist_tracks_is_stale(&self, uuid: &str) -> bool {
         self.playlist_tracks_stale.contains(uuid)
+            || (self.playlist_detail.uuid == uuid && self.playlist_detail.pagination_incomplete)
             || self.pending.values().any(|kind| match kind {
                 PendingKind::MovePlaylistItem { uuid: pending, .. }
                 | PendingKind::RemoveFromPlaylist { uuid: pending, .. }
@@ -3492,6 +3867,13 @@ impl App {
     /// first page succeeds.
     pub(crate) fn mark_playlist_tracks_stale(&mut self, uuid: &str) {
         self.playlist_tracks_stale.insert(uuid.to_owned());
+        if self
+            .playlist_pending_action
+            .as_ref()
+            .is_some_and(|action| action.uuid() == uuid)
+        {
+            self.playlist_pending_action = None;
+        }
     }
 
     /// Clears the stale block for `uuid` (authoritative refresh success or a
@@ -3595,6 +3977,9 @@ impl App {
         self.playlist_move_request = None;
         self.playlist_picker_request = None;
         self.playlist_picker.busy = false;
+        self.playlist_pending_action = None;
+        self.playlist_more_requested_next = None;
+        self.playlist_more_seen.clear();
         self.pending
             .retain(|_, kind| !is_playlist_pending_kind(kind));
     }
@@ -3625,6 +4010,8 @@ impl App {
                 self.playlist_tracks_request = None;
                 self.playlist_detail.loading = false;
                 self.playlist_detail.loading_more = false;
+                self.playlist_more_requested_next = None;
+                self.playlist_pending_action = None;
                 if *append {
                     if self.playlist_more_error.is_none() {
                         self.playlist_more_error =
@@ -3647,6 +4034,8 @@ impl App {
                 self.playlist_tracks_request = None;
                 self.playlist_detail.loading = false;
                 self.playlist_detail.loading_more = false;
+                self.playlist_more_requested_next = None;
+                self.playlist_pending_action = None;
                 if *append {
                     if self.playlist_more_error.is_none() {
                         self.playlist_more_error =
@@ -3701,6 +4090,113 @@ impl App {
         self.playlist_move_request.is_some() || self.playlist_tracks_request.is_some()
     }
 
+    /// True while a whole-playlist action for `uuid` is loading the remaining
+    /// pages before running.
+    pub fn playlist_drain_in_progress(&self, uuid: &str) -> bool {
+        self.playlist_pending_action
+            .as_ref()
+            .is_some_and(|action| action.uuid() == uuid)
+    }
+
+    /// Plays (or shuffles from `start`) the open playlist. When some pages are
+    /// not loaded yet, the remaining pages are fetched automatically and
+    /// playback starts once the complete, fresh list is available.
+    pub fn request_playlist_play(&mut self, start: usize, shuffle: bool) {
+        let uuid = self.playlist_detail.uuid.clone();
+        self.request_playlist_action(PlaylistPendingAction::Play {
+            uuid,
+            start,
+            shuffle,
+        });
+    }
+
+    /// Appends every track of the open playlist to the queue once the
+    /// remaining pages (if any) have been loaded.
+    pub fn request_playlist_add_all_to_queue(&mut self) {
+        let uuid = self.playlist_detail.uuid.clone();
+        self.request_playlist_action(PlaylistPendingAction::AddToQueue { uuid });
+    }
+
+    /// Downloads every track of the open playlist once the remaining pages (if
+    /// any) have been loaded.
+    pub fn request_playlist_download(&mut self) {
+        let uuid = self.playlist_detail.uuid.clone();
+        self.request_playlist_action(PlaylistPendingAction::Download { uuid });
+    }
+
+    fn request_playlist_action(&mut self, action: PlaylistPendingAction) {
+        let uuid = action.uuid().to_owned();
+        if self.playlist_detail.uuid != uuid || self.playlist_detail.tracks.is_empty() {
+            return;
+        }
+        // Whole-playlist actions never consume a stale post-edit snapshot.
+        if self.playlist_tracks_is_stale(&uuid) {
+            return;
+        }
+        // A second click while the same playlist is already draining is a
+        // no-op instead of replacing the action the user asked for.
+        if self.playlist_drain_in_progress(&uuid) {
+            return;
+        }
+        self.playlist_pending_action = Some(action);
+        self.advance_playlist_pending_action();
+    }
+
+    /// Drives a deferred whole-playlist action: loads the next page while more
+    /// pages exist, waits for an in-flight tracks request, or runs the action
+    /// once the list is complete and fresh.
+    fn advance_playlist_pending_action(&mut self) {
+        let Some(action) = self.playlist_pending_action.clone() else {
+            return;
+        };
+        let uuid = action.uuid().to_owned();
+        if self.playlist_detail.uuid != uuid {
+            self.playlist_pending_action = None;
+            return;
+        }
+        if self.playlist_tracks_is_stale(&uuid) {
+            // A pending authoritative refresh can still settle the snapshot;
+            // otherwise a stale/blocked playlist cancels the deferred action.
+            if self.playlist_tracks_request.is_none()
+                && self.playlist_move_request.is_none()
+                && !self.playlist_detail.loading
+                && !self.playlist_detail.loading_more
+            {
+                self.playlist_pending_action = None;
+            }
+            return;
+        }
+        if self.playlist_detail.loading
+            || self.playlist_detail.loading_more
+            || self.playlist_tracks_request.is_some()
+            || self.playlist_move_request.is_some()
+        {
+            return;
+        }
+        if self.playlist_detail.next.is_some() {
+            self.load_more_playlist_tracks();
+            return;
+        }
+        if self.playlist_detail.tracks.is_empty() {
+            self.playlist_pending_action = None;
+            return;
+        }
+        self.playlist_pending_action = None;
+        let tracks = self.playlist_detail.tracks.clone();
+        match action {
+            PlaylistPendingAction::Play { start, shuffle, .. } => {
+                let start = start.min(tracks.len().saturating_sub(1));
+                self.play_now(&tracks, start, shuffle);
+            }
+            PlaylistPendingAction::AddToQueue { .. } => {
+                self.enqueue_tracks(&tracks);
+                let s = i18n::strings(self.lang);
+                self.toast(ToastLevel::Success, s.toast_added_to_queue);
+            }
+            PlaylistPendingAction::Download { .. } => self.download_tracks(&tracks, None),
+        }
+    }
+
     /// Opens `View::Playlist` and starts loading its detail:
     /// - Mix: only `MixTracks { mix_id }` (no metadata, no membership lookup);
     /// - anything else: `Playlist { uuid }` + first `PlaylistTracks` page, plus
@@ -3729,6 +4225,9 @@ impl App {
         let strings = i18n::strings(self.lang);
         self.playlist_detail_request = None;
         self.playlist_tracks_request = None;
+        self.playlist_pending_action = None;
+        self.playlist_more_requested_next = None;
+        self.playlist_more_seen.clear();
         // `playlist_move_request` is intentionally preserved across reopens so
         // a move that settles later still bumps revisions and refreshes this
         // reopened detail.
@@ -3794,12 +4293,10 @@ impl App {
 
     /// Requests the next page (`next` from the last [`PlaylistPage`]) with
     /// `append: true`. Guarded against duplicate clicks and missing cursors.
-    /// Mix continuations are unsupported by `ApiRequest::MixTracks` (no cursor
-    /// field), so they are a no-op instead of duplicating the first page.
+    /// Mixes use the same playlist relationship continuation as regular
+    /// playlists (their first page still comes from `ApiRequest::MixTracks`).
     pub fn load_more_playlist_tracks(&mut self) {
-        if self.playlist_detail.uuid.is_empty()
-            || self.playlist_detail.kind == Some(PlaylistKind::Mix)
-        {
+        if self.playlist_detail.uuid.is_empty() {
             return;
         }
         if self.playlist_detail.loading
@@ -3816,23 +4313,30 @@ impl App {
         if self.playlist_tracks_is_stale(&uuid) {
             return;
         }
+        if self.playlist_more_seen.contains(&next) {
+            self.fail_playlist_pagination_cycle();
+            return;
+        }
         let load_rev = self.playlist_tracks_rev(&uuid);
         match self.try_send(
             ApiRequest::PlaylistTracks {
                 uuid: uuid.clone(),
-                next: Some(next),
+                next: Some(next.clone()),
             },
             PendingKind::PlaylistTracks { uuid, append: true },
         ) {
             Some(id) => {
                 self.playlist_tracks_request = Some(id);
                 self.playlist_tracks_load_rev = load_rev;
+                self.playlist_more_requested_next = Some(next);
                 self.playlist_detail.loading_more = true;
                 self.playlist_more_error = None;
                 self.sync_playlist_detail_error();
             }
             None => {
                 self.playlist_detail.loading_more = false;
+                self.playlist_more_requested_next = None;
+                self.playlist_pending_action = None;
                 self.playlist_more_error = Some(
                     i18n::strings(self.lang)
                         .playlist_tracks_load_failed
@@ -3853,6 +4357,8 @@ impl App {
             return;
         }
         self.playlist_tracks_request = None;
+        self.playlist_more_requested_next = None;
+        self.playlist_more_seen.clear();
         let strings = i18n::strings(self.lang);
         match self.try_send(
             ApiRequest::PlaylistTracks {
@@ -3972,6 +4478,8 @@ impl App {
             tracing::debug!(
                 "respuesta de pistas de playlist obsoleta tras una mutación; se descarta y se recarga"
             );
+            self.playlist_more_requested_next = None;
+            self.playlist_pending_action = None;
             self.refresh_open_playlist_tracks(&uuid);
             return;
         }
@@ -4004,6 +4512,8 @@ impl App {
             tracing::debug!(
                 "respuesta de pistas de mix obsoleta tras una mutación; se descarta y se recarga"
             );
+            self.playlist_more_requested_next = None;
+            self.playlist_pending_action = None;
             self.refresh_open_playlist_tracks(&mix_id);
             return;
         }
@@ -4019,6 +4529,25 @@ impl App {
     }
 
     fn apply_playlist_page(&mut self, page: PlaylistPage, append: bool) {
+        let requested_next = if append {
+            self.playlist_more_requested_next.take()
+        } else {
+            self.playlist_more_requested_next = None;
+            None
+        };
+        let mut looped = false;
+        if append {
+            if let Some(requested) = requested_next.as_ref() {
+                // Remember every continuation whose page succeeded so cycles
+                // of any length (A -> B -> A) are detected before re-requesting.
+                self.playlist_more_seen.insert(requested.clone());
+                if let Some(next) = page.next.as_deref() {
+                    looped = self.playlist_more_seen.contains(next);
+                }
+            }
+        } else {
+            self.playlist_more_seen.clear();
+        }
         let detail = &mut self.playlist_detail;
         if append {
             detail.tracks.extend(page.tracks);
@@ -4030,7 +4559,9 @@ impl App {
             detail.tracks = page.tracks;
             detail.total = page.total;
         }
-        detail.next = page.next;
+        // A cycle back to an already fetched continuation would make the
+        // automatic drain loop forever: stop paginating and surface an error.
+        detail.next = if looped { None } else { page.next };
         if page.description.is_some() {
             detail.description = page.description;
         }
@@ -4048,10 +4579,35 @@ impl App {
             // A complete first page/refresh owns the tracks + pagination
             // errors and clears the stale post-edit block; a metadata failure
             // stays visible.
+            detail.pagination_incomplete = false;
             self.playlist_tracks_error = None;
             self.playlist_more_error = None;
             self.clear_playlist_tracks_stale(&detail_uuid);
         }
+        self.sync_playlist_detail_error();
+        if looped {
+            self.fail_playlist_pagination_cycle();
+            return;
+        }
+        self.advance_playlist_pending_action();
+    }
+
+    /// Marks the open playlist's pagination as incomplete after a continuation
+    /// cycle: the partial snapshot is no longer treated as complete and stays
+    /// blocked for whole-playlist actions and boundary edits until a fresh
+    /// first-page reload succeeds.
+    fn fail_playlist_pagination_cycle(&mut self) {
+        let detail = &mut self.playlist_detail;
+        detail.next = None;
+        detail.loading_more = false;
+        detail.pagination_incomplete = true;
+        self.playlist_more_requested_next = None;
+        self.playlist_pending_action = None;
+        self.playlist_more_error = Some(
+            i18n::strings(self.lang)
+                .playlist_tracks_load_failed
+                .to_owned(),
+        );
         self.sync_playlist_detail_error();
     }
 
@@ -4059,6 +4615,8 @@ impl App {
         let detail = &mut self.playlist_detail;
         detail.loading = false;
         detail.loading_more = false;
+        self.playlist_more_requested_next = None;
+        self.playlist_pending_action = None;
         if append {
             self.playlist_more_error = Some(message.to_owned());
         } else {
@@ -6284,6 +6842,14 @@ impl App {
             // (including transport errors) stays local to LyricsState::Error
             // and never drives session-wide offline/reconnect-pending state.
             Some(PendingKind::Lyrics { .. }) => false,
+            // Dock metadata enrichment is optional decoration: failures must
+            // never flip the shell offline.
+            Some(PendingKind::PlaybackTrackDetails(_)) => false,
+            Some(PendingKind::TrackDetail(track_id)) => {
+                self.track_detail.id == *track_id
+                    && self.track_detail_request == Some((id, *track_id))
+                    && self.view == View::Track(*track_id)
+            }
             Some(PendingKind::UserPlaylists) => {
                 self.playlists_meta_request == Some(id)
                     && self.library_mutation_rev[LibraryTab::Playlists.index()]
@@ -6492,6 +7058,40 @@ impl App {
         self.config.prefs.language = pref;
         self.lang = i18n::resolve_language(pref, sys_locale::get_locale().as_deref());
         self.persist_prefs();
+    }
+
+    /// Enables or disables the cover-palette adaptive backgrounds and persists
+    /// the preference through the ordered conditional writer.
+    pub fn set_adaptive_art_background(&mut self, enabled: bool) {
+        if self.config.prefs.adaptive_art_background == enabled {
+            return;
+        }
+        self.config.prefs.adaptive_art_background = enabled;
+        self.persist_prefs();
+    }
+
+    /// Extracts (or reads from the bounded cache) the palette of a cached cover
+    /// when adaptive artwork backgrounds are enabled. Missing covers yield
+    /// `None`, so callers naturally keep the static Midnight Deck fallback.
+    pub fn palette_for_cover(
+        &self,
+        cover: Option<&str>,
+        size: CoverSize,
+    ) -> Option<ArtworkPalette> {
+        if !self.config.prefs.adaptive_art_background {
+            return None;
+        }
+        let cover = cover?.trim();
+        if cover.is_empty() {
+            return None;
+        }
+        let fallback = match size {
+            CoverSize::Thumb => CoverSize::Large,
+            CoverSize::Large => CoverSize::Thumb,
+        };
+        self.covers
+            .palette(cover, size)
+            .or_else(|| self.covers.palette(cover, fallback))
     }
 
     /// Updates the preferred stream quality used by future `ResolveStream`
@@ -7294,8 +7894,14 @@ impl App {
         let volume = self.playback.volume;
         let attempt = self.playback.attempt.wrapping_add(1);
         self.clear_lyrics_state();
-        self.pending
-            .retain(|_, kind| !matches!(kind, PendingKind::Lyrics { .. }));
+        self.playback_details_request = None;
+        self.playback_details_tried = None;
+        self.pending.retain(|_, kind| {
+            !matches!(
+                kind,
+                PendingKind::Lyrics { .. } | PendingKind::PlaybackTrackDetails(_)
+            )
+        });
         self.queue = Queue::new(self.config.prefs.shuffle, self.config.prefs.repeat);
         self.playback = PlaybackUi {
             volume,
@@ -7554,7 +8160,19 @@ impl App {
     /// starts it: retires the current mpv lifecycle, sets `Loading` and waits
     /// for the new attempt's `Started`.
     pub fn start_track(&mut self, track: QueueTrack) {
+        self.cancel_pending_playlist_play();
         self.begin_track(track, true);
+    }
+
+    /// Drops a deferred playlist Play/Shuffle once a newer explicit playback
+    /// selection takes over; independent Add-to-queue/Download intents stay.
+    fn cancel_pending_playlist_play(&mut self) {
+        if matches!(
+            self.playlist_pending_action,
+            Some(PlaylistPendingAction::Play { .. })
+        ) {
+            self.playlist_pending_action = None;
+        }
     }
 
     /// Natural-EOF advance: mpv already ended the previous entry and is waiting
@@ -7579,6 +8197,8 @@ impl App {
         self.clear_prefetch();
         self.playback.pause_pending = false;
         self.playback.track = Some(track.clone());
+        self.playback_details_request = None;
+        self.playback_details_tried = None;
         self.mark_session_dirty();
         self.playback.status = PlaybackStatus::Loading;
         self.playback.quality = None;
@@ -9100,6 +9720,12 @@ impl App {
                     Some(PendingKind::Lyrics { track_id }) => {
                         self.handle_lyrics_response(id, track_id, result);
                     }
+                    Some(PendingKind::TrackDetail(track_id)) => {
+                        self.handle_track_detail_response(id, track_id, result);
+                    }
+                    Some(PendingKind::PlaybackTrackDetails(track_id)) => {
+                        self.handle_playback_track_details_response(id, track_id, result);
+                    }
                     Some(PendingKind::FavoriteTracks) => {
                         self.handle_favorite_tracks_response(result);
                     }
@@ -10506,6 +11132,11 @@ mod tests {
             home_active: [None; 3],
             library: LibraryState::default(),
             album_detail: AlbumDetailState::default(),
+            track_detail: TrackDetailState::default(),
+            track_detail_request: None,
+            playback_details_request: None,
+            playback_details_tried: None,
+            track_details_cache: None,
             artist_detail: ArtistDetailState::default(),
             pending_add_to_playlist: None,
             playlist_detail: PlaylistDetailState::default(),
@@ -10522,6 +11153,9 @@ mod tests {
             playlist_tracks_revs: HashMap::new(),
             playlist_tracks_load_rev: 0,
             playlist_tracks_stale: HashSet::new(),
+            playlist_pending_action: None,
+            playlist_more_requested_next: None,
+            playlist_more_seen: HashSet::new(),
             playlists_collection_loaded: false,
             playlists_meta_request: None,
             playlists_load_discarded: false,
@@ -22721,13 +23355,44 @@ mod tests {
             "Mix opens without Playlist metadata or membership requests"
         );
 
-        // The Mix request carries no cursor, so load-more is a no-op for Mix.
+        // Mix continuations reuse the playlist relationship continuation: the
+        // stored next link is requested and its page is appended to the mix.
         app.load_more_playlist_tracks();
+        let more = requests_since(&mut cmd_rx);
+        assert_eq!(more.len(), 1, "unexpected continuation requests: {more:?}");
+        let (more_id, req) = &more[0];
         assert!(
-            requests_since(&mut cmd_rx).is_empty(),
-            "Mix continuation is not supported by the worker request shape"
+            matches!(
+                req,
+                ApiRequest::PlaylistTracks { uuid, next: Some(next) }
+                    if uuid == "mix-1"
+                        && next == "/playlists/mix-1/relationships/items?cursor=m2"
+            ),
+            "unexpected continuation request: {req:?}"
+        );
+        assert!(matches!(
+            app.pending.get(more_id),
+            Some(PendingKind::PlaylistTracks { uuid, append: true }) if uuid == "mix-1"
+        ));
+        assert!(app.playlist_detail.loading_more);
+        let more_id = *more_id;
+        respond_ok(
+            &mut app,
+            more_id,
+            ApiPayload::PlaylistPage(PlaylistPage {
+                tracks: vec![item_track(3, "mix-item-3")],
+                total: 3,
+                next: None,
+                description: None,
+                cover: None,
+            }),
         );
         assert!(!app.playlist_detail.loading_more);
+        assert!(app.playlist_detail.error.is_none());
+        assert_eq!(app.playlist_detail.tracks.len(), 3);
+        assert_eq!(app.playlist_detail.total, 3);
+        assert!(app.playlist_detail.next.is_none());
+        assert!(app.pending.is_empty());
     }
 
     #[test]
@@ -32786,5 +33451,54 @@ mod tests {
         assert!(app3.updater.armed_manually);
         app3.launch_pending_installer(true, true);
         assert_eq!(app3.updater.test_spawned_installers, vec![installer3]);
+    }
+
+    #[test]
+    fn palette_for_cover_respects_preference_and_cached_palette() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let cover = "https://resources.tidal.com/images/palette-cover/cover.jpg";
+        // Not cached yet: no palette and no download is queued by the helper.
+        assert!(
+            app.palette_for_cover(Some(cover), CoverSize::Large)
+                .is_none()
+        );
+        assert!(app.covers.get_cached(cover, CoverSize::Large).is_none());
+
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            8,
+            8,
+            image::Rgb([220, 30, 40]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+        std::fs::write(app.covers.cover_path(cover, CoverSize::Large), &png).unwrap();
+        let palette = app
+            .palette_for_cover(Some(cover), CoverSize::Large)
+            .expect("cached cover palette");
+        assert!(palette.dominant[0] > 180, "{palette:?}");
+        assert_eq!(
+            app.palette_for_cover(Some(cover), CoverSize::Thumb),
+            Some(palette),
+            "the other cached size falls back to the extracted palette"
+        );
+
+        app.set_adaptive_art_background(false);
+        assert!(
+            app.palette_for_cover(Some(cover), CoverSize::Large)
+                .is_none(),
+            "disabled preference keeps the static fallback"
+        );
+        app.set_adaptive_art_background(true);
+        assert!(
+            app.palette_for_cover(Some(cover), CoverSize::Large)
+                .is_some()
+        );
+        assert!(app.palette_for_cover(None, CoverSize::Large).is_none());
+        assert!(
+            app.palette_for_cover(Some("  "), CoverSize::Large)
+                .is_none()
+        );
     }
 }

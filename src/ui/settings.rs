@@ -266,6 +266,13 @@ fn appearance_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         }
         ui.add_space(8.0);
         info_row(ui, s.settings_theme, s.settings_theme_dark);
+        ui.add_space(10.0);
+        let mut adaptive = app.config.prefs.adaptive_art_background;
+        if controls::checkbox(ui, &mut adaptive, s.settings_adaptive_background).changed() {
+            app.set_adaptive_art_background(adaptive);
+        }
+        ui.add_space(4.0);
+        note(ui, s.settings_adaptive_background_note);
     });
 }
 
@@ -617,7 +624,7 @@ mod tests {
         app.open_view(View::Settings);
         let en = strings(Language::En);
         let ctx = egui::Context::default();
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 1900.0);
         let texts = rendered_texts(&output);
         for expected in [
             "Settings",
@@ -1323,5 +1330,60 @@ mod tests {
                 .any(|text| text == es.updater_error_signature)
         );
         output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn settings_adaptive_background_toggle_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app(&dir, false, Language::En);
+        config::save_config(&app.paths, &app.config).unwrap();
+        let ctx = egui::Context::default();
+        let en = strings(Language::En);
+
+        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let texts = rendered_texts(&output);
+        for expected in [
+            en.settings_adaptive_background,
+            en.settings_adaptive_background_note,
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        output.drop_without_applying_deltas();
+        assert!(app.config.prefs.adaptive_art_background);
+
+        let output = click_text(
+            &ctx,
+            &mut app,
+            1280.0,
+            1700.0,
+            en.settings_adaptive_background,
+        );
+        output.drop_without_applying_deltas();
+        assert!(!app.config.prefs.adaptive_art_background);
+        app.flush_config().unwrap();
+        assert!(
+            !config::load_config(&app.paths)
+                .prefs
+                .adaptive_art_background
+        );
+
+        let output = click_text(
+            &ctx,
+            &mut app,
+            1280.0,
+            1700.0,
+            en.settings_adaptive_background,
+        );
+        output.drop_without_applying_deltas();
+        assert!(app.config.prefs.adaptive_art_background);
+        app.flush_config().unwrap();
+        assert!(
+            config::load_config(&app.paths)
+                .prefs
+                .adaptive_art_background
+        );
     }
 }

@@ -1,6 +1,6 @@
 # Avisos de terceros (Third-Party Notices)
 
-RusTidal / Tidal Desktop (`tidal-desktop` 0.3.0) se distribuye bajo la **GNU General Public License v3.0 o posterior** (`GPL-3.0-or-later`); el texto completo está en [`LICENSE`](LICENSE).
+RusTidal / Tidal Desktop (`tidal-desktop` 0.4.0) se distribuye bajo la **GNU General Public License v3.0 o posterior** (`GPL-3.0-or-later`); el texto completo está en [`LICENSE`](LICENSE).
 
 Este documento enumera los componentes de terceros usados por la aplicación, su licencia y su origen. Las versiones de los crates de Rust corresponden a `Cargo.lock` y su licencia se tomó de los metadatos publicados en crates.io. Los textos completos de licencias y avisos de copyright quedan incluidos en el repositorio y en la carpeta de release así:
 

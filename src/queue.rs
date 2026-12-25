@@ -25,7 +25,14 @@ use crate::config::RepeatMode;
 pub struct QueueTrack {
     pub id: u64,
     pub title: String,
+    /// All artists joined for display.
     pub artists: String,
+    /// Primary (first navigable) artist name, used when opening the artist page.
+    #[serde(default)]
+    pub artist: String,
+    /// Numeric Tidal id of the primary artist when known.
+    #[serde(default)]
+    pub artist_id: Option<u64>,
     pub album: String,
     pub album_id: Option<u64>,
     pub cover: Option<String>,
@@ -42,6 +49,8 @@ impl Default for QueueTrack {
             id: 0,
             title: String::new(),
             artists: String::new(),
+            artist: String::new(),
+            artist_id: None,
             album: String::new(),
             album_id: None,
             cover: None,
@@ -54,10 +63,17 @@ impl Default for QueueTrack {
 
 impl From<&Track> for QueueTrack {
     fn from(track: &Track) -> Self {
+        let target = track.artist_target();
+        let artist_id = target.as_ref().map(|(id, _)| *id);
+        let artist = target
+            .map(|(_, name)| name)
+            .unwrap_or_else(|| track.artist_name().to_owned());
         Self {
             id: track.id,
             title: track.title.clone(),
             artists: track.artist_names(),
+            artist,
+            artist_id,
             album: track.album_title().to_owned(),
             album_id: track.album_id(),
             cover: track.cover().map(str::to_owned),
@@ -604,6 +620,8 @@ mod tests {
             id,
             title: format!("Track {id}"),
             artists: format!("Artist {id}"),
+            artist: format!("Artist {id}"),
+            artist_id: Some(id),
             album: format!("Album {id}"),
             album_id: Some(1_000 + id),
             cover: Some(format!("cover-{id}")),
@@ -2056,6 +2074,8 @@ mod tests {
                 id: 42,
                 title: "Ocean Drive".to_owned(),
                 artists: "Duke Dumont, Feature".to_owned(),
+                artist: "Duke Dumont".to_owned(),
+                artist_id: None,
                 album: "Deluxe".to_owned(),
                 album_id: Some(7),
                 cover: Some("a-b-c".to_owned()),
@@ -2070,6 +2090,31 @@ mod tests {
         assert_eq!(converted.cover.as_deref(), source.cover());
         assert_eq!(converted.quality_badge.as_deref(), source.quality_badge());
 
+        // Primary artist target: name and id always come from the same credit.
+        let partial_credit = Track {
+            id: 43,
+            title: "Partial".to_owned(),
+            artist: Some(ArtistRef {
+                id: None,
+                name: "Fallback".to_owned(),
+            }),
+            artists: vec![
+                ArtistRef {
+                    id: None,
+                    name: "First".to_owned(),
+                },
+                ArtistRef {
+                    id: Some(88),
+                    name: "Second".to_owned(),
+                },
+            ],
+            ..Default::default()
+        };
+        let picked = QueueTrack::from(&partial_credit);
+        assert_eq!(picked.artists, "First, Second");
+        assert_eq!(picked.artist, "Second");
+        assert_eq!(picked.artist_id, Some(88));
+
         // Bare track: empty strings and None options.
         let bare = Track {
             id: 5,
@@ -2083,6 +2128,8 @@ mod tests {
                 id: 5,
                 title: "Bare".to_owned(),
                 artists: String::new(),
+                artist: String::new(),
+                artist_id: None,
                 album: String::new(),
                 album_id: None,
                 cover: None,

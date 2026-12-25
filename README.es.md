@@ -52,7 +52,7 @@ cargo build --release
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 # 5) Opcional: armar el instalador por usuario desde dist\tidal-desktop (requiere Inno Setup 6.3+).
-powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 0.3.0
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 0.4.0
 ```
 
 `scripts\build-installer.ps1 -Version X.Y.Z` necesita el `dist\tidal-desktop` de 12 archivos del paso 4 e Inno Setup 6.3+; genera `dist\RusTidal-Setup-X.Y.Z.exe`.
@@ -91,10 +91,10 @@ target/release/tidal-desktop
 GitHub Releases también publica `RusTidal-<versión>-linux-x86_64.tar.gz` con un checksum `.sha256` (compilado en `ubuntu-latest`). El archivo contiene `tidal-desktop`, `README.md`, `README.es.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` y un `THIRD_PARTY_LICENSES.txt` generado para `x86_64-unknown-linux-gnu` al empaquetar. `mpv` 0.41+ **no** se empaqueta en Linux: instalalo con el gestor de paquetes (ver Requisitos arriba), luego extraé y ejecutá:
 
 ```bash
-# Usá la versión que descargaste (0.3.0 para esta release):
-sha256sum -c RusTidal-0.3.0-linux-x86_64.tar.gz.sha256
-tar -xzf RusTidal-0.3.0-linux-x86_64.tar.gz
-./RusTidal-0.3.0-linux-x86_64/tidal-desktop
+# Usá la versión que descargaste (0.4.0 para esta release):
+sha256sum -c RusTidal-0.4.0-linux-x86_64.tar.gz.sha256
+tar -xzf RusTidal-0.4.0-linux-x86_64.tar.gz
+./RusTidal-0.4.0-linux-x86_64/tidal-desktop
 ```
 
 Las builds de Linux consultan el manifiesto firmado de actualizaciones pero no se autoinstalan: cuando hay una versión nueva ofrecen **Abrir página de versiones**.
@@ -163,11 +163,11 @@ La aplicación **nunca pide la contraseña de TIDAL**: sólo se escribe en el na
 - **Buscar:** campo con *debounce* de 350 ms (mínimo 2 caracteres), resultados en pestañas de pistas, álbumes, artistas y playlists con contador, y paginación con **Cargar más**. `Ctrl+F` abre la vista y enfoca el campo.
 - **Biblioteca:** pestañas de pistas, álbumes, artistas y playlists guardadas; en playlists, sub-pestañas **Tuyas / Guardadas / De Tidal**. Orden por nombre, fecha o artista. Me gusta / quitar me gusta y seguir / dejar de seguir artistas se reflejan en TIDAL.
 - **Álbumes y artistas:** vista de detalle con portada, metadatos, pistas y álbumes/EPs/singles; acciones de reproducción, cola, me gusta, seguir, radio, añadir a playlist, copiar enlace y navegación entre artista y álbum.
-- **Playlists:** crear, renombrar, borrar (con confirmación), reordenar (subir/bajar), quitar pistas, añadir la pista actual a una playlist existente o nueva desde el selector, y guardar/quitar de la biblioteca las playlists de TIDAL.
+- **Playlists:** crear, renombrar, borrar (con confirmación), reordenar (subir/bajar), quitar pistas, añadir la pista actual a una playlist existente o nueva desde el selector, y guardar/quitar de la biblioteca las playlists de TIDAL. **Reproducir**, **Aleatorio**, la activación de una fila, **Añadir todo a la cola** y **Descargar** cargan automáticamente las páginas restantes antes de actuar (también en mixes), para usar la playlist completa; **Cargar más** sigue disponible para explorar de a poco.
 - **Cola y letras (panel derecho):** pestañas **Cola** y **Letras**. La cola muestra "Sonando ahora" y "A continuación", con subir/bajar, quitar, vaciar próximas y clic para saltar. Las letras sincronizadas (LRC) resaltan la línea activa y permiten clic para buscar esa posición; si sólo hay letra plana, se muestra seleccionable.
-- **Barra Now Playing:** play/pausa, anterior/siguiente, aleatorio, repetir (desactivado / cola / pista), volumen con silencio, barra de progreso con seek y badge de calidad (`FLAC 16-bit · 44.1 kHz` o `AAC 320`). El *gapless* está siempre activo.
+- **Barra Now Playing:** muestra la portada actual y el título es clickeable para abrir la vista **Canción** (artistas, álbum, duración, calidad, fecha de lanzamiento y número de pista/disco, con acciones de reproducir, cola, descargar, favorito, añadir a playlist, radio y copiar enlace); el artista abre su página y el álbum abre el álbum. Incluye play/pausa, anterior/siguiente, aleatorio, repetir (desactivado / cola / pista), volumen con silencio, barra de progreso con seek y badge de calidad (`FLAC 16-bit · 44.1 kHz` o `AAC 320`). El *gapless* está siempre activo.
 - **Descargas:** descargar pistas, álbumes y playlists desde los menús; estados (en cola, resolviendo, descargando, etiquetando, fallida, cancelada), progreso y cancelación; filtro por título, artista o álbum; secciones **En curso** y **Descargadas**; reproducir, borrar con confirmación, abrir o cambiar la carpeta. Ver [Descargas y reproducción sin conexión](#descargas-y-reproducción-sin-conexión).
-- **Ajustes:** cuenta (ID, país, cerrar sesión con confirmación), reproducción (calidad preferida y estado de gapless: siempre activo, no configurable), descargas (carpeta y concurrencia 1–4), apariencia (idioma y tema oscuro), almacenamiento (tamaño de la caché de portadas y borrarla), actualizaciones (interruptor de búsqueda automática al iniciar, búsqueda manual, estado/progreso, acciones de instalar o abrir releases) y acerca de (versión, licencia, atribución y avisos).
+- **Ajustes:** cuenta (ID, país, cerrar sesión con confirmación), reproducción (calidad preferida y estado de gapless: siempre activo, no configurable), descargas (carpeta y concurrencia 1–4), apariencia (idioma, tema oscuro e interruptor de fondo adaptativo según la portada, que tiñe sutilmente el fondo central, los encabezados de detalle y la barra Now Playing con la paleta de la portada, con respaldo estático), almacenamiento (tamaño de la caché de portadas y borrarla), actualizaciones (interruptor de búsqueda automática al iniciar, búsqueda manual, estado/progreso, acciones de instalar o abrir releases) y acerca de (versión, licencia, atribución y avisos).
 - **Actualizaciones (build instalada de Windows):** verifica el manifiesto firmado de la release y el SHA-256 del instalador, descarga al iniciar si la búsqueda automática está activada e instala silenciosamente al reiniciar; la búsqueda manual ofrece **Reiniciar e instalar**; las builds portables y las que no son Windows ofrecen la página de versiones. Ver [Instalador de Windows y releases](#instalador-de-windows-y-releases).
 - **Integración con el sistema (controles multimedia):** controles multimedia SMTC de Windows (overlay de "Ahora suena" con título, artista, álbum y portada desde caché local) y teclas multimedia (play/pausa, siguiente, anterior, detener); MPRIS en Linux sobre el bus de sesión D-Bus (zbus en Rust puro mediante la feature `use_zbus` de souvlaki); controles multimedia en macOS mediante el backend de plataforma de souvlaki; avance/retroceso de 10 s cuando el sistema envía *seek*.
 - **Persistencia y cierre:** se guardan prefs, sesión, cola y posición, índice de descargas y tamaño de ventana; al cerrar se detiene mpv y los workers y se vuelcan los cambios pendientes en forma acotada, sin dejar un proceso `mpv` huérfano (`mpv.exe` en Windows).

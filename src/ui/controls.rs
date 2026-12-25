@@ -401,6 +401,50 @@ pub fn link(ui: &mut Ui, label: &str) -> Response {
     response
 }
 
+/// Frameless text link with custom typography/colors (used by dock metadata
+/// and inline entity links). Keeps button semantics (focus, Enter/Space) and
+/// truncates to the available width.
+pub fn text_link(
+    ui: &mut Ui,
+    label: &str,
+    font: egui::FontId,
+    color: Color32,
+    hover_color: Color32,
+) -> Response {
+    let radius = CornerRadius::same(4);
+    let states = [
+        widget(Color32::TRANSPARENT, color, Stroke::NONE, radius),
+        widget(Color32::TRANSPARENT, hover_color, Stroke::NONE, radius),
+        widget(Color32::TRANSPARENT, hover_color, Stroke::NONE, radius),
+        widget(
+            Color32::TRANSPARENT,
+            theme::TEXT_MUTED,
+            Stroke::NONE,
+            radius,
+        ),
+    ];
+    let mut style = ui.style().as_ref().clone();
+    install_visuals(&mut style, states);
+    style.spacing.button_padding = egui::vec2(0.0, 0.0);
+    // Size the link to its text (the dock places it in a compact slot); the
+    // default 40x34 interact size would overflow those text-height rows.
+    style.spacing.interact_size = egui::vec2(0.0, 0.0);
+    let response = ui
+        .scope(|ui| {
+            ui.set_style(style);
+            ui.add(
+                egui::Button::new(RichText::new(label.to_owned()).font(font))
+                    .frame(false)
+                    .truncate()
+                    .corner_radius(radius),
+            )
+        })
+        .inner;
+    pointer_on_hover(ui, &response);
+    focus_ring(ui, &response, response.rect, 4);
+    response
+}
+
 /// Small square glyph button (overflow `⋯`, row controls `↑ ↓ ✕`) with real
 /// hover/pressed/focus states and keyboard activation inherited from egui's
 /// `Button`.
