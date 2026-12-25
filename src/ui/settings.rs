@@ -1,13 +1,13 @@
 //! Ajustes (Settings) view: account, playback quality, downloads folder and
-//! concurrency, appearance/language, cover-cache storage and about sections,
-//! plus the sign-out confirmation modal.
+//! concurrency, appearance/language, cover-cache storage, updater and about
+//! sections, plus the sign-out confirmation modal.
 //!
 //! Every visible label comes from [`crate::i18n::strings`]; this module never
 //! hardcodes user-facing copy.
 
 use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Stroke};
 
-use crate::app::App;
+use crate::app::{App, UpdaterStatus};
 use crate::config::QualityPref;
 use crate::i18n::{self, LanguagePref, Strings};
 use crate::ui::downloads::format_bytes;
@@ -50,6 +50,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             downloads_section(ui, app, s);
             appearance_section(ui, app, s);
             storage_section(ui, app, s);
+            updates_section(ui, app, s);
             about_section(ui, s);
         });
 }
@@ -309,6 +310,65 @@ fn storage_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     });
 }
 
+fn updates_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    section(ui, s.settings_updates, |ui| {
+        let mut auto_update = app.config.prefs.auto_update;
+        if ui
+            .checkbox(&mut auto_update, s.settings_auto_update)
+            .changed()
+        {
+            app.set_auto_update(auto_update);
+        }
+        ui.add_space(4.0);
+        note(ui, s.settings_updates_note);
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(app.updater_status(s))
+                .font(theme::regular(13.5))
+                .color(theme::TEXT),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let busy = app.updater.is_busy();
+            let check_enabled =
+                !busy && (app.updater.handle.is_some() || app.updater.worker_config.is_some());
+            let check_color = if check_enabled {
+                theme::TEXT
+            } else {
+                theme::TEXT_SECONDARY
+            };
+            let check = secondary_button(s.updater_check, check_color);
+            if ui.add_enabled(check_enabled, check).clicked() {
+                app.check_for_updates(ui.ctx());
+            }
+            let available_url = match &app.updater.status {
+                UpdaterStatus::Available { releases_url, .. } => Some(releases_url.clone()),
+                _ => None,
+            };
+            if let Some(url) = available_url {
+                let open = secondary_button(s.updater_open_releases, theme::TEXT);
+                if ui.add(open).clicked() {
+                    app.open_releases_page(&url);
+                }
+            }
+            let manual_ready = matches!(
+                app.updater.status,
+                UpdaterStatus::Ready {
+                    auto_install: false,
+                    ..
+                }
+            );
+            if manual_ready {
+                let restart = secondary_button(s.updater_restart_install, theme::TEXT);
+                if ui.add(restart).clicked() {
+                    app.restart_to_install_update(ui.ctx());
+                }
+            }
+        });
+    });
+}
+
 fn about_section(ui: &mut egui::Ui, s: &'static Strings) {
     section(ui, s.settings_about, |ui| {
         info_row(ui, s.settings_version, env!("CARGO_PKG_VERSION"));
@@ -469,7 +529,7 @@ mod tests {
     ) {
         let (cmd_tx, cmd_rx) = unbounded_channel();
         let (ev_tx, ev_rx) = unbounded_channel();
-        app.downloads.handle = Some(DownloadHandle { cmds: cmd_tx });
+        app.downloads.handle = Some(DownloadHandle::new(cmd_tx));
         app.downloads.rx = Some(ev_rx);
         (cmd_rx, ev_tx)
     }
@@ -633,6 +693,11 @@ mod tests {
             "Storage",
             "Cover cache: 2.0 KB",
             "Clear cache",
+            "Updates",
+            en.settings_auto_update,
+            en.settings_updates_note,
+            en.updater_status_idle,
+            en.updater_check,
             "About",
             "Version",
             env!("CARGO_PKG_VERSION"),
@@ -669,6 +734,7 @@ mod tests {
             "Downloads",
             "Appearance",
             "Storage",
+            "Updates",
             "About",
         ] {
             assert!(
@@ -704,6 +770,7 @@ mod tests {
             "Descargas",
             "Apariencia",
             "Almacenamiento",
+            "Actualizaciones",
             "Acerca de",
             "Sistema",
             "Español",
@@ -984,6 +1051,316 @@ mod tests {
             rendered_texts(&output)
                 .iter()
                 .any(|text| text == "Cover cache: 0 B")
+        );
+        output.drop_without_applying_deltas();
+    }
+
+    // ---------------------------------------------------------------------
+    // Installer updater settings (injected fake worker, no network)
+    // ---------------------------------------------------------------------
+
+    use crate::updater::{UpdaterCommand, UpdaterEvent, UpdaterHandle};
+
+    fn install_fake_updater_worker(
+        app: &mut App,
+    ) -> (
+        UnboundedReceiver<UpdaterCommand>,
+        UnboundedSender<UpdaterEvent>,
+    ) {
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let (ev_tx, ev_rx) = unbounded_channel();
+        app.updater.handle = Some(UpdaterHandle { cmds: cmd_tx });
+        app.updater.rx = Some(ev_rx);
+        (cmd_rx, ev_tx)
+    }
+
+    fn run_shell_with_commands(
+        ctx: &egui::Context,
+        app: &mut App,
+        input: RawInput,
+    ) -> Vec<egui::ViewportCommand> {
+        let output = ctx.run_ui(input, |ui| crate::ui::show(ui, app));
+        let commands = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands.clone())
+            .unwrap_or_default();
+        output.drop_without_applying_deltas();
+        commands
+    }
+
+    #[test]
+    fn settings_auto_update_toggle_persists_and_manual_check_uses_fake_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app(&dir, false, Language::En);
+        config::save_config(&app.paths, &app.config).unwrap();
+        let (mut up_cmds, up_events) = install_fake_updater_worker(&mut app);
+        let ctx = egui::Context::default();
+        let en = strings(Language::En);
+
+        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let texts = rendered_texts(&output);
+        for expected in [
+            "Updates",
+            en.settings_auto_update,
+            en.settings_updates_note,
+            en.updater_status_idle,
+            en.updater_check,
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        output.drop_without_applying_deltas();
+        assert!(app.config.prefs.auto_update);
+
+        // Toggle off through the checkbox and persist.
+        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, en.settings_auto_update);
+        assert!(!app.config.prefs.auto_update);
+        app.flush_config().unwrap();
+        assert!(!config::load_config(&app.paths).prefs.auto_update);
+        output.drop_without_applying_deltas();
+
+        // Toggle back on.
+        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, en.settings_auto_update);
+        assert!(app.config.prefs.auto_update);
+        app.flush_config().unwrap();
+        assert!(config::load_config(&app.paths).prefs.auto_update);
+        output.drop_without_applying_deltas();
+
+        // Manual Check sends a non-auto command and disables the button.
+        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, en.updater_check);
+        assert!(app.updater.manual_check_pending);
+        assert_eq!(app.updater.status, UpdaterStatus::Checking);
+        assert!(matches!(
+            up_cmds.try_recv(),
+            Ok(UpdaterCommand::Check { auto: false })
+        ));
+        assert!(
+            rendered_texts(&output)
+                .iter()
+                .any(|text| text == en.updater_status_checking)
+        );
+        output.drop_without_applying_deltas();
+
+        // The disabled Check button ignores clicks while a check is in flight.
+        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, en.updater_check);
+        output.drop_without_applying_deltas();
+        assert!(up_cmds.try_recv().is_err());
+
+        // Worker reports up to date: status + info toast, manual flag consumed.
+        up_events.send(UpdaterEvent::UpToDate).unwrap();
+        app.poll_updater_events(&ctx);
+        assert_eq!(app.updater.status, UpdaterStatus::UpToDate);
+        assert!(!app.updater.manual_check_pending);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(en.updater_status_up_to_date)
+        );
+        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        assert!(
+            rendered_texts(&output)
+                .iter()
+                .any(|text| text == en.updater_status_up_to_date)
+        );
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn settings_updater_status_and_actions_render_from_injected_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app(&dir, false, Language::En);
+        let (_up_cmds, up_events) = install_fake_updater_worker(&mut app);
+        let ctx = egui::Context::default();
+        let en = strings(Language::En);
+        let installer = dir.path().join("updates").join("RusTidal-Setup-0.2.0.exe");
+
+        // Available: status + "Open releases page", no restart button.
+        up_events
+            .send(UpdaterEvent::Available {
+                version: "0.2.0".to_owned(),
+                releases_url: "https://example.invalid/releases/latest".to_owned(),
+            })
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let texts = rendered_texts(&output);
+        for expected in [
+            "Update 0.2.0 available.",
+            "Open releases page",
+            "Check for updates",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        assert!(!texts.iter().any(|text| text == "Restart and install"));
+        output.drop_without_applying_deltas();
+
+        // Downloading: percentage status and disabled Check button.
+        up_events.send(UpdaterEvent::Checking).unwrap();
+        app.poll_updater_events(&ctx);
+        up_events
+            .send(UpdaterEvent::Downloading {
+                version: "0.2.0".to_owned(),
+                downloaded: 512,
+                total: 1024,
+            })
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        assert!(
+            rendered_texts(&output)
+                .iter()
+                .any(|text| text == "Downloading update 0.2.0… 50%")
+        );
+        output.drop_without_applying_deltas();
+        assert!(app.updater.is_busy());
+        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, en.updater_check);
+        output.drop_without_applying_deltas();
+        assert!(!app.updater.manual_check_pending);
+        assert_eq!(
+            app.updater.status,
+            UpdaterStatus::Downloading {
+                version: "0.2.0".to_owned(),
+                downloaded: 512,
+                total: 1024,
+            }
+        );
+
+        // Manual Ready: status + toast + "Restart and install" button.
+        up_events
+            .send(UpdaterEvent::Ready {
+                version: "0.2.0".to_owned(),
+                installer_path: installer.clone(),
+                installer_size: 1,
+                installer_sha256: "0".repeat(64),
+                auto_install: false,
+            })
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(!app.updater.launch_on_exit);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some("Update 0.2.0 ready to install.")
+        );
+        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let texts = rendered_texts(&output);
+        for expected in ["Update 0.2.0 ready to install.", "Restart and install"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        let restart_pos = text_positions(&output, "Restart and install")[0];
+        output.drop_without_applying_deltas();
+        click_at(&ctx, &mut app, restart_pos, 1280.0, 1700.0);
+        assert!(app.updater.launch_on_exit);
+        assert_eq!(app.updater.take_installer_for_exit(), Some(installer));
+        assert_eq!(app.updater.take_installer_for_exit(), None);
+    }
+
+    #[test]
+    fn settings_updater_auto_ready_closes_without_manual_button_and_failures_localize() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app(&dir, false, Language::Es);
+        let (_up_cmds, up_events) = install_fake_updater_worker(&mut app);
+        let ctx = egui::Context::default();
+        let es = strings(Language::Es);
+        let installer = dir.path().join("updates").join("RusTidal-Setup-0.3.0.exe");
+
+        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let texts = rendered_texts(&output);
+        for expected in [
+            "Actualizaciones",
+            es.settings_auto_update,
+            es.updater_status_idle,
+            es.updater_check,
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        output.drop_without_applying_deltas();
+
+        // Automatic Ready arms the exit install, issues Close once and offers
+        // no manual "Restart and install" button.
+        up_events.send(UpdaterEvent::Checking).unwrap();
+        app.poll_updater_events(&ctx);
+        up_events
+            .send(UpdaterEvent::Ready {
+                version: "0.3.0".to_owned(),
+                installer_path: installer.clone(),
+                installer_size: 1,
+                installer_sha256: "0".repeat(64),
+                auto_install: true,
+            })
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(app.updater.auto_close_issued);
+        assert!(app.updater.launch_on_exit);
+        assert!(app.updater.pending_auto_close);
+        let output = ctx.run_ui(screen_input(1280.0, 1700.0), |ui| {
+            crate::ui::show(ui, &mut app);
+            app.flush_pending_auto_close(ui.ctx());
+        });
+        let commands = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands.clone())
+            .unwrap_or_default();
+        let texts = rendered_texts(&output);
+        assert!(
+            commands.contains(&egui::ViewportCommand::Close),
+            "expected Close viewport command, got {commands:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Actualización 0.3.0 lista para instalar.")
+        );
+        assert!(!texts.iter().any(|text| text == "Reiniciar e instalar"));
+        output.drop_without_applying_deltas();
+
+        // Automatic failures are silent; manual failures show localized copy.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _cmds2, _tx2) = test_app(&dir2, false, Language::Es);
+        let (_up_cmds2, up_events2) = install_fake_updater_worker(&mut app2);
+        let ctx2 = egui::Context::default();
+        up_events2
+            .send(UpdaterEvent::Failed("signature".to_owned()))
+            .unwrap();
+        app2.poll_updater_events(&ctx2);
+        assert_eq!(app2.updater.status, UpdaterStatus::Idle);
+        assert!(app2.toasts.items.is_empty());
+
+        let (manual_tx, mut manual_rx) = unbounded_channel();
+        app2.updater.handle = Some(UpdaterHandle { cmds: manual_tx });
+        app2.check_for_updates(&ctx2);
+        assert!(matches!(
+            manual_rx.try_recv(),
+            Ok(UpdaterCommand::Check { auto: false })
+        ));
+        up_events2
+            .send(UpdaterEvent::Failed("signature".to_owned()))
+            .unwrap();
+        app2.poll_updater_events(&ctx2);
+        assert_eq!(
+            app2.updater.status,
+            UpdaterStatus::Failed("signature".to_owned())
+        );
+        assert_eq!(
+            app2.toasts.items.last().map(|t| t.text.as_str()),
+            Some(es.updater_error_signature)
+        );
+        let output = render(&ctx2, &mut app2, 1280.0, 1700.0);
+        assert!(
+            rendered_texts(&output)
+                .iter()
+                .any(|text| text == es.updater_error_signature)
         );
         output.drop_without_applying_deltas();
     }

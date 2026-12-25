@@ -68,7 +68,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -176,9 +176,32 @@ pub struct DownloadSettings {
 /// [`DownloadHandle::shutdown`]) asks the worker to stop.
 pub struct DownloadHandle {
     pub cmds: UnboundedSender<DownloadCmd>,
+    processed_enqueues: Arc<AtomicU64>,
 }
 
 impl DownloadHandle {
+    pub fn new(cmds: UnboundedSender<DownloadCmd>) -> Self {
+        Self {
+            cmds,
+            processed_enqueues: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn with_counter(
+        cmds: UnboundedSender<DownloadCmd>,
+        processed_enqueues: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            cmds,
+            processed_enqueues,
+        }
+    }
+
+    /// Number of `EnqueueTracks` commands this worker has processed.
+    pub fn processed_enqueue_count(&self) -> u64 {
+        self.processed_enqueues.load(Ordering::SeqCst)
+    }
+
     pub fn shutdown(&self) {
         let _ = self.cmds.send(DownloadCmd::Shutdown);
     }
@@ -232,7 +255,8 @@ pub fn spawn_download_worker(
 ) -> (DownloadHandle, UnboundedReceiver<DownloadEvent>) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let handle = DownloadHandle { cmds: cmd_tx };
+    let processed_enqueues = Arc::new(AtomicU64::new(0));
+    let handle = DownloadHandle::with_counter(cmd_tx, Arc::clone(&processed_enqueues));
     let thread_ctx = ctx.clone();
     let spawn_result = std::thread::Builder::new()
         .name("tidal-downloads".to_owned())
@@ -257,6 +281,7 @@ pub fn spawn_download_worker(
                 thread_ctx,
                 cmd_rx,
                 event_tx,
+                processed_enqueues,
             ));
             // Never block process exit on lingering DNS/blocking work.
             runtime.shutdown_background();
@@ -447,6 +472,7 @@ async fn run_worker(
     ctx: egui::Context,
     mut cmd_rx: UnboundedReceiver<DownloadCmd>,
     events: UnboundedSender<DownloadEvent>,
+    processed_enqueues: Arc<AtomicU64>,
 ) {
     let index_path = paths.downloads_file();
     // 1. Ownership lock FIRST, held for the worker's whole lifetime.
@@ -543,7 +569,9 @@ async fn run_worker(
     // existing downloaded entries on startup/restart.
     let snapshot = worker.index.clone();
     worker.emit(DownloadEvent::Index(snapshot));
-    worker.run(&mut cmd_rx, &mut task_rx).await;
+    worker
+        .run(&mut cmd_rx, &mut task_rx, &processed_enqueues)
+        .await;
     worker.shutdown_tasks().await;
 }
 
@@ -578,12 +606,13 @@ impl Worker {
         &mut self,
         cmd_rx: &mut UnboundedReceiver<DownloadCmd>,
         task_rx: &mut UnboundedReceiver<TaskUpdate>,
+        processed_enqueues: &AtomicU64,
     ) {
         loop {
             tokio::select! {
                 cmd = cmd_rx.recv() => match cmd {
                     Some(cmd) => {
-                        if !self.handle_cmd(cmd).await {
+                        if !self.handle_cmd(cmd, processed_enqueues).await {
                             break;
                         }
                     }
@@ -599,9 +628,12 @@ impl Worker {
         }
     }
 
-    async fn handle_cmd(&mut self, cmd: DownloadCmd) -> bool {
+    async fn handle_cmd(&mut self, cmd: DownloadCmd, processed_enqueues: &AtomicU64) -> bool {
         match cmd {
-            DownloadCmd::EnqueueTracks { tracks, album_id } => self.enqueue(tracks, album_id),
+            DownloadCmd::EnqueueTracks { tracks, album_id } => {
+                self.enqueue(tracks, album_id);
+                processed_enqueues.fetch_add(1, Ordering::SeqCst);
+            }
             DownloadCmd::StreamResolved {
                 track_id,
                 attempt,

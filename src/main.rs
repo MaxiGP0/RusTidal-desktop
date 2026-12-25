@@ -19,6 +19,7 @@ mod queue;
 mod search;
 mod session;
 mod ui;
+mod updater;
 
 use std::path::Path;
 

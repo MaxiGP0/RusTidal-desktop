@@ -1,0 +1,238 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-release:
+    name: Windows installer and release
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate tag against Cargo.toml
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Release tags must look like vX.Y.Z: $tag"
+          }
+          $version = $Matches[1]
+          $toml = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
+          if ($toml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
+            throw 'Cargo.toml does not declare an X.Y.Z package version'
+          }
+          if ($Matches[1] -ne $version) {
+            throw "Tag $tag does not match Cargo.toml version $($Matches[1])"
+          }
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Install pinned 7-Zip extractor
+        shell: pwsh
+        run: |
+          $pin = (Get-Content -LiteralPath 'scripts\release-tools-pin.json' -Raw -Encoding UTF8 | ConvertFrom-Json).seven_zip_7zr
+          if ($pin.sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'Invalid pinned 7-Zip SHA-256 in scripts\release-tools-pin.json'
+          }
+          $toolsDir = Join-Path $env:RUNNER_TEMP 'rustidal-tools\7zip'
+          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+          $zipExe = Join-Path $toolsDir '7z.exe'
+          Invoke-WebRequest -Uri $pin.url -OutFile $zipExe -UseBasicParsing
+          $actual = (Get-FileHash -LiteralPath $zipExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $pin.sha256.ToLowerInvariant()) {
+            throw "Pinned 7-Zip SHA-256 mismatch: expected $($pin.sha256), got $actual"
+          }
+          $toolsDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Fetch pinned portable mpv
+        run: powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1 -PinFile scripts\mpv-pin.json
+
+      - name: Assemble release bundle
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
+
+      - name: Install pinned Inno Setup
+        shell: pwsh
+        run: |
+          $pin = (Get-Content -LiteralPath 'scripts\release-tools-pin.json' -Raw -Encoding UTF8 | ConvertFrom-Json).inno_setup
+          if ($pin.sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'Invalid pinned Inno Setup SHA-256 in scripts\release-tools-pin.json'
+          }
+          $toolsRoot = Join-Path $env:RUNNER_TEMP 'rustidal-tools'
+          $setupPath = Join-Path $toolsRoot "innosetup-$($pin.version).exe"
+          $installDir = Join-Path $toolsRoot "inno-setup-$($pin.version)"
+          New-Item -ItemType Directory -Force -Path $toolsRoot | Out-Null
+          Invoke-WebRequest -Uri $pin.url -OutFile $setupPath -UseBasicParsing
+          $actual = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $pin.sha256.ToLowerInvariant()) {
+            throw "Pinned Inno Setup SHA-256 mismatch: expected $($pin.sha256), got $actual"
+          }
+          $proc = Start-Process -FilePath $setupPath -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=$installDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Pinned Inno Setup installer exited with $($proc.ExitCode)"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $installDir 'ISCC.exe') -PathType Leaf)) {
+            throw 'Pinned ISCC.exe missing after install'
+          }
+          $installDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build installer
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version $env:RELEASE_VERSION
+
+      - name: Build manifest signer
+        run: cargo build --release --locked --bin sign_release_manifest
+
+      - name: Build and sign update manifest
+        env:
+          UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
+        run: .\target\release\sign_release_manifest.exe --installer "dist\RusTidal-Setup-$($env:RELEASE_VERSION).exe" --version "$env:RELEASE_VERSION" --tag "$env:RELEASE_TAG" --out-dir "dist\release-assets"
+
+      - name: Smoke-test installer silently
+        shell: pwsh
+        run: |
+          $installer = "dist\RusTidal-Setup-$($env:RELEASE_VERSION).exe"
+          $installDir = Join-Path $env:LOCALAPPDATA 'Programs\RusTidal'
+          if (Test-Path -LiteralPath $installDir) {
+            throw "Unexpected pre-existing install: $installDir"
+          }
+          $proc = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Installer exited with code $($proc.ExitCode)"
+          }
+          foreach ($rel in @('tidal-desktop.exe', 'mpv\mpv.exe', 'mpv\VERSION.txt', 'installer.marker', 'README.md', 'README.es.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt')) {
+            $full = Join-Path $installDir $rel
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf) -or (Get-Item -LiteralPath $full).Length -le 0) {
+              throw "Installed file missing or empty: $rel"
+            }
+          }
+          $uninstaller = Join-Path $installDir 'unins000.exe'
+          if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
+            throw 'Uninstaller missing after install'
+          }
+          Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' | Out-Null
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path -LiteralPath $installDir) -and ((Get-Date) -lt $deadline)) {
+            Start-Sleep -Milliseconds 500
+          }
+          if (Test-Path -LiteralPath $installDir) {
+            throw "Uninstaller did not remove $installDir"
+          }
+
+      - name: Smoke-test auto-update relaunch deterministically
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+          if (-not $iscc -or -not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            throw 'ISCC.exe not found on PATH for relaunch smoke test'
+          }
+          $smokeRoot = Join-Path $env:TEMP ("rustidal-relaunch-" + [Guid]::NewGuid().ToString('N'))
+          $fakeSrc = Join-Path $smokeRoot 'src'
+          $fakeOut = Join-Path $smokeRoot 'out'
+          $installDir = Join-Path $smokeRoot 'installed'
+          $marker = Join-Path $smokeRoot 'relaunched.txt'
+          New-Item -ItemType Directory -Force -Path $fakeSrc, $fakeOut | Out-Null
+          $code = @'
+          using System;
+          using System.IO;
+          public static class RelaunchProbe {
+              public static void Main() {
+                  var path = Environment.GetEnvironmentVariable("RUSTIDAL_RELAUNCH_MARKER");
+                  if (!String.IsNullOrEmpty(path)) {
+                      File.WriteAllText(path, "relaunched");
+                  }
+              }
+          }
+          '@
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) {
+            $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+          }
+          if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) {
+            throw 'csc.exe not found for relaunch smoke probe'
+          }
+          $csFile = Join-Path $smokeRoot 'probe.cs'
+          [System.IO.File]::WriteAllText($csFile, $code, (New-Object System.Text.UTF8Encoding($false)))
+          & $csc /nologo /target:exe "/out:$fakeSrc\tidal-desktop.exe" $csFile
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $fakeSrc 'tidal-desktop.exe') -PathType Leaf)) {
+            throw "Could not build relaunch smoke probe (csc exit $LASTEXITCODE)"
+          }
+          & $iscc '/DAppVersion=0.0.1' "/DRusTidalSourceDir=$fakeSrc" "/DRusTidalOutputDir=$fakeOut" 'installer\rustidal.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed for relaunch smoke installer (exit $LASTEXITCODE)"
+          }
+          $probeInstaller = Join-Path $fakeOut 'RusTidal-Setup-0.0.1.exe'
+          if (-not (Test-Path -LiteralPath $probeInstaller -PathType Leaf)) {
+            throw 'Relaunch smoke installer missing'
+          }
+          $env:RUSTIDAL_RELAUNCH_MARKER = $marker
+          $proc = Start-Process -FilePath $probeInstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/AUTOUPDATE=1', "/DIR=$installDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Relaunch smoke installer exited with $($proc.ExitCode)"
+          }
+          $deadline = (Get-Date).AddSeconds(30)
+          while (-not (Test-Path -LiteralPath $marker -PathType Leaf) -and ((Get-Date) -lt $deadline)) {
+            Start-Sleep -Milliseconds 250
+          }
+          if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            throw 'Installer did not relaunch the app after /AUTOUPDATE=1 silent update'
+          }
+          $uninstaller = Join-Path $installDir 'unins000.exe'
+          if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
+            throw 'Relaunch smoke uninstaller missing'
+          }
+          Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' | Out-Null
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path -LiteralPath $installDir) -and ((Get-Date) -lt $deadline)) {
+            Start-Sleep -Milliseconds 500
+          }
+          if (Test-Path -LiteralPath $installDir) {
+            throw "Relaunch smoke uninstaller did not remove $installDir"
+          }
+          Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $version = $env:RELEASE_VERSION
+          $assets = @(
+            "dist\RusTidal-Setup-$version.exe",
+            "dist\release-assets\latest.json",
+            "dist\release-assets\latest.json.sig"
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf) -or (Get-Item -LiteralPath $asset).Length -le 0) {
+              throw "Missing or empty release asset: $asset"
+            }
+          }
+          gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --draft --title "RusTidal $tag" --generate-notes
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release edit failed with exit code $LASTEXITCODE"
+          }

@@ -1613,7 +1613,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut env = test_app(&dir);
         let (dl_tx, mut dl_rx) = tokio::sync::mpsc::unbounded_channel();
-        env.app.downloads.handle = Some(crate::downloads::worker::DownloadHandle { cmds: dl_tx });
+        env.app.downloads.handle = Some(crate::downloads::worker::DownloadHandle::new(dl_tx));
         env.app.view = crate::app::View::Album(42);
         env.app.album_detail_id = 42;
         env.app.album_detail = crate::app::AlbumDetailState {

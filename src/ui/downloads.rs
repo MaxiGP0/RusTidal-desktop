@@ -774,7 +774,7 @@ mod tests {
     ) {
         let (cmd_tx, cmd_rx) = unbounded_channel();
         let (ev_tx, ev_rx) = unbounded_channel();
-        app.downloads.handle = Some(DownloadHandle { cmds: cmd_tx });
+        app.downloads.handle = Some(DownloadHandle::new(cmd_tx));
         app.downloads.rx = Some(ev_rx);
         (cmd_rx, ev_tx)
     }

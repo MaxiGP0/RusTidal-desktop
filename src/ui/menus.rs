@@ -1105,7 +1105,7 @@ mod tests {
         app: &mut App,
     ) -> tokio::sync::mpsc::UnboundedReceiver<crate::downloads::worker::DownloadCmd> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        app.downloads.handle = Some(crate::downloads::worker::DownloadHandle { cmds: tx });
+        app.downloads.handle = Some(crate::downloads::worker::DownloadHandle::new(tx));
         rx
     }
 

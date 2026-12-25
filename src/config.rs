@@ -106,6 +106,13 @@ impl Paths {
         self.config_dir.join("config.lock")
     }
 
+    /// Sidecar marker recording that the user disabled automatic updates.
+    /// Kept outside `config.json` so older clients that rewrite the typed
+    /// config cannot silently drop the opt-out when rolling back.
+    pub fn updates_disabled_file(&self) -> PathBuf {
+        self.config_dir.join("updates.disabled")
+    }
+
     pub fn session_file(&self) -> PathBuf {
         self.config_dir.join("session.json")
     }
@@ -207,6 +214,8 @@ pub struct Prefs {
     pub concurrent_downloads: u8,
     pub window_size: Option<[f32; 2]>,
     pub sorts: SortsPrefs,
+    /// Check for updates automatically on startup (default true).
+    pub auto_update: bool,
 }
 
 impl Prefs {
@@ -232,6 +241,7 @@ impl Default for Prefs {
             concurrent_downloads: 2,
             window_size: None,
             sorts: SortsPrefs::default(),
+            auto_update: true,
         }
     }
 }
@@ -401,7 +411,7 @@ pub fn load_config(paths: &Paths) -> Config {
             None
         }
     };
-    match read_config_file(paths) {
+    let mut config = match read_config_file(paths) {
         Ok(Some(cfg)) => cfg,
         Ok(None) => Config::default(),
         Err(reason) => {
@@ -413,6 +423,40 @@ pub fn load_config(paths: &Paths) -> Config {
                 let _ = quarantine(&paths.config_file());
             }
             Config::default()
+        }
+    };
+    if updates_disabled_by_marker(paths) || !config.prefs.auto_update {
+        config.prefs.auto_update = false;
+        if !updates_disabled_by_marker(paths)
+            && let Err(err) = set_updates_opt_out_marker(paths, true)
+        {
+            tracing::warn!(
+                reason = %err,
+                "no se pudo persistir el marcador de opt-out de autoactualización"
+            );
+        }
+    }
+    config
+}
+
+/// True when the profile has the sidecar opt-out marker for automatic updates.
+pub fn updates_disabled_by_marker(paths: &Paths) -> bool {
+    paths.updates_disabled_file().is_file()
+}
+
+/// Creates or removes the sidecar opt-out marker in the profile config dir.
+pub(crate) fn set_updates_opt_out_marker(paths: &Paths, disabled: bool) -> anyhow::Result<()> {
+    let marker = paths.updates_disabled_file();
+    if disabled {
+        atomic_write(&marker, b"auto_update=false\n")
+    } else {
+        match std::fs::remove_file(&marker) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(anyhow::Error::new(err).context(format!(
+                "no se pudo quitar el marcador {}",
+                marker.display()
+            ))),
         }
     }
 }
@@ -1024,6 +1068,7 @@ mod tests {
         assert_eq!(p.quality_pref, QualityPref::LosslessPreferred);
         assert_eq!(p.concurrent_downloads, 2);
         assert!(p.window_size.is_none());
+        assert!(p.auto_update);
         assert_eq!(
             p.sorts,
             SortsPrefs {
@@ -1092,6 +1137,7 @@ mod tests {
                 quality_pref: QualityPref::High,
                 concurrent_downloads: 4,
                 window_size: Some([1024.0, 680.0]),
+                auto_update: false,
                 sorts: SortsPrefs {
                     tracks: SortKey::Date,
                     albums: SortKey::Artist,
@@ -1264,6 +1310,7 @@ mod tests {
         assert_eq!(cfg.prefs.volume, 55);
         assert_eq!(cfg.prefs.language, LanguagePref::Es);
         assert_eq!(cfg.prefs.concurrent_downloads, 2);
+        assert!(cfg.prefs.auto_update);
         assert_eq!(cfg.prefs.sorts.tracks, SortKey::Alpha);
         assert_eq!(cfg.country_code, "US");
         assert_eq!(cfg.refresh_token.as_deref(), Some("r"));
@@ -1779,5 +1826,64 @@ mod tests {
         let waiting = shutdown_timeout_message(false);
         assert!(waiting.contains("sin guardar"), "{waiting}");
         assert!(!waiting.contains("indeterminado"), "{waiting}");
+    }
+
+    #[test]
+    fn config_file_disabled_auto_update_creates_marker_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("config"), dir.path().join("cache"));
+        let mut cfg = Config::default();
+        cfg.prefs.auto_update = false;
+        save_config(&paths, &cfg).unwrap();
+        let marker = paths.updates_disabled_file();
+        assert!(!marker.exists());
+        assert!(!load_config(&paths).prefs.auto_update);
+        assert!(
+            marker.is_file(),
+            "load_config debe materializar el opt-out del config.json en el marcador"
+        );
+
+        // An older writer that drops auto_update from config.json cannot
+        // re-enable unattended updates because the sidecar remains.
+        let legacy = r#"{"prefs":{"language":"system"}}"#;
+        std::fs::write(paths.config_file(), legacy).unwrap();
+        assert!(!load_config(&paths).prefs.auto_update);
+        assert!(marker.is_file());
+    }
+
+    #[test]
+    fn updates_opt_out_marker_survives_old_client_config_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("config"), dir.path().join("cache"));
+        let mut cfg = Config::default();
+        cfg.prefs.auto_update = true;
+        save_config(&paths, &cfg).unwrap();
+        set_updates_opt_out_marker(&paths, true).unwrap();
+        assert!(updates_disabled_by_marker(&paths));
+        assert!(!load_config(&paths).prefs.auto_update);
+
+        // Simulate an older client: it rewrites config.json with its typed
+        // schema (no auto_update field), but leaves the sidecar marker alone.
+        let legacy = r#"{
+  "prefs": {
+    "language": "system"
+  }
+}"#;
+        std::fs::write(paths.config_file(), legacy).unwrap();
+        assert!(
+            !std::fs::read_to_string(paths.config_file())
+                .unwrap()
+                .contains("auto_update")
+        );
+        assert!(
+            !load_config(&paths).prefs.auto_update,
+            "el marcador debe conservar el opt-out tras un cliente viejo"
+        );
+
+        // Enabling again removes the marker and honors config.json.
+        save_config(&paths, &cfg).unwrap();
+        set_updates_opt_out_marker(&paths, false).unwrap();
+        assert!(!updates_disabled_by_marker(&paths));
+        assert!(load_config(&paths).prefs.auto_update);
     }
 }

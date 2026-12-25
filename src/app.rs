@@ -33,6 +33,7 @@ use crate::search::{SEARCH_MIN_CHARS, SearchState, TabState};
 use crate::session::{self, SessionFile};
 use crate::ui;
 use crate::ui::toast::{ToastLevel, ToastState};
+use crate::updater::{self, UpdaterEvent, UpdaterHandle};
 
 /// Maximum consecutive automatic follow-up writes dispatched from snapshot
 /// reconciliation for one favorite/follow entity after uncertain outcomes.
@@ -360,6 +361,102 @@ pub struct SettingsUiState {
     pub cover_cache_bytes: u64,
 }
 
+/// Language-neutral cached status of the installer auto-updater. The UI
+/// resolves every variant to localized copy via [`App::updater_status`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdaterStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        releases_url: String,
+    },
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: u64,
+    },
+    Ready {
+        version: String,
+        auto_install: bool,
+    },
+    Failed(String),
+}
+
+/// Verified installer behind the current `Ready` status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadyUpdate {
+    pub version: String,
+    pub installer_path: std::path::PathBuf,
+    pub installer_size: u64,
+    pub installer_sha256: String,
+    pub auto_install: bool,
+}
+
+/// Installer auto-updater UI state: worker handle/event receiver, cached
+/// status and the exit-time launch bookkeeping. Test constructors leave the
+/// worker absent so no network or real installer is ever started in tests.
+#[derive(Default)]
+pub struct UpdaterUiState {
+    /// Worker command sender; `None` in tests and once unavailable.
+    pub handle: Option<UpdaterHandle>,
+    /// Worker event receiver; `None` in tests and once closed.
+    pub rx: Option<UnboundedReceiver<UpdaterEvent>>,
+    /// Production configuration used to respawn a dead worker on demand.
+    /// `None` in tests so no worker or network is ever started.
+    pub worker_config: Option<updater::UpdaterConfig>,
+    /// Last reported worker status.
+    pub status: UpdaterStatus,
+    /// Verified installer from `Ready`, cleared when taken for launch.
+    pub ready: Option<ReadyUpdate>,
+    /// True while a user-requested (manual) check is pending, so failures are
+    /// surfaced instead of being logged silently like automatic checks.
+    pub manual_check_pending: bool,
+    /// True when the verified installer must launch after graceful shutdown.
+    pub launch_on_exit: bool,
+    /// True when the exit launch was explicitly armed by the user's "Restart
+    /// and install" action (as opposed to the automatic startup update flow).
+    pub armed_manually: bool,
+    /// One-shot per session guard for the automatic close after `Ready`.
+    pub auto_close_issued: bool,
+    /// True when an automatic `Close` must be emitted after the frame's UI
+    /// actions (so disabling automatic updates in Settings cancels it first).
+    pub pending_auto_close: bool,
+    /// Test seam: installers that graceful shutdown would have spawned.
+    #[cfg(test)]
+    pub test_spawned_installers: Vec<std::path::PathBuf>,
+}
+
+impl UpdaterUiState {
+    /// True while a check or download is in flight.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.status,
+            UpdaterStatus::Checking | UpdaterStatus::Downloading { .. }
+        )
+    }
+
+    /// Takes the verified update to launch on exit, at most once. Only an
+    /// explicitly armed exit (automatic `Ready` or the manual "Restart and
+    /// install" action) returns it; a plain close never auto-installs.
+    pub fn take_ready_for_exit(&mut self) -> Option<ReadyUpdate> {
+        if !self.launch_on_exit {
+            return None;
+        }
+        self.launch_on_exit = false;
+        self.armed_manually = false;
+        self.ready.take()
+    }
+
+    /// Test-compatible wrapper returning only the installer path.
+    #[cfg(test)]
+    pub fn take_installer_for_exit(&mut self) -> Option<std::path::PathBuf> {
+        self.take_ready_for_exit().map(|ready| ready.installer_path)
+    }
+}
+
 /// State of the downloads subsystem in the UI: the worker-maintained index,
 /// active/terminal jobs, the worker command handle, list filter text and the
 /// worker event receiver/error (Task 19; the Downloads view consumes this in
@@ -370,6 +467,10 @@ pub struct DownloadsUiState {
     /// `track_id -> (title, state)` for queued/in-flight and recent terminal
     /// (failed/cancelled) jobs. Completed/removed tracks are dropped.
     pub jobs: BTreeMap<u64, (String, DownloadJobState)>,
+    /// Count of accepted `EnqueueTracks` commands sent to the worker. An
+    /// enqueue remains outstanding until the worker's processed counter catches
+    /// up, so automatic updates cannot close before the worker receives it.
+    pub enqueue_sent_commands: u64,
     /// `Some` after `App::new` spawns the worker; cleared on fatal worker error.
     pub handle: Option<DownloadHandle>,
     /// Filter text of the Downloads view's «Descargadas» list.
@@ -1025,6 +1126,8 @@ pub struct App {
     pub downloads: DownloadsUiState,
     /// Ajustes (Settings) view UI state (sign-out confirmation modal).
     pub settings: SettingsUiState,
+    /// Installer auto-updater worker state and cached status.
+    pub updater: UpdaterUiState,
     /// Home view mixes (daily, discovery, new releases).
     pub home: HomeState,
     /// Active in-flight request id per [`HomeSection`], in [`HomeSection::ALL`]
@@ -1375,6 +1478,16 @@ impl App {
             DownloadIndex::default(),
             cc.egui_ctx.clone(),
         );
+        let auto_update_on_startup = config.prefs.auto_update;
+        let updater_config = updater::UpdaterConfig::production(
+            paths.cache_dir.clone(),
+            std::env::current_exe().ok().as_deref(),
+            cfg!(target_os = "windows"),
+            std::env::var(updater::FORCE_INSTALLED_ENV).ok().as_deref(),
+        );
+        let updater_worker_config = Some(updater_config.clone());
+        let (updater_handle, updater_rx) =
+            updater::spawn_updater(updater_config, cc.egui_ctx.clone());
 
         let mut app = Self {
             paths,
@@ -1427,6 +1540,12 @@ impl App {
                 ..DownloadsUiState::default()
             },
             settings: SettingsUiState::default(),
+            updater: UpdaterUiState {
+                handle: Some(updater_handle),
+                rx: Some(updater_rx),
+                worker_config: updater_worker_config,
+                ..UpdaterUiState::default()
+            },
             home: HomeState::default(),
             home_active: [None; 3],
             library: LibraryState::default(),
@@ -1478,6 +1597,14 @@ impl App {
             #[cfg(test)]
             exit_capture_hook: None,
         };
+        // Startup auto-check is non-blocking: the worker reports the result via
+        // events, and automatic failures stay silent (logged only).
+        if auto_update_on_startup
+            && let Some(handle) = app.updater.handle.as_ref()
+            && handle.check(true)
+        {
+            app.updater.status = UpdaterStatus::Checking;
+        }
         if app.queue.current().is_some() {
             // The downloads worker loads the index asynchronously and emits its
             // startup `Index` event; defer the automatic lyrics decision until
@@ -1564,6 +1691,7 @@ impl App {
             toasts: ToastState::default(),
             downloads: DownloadsUiState::default(),
             settings: SettingsUiState::default(),
+            updater: UpdaterUiState::default(),
             home: HomeState::default(),
             home_active: [None; 3],
             library: LibraryState::default(),
@@ -1985,6 +2113,24 @@ impl App {
         false
     }
 
+    /// True while download work exists that an exit would abort (queued,
+    /// resolving, downloading, tagging, or just enqueued to the worker).
+    fn has_active_download_work(&self) -> bool {
+        let pending_enqueues = self.downloads.handle.as_ref().is_some_and(|handle| {
+            self.downloads.enqueue_sent_commands > handle.processed_enqueue_count()
+        });
+        pending_enqueues
+            || self.downloads.jobs.values().any(|(_, state)| {
+                matches!(
+                    state,
+                    DownloadJobState::Queued
+                        | DownloadJobState::Resolving
+                        | DownloadJobState::Downloading { .. }
+                        | DownloadJobState::Tagging
+                )
+            })
+    }
+
     /// Enqueues `tracks` for download in the worker (`album_id` labels the
     /// collection for tracks whose metadata lacks an album id). Signed-out
     /// profiles get the localized login-required toast; an unavailable worker
@@ -2014,7 +2160,11 @@ impl App {
             }
         };
         match result {
-            Ok(()) => self.toast(ToastLevel::Info, strings.toast_download_started),
+            Ok(()) => {
+                self.downloads.enqueue_sent_commands =
+                    self.downloads.enqueue_sent_commands.saturating_add(1);
+                self.toast(ToastLevel::Info, strings.toast_download_started);
+            }
             Err(_) => {
                 self.downloads.unavailable = true;
                 self.downloads.handle = None;
@@ -6397,6 +6547,496 @@ impl App {
         self.refresh_cover_cache_size();
     }
 
+    // -----------------------------------------------------------------
+    // Installer auto-updater
+    // -----------------------------------------------------------------
+
+    /// Persists the automatic update-check preference. Enabling is accepted
+    /// only after removing the sidecar opt-out marker succeeded; otherwise the
+    /// preference stays disabled (consistent with `load_config`).
+    pub fn set_auto_update(&mut self, enabled: bool) {
+        if self.config.prefs.auto_update == enabled {
+            if !enabled
+                && !crate::config::updates_disabled_by_marker(&self.paths)
+                && let Err(err) = crate::config::set_updates_opt_out_marker(&self.paths, true)
+            {
+                tracing::warn!(
+                    reason = %err,
+                    "no se pudo persistir el marcador de opt-out de autoactualización"
+                );
+            }
+            return;
+        }
+        if enabled {
+            if let Err(err) = crate::config::set_updates_opt_out_marker(&self.paths, false) {
+                tracing::warn!(
+                    reason = %err,
+                    "no se pudo quitar el marcador de autoactualización"
+                );
+                let message = i18n::strings(self.lang)
+                    .settings_updates_save_failed
+                    .to_owned();
+                self.toast(ToastLevel::Error, message);
+                return;
+            }
+            self.config.prefs.auto_update = true;
+        } else {
+            if let Err(err) = crate::config::set_updates_opt_out_marker(&self.paths, true) {
+                tracing::warn!(
+                    reason = %err,
+                    "no se pudo crear el marcador de autoactualización"
+                );
+                let message = i18n::strings(self.lang)
+                    .settings_updates_save_failed
+                    .to_owned();
+                self.toast(ToastLevel::Error, message);
+            }
+            self.config.prefs.auto_update = false;
+            self.updater.pending_auto_close = false;
+            if self.updater.launch_on_exit && !self.updater.armed_manually {
+                self.updater.launch_on_exit = false;
+            }
+            if let Some(ready) = self.updater.ready.as_mut() {
+                ready.auto_install = false;
+            }
+            if let UpdaterStatus::Ready { auto_install, .. } = &mut self.updater.status {
+                *auto_install = false;
+            }
+        }
+        self.persist_prefs();
+    }
+
+    /// Manual "Check for updates" action. Manual checks never auto-install:
+    /// an eligible Windows build downloads and shows "Restart and install".
+    pub fn check_for_updates(&mut self, ctx: &egui::Context) {
+        if self.updater.is_busy() {
+            return;
+        }
+        let worker_missing = self
+            .updater
+            .handle
+            .as_ref()
+            .is_none_or(|handle| handle.cmds.is_closed());
+        if worker_missing {
+            self.updater.handle = None;
+            if let Some(config) = self.updater.worker_config.clone() {
+                let (handle, rx) = updater::spawn_updater(config, ctx.clone());
+                self.updater.handle = Some(handle);
+                self.updater.rx = Some(rx);
+            } else {
+                // Test constructors have no worker and no production config.
+                return;
+            }
+        }
+        let sent = self
+            .updater
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.check(false));
+        if sent {
+            self.updater.manual_check_pending = true;
+            self.updater.status = UpdaterStatus::Checking;
+            self.updater.ready = None;
+            self.updater.launch_on_exit = false;
+            self.updater.armed_manually = false;
+            self.updater.pending_auto_close = false;
+        } else {
+            self.updater.handle = None;
+            self.updater.status = UpdaterStatus::Failed("unavailable".to_owned());
+            let message = i18n::strings(self.lang)
+                .updater_error_unavailable
+                .to_owned();
+            self.toast(ToastLevel::Error, message);
+        }
+    }
+
+    /// Localized copy of the current updater status, rendered in Ajustes.
+    pub fn updater_status(&self, s: &i18n::Strings) -> String {
+        match &self.updater.status {
+            UpdaterStatus::Idle => s.updater_status_idle.to_owned(),
+            UpdaterStatus::Checking => s.updater_status_checking.to_owned(),
+            UpdaterStatus::UpToDate => s.updater_status_up_to_date.to_owned(),
+            UpdaterStatus::Available { version, .. } => {
+                s.updater_status_available.replace("{version}", version)
+            }
+            UpdaterStatus::Downloading {
+                version,
+                downloaded,
+                total,
+            } => {
+                let percent = downloaded
+                    .saturating_mul(100)
+                    .checked_div(*total)
+                    .unwrap_or(0)
+                    .min(100);
+                s.updater_status_downloading
+                    .replace("{version}", version)
+                    .replace("{percent}", &percent.to_string())
+            }
+            UpdaterStatus::Ready { version, .. } => {
+                s.updater_status_ready.replace("{version}", version)
+            }
+            UpdaterStatus::Failed(code) => i18n::updater_failure_text(code, s).to_owned(),
+        }
+    }
+
+    /// Opens the GitHub releases page (used when the build is not an eligible
+    /// installed Windows build and therefore cannot self-install).
+    pub fn open_releases_page(&mut self, url: &str) {
+        if let Err(err) = open::that(url) {
+            tracing::warn!(reason = %err, "no se pudo abrir la página de versiones");
+            let message = i18n::strings(self.lang).updater_open_failed.to_owned();
+            self.toast(ToastLevel::Error, message);
+        }
+    }
+
+    /// Manual "Restart and install": arms the verified installer and asks the
+    /// window to close so `graceful_shutdown` saves state and launches it.
+    pub fn restart_to_install_update(&mut self, ctx: &egui::Context) {
+        if self.updater.ready.is_none() {
+            return;
+        }
+        self.updater.launch_on_exit = true;
+        self.updater.armed_manually = true;
+        self.updater.pending_auto_close = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Emits the pending automatic `Close` after the frame's UI actions have
+    /// been handled, rechecking that the automatic launch is still armed and
+    /// enabled. Called from `eframe::App::ui` after `ui::show`.
+    fn config_write_clean(&self) -> bool {
+        self.persistence_error.is_none()
+            && self.session_write.is_none()
+            && !self.session_write_dirty
+            && !self.renewal_desired
+            && self.clear_desired.is_none()
+    }
+
+    fn login_save_done(&self) -> bool {
+        self.pending_login_save
+            .as_ref()
+            .is_none_or(|pending| pending.committed.is_some() && pending.ack.is_none())
+    }
+
+    /// Flushes pending configuration writes and persists the playback session
+    /// before committing to the automatic update close. Returns false (leaving
+    /// the app open) when the profile/session could not be preserved.
+    fn prepare_auto_update_close(&mut self) -> bool {
+        if self.has_active_download_work() {
+            return false;
+        }
+        self.drain_api_events();
+        self.poll_persistence();
+        self.poll_login_persistence();
+        self.sync_session_disk();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let _ = self.config_writer.flush_until(deadline);
+        self.poll_persistence();
+        self.poll_login_persistence();
+        if !self.config_write_clean() || !self.login_save_done() {
+            tracing::warn!(
+                "no se cierra automáticamente para actualizar: configuración/sesión sin guardar"
+            );
+            return false;
+        }
+        if !self.save_session_on_exit(deadline, None) {
+            tracing::warn!(
+                "no se cierra automáticamente para actualizar: sesión de reproducción sin guardar"
+            );
+            return false;
+        }
+        !self.has_active_download_work()
+    }
+
+    /// Converts an armed automatic close into the manual "Restart and install"
+    /// offer without closing the window.
+    fn downgrade_auto_update_to_manual(&mut self) {
+        let had_auto = self.updater.launch_on_exit && !self.updater.armed_manually;
+        self.updater.launch_on_exit = false;
+        if let Some(ready) = self.updater.ready.as_mut() {
+            ready.auto_install = false;
+        }
+        if let UpdaterStatus::Ready { auto_install, .. } = &mut self.updater.status {
+            *auto_install = false;
+        }
+        if had_auto
+            && let Some(version) = self
+                .updater
+                .ready
+                .as_ref()
+                .map(|ready| ready.version.clone())
+        {
+            let message = i18n::strings(self.lang)
+                .updater_status_ready
+                .replace("{version}", &version);
+            self.toast(ToastLevel::Success, message);
+        }
+    }
+
+    pub(crate) fn flush_pending_auto_close(&mut self, ctx: &egui::Context) {
+        if !self.updater.pending_auto_close {
+            return;
+        }
+        self.updater.pending_auto_close = false;
+        if self.updater.launch_on_exit
+            && !self.updater.armed_manually
+            && self.config.prefs.auto_update
+        {
+            if self.prepare_auto_update_close() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            self.downgrade_auto_update_to_manual();
+        }
+    }
+
+    /// Drains queued updater-worker events. Called every frame from
+    /// [`eframe::App::ui`]; tests call it directly with injected channels.
+    pub fn poll_updater_events(&mut self, _ctx: &egui::Context) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = self.updater.rx.as_mut() {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for event in events {
+            self.handle_updater_event(event);
+        }
+        if disconnected {
+            self.updater.rx = None;
+            self.updater.handle = None;
+            let manual = std::mem::take(&mut self.updater.manual_check_pending);
+            let was_busy = self.updater.is_busy();
+            self.updater.ready = None;
+            self.updater.launch_on_exit = false;
+            self.updater.armed_manually = false;
+            self.updater.pending_auto_close = false;
+            self.updater.status = UpdaterStatus::Failed("unavailable".to_owned());
+            if manual {
+                let message = i18n::strings(self.lang)
+                    .updater_error_unavailable
+                    .to_owned();
+                self.toast(ToastLevel::Error, message);
+            } else if was_busy {
+                tracing::warn!("el worker del actualizador se desconectó inesperadamente");
+            }
+        }
+    }
+
+    fn handle_updater_event(&mut self, event: UpdaterEvent) {
+        match event {
+            UpdaterEvent::Checking => {
+                self.updater.ready = None;
+                self.updater.launch_on_exit = false;
+                self.updater.armed_manually = false;
+                self.updater.pending_auto_close = false;
+                self.updater.status = UpdaterStatus::Checking;
+            }
+            UpdaterEvent::UpToDate => {
+                let manual = std::mem::take(&mut self.updater.manual_check_pending);
+                self.updater.ready = None;
+                self.updater.launch_on_exit = false;
+                self.updater.armed_manually = false;
+                self.updater.pending_auto_close = false;
+                self.updater.status = UpdaterStatus::UpToDate;
+                if manual {
+                    let message = i18n::strings(self.lang)
+                        .updater_status_up_to_date
+                        .to_owned();
+                    self.toast(ToastLevel::Info, message);
+                }
+            }
+            UpdaterEvent::Available {
+                version,
+                releases_url,
+            } => {
+                let manual = std::mem::take(&mut self.updater.manual_check_pending);
+                self.updater.ready = None;
+                self.updater.launch_on_exit = false;
+                self.updater.armed_manually = false;
+                self.updater.pending_auto_close = false;
+                self.updater.status = UpdaterStatus::Available {
+                    version: version.clone(),
+                    releases_url,
+                };
+                if manual {
+                    let message = i18n::strings(self.lang)
+                        .updater_status_available
+                        .replace("{version}", &version);
+                    self.toast(ToastLevel::Info, message);
+                }
+            }
+            UpdaterEvent::Downloading {
+                version,
+                downloaded,
+                total,
+            } => {
+                self.updater.status = UpdaterStatus::Downloading {
+                    version,
+                    downloaded,
+                    total,
+                };
+            }
+            UpdaterEvent::Ready {
+                version,
+                installer_path,
+                installer_size,
+                installer_sha256,
+                auto_install,
+            } => {
+                // The automatic close/install only applies while the preference
+                // is still enabled; turning it off mid-download turns a Ready
+                // result into the manual "Restart and install" flow.
+                let auto_install = auto_install
+                    && self.config.prefs.auto_update
+                    && !self.has_active_download_work();
+                let already_auto_armed = self.updater.launch_on_exit
+                    && !self.updater.armed_manually
+                    && self.updater.auto_close_issued;
+                let pending_was_set = self.updater.pending_auto_close;
+                self.updater.manual_check_pending = false;
+                self.updater.launch_on_exit = false;
+                self.updater.armed_manually = false;
+                self.updater.pending_auto_close = false;
+                self.updater.ready = Some(ReadyUpdate {
+                    version: version.clone(),
+                    installer_path,
+                    installer_size,
+                    installer_sha256,
+                    auto_install,
+                });
+                self.updater.status = UpdaterStatus::Ready {
+                    version: version.clone(),
+                    auto_install,
+                };
+                if auto_install {
+                    // One-shot per session: close the window so the graceful
+                    // shutdown path saves state, flushes config and launches
+                    // the verified installer. A second Ready never re-closes
+                    // (and never disarms an already pending automatic launch).
+                    if !self.updater.auto_close_issued {
+                        self.updater.auto_close_issued = true;
+                        self.updater.launch_on_exit = true;
+                        // Deferred until after this frame's UI actions so the
+                        // user can disable automatic updates in Settings and
+                        // cancel the pending close/install.
+                        self.updater.pending_auto_close = true;
+                    } else if already_auto_armed {
+                        self.updater.launch_on_exit = true;
+                        self.updater.pending_auto_close = pending_was_set;
+                    }
+                } else {
+                    let message = i18n::strings(self.lang)
+                        .updater_status_ready
+                        .replace("{version}", &version);
+                    self.toast(ToastLevel::Success, message);
+                }
+            }
+            UpdaterEvent::Failed(code) => {
+                let manual = std::mem::take(&mut self.updater.manual_check_pending);
+                self.updater.ready = None;
+                self.updater.launch_on_exit = false;
+                self.updater.armed_manually = false;
+                self.updater.pending_auto_close = false;
+                if manual {
+                    self.updater.status = UpdaterStatus::Failed(code.clone());
+                    let message =
+                        i18n::updater_failure_text(&code, i18n::strings(self.lang)).to_owned();
+                    self.toast(ToastLevel::Error, message);
+                } else {
+                    // Startup auto-check failures are silent (logged only).
+                    tracing::warn!(
+                        code = %code,
+                        "falló la comprobación automática de actualizaciones"
+                    );
+                    self.updater.status = UpdaterStatus::Idle;
+                }
+            }
+        }
+    }
+
+    /// Stops the updater worker non-blockingly. A verified installer already
+    /// armed for launch stays pending for [`App::launch_pending_installer`].
+    fn shutdown_updater(&mut self) {
+        if let Some(handle) = self.updater.handle.take() {
+            handle.shutdown();
+        }
+        self.updater.rx = None;
+        self.updater.manual_check_pending = false;
+    }
+
+    /// Launches the verified installer at most once, after graceful shutdown
+    /// finished worker cleanup, config flush and session save.
+    fn launch_pending_installer(&mut self, work_preserved: bool, had_active_downloads: bool) {
+        // Never hand off to the installer unless configuration/session writes
+        // were preserved, and never auto-install while downloads were active.
+        if !work_preserved {
+            tracing::error!(
+                "no se lanza el instalador de actualización: no se confirmó el guardado de configuración/sesión"
+            );
+            self.updater.launch_on_exit = false;
+            self.updater.pending_auto_close = false;
+            return;
+        }
+        if had_active_downloads && !self.updater.armed_manually {
+            tracing::warn!(
+                "no se lanza la actualización automática: había descargas activas al salir"
+            );
+            self.updater.launch_on_exit = false;
+            self.updater.pending_auto_close = false;
+            return;
+        }
+        // An automatic launch only stays valid while the preference is enabled;
+        // a manual "Restart and install" remains valid regardless of the toggle.
+        if !self.updater.armed_manually && !self.config.prefs.auto_update {
+            self.updater.launch_on_exit = false;
+            return;
+        }
+        let Some(ready) = self.updater.take_ready_for_exit() else {
+            return;
+        };
+        if let Err(err) = updater::verify_installer_file(
+            &ready.installer_path,
+            ready.installer_size,
+            &ready.installer_sha256,
+        ) {
+            tracing::error!(
+                reason = %err,
+                installer = %ready.installer_path.display(),
+                "el instalador de actualización no pasó la verificación antes de lanzarse"
+            );
+            return;
+        }
+        let installer_path = ready.installer_path;
+        #[cfg(test)]
+        {
+            self.updater.test_spawned_installers.push(installer_path);
+        }
+        #[cfg(not(test))]
+        {
+            match updater::spawn_installer_detached(&installer_path) {
+                Ok(()) => tracing::info!(
+                    installer = %installer_path.display(),
+                    "instalador de actualización lanzado al salir"
+                ),
+                Err(err) => tracing::error!(
+                    reason = %err,
+                    installer = %installer_path.display(),
+                    "no se pudo lanzar el instalador de actualización al salir"
+                ),
+            }
+        }
+    }
+
     /// Starts a new device-flow login attempt with a fresh attempt id.
     pub fn begin_login(&mut self) {
         let attempt_id = self.next_login_attempt_id.max(1);
@@ -7502,19 +8142,27 @@ impl App {
     /// is still the captured one: if a queued response advances the queue
     /// during shutdown, the new entry is saved with its own `session_position()`
     /// (including any pending `resume_at`).
-    fn save_session_on_exit(&mut self, deadline: Instant, frozen_exit: Option<FrozenExitPosition>) {
+    /// Saves the owner-checked session snapshot on exit. Returns `true` when no
+    /// session write remains pending (including deliberate skips for another
+    /// owner/snapshot), and `false` when a lock-busy/IO error left the session
+    /// unsaved so an update installer must not be handed off.
+    fn save_session_on_exit(
+        &mut self,
+        deadline: Instant,
+        frozen_exit: Option<FrozenExitPosition>,
+    ) -> bool {
         if !self.session_dirty && !self.session_empty_save_pending {
-            return;
+            return true;
         }
         let Some(owner) = session_owner(&self.config) else {
             self.session_dirty = false;
             self.session_empty_save_pending = false;
-            return;
+            return true;
         };
         let empty = self.queue.is_empty() && self.playback.track.is_none();
         if empty && !self.session_empty_save_pending {
             self.session_dirty = false;
-            return;
+            return true;
         }
         let current_track_id = self.current_playback_track_id();
         let position_secs = if empty {
@@ -7534,15 +8182,17 @@ impl App {
             position_secs,
             owner_user_id: Some(owner),
         };
-        match session::save_session_until(&self.paths, &session, deadline) {
+        let saved = match session::save_session_until(&self.paths, &session, deadline) {
             Ok(session::SaveOutcome::Saved) => {
                 self.session_dirty = false;
                 self.session_empty_save_pending = false;
+                true
             }
             Ok(session::SaveOutcome::SkippedOwnerMismatch) => {
                 tracing::info!(
                     "session.json no se guarda al salir: config.json en disco pertenece a otra cuenta"
                 );
+                true
             }
             Ok(session::SaveOutcome::SkippedForeignSnapshot) => {
                 tracing::info!(
@@ -7550,15 +8200,19 @@ impl App {
                 );
                 self.session_dirty = false;
                 self.session_empty_save_pending = false;
+                true
             }
             Ok(session::SaveOutcome::SkippedBusy) => {
                 tracing::warn!("session.lock ocupado al salir; sesión sin guardar");
+                false
             }
             Err(err) => {
                 tracing::error!(reason = %err, "no se pudo guardar la sesión al salir");
+                false
             }
-        }
+        };
         self.last_session_save = Instant::now();
+        saved
     }
 
     /// Time until the next session autosave wakeup, or `None` when there is
@@ -9551,15 +10205,22 @@ impl App {
         }
         // Stop the OS media controls (queued Shutdown + closed channel).
         self.shutdown_media_controls();
+        // Stop the updater worker non-blockingly (cancels any in-flight check
+        // or download; a verified installer already armed stays pending).
+        self.shutdown_updater();
+        let had_active_downloads = self.has_active_download_work();
         // Stop the download worker: aborts active transfers, removes its
         // own `.part` files and releases the profile ownership lock.
         self.shutdown_download_worker(self.shutdown_timeout);
         let deadline =
             std::time::Instant::now() + self.shutdown_timeout + self.shutdown_flush_timeout;
         self.config_writer.set_shutdown_deadline(deadline);
-        if self.shutdown_timeout.is_zero() {
+        let api_shutdown_ok = if self.shutdown_timeout.is_zero() {
             self.api.shutdown();
-        } else if !self.api.shutdown_and_wait(self.shutdown_timeout) {
+            true
+        } else if self.api.shutdown_and_wait(self.shutdown_timeout) {
+            true
+        } else {
             // The Shutdown command stops the command loop and invalidates the
             // generation under the state lock; the token forwarder checks that
             // generation under the same lock before each send. A renewal can
@@ -9568,8 +10229,8 @@ impl App {
             tracing::error!(
                 "el worker de API no confirmó el cierre; puede faltar una renovación de sesión"
             );
-        }
-        let mut reported_error = false;
+            false
+        };
         for _ in 0..8 {
             while let Ok(ev) = self.api_rx.try_recv() {
                 self.handle_api_event(ev);
@@ -9583,27 +10244,35 @@ impl App {
             self.poll_login_persistence();
             if let Err(err) = flush_result {
                 tracing::error!(reason = %err, "no se pudo persistir la configuración al salir");
-                reported_error = true;
             }
             let login_done = self
                 .pending_login_save
                 .as_ref()
                 .is_none_or(|pending| pending.committed.is_some() && pending.ack.is_none());
             if self.session_write.is_none() && !self.session_write_dirty && login_done {
-                self.save_session_on_exit(deadline, Some(frozen_exit));
+                let session_ok = self.save_session_on_exit(deadline, Some(frozen_exit));
+                let work_preserved = api_shutdown_ok
+                    && self.config_write_clean()
+                    && self.login_save_done()
+                    && session_ok;
+                self.launch_pending_installer(work_preserved, had_active_downloads);
                 return;
             }
             if std::time::Instant::now() >= deadline {
                 break;
             }
         }
-        if !reported_error && let Err(err) = self.config_writer.flush_until(deadline) {
+        let final_flush = self.config_writer.flush_until(deadline);
+        if let Err(err) = &final_flush {
             tracing::error!(reason = %err, "no se pudo persistir la configuración al salir");
         }
         // Drain any acknowledgement that landed just before the deadline.
         self.poll_persistence();
         self.poll_login_persistence();
-        self.save_session_on_exit(deadline, Some(frozen_exit));
+        let session_ok = self.save_session_on_exit(deadline, Some(frozen_exit));
+        let work_preserved =
+            api_shutdown_ok && self.config_write_clean() && self.login_save_done() && session_ok;
+        self.launch_pending_installer(work_preserved, had_active_downloads);
     }
 }
 
@@ -9677,6 +10346,7 @@ impl eframe::App for App {
         self.drain_api_events();
         self.poll_download_events();
         self.poll_media_events();
+        self.poll_updater_events(ui.ctx());
         self.poll_persistence();
         self.poll_login_persistence();
         self.poll_playback_watchdog();
@@ -9717,6 +10387,9 @@ impl eframe::App for App {
             ui.ctx().request_repaint_after(delay);
         }
         ui::show(ui, self);
+        // Automatic update close is emitted only after UI actions (such as
+        // disabling automatic updates in Settings) have been processed.
+        self.flush_pending_auto_close(ui.ctx());
         // UI actions (play/pause, next/previous, sign-out, queue clears) can
         // change the current track or playback state during the frame: mirror
         // them immediately so SMTC never lags a frame behind.
@@ -9749,6 +10422,7 @@ mod tests {
     use crate::api::worker::WorkerCmd;
     use crate::config::{Paths, WriteOutcome};
     use crate::i18n::LanguagePref;
+    use crate::updater::UpdaterCommand;
 
     struct TestEnv {
         app: App,
@@ -9827,6 +10501,7 @@ mod tests {
             toasts: ToastState::default(),
             downloads: DownloadsUiState::default(),
             settings: SettingsUiState::default(),
+            updater: UpdaterUiState::default(),
             home: HomeState::default(),
             home_active: [None; 3],
             library: LibraryState::default(),
@@ -27125,7 +27800,7 @@ mod tests {
     ) {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        app.downloads.handle = Some(DownloadHandle { cmds: cmd_tx });
+        app.downloads.handle = Some(DownloadHandle::new(cmd_tx));
         app.downloads.rx = Some(ev_rx);
         (cmd_rx, ev_tx)
     }
@@ -31162,7 +31837,7 @@ mod tests {
         // those waits must not count as playback time.
         let (download_tx, mut download_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadCmd>();
         let (_download_events_tx, download_events_rx) = tokio::sync::mpsc::unbounded_channel();
-        env.app.downloads.handle = Some(DownloadHandle { cmds: download_tx });
+        env.app.downloads.handle = Some(DownloadHandle::new(download_tx));
         env.app.downloads.rx = Some(download_events_rx);
         env.app.shutdown_timeout = Duration::from_millis(120);
         env.app.shutdown_flush_timeout = Duration::from_millis(120);
@@ -31257,7 +31932,7 @@ mod tests {
         // Fake download worker that stays alive until it receives Shutdown.
         let (download_tx, mut download_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadCmd>();
         let (_download_events_tx, download_events_rx) = tokio::sync::mpsc::unbounded_channel();
-        env.app.downloads.handle = Some(DownloadHandle { cmds: download_tx });
+        env.app.downloads.handle = Some(DownloadHandle::new(download_tx));
         env.app.downloads.rx = Some(download_events_rx);
         let (media_rx, _media_events_tx) = env.app.install_test_media();
 
@@ -31361,7 +32036,7 @@ mod tests {
         // test channels never acknowledge shutdown either.
         let (download_tx, mut download_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadCmd>();
         let (_download_events_tx, download_events_rx) = tokio::sync::mpsc::unbounded_channel();
-        env.app.downloads.handle = Some(DownloadHandle { cmds: download_tx });
+        env.app.downloads.handle = Some(DownloadHandle::new(download_tx));
         env.app.downloads.rx = Some(download_events_rx);
         let (media_rx, _media_events_tx) = env.app.install_test_media();
         env.app.shutdown_timeout = Duration::from_millis(80);
@@ -31403,5 +32078,713 @@ mod tests {
                 .iter()
                 .any(|cmd| matches!(cmd, MediaCmd::Shutdown))
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Installer auto-updater integration
+    // ---------------------------------------------------------------------
+
+    fn test_ready_event(
+        version: &str,
+        installer: &std::path::Path,
+        auto_install: bool,
+    ) -> UpdaterEvent {
+        use sha2::{Digest, Sha256};
+        if let Some(parent) = installer.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let bytes = b"test installer bytes";
+        std::fs::write(installer, bytes).unwrap();
+        let digest = Sha256::digest(bytes);
+        let sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        UpdaterEvent::Ready {
+            version: version.to_owned(),
+            installer_path: installer.to_path_buf(),
+            installer_size: bytes.len() as u64,
+            installer_sha256: sha256,
+            auto_install,
+        }
+    }
+
+    fn install_fake_updater(
+        app: &mut App,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<UpdaterCommand>,
+        tokio::sync::mpsc::UnboundedSender<UpdaterEvent>,
+    ) {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.updater.handle = Some(UpdaterHandle { cmds: cmd_tx });
+        app.updater.rx = Some(ev_rx);
+        (cmd_rx, ev_tx)
+    }
+
+    #[test]
+    fn set_auto_update_persists_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        config::save_config(&app.paths, &app.config).unwrap();
+        assert!(app.config.prefs.auto_update);
+        app.set_auto_update(false);
+        app.flush_config().unwrap();
+        assert!(app.paths.updates_disabled_file().is_file());
+        assert!(!config::load_config(&app.paths).prefs.auto_update);
+        app.set_auto_update(true);
+        app.flush_config().unwrap();
+        assert!(!app.paths.updates_disabled_file().exists());
+        assert!(config::load_config(&app.paths).prefs.auto_update);
+    }
+
+    #[test]
+    fn check_for_updates_requires_live_worker_and_handles_results_and_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let ctx = egui::Context::default();
+        // Test constructors have no worker: manual check is a no-op (no network).
+        app.check_for_updates(&ctx);
+        assert_eq!(app.updater.status, UpdaterStatus::Idle);
+        assert!(app.updater.handle.is_none());
+        assert!(app.toasts.items.is_empty());
+
+        let (mut up_cmds, up_events) = install_fake_updater(&mut app);
+        app.check_for_updates(&ctx);
+        assert!(matches!(
+            up_cmds.try_recv(),
+            Ok(UpdaterCommand::Check { auto: false })
+        ));
+        assert_eq!(app.updater.status, UpdaterStatus::Checking);
+        assert!(app.updater.manual_check_pending);
+        // Busy: a second request is ignored and sends nothing.
+        app.check_for_updates(&ctx);
+        assert!(up_cmds.try_recv().is_err());
+
+        up_events.send(UpdaterEvent::UpToDate).unwrap();
+        app.poll_updater_events(&ctx);
+        assert_eq!(app.updater.status, UpdaterStatus::UpToDate);
+        assert!(!app.updater.manual_check_pending);
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(i18n::strings(Language::En).updater_status_up_to_date)
+        );
+
+        // Completed checks allow a new manual check; worker disconnect while
+        // busy surfaces the localized unavailable error.
+        app.check_for_updates(&ctx);
+        assert!(matches!(
+            up_cmds.try_recv(),
+            Ok(UpdaterCommand::Check { auto: false })
+        ));
+        assert!(app.updater.manual_check_pending);
+        drop(up_events);
+        app.poll_updater_events(&ctx);
+        assert_eq!(
+            app.updater.status,
+            UpdaterStatus::Failed("unavailable".to_owned())
+        );
+        assert!(!app.updater.manual_check_pending);
+        assert!(app.updater.rx.is_none());
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some(i18n::strings(Language::En).updater_error_unavailable)
+        );
+    }
+
+    #[test]
+    fn auto_ready_closes_once_and_launches_verified_installer_after_graceful_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        let installer = dir
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+
+        up_events.send(UpdaterEvent::Checking).unwrap();
+        up_events
+            .send(test_ready_event("0.2.0", &installer, true))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(app.updater.auto_close_issued);
+        assert!(app.updater.launch_on_exit);
+        assert!(app.updater.pending_auto_close);
+        assert_eq!(
+            app.updater.status,
+            UpdaterStatus::Ready {
+                version: "0.2.0".to_owned(),
+                auto_install: true,
+            }
+        );
+        assert!(!app.updater.manual_check_pending);
+        assert!(app.toasts.items.is_empty());
+        let commands = run_pass(&ctx, egui::RawInput::default(), |ui| {
+            app.flush_pending_auto_close(ui.ctx());
+        });
+        assert!(
+            commands.contains(&egui::ViewportCommand::Close),
+            "auto Ready must request window close after UI actions: {commands:?}"
+        );
+        assert!(!app.updater.pending_auto_close);
+
+        // One-shot per session: a second automatic Ready never re-closes,
+        // and it preserves the already armed automatic launch.
+        up_events
+            .send(test_ready_event("0.2.0", &installer, true))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(app.updater.launch_on_exit);
+        assert!(!app.updater.pending_auto_close);
+        let commands = run_pass(&ctx, egui::RawInput::default(), |ui| {
+            app.flush_pending_auto_close(ui.ctx());
+        });
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+
+        // Graceful shutdown flushes state and then spawns the verified
+        // installer exactly once.
+        eframe::App::on_exit(&mut app);
+        assert_eq!(app.updater.test_spawned_installers, vec![installer.clone()]);
+        assert_eq!(app.updater.take_installer_for_exit(), None);
+        app.graceful_shutdown();
+        assert_eq!(app.updater.test_spawned_installers, vec![installer]);
+    }
+
+    #[test]
+    fn manual_ready_requires_restart_action_and_plain_close_never_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        let installer = dir
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+
+        up_events.send(UpdaterEvent::Checking).unwrap();
+        up_events
+            .send(test_ready_event("0.2.0", &installer, false))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(!app.updater.auto_close_issued);
+        assert!(!app.updater.launch_on_exit);
+        assert_eq!(
+            app.updater
+                .ready
+                .as_ref()
+                .map(|r| r.installer_path.as_path()),
+            Some(installer.as_path())
+        );
+        assert_eq!(
+            app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
+            Some((ToastLevel::Success, "Update 0.2.0 ready to install."))
+        );
+        let commands = run_pass(&ctx, egui::RawInput::default(), |_ui| {});
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+
+        // Plain close without pressing "Restart and install" never installs.
+        app.graceful_shutdown();
+        assert!(app.updater.test_spawned_installers.is_empty());
+        assert!(app.updater.ready.is_some());
+
+        // "Restart and install" arms the exit and requests a window close.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _cmds2, _tx2) = test_app_parts(&dir2, Config::default());
+        let (_up_cmds2, up_events2) = install_fake_updater(&mut app2);
+        let ctx2 = egui::Context::default();
+        let installer2 = dir2
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events2
+            .send(test_ready_event("0.2.0", &installer2, false))
+            .unwrap();
+        app2.poll_updater_events(&ctx2);
+        app2.restart_to_install_update(&ctx2);
+        assert!(app2.updater.launch_on_exit);
+        let commands = run_pass(&ctx2, egui::RawInput::default(), |_ui| {});
+        assert!(
+            commands.contains(&egui::ViewportCommand::Close),
+            "restart action must request window close: {commands:?}"
+        );
+        app2.graceful_shutdown();
+        assert_eq!(app2.updater.test_spawned_installers, vec![installer2]);
+    }
+
+    #[test]
+    fn disabling_auto_update_before_ready_turns_result_into_manual_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.prefs.auto_update = true;
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, config);
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        let installer = dir
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+
+        // The automatic check was started with auto_update enabled, but the
+        // user turns the preference off while the download is in flight.
+        app.set_auto_update(false);
+        up_events
+            .send(test_ready_event("0.2.0", &installer, true))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(!app.updater.auto_close_issued);
+        assert!(!app.updater.launch_on_exit);
+        assert_eq!(
+            app.updater.status,
+            UpdaterStatus::Ready {
+                version: "0.2.0".to_owned(),
+                auto_install: false,
+            }
+        );
+        assert_eq!(
+            app.toasts.items.last().map(|t| t.text.as_str()),
+            Some("Update 0.2.0 ready to install.")
+        );
+        let commands = run_pass(&ctx, egui::RawInput::default(), |_ui| {});
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+        assert!(app.updater.ready.is_some());
+        assert_eq!(
+            app.updater.ready.as_ref().map(|r| r.auto_install),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn auto_updater_failures_are_silent_and_manual_failures_set_status_and_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+
+        up_events
+            .send(UpdaterEvent::Failed("network".to_owned()))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert_eq!(app.updater.status, UpdaterStatus::Idle);
+        assert!(app.toasts.items.is_empty());
+        assert!(app.updater.ready.is_none());
+
+        app.check_for_updates(&ctx);
+        up_events
+            .send(UpdaterEvent::Failed("signature".to_owned()))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert_eq!(
+            app.updater.status,
+            UpdaterStatus::Failed("signature".to_owned())
+        );
+        assert!(!app.updater.manual_check_pending);
+        assert_eq!(
+            app.toasts.items.last().map(|t| (t.level, t.text.as_str())),
+            Some((
+                ToastLevel::Error,
+                i18n::strings(Language::En).updater_error_signature
+            ))
+        );
+    }
+
+    #[test]
+    fn updater_status_localizes_all_states_and_failure_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let es = i18n::strings(Language::Es);
+        let en = i18n::strings(Language::En);
+
+        app.updater.status = UpdaterStatus::Idle;
+        assert_eq!(app.updater_status(en), "No update check yet.");
+        assert_eq!(
+            app.updater_status(es),
+            "Aún no se buscaron actualizaciones."
+        );
+        app.updater.status = UpdaterStatus::Checking;
+        assert_eq!(app.updater_status(en), "Checking for updates…");
+        assert_eq!(app.updater_status(es), "Buscando actualizaciones…");
+        app.updater.status = UpdaterStatus::UpToDate;
+        assert_eq!(app.updater_status(en), "The app is up to date.");
+        assert_eq!(app.updater_status(es), "La app está actualizada.");
+        app.updater.status = UpdaterStatus::Available {
+            version: "0.9.0".to_owned(),
+            releases_url: "https://example.invalid/releases".to_owned(),
+        };
+        assert_eq!(app.updater_status(en), "Update 0.9.0 available.");
+        assert_eq!(app.updater_status(es), "Actualización 0.9.0 disponible.");
+        app.updater.status = UpdaterStatus::Downloading {
+            version: "0.9.0".to_owned(),
+            downloaded: 1,
+            total: 3,
+        };
+        assert_eq!(app.updater_status(en), "Downloading update 0.9.0… 33%");
+        assert_eq!(
+            app.updater_status(es),
+            "Descargando actualización 0.9.0… 33%"
+        );
+        app.updater.status = UpdaterStatus::Downloading {
+            version: "0.9.0".to_owned(),
+            downloaded: 5,
+            total: 0,
+        };
+        assert_eq!(app.updater_status(en), "Downloading update 0.9.0… 0%");
+        app.updater.status = UpdaterStatus::Ready {
+            version: "0.9.0".to_owned(),
+            auto_install: false,
+        };
+        assert_eq!(app.updater_status(en), "Update 0.9.0 ready to install.");
+        assert_eq!(
+            app.updater_status(es),
+            "Actualización 0.9.0 lista para instalar."
+        );
+
+        for (code, es_text, en_text) in [
+            (
+                "network",
+                es.updater_error_network,
+                en.updater_error_network,
+            ),
+            (
+                "signature",
+                es.updater_error_signature,
+                en.updater_error_signature,
+            ),
+            (
+                "manifest",
+                es.updater_error_manifest,
+                en.updater_error_manifest,
+            ),
+            (
+                "integrity",
+                es.updater_error_integrity,
+                en.updater_error_integrity,
+            ),
+            (
+                "download",
+                es.updater_error_download,
+                en.updater_error_download,
+            ),
+            ("io", es.updater_error_io, en.updater_error_io),
+            ("config", es.updater_error_config, en.updater_error_config),
+            (
+                "unavailable",
+                es.updater_error_unavailable,
+                en.updater_error_unavailable,
+            ),
+            ("weird", es.updater_error_generic, en.updater_error_generic),
+        ] {
+            app.updater.status = UpdaterStatus::Failed(code.to_owned());
+            assert_eq!(app.updater_status(es), es_text, "es failure {code}");
+            assert_eq!(app.updater_status(en), en_text, "en failure {code}");
+        }
+    }
+
+    #[test]
+    fn disabling_auto_update_after_auto_ready_disarms_auto_launch_but_manual_restart_still_installs()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        let installer = dir
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events
+            .send(test_ready_event("0.2.0", &installer, true))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(app.updater.launch_on_exit);
+        assert!(app.updater.auto_close_issued);
+        assert!(!app.updater.armed_manually);
+
+        app.set_auto_update(false);
+        assert!(
+            !app.updater.launch_on_exit,
+            "apagar auto_update debe desarmar el cierre automático"
+        );
+        assert_eq!(
+            app.updater.ready.as_ref().map(|r| r.auto_install),
+            Some(false)
+        );
+        assert!(matches!(
+            app.updater.status,
+            UpdaterStatus::Ready {
+                auto_install: false,
+                ..
+            }
+        ));
+
+        // The verified result stays available for an explicit manual restart.
+        app.restart_to_install_update(&ctx);
+        assert!(app.updater.launch_on_exit);
+        assert!(app.updater.armed_manually);
+        app.graceful_shutdown();
+        assert_eq!(app.updater.test_spawned_installers, vec![installer]);
+    }
+
+    #[test]
+    fn disabling_auto_update_before_deferred_close_cancels_close_and_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        let installer = dir
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events
+            .send(test_ready_event("0.2.0", &installer, true))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(app.updater.pending_auto_close);
+        assert!(app.updater.launch_on_exit);
+
+        // Same-frame Settings click that disables automatic updates before the
+        // deferred close is emitted must cancel both the Close and the install.
+        app.set_auto_update(false);
+        assert!(!app.updater.pending_auto_close);
+        assert!(!app.updater.launch_on_exit);
+        let commands = run_pass(&ctx, egui::RawInput::default(), |ui| {
+            app.flush_pending_auto_close(ui.ctx());
+        });
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+        app.graceful_shutdown();
+        assert!(app.updater.test_spawned_installers.is_empty());
+    }
+
+    #[test]
+    fn plain_close_after_disarmed_auto_ready_does_not_launch_installer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        let installer = dir
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events
+            .send(test_ready_event("0.2.0", &installer, true))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        app.set_auto_update(false);
+        app.graceful_shutdown();
+        assert!(app.updater.test_spawned_installers.is_empty());
+    }
+
+    #[test]
+    fn tampered_cached_installer_is_not_launched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        let installer = dir
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events
+            .send(test_ready_event("0.2.0", &installer, false))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        std::fs::write(&installer, b"tampered after verification").unwrap();
+        app.restart_to_install_update(&ctx);
+        app.graceful_shutdown();
+        assert!(app.updater.test_spawned_installers.is_empty());
+    }
+
+    #[test]
+    fn idle_worker_disconnect_surfaces_unavailable_without_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        drop(up_events);
+        app.poll_updater_events(&ctx);
+        assert_eq!(
+            app.updater.status,
+            UpdaterStatus::Failed("unavailable".to_owned())
+        );
+        assert!(app.updater.handle.is_none());
+        assert!(app.updater.rx.is_none());
+        assert!(app.toasts.items.is_empty());
+    }
+
+    #[test]
+    fn enabling_auto_update_keeps_disabled_when_marker_removal_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        app.set_auto_update(false);
+        app.flush_config().unwrap();
+        assert!(!app.config.prefs.auto_update);
+        let marker = app.paths.updates_disabled_file();
+        assert!(marker.is_file());
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::write(marker.join("busy"), b"x").unwrap();
+
+        app.set_auto_update(true);
+        assert!(
+            !app.config.prefs.auto_update,
+            "si no se puede quitar el marcador, la preferencia debe seguir desactivada"
+        );
+        assert_eq!(
+            app.toasts
+                .items
+                .last()
+                .map(|toast| (toast.level, toast.text.as_str())),
+            Some((
+                ToastLevel::Error,
+                i18n::strings(app.lang).settings_updates_save_failed
+            ))
+        );
+        assert!(marker.is_dir());
+    }
+
+    #[test]
+    fn active_downloads_disable_automatic_update_close_and_install() {
+        // Active download already present when automatic Ready arrives.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        let installer = dir
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        app.downloads.jobs.insert(
+            7,
+            (
+                "Downloading".to_owned(),
+                DownloadJobState::Downloading {
+                    received: 1,
+                    total: Some(10),
+                },
+            ),
+        );
+        up_events
+            .send(test_ready_event("0.2.0", &installer, true))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(!app.updater.launch_on_exit);
+        assert!(!app.updater.pending_auto_close);
+        assert_eq!(
+            app.updater.ready.as_ref().map(|r| r.auto_install),
+            Some(false)
+        );
+        assert!(matches!(
+            app.updater.status,
+            UpdaterStatus::Ready {
+                auto_install: false,
+                ..
+            }
+        ));
+        let commands = run_pass(&ctx, egui::RawInput::default(), |ui| {
+            app.flush_pending_auto_close(ui.ctx());
+        });
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+        app.graceful_shutdown();
+        assert!(app.updater.test_spawned_installers.is_empty());
+
+        // Download started in the same frame before the deferred close flushes.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _cmds2, _tx2) = test_app_parts(&dir2, Config::default());
+        let (_up_cmds2, up_events2) = install_fake_updater(&mut app2);
+        let ctx2 = egui::Context::default();
+        let installer2 = dir2
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events2
+            .send(test_ready_event("0.2.0", &installer2, true))
+            .unwrap();
+        app2.poll_updater_events(&ctx2);
+        assert!(app2.updater.pending_auto_close);
+        let (dl_tx, _dl_rx) = tokio::sync::mpsc::unbounded_channel();
+        app2.downloads.handle = Some(DownloadHandle::new(dl_tx));
+        app2.downloads.enqueue_sent_commands = 1;
+        let commands = run_pass(&ctx2, egui::RawInput::default(), |ui| {
+            app2.flush_pending_auto_close(ui.ctx());
+        });
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+        assert!(!app2.updater.launch_on_exit);
+        assert!(!app2.updater.pending_auto_close);
+        assert_eq!(
+            app2.updater.ready.as_ref().map(|r| r.auto_install),
+            Some(false)
+        );
+        assert!(matches!(
+            app2.updater.status,
+            UpdaterStatus::Ready {
+                auto_install: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn installer_handoff_requires_preserved_work_and_blocks_auto_with_active_downloads() {
+        // Unpreserved work blocks even an armed automatic update.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let (_up_cmds, up_events) = install_fake_updater(&mut app);
+        let ctx = egui::Context::default();
+        let installer = dir
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events
+            .send(test_ready_event("0.2.0", &installer, true))
+            .unwrap();
+        app.poll_updater_events(&ctx);
+        assert!(app.updater.launch_on_exit);
+        app.launch_pending_installer(false, false);
+        assert!(app.updater.test_spawned_installers.is_empty());
+        assert!(!app.updater.launch_on_exit);
+
+        // Active downloads block the automatic handoff even if work was flushed.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _cmds2, _tx2) = test_app_parts(&dir2, Config::default());
+        let (_up_cmds2, up_events2) = install_fake_updater(&mut app2);
+        let ctx2 = egui::Context::default();
+        let installer2 = dir2
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events2
+            .send(test_ready_event("0.2.0", &installer2, true))
+            .unwrap();
+        app2.poll_updater_events(&ctx2);
+        app2.launch_pending_installer(true, true);
+        assert!(app2.updater.test_spawned_installers.is_empty());
+
+        // The explicit manual "Restart and install" path still installs when
+        // work was preserved, even if downloads were active at shutdown.
+        let dir3 = tempfile::tempdir().unwrap();
+        let (mut app3, _cmds3, _tx3) = test_app_parts(&dir3, Config::default());
+        let (_up_cmds3, up_events3) = install_fake_updater(&mut app3);
+        let ctx3 = egui::Context::default();
+        let installer3 = dir3
+            .path()
+            .join("cache")
+            .join("updates")
+            .join("RusTidal-Setup-0.2.0.exe");
+        up_events3
+            .send(test_ready_event("0.2.0", &installer3, false))
+            .unwrap();
+        app3.poll_updater_events(&ctx3);
+        app3.restart_to_install_update(&ctx3);
+        assert!(app3.updater.armed_manually);
+        app3.launch_pending_installer(true, true);
+        assert_eq!(app3.updater.test_spawned_installers, vec![installer3]);
     }
 }

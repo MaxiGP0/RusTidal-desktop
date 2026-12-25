@@ -1527,6 +1527,20 @@ mod tests {
         )
     }
 
+    /// Worker-less cache for deterministic local maintenance tests: no
+    /// background startup prune can race with files created by the test.
+    fn new_test_cache_without_worker(cache_dir: &Path) -> CoverCache {
+        std::fs::create_dir_all(cache_dir).unwrap();
+        CoverCache {
+            dir: cache_dir.to_path_buf(),
+            ctx: egui::Context::default(),
+            shared: Arc::new(Mutex::new(CacheShared::new())),
+            publish_gate: Arc::new(Mutex::new(())),
+            tx: None,
+            worker: None,
+        }
+    }
+
     #[test]
     fn cache_file_name_is_stable_safe_and_size_specific() {
         const FORBIDDEN: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
@@ -1757,7 +1771,7 @@ mod tests {
     fn clear_only_deletes_owned_covers_and_stale_owned_temps() {
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("covers");
-        let cache = new_test_cache(&cache_dir, egui::Context::default());
+        let cache = new_test_cache_without_worker(&cache_dir);
         let id = "aaaa1111-bbbb-2222-cccc-333333333333";
         let owned_cover = cache.cover_path(id, CoverSize::Thumb);
         let stale_temp = cache_dir.join(format!(

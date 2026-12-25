@@ -271,6 +271,29 @@ pub struct Strings {
     pub about_personal_use: &'static str,
     pub download_dir_changed: &'static str,
     pub download_file_missing: &'static str,
+    pub settings_updates: &'static str,
+    pub settings_auto_update: &'static str,
+    pub settings_updates_note: &'static str,
+    pub settings_updates_save_failed: &'static str,
+    pub updater_check: &'static str,
+    pub updater_open_releases: &'static str,
+    pub updater_restart_install: &'static str,
+    pub updater_status_idle: &'static str,
+    pub updater_status_checking: &'static str,
+    pub updater_status_up_to_date: &'static str,
+    pub updater_status_available: &'static str,
+    pub updater_status_downloading: &'static str,
+    pub updater_status_ready: &'static str,
+    pub updater_error_network: &'static str,
+    pub updater_error_signature: &'static str,
+    pub updater_error_manifest: &'static str,
+    pub updater_error_integrity: &'static str,
+    pub updater_error_download: &'static str,
+    pub updater_error_io: &'static str,
+    pub updater_error_config: &'static str,
+    pub updater_error_unavailable: &'static str,
+    pub updater_error_generic: &'static str,
+    pub updater_open_failed: &'static str,
 }
 
 /// Resolves the UI language: an explicit preference always wins; `System`
@@ -292,6 +315,21 @@ pub fn strings(lang: Language) -> &'static Strings {
     match lang {
         Language::Es => &STRINGS_ES,
         Language::En => &STRINGS_EN,
+    }
+}
+
+/// Localized copy for a language-neutral updater failure code.
+pub fn updater_failure_text(code: &str, s: &Strings) -> &'static str {
+    match code {
+        "network" => s.updater_error_network,
+        "signature" => s.updater_error_signature,
+        "manifest" => s.updater_error_manifest,
+        "integrity" => s.updater_error_integrity,
+        "download" => s.updater_error_download,
+        "io" => s.updater_error_io,
+        "config" => s.updater_error_config,
+        "unavailable" => s.updater_error_unavailable,
+        _ => s.updater_error_generic,
     }
 }
 
@@ -544,6 +582,29 @@ pub static STRINGS_ES: Strings = Strings {
     about_personal_use: "Las descargas son solo para uso personal.",
     download_dir_changed: "Carpeta de descargas actualizada. Solo las descargas nuevas usarán la nueva ubicación.",
     download_file_missing: "El archivo descargado no está disponible. Vuelve a descargarlo o inicia sesión para reproducirlo en streaming.",
+    settings_updates: "Actualizaciones",
+    settings_auto_update: "Buscar actualizaciones automáticamente",
+    settings_updates_note: "Si está activado, la app busca actualizaciones al iniciar; en la versión instalada para Windows descarga una versión nueva y cierra la app para instalarla automáticamente. Las builds portables, Linux y macOS sólo abren la página de versiones.",
+    settings_updates_save_failed: "No se pudo guardar la preferencia de actualizaciones.",
+    updater_check: "Buscar actualizaciones",
+    updater_open_releases: "Abrir página de versiones",
+    updater_restart_install: "Reiniciar e instalar",
+    updater_status_idle: "Aún no se buscaron actualizaciones.",
+    updater_status_checking: "Buscando actualizaciones…",
+    updater_status_up_to_date: "La app está actualizada.",
+    updater_status_available: "Actualización {version} disponible.",
+    updater_status_downloading: "Descargando actualización {version}… {percent}%",
+    updater_status_ready: "Actualización {version} lista para instalar.",
+    updater_error_network: "No se pudo conectar con el servidor de actualizaciones.",
+    updater_error_signature: "La firma de la actualización no es válida.",
+    updater_error_manifest: "El archivo de actualizaciones no es válido.",
+    updater_error_integrity: "El instalador descargado no superó la comprobación de integridad.",
+    updater_error_download: "No se pudo descargar el instalador.",
+    updater_error_io: "No se pudo guardar el instalador.",
+    updater_error_config: "La configuración del actualizador no es válida.",
+    updater_error_unavailable: "El servicio de actualizaciones no está disponible.",
+    updater_error_generic: "No se pudo comprobar si hay actualizaciones.",
+    updater_open_failed: "No se pudo abrir la página de versiones.",
 };
 
 pub static STRINGS_EN: Strings = Strings {
@@ -795,6 +856,29 @@ pub static STRINGS_EN: Strings = Strings {
     about_personal_use: "Downloads are for personal use only.",
     download_dir_changed: "Downloads folder updated. Only new downloads will use the new location.",
     download_file_missing: "The downloaded file is not available. Download it again or sign in to play it via streaming.",
+    settings_updates: "Updates",
+    settings_auto_update: "Check for updates automatically",
+    settings_updates_note: "When enabled, the app checks for updates on startup; in the installed Windows build it downloads a newer version and closes the app to install it automatically. Portable, Linux and macOS builds only open the releases page.",
+    settings_updates_save_failed: "Could not save the updates preference.",
+    updater_check: "Check for updates",
+    updater_open_releases: "Open releases page",
+    updater_restart_install: "Restart and install",
+    updater_status_idle: "No update check yet.",
+    updater_status_checking: "Checking for updates…",
+    updater_status_up_to_date: "The app is up to date.",
+    updater_status_available: "Update {version} available.",
+    updater_status_downloading: "Downloading update {version}… {percent}%",
+    updater_status_ready: "Update {version} ready to install.",
+    updater_error_network: "Could not reach the update server.",
+    updater_error_signature: "The update signature is invalid.",
+    updater_error_manifest: "The update manifest is invalid.",
+    updater_error_integrity: "The downloaded installer failed the integrity check.",
+    updater_error_download: "Could not download the installer.",
+    updater_error_io: "Could not save the installer.",
+    updater_error_config: "The updater configuration is invalid.",
+    updater_error_unavailable: "The update service is unavailable.",
+    updater_error_generic: "Could not check for updates.",
+    updater_open_failed: "Could not open the releases page.",
 };
 
 #[cfg(test)]
@@ -1079,6 +1163,29 @@ mod tests {
             about_personal_use,
             download_dir_changed,
             download_file_missing,
+            settings_updates,
+            settings_auto_update,
+            settings_updates_note,
+            settings_updates_save_failed,
+            updater_check,
+            updater_open_releases,
+            updater_restart_install,
+            updater_status_idle,
+            updater_status_checking,
+            updater_status_up_to_date,
+            updater_status_available,
+            updater_status_downloading,
+            updater_status_ready,
+            updater_error_network,
+            updater_error_signature,
+            updater_error_manifest,
+            updater_error_integrity,
+            updater_error_download,
+            updater_error_io,
+            updater_error_config,
+            updater_error_unavailable,
+            updater_error_generic,
+            updater_open_failed,
         } = *s;
         BTreeMap::from([
             ("app_name", app_name),
@@ -1341,6 +1448,29 @@ mod tests {
             ("about_personal_use", about_personal_use),
             ("download_dir_changed", download_dir_changed),
             ("download_file_missing", download_file_missing),
+            ("settings_updates", settings_updates),
+            ("settings_auto_update", settings_auto_update),
+            ("settings_updates_note", settings_updates_note),
+            ("settings_updates_save_failed", settings_updates_save_failed),
+            ("updater_check", updater_check),
+            ("updater_open_releases", updater_open_releases),
+            ("updater_restart_install", updater_restart_install),
+            ("updater_status_idle", updater_status_idle),
+            ("updater_status_checking", updater_status_checking),
+            ("updater_status_up_to_date", updater_status_up_to_date),
+            ("updater_status_available", updater_status_available),
+            ("updater_status_downloading", updater_status_downloading),
+            ("updater_status_ready", updater_status_ready),
+            ("updater_error_network", updater_error_network),
+            ("updater_error_signature", updater_error_signature),
+            ("updater_error_manifest", updater_error_manifest),
+            ("updater_error_integrity", updater_error_integrity),
+            ("updater_error_download", updater_error_download),
+            ("updater_error_io", updater_error_io),
+            ("updater_error_config", updater_error_config),
+            ("updater_error_unavailable", updater_error_unavailable),
+            ("updater_error_generic", updater_error_generic),
+            ("updater_open_failed", updater_open_failed),
         ])
     }
 
@@ -1348,7 +1478,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 248, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 271, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
