@@ -14,6 +14,7 @@ use crate::covers::CoverSize;
 use crate::downloads::store::{DownloadEntry, DownloadIndex};
 use crate::downloads::worker::DownloadJobState;
 use crate::i18n::{self, Strings};
+use crate::ui::controls::{self, ButtonVariant};
 use crate::ui::theme;
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets;
@@ -169,9 +170,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 .unwrap_or(s.downloads_unavailable)
         };
         egui::Frame::new()
-            .fill(theme::SURFACE_ELEVATED)
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-            .inner_margin(Margin::symmetric(12, 8))
+            .fill(theme::ERROR_SOFT)
+            .stroke(egui::Stroke::new(1.0, theme::ERROR.gamma_multiply(0.55)))
+            .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+            .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.add(
                     egui::Label::new(
@@ -213,16 +215,12 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             widgets::section_header(ui, s.downloads_done);
             ui.add_space(6.0);
             if !has_index_entries {
-                ui.label(
-                    RichText::new(s.downloads_empty)
-                        .font(theme::regular(13.5))
-                        .color(theme::TEXT_SECONDARY),
-                );
+                widgets::empty_state(ui, widgets::EmptyIcon::Download, s.downloads_empty);
             } else if entries.is_empty() {
-                ui.label(
-                    RichText::new(s.downloads_no_filter_results)
-                        .font(theme::regular(13.5))
-                        .color(theme::TEXT_SECONDARY),
+                widgets::empty_state(
+                    ui,
+                    widgets::EmptyIcon::Search,
+                    s.downloads_no_filter_results,
                 );
             } else {
                 for entry in &entries {
@@ -234,37 +232,18 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 
 fn header(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(s.nav_downloads)
-                    .font(theme::semibold(26.0))
-                    .color(theme::TEXT),
-            );
-            let (underline, _) = ui.allocate_exact_size(Vec2::new(44.0, 3.0), Sense::hover());
-            ui.painter()
-                .rect_filled(underline, CornerRadius::same(2), theme::ACCENT);
-        });
+        widgets::page_title(ui, s.nav_downloads);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let open = egui::Button::new(
-                RichText::new(s.downloads_open_folder)
-                    .font(theme::regular(13.5))
-                    .color(theme::TEXT),
-            )
-            .fill(theme::SURFACE_ELEVATED)
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-            if ui.add(open).clicked() {
-                open_downloads_folder_with(app, |path| open::that(path));
-            }
-            let choose = egui::Button::new(
-                RichText::new(s.downloads_choose_folder)
-                    .font(theme::semibold(13.5))
-                    .color(theme::BG),
-            )
-            .fill(theme::ACCENT)
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-            if ui.add(choose).clicked() {
+            if controls::button(ui, s.downloads_choose_folder, ButtonVariant::Primary, true)
+                .clicked()
+            {
                 pick_download_dir(app);
+            }
+            if controls::button(ui, s.downloads_open_folder, ButtonVariant::Secondary, true)
+                .clicked()
+            {
+                open_downloads_folder_with(app, |path| open::that(path));
             }
         });
     });
@@ -287,15 +266,39 @@ fn header(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                     .to_string(),
             )
             .font(theme::regular(12.5))
-            .color(theme::TEXT_SECONDARY),
+            .color(theme::TEXT_MUTED),
         )
         .truncate(),
     );
-    ui.add_space(10.0);
-    ui.add(
-        egui::TextEdit::singleline(&mut app.downloads.filter)
-            .hint_text(s.downloads_filter_placeholder)
-            .desired_width(360.0),
+    ui.add_space(12.0);
+    let filter_id = egui::Id::unique("downloads_filter");
+    let filter_focused = ui.memory(|memory| memory.has_focus(filter_id));
+    widgets::input_frame(filter_focused).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+            paint_filter_icon(ui.painter(), icon_rect, theme::TEXT_MUTED);
+            ui.add(
+                egui::TextEdit::singleline(&mut app.downloads.filter)
+                    .id(filter_id)
+                    .hint_text(s.downloads_filter_placeholder)
+                    .desired_width(340.0)
+                    .font(theme::regular(14.0))
+                    .frame(egui::Frame::NONE)
+                    .margin(Margin::symmetric(0, 4)),
+            );
+        });
+    });
+    ui.add_space(8.0);
+}
+
+fn paint_filter_icon(painter: &egui::Painter, rect: Rect, color: eframe::egui::Color32) {
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.6, color);
+    painter.circle_stroke(c + Vec2::new(-2.0, -2.0), 5.2, stroke);
+    painter.line_segment(
+        [c + Vec2::new(1.8, 1.8), c + Vec2::new(6.0, 6.0)],
+        egui::Stroke::new(1.8, color),
     );
 }
 
@@ -317,8 +320,9 @@ fn job_row(
 ) {
     egui::Frame::new()
         .fill(theme::SURFACE)
-        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
-        .inner_margin(Margin::symmetric(12, 10))
+        .stroke(egui::Stroke::new(1.0, theme::BORDER))
+        .corner_radius(CornerRadius::same(theme::RADIUS_LG))
+        .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -399,17 +403,17 @@ fn job_row(
                             | DownloadJobState::Downloading { .. }
                             | DownloadJobState::Tagging
                     );
-                    if active {
-                        let cancel = egui::Button::new(
-                            RichText::new(s.common_cancel)
-                                .font(theme::regular(13.0))
-                                .color(theme::TEXT),
+                    if active
+                        && controls::small_button(
+                            ui,
+                            s.common_cancel,
+                            ButtonVariant::Secondary,
+                            true,
                         )
-                        .fill(theme::SURFACE_ELEVATED)
-                        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-                        if ui.add(cancel).on_hover_text(s.downloads_cancel).clicked() {
-                            app.cancel_download(track_id);
-                        }
+                        .on_hover_text(s.downloads_cancel)
+                        .clicked()
+                    {
+                        app.cancel_download(track_id);
                     }
                 });
             });
@@ -432,14 +436,22 @@ fn entry_row(ui: &mut egui::Ui, app: &mut App, entry: &DownloadEntry, s: &'stati
     let width = ui.available_width();
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, ENTRY_ROW_HEIGHT), Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(theme::RADIUS_SM),
-            theme::SURFACE_ELEVATED,
+    let pill = rect.shrink2(Vec2::new(0.0, 2.0));
+    let radius = CornerRadius::same(theme::RADIUS_LG);
+    if response.is_pointer_button_down_on() {
+        ui.painter().rect_filled(pill, radius, theme::ACTIVE_FILL);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(pill, radius, theme::SURFACE_ELEVATED);
+        ui.painter().rect_stroke(
+            pill,
+            radius,
+            egui::Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
         );
     }
+    controls::focus_ring(ui, &response, pill, theme::RADIUS_LG);
+    controls::pointer_on_hover(ui, &response);
     let content_rect = Rect::from_min_max(
         Pos2::new(rect.left() + 10.0, rect.top() + 4.0),
         Pos2::new(rect.right() - 10.0, rect.bottom() - 4.0),
@@ -515,29 +527,24 @@ fn entry_row(ui: &mut egui::Ui, app: &mut App, entry: &DownloadEntry, s: &'stati
     let mut remove_clicked = false;
     child.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let remove = egui::Button::new(
-            RichText::new(s.remove_download)
-                .font(theme::regular(12.5))
-                .color(theme::TEXT_SECONDARY),
-        )
-        .fill(theme::SURFACE)
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-        if ui.add(remove).on_hover_text(s.remove_download).clicked() {
+        if controls::small_button(ui, s.remove_download, ButtonVariant::Secondary, true)
+            .on_hover_text(s.remove_download)
+            .clicked()
+        {
             remove_clicked = true;
         }
-        let play = egui::Button::new(
-            RichText::new(s.play)
-                .font(theme::semibold(12.5))
-                .color(theme::BG),
-        )
-        .fill(theme::ACCENT)
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-        if ui.add(play).on_hover_text(s.play).clicked() {
+        if controls::small_button(ui, s.play, ButtonVariant::Primary, true)
+            .on_hover_text(s.play)
+            .clicked()
+        {
             play_clicked = true;
         }
     });
     let activated = response.double_clicked()
-        || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+        || (response.has_focus()
+            && ui.input(|input| {
+                input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+            }));
     if play_clicked || activated {
         app.play_download_entry(entry);
     } else if remove_clicked {

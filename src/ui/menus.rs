@@ -10,11 +10,12 @@ use eframe::egui::{self, RichText};
 use crate::api::{Album, Playlist, PlaylistKind, Track};
 use crate::app::{App, LibraryTab, View};
 use crate::i18n;
-use crate::ui::theme;
+use crate::ui::controls::{self, ButtonVariant};
 use crate::ui::toast::ToastLevel;
+use crate::ui::{theme, widgets};
 
 fn menu_item(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
-    ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+    controls::small_button(ui, label, ButtonVariant::Ghost, enabled).clicked()
 }
 
 /// Credited artist identity for "Go to artist": only a real numeric id parsed
@@ -276,17 +277,7 @@ pub fn playlist_context_menu(
 /// the album detail header). Clicking the button or pressing Escape closes it.
 pub fn album_overflow_button(ui: &mut egui::Ui, app: &mut App, album: &Album) {
     let s = i18n::strings(app.lang);
-    let response = ui
-        .add(
-            egui::Button::new(
-                RichText::new("⋯")
-                    .font(theme::regular(16.0))
-                    .color(theme::TEXT_SECONDARY),
-            )
-            .frame(false)
-            .min_size(egui::Vec2::splat(32.0)),
-        )
-        .on_hover_text(s.more_actions);
+    let response = controls::icon_glyph_button(ui, "⋯", 30.0, true).on_hover_text(s.more_actions);
     egui::Popup::menu(&response).show(|ui| album_context_menu(ui, app, album));
 }
 
@@ -301,12 +292,14 @@ pub fn show_remove_download_confirm(ctx: &egui::Context, app: &mut App) {
     let s = i18n::strings(app.lang);
     let mut confirm = false;
     let mut cancel = false;
-    let modal =
-        egui::Modal::new(egui::Id::unique("download_remove_confirm_modal")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("download_remove_confirm_modal"))
+        .frame(widgets::modal_frame())
+        .backdrop_color(theme::SCRIM)
+        .show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label(
                 RichText::new(s.remove_download)
-                    .font(theme::semibold(18.0))
+                    .font(theme::semibold(19.0))
                     .color(theme::TEXT),
             );
             ui.add_space(8.0);
@@ -318,25 +311,13 @@ pub fn show_remove_download_confirm(ctx: &egui::Context, app: &mut App) {
                 )
                 .wrap(),
             );
-            ui.add_space(12.0);
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
-                let confirm_button = egui::Button::new(
-                    RichText::new(s.remove_download)
-                        .font(theme::semibold(13.5))
-                        .color(theme::TEXT),
-                )
-                .fill(theme::ERROR)
-                .corner_radius(egui::CornerRadius::same(theme::RADIUS_SM));
-                if ui.add(confirm_button).clicked() {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if controls::button(ui, s.remove_download, ButtonVariant::Danger, true).clicked() {
                     confirm = true;
                 }
-                let cancel_button = egui::Button::new(
-                    RichText::new(s.common_cancel)
-                        .font(theme::regular(13.5))
-                        .color(theme::TEXT),
-                )
-                .fill(theme::SURFACE_ELEVATED);
-                if ui.add(cancel_button).clicked() {
+                if controls::button(ui, s.common_cancel, ButtonVariant::Secondary, true).clicked() {
                     cancel = true;
                 }
             });

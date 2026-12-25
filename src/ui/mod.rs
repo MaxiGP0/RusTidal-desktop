@@ -3,6 +3,7 @@
 //! Every visible label comes from [`crate::i18n::strings`]; UI modules never
 //! hardcode user-facing copy.
 
+pub mod controls;
 pub mod detail;
 pub mod downloads;
 pub mod home;
@@ -21,7 +22,7 @@ pub mod theme;
 pub mod toast;
 pub mod widgets;
 
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
+use eframe::egui::{self, CornerRadius};
 
 use crate::app::App;
 use crate::config::RightPanelTab;
@@ -46,42 +47,28 @@ pub fn show(ui: &mut eframe::egui::Ui, app: &mut App) {
 pub(crate) fn right_panel(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
     let active_tab = app.config.prefs.right_panel_tab;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for (tab, label) in [
-            (RightPanelTab::Queue, s.panel_queue),
-            (RightPanelTab::Lyrics, s.panel_lyrics),
-        ] {
-            let active = active_tab == tab;
-            let text = RichText::new(label)
-                .font(if active {
-                    theme::semibold(14.0)
-                } else {
-                    theme::regular(14.0)
-                })
-                .color(if active {
-                    theme::ACCENT
-                } else {
-                    theme::TEXT_SECONDARY
-                });
-            let button = egui::Button::new(text)
-                .fill(if active {
-                    theme::SURFACE_ELEVATED
-                } else {
-                    Color32::TRANSPARENT
-                })
-                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                .stroke(Stroke::NONE)
-                .min_size(egui::vec2(72.0, 30.0));
-            if ui.add(button).clicked() && !active {
-                app.config.prefs.right_panel_tab = tab;
-                app.persist_prefs();
-            }
-        }
-    });
-    ui.add_space(2.0);
+    egui::Frame::new()
+        .fill(theme::BG)
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+        .inner_margin(egui::Margin::same(4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (tab, label) in [
+                    (RightPanelTab::Queue, s.panel_queue),
+                    (RightPanelTab::Lyrics, s.panel_lyrics),
+                ] {
+                    let active = active_tab == tab;
+                    if crate::ui::controls::tab_button(ui, label, active).clicked() && !active {
+                        app.config.prefs.right_panel_tab = tab;
+                        app.persist_prefs();
+                    }
+                }
+            });
+        });
+    ui.add_space(8.0);
     ui.separator();
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     match app.config.prefs.right_panel_tab {
         RightPanelTab::Queue => queue_panel::show(ui, app, s),
         RightPanelTab::Lyrics => lyrics_panel::show(ui, app, s),

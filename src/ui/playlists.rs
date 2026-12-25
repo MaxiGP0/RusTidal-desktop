@@ -5,12 +5,13 @@
 
 use std::collections::HashSet;
 
-use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke};
+use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText};
 
 use crate::api::{Playlist, PlaylistKind, Track};
 use crate::app::{App, LibraryTab, PlaylistDetailState};
 use crate::covers::CoverSize;
 use crate::i18n::{self, Strings};
+use crate::ui::controls::{self, ButtonVariant};
 use crate::ui::theme;
 use crate::ui::widgets::{self, TrackRowActions};
 
@@ -75,23 +76,7 @@ fn kind_label(kind: PlaylistKind, s: &'static Strings) -> &'static str {
 }
 
 fn primary_button_response(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let text = RichText::new(label)
-        .font(theme::semibold(13.5))
-        .color(if enabled {
-            theme::BG
-        } else {
-            theme::TEXT_SECONDARY
-        });
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(text)
-            .fill(if enabled {
-                theme::ACCENT
-            } else {
-                theme::SURFACE
-            })
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
-    )
+    controls::button(ui, label, ButtonVariant::Primary, enabled)
 }
 
 fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
@@ -99,15 +84,7 @@ fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
 }
 
 fn secondary_button_response(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let text = RichText::new(label)
-        .font(theme::semibold(13.5))
-        .color(theme::TEXT);
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(text)
-            .fill(theme::SURFACE_ELEVATED)
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
-    )
+    controls::button(ui, label, ButtonVariant::Secondary, enabled)
 }
 
 fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
@@ -115,81 +92,23 @@ fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
 }
 
 fn menu_item(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
-    ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+    controls::small_button(ui, label, ButtonVariant::Ghost, enabled).clicked()
 }
 
 fn loading_state(ui: &mut egui::Ui, s: &'static Strings) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(40.0);
-        ui.spinner();
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(s.common_loading)
-                .font(theme::regular(13.5))
-                .color(theme::TEXT_SECONDARY),
-        );
-    });
+    widgets::loading_state(ui, s.common_loading);
 }
 
 fn empty_message(ui: &mut egui::Ui, message: &str) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(32.0);
-        ui.label(
-            RichText::new(message)
-                .font(theme::regular(14.0))
-                .color(theme::TEXT_SECONDARY),
-        );
-    });
+    widgets::empty_state(ui, widgets::EmptyIcon::Playlist, message);
 }
 
 fn error_state(ui: &mut egui::Ui, message: &str, retry_label: &str, on_retry: impl FnOnce()) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(40.0);
-        ui.label(
-            RichText::new(message)
-                .font(theme::regular(14.0))
-                .color(theme::ERROR),
-        );
-        ui.add_space(10.0);
-        let button = egui::Button::new(
-            RichText::new(retry_label)
-                .font(theme::semibold(13.5))
-                .color(theme::TEXT),
-        )
-        .fill(theme::SURFACE_ELEVATED)
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-        if ui.add(button).clicked() {
-            on_retry();
-        }
-    });
+    widgets::error_state(ui, message, retry_label, on_retry);
 }
 
 fn inline_error(ui: &mut egui::Ui, message: &str, retry_label: &str, on_retry: impl FnOnce()) {
-    egui::Frame::new()
-        .fill(theme::SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, theme::ERROR))
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(message)
-                        .font(theme::regular(13.0))
-                        .color(theme::ERROR),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = egui::Button::new(
-                        RichText::new(retry_label)
-                            .font(theme::regular(13.0))
-                            .color(theme::TEXT),
-                    )
-                    .fill(theme::SURFACE);
-                    if ui.add(button).clicked() {
-                        on_retry();
-                    }
-                });
-            });
-        });
+    widgets::error_banner(ui, message, retry_label, on_retry);
 }
 
 // ---------------------------------------------------------------------------
@@ -210,24 +129,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     }
 
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(s.nav_playlists)
-                    .font(theme::semibold(26.0))
-                    .color(theme::TEXT),
-            );
-            let (underline, _) =
-                ui.allocate_exact_size(egui::vec2(44.0, 3.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(underline, CornerRadius::same(2), theme::ACCENT);
-        });
+        widgets::page_title(ui, s.nav_playlists);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if primary_button(ui, s.playlists_new, true) {
                 app.open_create_playlist_dialog();
             }
         });
     });
-    ui.add_space(14.0);
+    ui.add_space(16.0);
 
     if app.library.loading[index] && !app.library.loaded[index] {
         loading_state(ui, s);
@@ -355,126 +264,122 @@ fn detail_header(
     state: &PlaylistDetailState,
     s: &'static Strings,
 ) {
-    ui.horizontal(|ui| {
-        widgets::show_cover(
-            ui,
-            app,
-            state.cover.as_deref(),
-            CoverSize::Large,
-            DETAIL_COVER_PX,
-            f32::from(theme::RADIUS_LG),
-        );
-        ui.add_space(6.0);
-        ui.vertical(|ui| {
-            ui.set_max_width(ui.available_width());
-            ui.add(
-                egui::Label::new(
-                    RichText::new(title)
-                        .font(theme::semibold(26.0))
-                        .color(theme::TEXT),
-                )
-                .wrap(),
+    widgets::hero_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
+            widgets::show_cover(
+                ui,
+                app,
+                state.cover.as_deref(),
+                CoverSize::Large,
+                DETAIL_COVER_PX,
+                f32::from(theme::RADIUS_LG),
             );
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    RichText::new(kind_label(kind, s))
-                        .font(theme::semibold(12.5))
-                        .color(theme::ACCENT),
-                );
-                ui.label(
-                    RichText::new("·")
-                        .font(theme::regular(12.5))
-                        .color(theme::TEXT_SECONDARY),
-                );
-                let count = state.total.max(state.tracks.len() as u32);
-                ui.label(
-                    RichText::new(s.library_track_count.replace("{count}", &count.to_string()))
-                        .font(theme::regular(12.5))
-                        .color(theme::TEXT_SECONDARY),
-                );
-            });
-            if let Some(description) = state
-                .description
-                .as_deref()
-                .map(str::trim)
-                .filter(|description| !description.is_empty())
-            {
+            ui.vertical(|ui| {
+                ui.set_max_width(ui.available_width());
+                egui::Frame::new()
+                    .fill(theme::ACCENT_SOFT)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(7, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(kind_label(kind, s))
+                                .font(theme::semibold(10.5))
+                                .color(theme::ACCENT),
+                        );
+                    });
                 ui.add_space(6.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(description)
-                            .font(theme::regular(13.0))
-                            .color(theme::TEXT_SECONDARY),
+                        RichText::new(title)
+                            .font(theme::semibold(30.0))
+                            .color(theme::TEXT),
                     )
                     .wrap(),
                 );
-            }
-            ui.add_space(10.0);
-            let has_tracks = !state.tracks.is_empty();
-            let pagination_complete = state.next.is_none() && !state.loading_more;
-            let fresh = !app.playlist_tracks_is_stale(uuid);
-            let playback_ready = pagination_complete && fresh;
-            let can_play = has_tracks && playback_ready;
-            let play_hint =
-                (!can_play && has_tracks).then_some(s.playlist_playback_incomplete_hint);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let play = primary_button_response(ui, s.play, can_play);
-                let play = match play_hint {
-                    Some(hint) => play.on_hover_text(hint),
-                    None => play,
-                };
-                if play.clicked() {
-                    let tracks = app.playlist_detail.tracks.clone();
-                    app.play_now(&tracks, 0, false);
-                }
-                let shuffle = secondary_button_response(ui, s.shuffle, can_play);
-                let shuffle = match play_hint {
-                    Some(hint) => shuffle.on_hover_text(hint),
-                    None => shuffle,
-                };
-                if shuffle.clicked() {
-                    let tracks = app.playlist_detail.tracks.clone();
-                    app.play_now(&tracks, 0, true);
-                }
-                // Downloading requires the complete, fresh track list too: a
-                // partial or stale snapshot would silently download the wrong
-                // collection. Same readiness gate as Play/Shuffle with a
-                // download-specific hint.
-                let download_hint =
-                    (!can_play && has_tracks).then_some(s.download_playlist_incomplete_hint);
-                let download = secondary_button_response(ui, s.download, can_play);
-                let download = match download_hint {
-                    Some(hint) => download.on_hover_text(hint),
-                    None => download,
-                };
-                if download.clicked() {
-                    let tracks = app.playlist_detail.tracks.clone();
-                    app.download_tracks(&tracks, None);
-                }
-                let owned = state.owned || kind == PlaylistKind::Yours;
-                if kind != PlaylistKind::Mix && !owned {
-                    let known = app.playlist_saved_known(uuid);
-                    let label = if state.saved { s.unsave } else { s.save };
-                    if secondary_button(ui, label, known) {
-                        app.set_playlist_saved(uuid.to_owned(), !state.saved);
-                    }
-                }
-                let response = ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("⋯")
-                                .font(theme::regular(16.0))
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let count = state.total.max(state.tracks.len() as u32);
+                    ui.label(
+                        RichText::new(s.library_track_count.replace("{count}", &count.to_string()))
+                            .font(theme::regular(12.5))
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+                if let Some(description) = state
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|description| !description.is_empty())
+                {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(description)
+                                .font(theme::regular(13.0))
                                 .color(theme::TEXT_SECONDARY),
                         )
-                        .frame(false)
-                        .min_size(egui::Vec2::splat(32.0)),
-                    )
-                    .on_hover_text(s.more_actions);
-                egui::Popup::menu(&response).show(|ui| {
-                    detail_overflow_menu(ui, app, uuid, kind, state, s);
+                        .wrap(),
+                    );
+                }
+                ui.add_space(12.0);
+                let has_tracks = !state.tracks.is_empty();
+                let pagination_complete = state.next.is_none() && !state.loading_more;
+                let fresh = !app.playlist_tracks_is_stale(uuid);
+                let playback_ready = pagination_complete && fresh;
+                let can_play = has_tracks && playback_ready;
+                let play_hint =
+                    (!can_play && has_tracks).then_some(s.playlist_playback_incomplete_hint);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let play = primary_button_response(ui, s.play, can_play);
+                    let play = match play_hint {
+                        Some(hint) => play.on_hover_text(hint),
+                        None => play,
+                    };
+                    if play.clicked() {
+                        let tracks = app.playlist_detail.tracks.clone();
+                        app.play_now(&tracks, 0, false);
+                    }
+                    let shuffle = secondary_button_response(ui, s.shuffle, can_play);
+                    let shuffle = match play_hint {
+                        Some(hint) => shuffle.on_hover_text(hint),
+                        None => shuffle,
+                    };
+                    if shuffle.clicked() {
+                        let tracks = app.playlist_detail.tracks.clone();
+                        app.play_now(&tracks, 0, true);
+                    }
+                    // Downloading requires the complete, fresh track list too: a
+                    // partial or stale snapshot would silently download the wrong
+                    // collection. Same readiness gate as Play/Shuffle with a
+                    // download-specific hint.
+                    let download_hint =
+                        (!can_play && has_tracks).then_some(s.download_playlist_incomplete_hint);
+                    let download = secondary_button_response(ui, s.download, can_play);
+                    let download = match download_hint {
+                        Some(hint) => download.on_hover_text(hint),
+                        None => download,
+                    };
+                    if download.clicked() {
+                        let tracks = app.playlist_detail.tracks.clone();
+                        app.download_tracks(&tracks, None);
+                    }
+                    let owned = state.owned || kind == PlaylistKind::Yours;
+                    if kind != PlaylistKind::Mix && !owned {
+                        let known = app.playlist_saved_known(uuid);
+                        let label = if state.saved { s.unsave } else { s.save };
+                        if secondary_button(ui, label, known) {
+                            app.set_playlist_saved(uuid.to_owned(), !state.saved);
+                        }
+                    }
+                    let response = controls::icon_glyph_button(ui, "⋯", 30.0, true)
+                        .on_hover_text(s.more_actions);
+                    egui::Popup::menu(&response).show(|ui| {
+                        detail_overflow_menu(ui, app, uuid, kind, state, s);
+                    });
                 });
             });
         });
@@ -493,7 +398,8 @@ fn detail_overflow_menu(
     let pagination_complete = state.next.is_none() && !state.loading_more;
     let fresh = !app.playlist_tracks_is_stale(uuid);
     let add_all_enabled = has_tracks && pagination_complete && fresh;
-    let add_all = ui.add_enabled(add_all_enabled, egui::Button::new(s.add_all_queue));
+    let add_all =
+        controls::small_button(ui, s.add_all_queue, ButtonVariant::Ghost, add_all_enabled);
     let add_all = if !add_all_enabled && has_tracks {
         let hint = if !pagination_complete {
             s.add_all_queue_incomplete_hint
@@ -608,18 +514,9 @@ fn tracks_section(
                         },
                     );
                     let button = |ui: &mut egui::Ui, label: &str, enabled: bool, tip: &str| {
-                        ui.add_enabled(
-                            enabled,
-                            egui::Button::new(
-                                RichText::new(label)
-                                    .font(theme::regular(14.0))
-                                    .color(theme::TEXT_SECONDARY),
-                            )
-                            .frame(false)
-                            .min_size(egui::Vec2::splat(TRACK_CONTROL_W)),
-                        )
-                        .on_hover_text(tip)
-                        .clicked()
+                        controls::icon_glyph_button(ui, label, TRACK_CONTROL_W, enabled)
+                            .on_hover_text(tip)
+                            .clicked()
                     };
                     if button(ui, "↑", !move_busy && index > 0, s.move_up) {
                         app.move_playlist_track(uuid.to_owned(), index, true);
@@ -668,14 +565,7 @@ fn tracks_section(
                 && !app.playlist_detail.loading
                 && !app.playlist_move_busy()
                 && !app.playlist_tracks_is_stale(uuid);
-            let button = egui::Button::new(
-                RichText::new(s.load_more)
-                    .font(theme::semibold(13.0))
-                    .color(theme::TEXT),
-            )
-            .fill(theme::SURFACE_ELEVATED)
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-            if ui.add_enabled(enabled, button).clicked() {
+            if secondary_button(ui, s.load_more, enabled) {
                 app.load_more_playlist_tracks();
             }
         });
@@ -694,13 +584,8 @@ pub fn show_dialogs(ctx: &egui::Context, app: &mut App) {
     show_delete_dialog(ctx, app);
 }
 
-fn dialog_button(ui: &mut egui::Ui, label: &str, fill: egui::Color32, text: egui::Color32) -> bool {
-    ui.add(
-        egui::Button::new(RichText::new(label).font(theme::semibold(13.5)).color(text))
-            .fill(fill)
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
-    )
-    .clicked()
+fn dialog_button(ui: &mut egui::Ui, label: &str, variant: ButtonVariant) -> bool {
+    controls::button(ui, label, variant, true).clicked()
 }
 
 fn show_create_dialog(ctx: &egui::Context, app: &mut App) {
@@ -710,50 +595,46 @@ fn show_create_dialog(ctx: &egui::Context, app: &mut App) {
     let s = i18n::strings(app.lang);
     let mut submit = false;
     let mut cancel = false;
-    let modal = egui::Modal::new(egui::Id::unique("playlist_create_modal")).show(ctx, |ui| {
-        ui.set_width(360.0);
-        ui.label(
-            RichText::new(s.playlists_new)
-                .font(theme::semibold(18.0))
-                .color(theme::TEXT),
-        );
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(s.playlist_name)
-                .font(theme::regular(12.5))
-                .color(theme::TEXT_SECONDARY),
-        );
-        let response = ui.add(
-            egui::TextEdit::singleline(&mut app.playlist_dialogs.create_name)
-                .hint_text(s.playlist_name)
-                .desired_width(f32::INFINITY),
-        );
-        if app.playlist_dialogs.create_focus {
-            response.request_focus();
-            app.playlist_dialogs.create_focus = false;
-        }
-        let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let valid = !app.playlist_dialogs.create_name.trim().is_empty();
-            if primary_button(ui, s.create, valid) || (enter && valid) {
-                submit = true;
+    let modal = egui::Modal::new(egui::Id::unique("playlist_create_modal"))
+        .frame(widgets::modal_frame())
+        .backdrop_color(theme::SCRIM)
+        .show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.label(
+                RichText::new(s.playlists_new)
+                    .font(theme::semibold(19.0))
+                    .color(theme::TEXT),
+            );
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(s.playlist_name)
+                    .font(theme::regular(12.5))
+                    .color(theme::TEXT_SECONDARY),
+            );
+            ui.add_space(4.0);
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut app.playlist_dialogs.create_name)
+                    .hint_text(s.playlist_name)
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 7)),
+            );
+            if app.playlist_dialogs.create_focus {
+                response.request_focus();
+                app.playlist_dialogs.create_focus = false;
             }
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(s.common_cancel)
-                            .font(theme::regular(13.5))
-                            .color(theme::TEXT),
-                    )
-                    .fill(theme::SURFACE_ELEVATED),
-                )
-                .clicked()
-            {
-                cancel = true;
-            }
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let valid = !app.playlist_dialogs.create_name.trim().is_empty();
+                if primary_button(ui, s.create, valid) || (enter && valid) {
+                    submit = true;
+                }
+                if controls::button(ui, s.common_cancel, ButtonVariant::Secondary, true).clicked() {
+                    cancel = true;
+                }
+            });
         });
-    });
     if submit {
         let name = app.playlist_dialogs.create_name.clone();
         app.create_playlist(name, None);
@@ -770,49 +651,45 @@ fn show_rename_dialog(ctx: &egui::Context, app: &mut App) {
     let s = i18n::strings(app.lang);
     let mut submit = false;
     let mut cancel = false;
-    let modal = egui::Modal::new(egui::Id::unique("playlist_rename_modal")).show(ctx, |ui| {
-        ui.set_width(360.0);
-        ui.label(
-            RichText::new(s.rename_playlist_title)
-                .font(theme::semibold(18.0))
-                .color(theme::TEXT),
-        );
-        ui.add_space(8.0);
-        let Some(dialog) = app.playlist_dialogs.rename.as_mut() else {
-            return;
-        };
-        ui.label(
-            RichText::new(s.playlist_name)
-                .font(theme::regular(12.5))
-                .color(theme::TEXT_SECONDARY),
-        );
-        let response = ui.add(
-            egui::TextEdit::singleline(&mut dialog.name)
-                .hint_text(s.playlist_name)
-                .desired_width(f32::INFINITY),
-        );
-        let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        let valid = !dialog.name.trim().is_empty();
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if primary_button(ui, s.rename, valid) || (enter && valid) {
-                submit = true;
-            }
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(s.common_cancel)
-                            .font(theme::regular(13.5))
-                            .color(theme::TEXT),
-                    )
-                    .fill(theme::SURFACE_ELEVATED),
-                )
-                .clicked()
-            {
-                cancel = true;
-            }
+    let modal = egui::Modal::new(egui::Id::unique("playlist_rename_modal"))
+        .frame(widgets::modal_frame())
+        .backdrop_color(theme::SCRIM)
+        .show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.label(
+                RichText::new(s.rename_playlist_title)
+                    .font(theme::semibold(19.0))
+                    .color(theme::TEXT),
+            );
+            ui.add_space(10.0);
+            let Some(dialog) = app.playlist_dialogs.rename.as_mut() else {
+                return;
+            };
+            ui.label(
+                RichText::new(s.playlist_name)
+                    .font(theme::regular(12.5))
+                    .color(theme::TEXT_SECONDARY),
+            );
+            ui.add_space(4.0);
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut dialog.name)
+                    .hint_text(s.playlist_name)
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 7)),
+            );
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let valid = !dialog.name.trim().is_empty();
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, s.rename, valid) || (enter && valid) {
+                    submit = true;
+                }
+                if controls::button(ui, s.common_cancel, ButtonVariant::Secondary, true).clicked() {
+                    cancel = true;
+                }
+            });
         });
-    });
     if submit {
         if let Some(dialog) = app.playlist_dialogs.rename.clone() {
             let valid = !dialog.name.trim().is_empty();
@@ -834,47 +711,40 @@ fn show_delete_dialog(ctx: &egui::Context, app: &mut App) {
     let s = i18n::strings(app.lang);
     let mut confirm = false;
     let mut cancel = false;
-    let modal = egui::Modal::new(egui::Id::unique("playlist_delete_modal")).show(ctx, |ui| {
-        ui.set_width(380.0);
-        ui.label(
-            RichText::new(s.delete_playlist_title)
-                .font(theme::semibold(18.0))
-                .color(theme::TEXT),
-        );
-        ui.add_space(8.0);
-        let title = if dialog.title.trim().is_empty() {
-            s.playlist_untitled
-        } else {
-            dialog.title.as_str()
-        };
-        ui.add(
-            egui::Label::new(
-                RichText::new(s.delete_confirm.replace("{title}", title))
-                    .font(theme::regular(13.5))
-                    .color(theme::TEXT_SECONDARY),
-            )
-            .wrap(),
-        );
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if dialog_button(ui, s.delete, theme::ERROR, theme::TEXT) {
-                confirm = true;
-            }
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(s.common_cancel)
-                            .font(theme::regular(13.5))
-                            .color(theme::TEXT),
-                    )
-                    .fill(theme::SURFACE_ELEVATED),
+    let modal = egui::Modal::new(egui::Id::unique("playlist_delete_modal"))
+        .frame(widgets::modal_frame())
+        .backdrop_color(theme::SCRIM)
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(
+                RichText::new(s.delete_playlist_title)
+                    .font(theme::semibold(19.0))
+                    .color(theme::TEXT),
+            );
+            ui.add_space(8.0);
+            let title = if dialog.title.trim().is_empty() {
+                s.playlist_untitled
+            } else {
+                dialog.title.as_str()
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(s.delete_confirm.replace("{title}", title))
+                        .font(theme::regular(13.5))
+                        .color(theme::TEXT_SECONDARY),
                 )
-                .clicked()
-            {
-                cancel = true;
-            }
+                .wrap(),
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if dialog_button(ui, s.delete, ButtonVariant::Danger) {
+                    confirm = true;
+                }
+                if controls::button(ui, s.common_cancel, ButtonVariant::Secondary, true).clicked() {
+                    cancel = true;
+                }
+            });
         });
-    });
     if confirm {
         app.close_delete_playlist_dialog();
         app.delete_playlist(dialog.uuid);

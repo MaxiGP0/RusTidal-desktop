@@ -9,13 +9,14 @@ use crate::api::{Album, AlbumKind, Track};
 use crate::app::{AlbumDetailState, App, ArtistDetailState, ArtistTab, LibraryTab};
 use crate::covers::CoverSize;
 use crate::i18n::{self, Strings};
+use crate::ui::controls;
 use crate::ui::menus;
 use crate::ui::shell::{COVER_GRID_GAP, cover_grid_layout};
 use crate::ui::theme;
 use crate::ui::widgets::{self, TrackRowActions};
 
 const ALBUM_COVER_PX: f32 = 200.0;
-const ARTIST_PICTURE_PX: f32 = 180.0;
+const ARTIST_PICTURE_PX: f32 = 160.0;
 const CARD_INFO_HEIGHT: f32 = 76.0;
 const BIO_TRUNCATE_CHARS: usize = 320;
 
@@ -24,111 +25,39 @@ const BIO_TRUNCATE_CHARS: usize = 320;
 // ---------------------------------------------------------------------------
 
 fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
-    let text = RichText::new(label)
-        .font(theme::semibold(13.5))
-        .color(if enabled {
-            theme::BG
-        } else {
-            theme::TEXT_SECONDARY
-        });
-    ui.add_enabled(
+    crate::ui::controls::button(
+        ui,
+        label,
+        crate::ui::controls::ButtonVariant::Primary,
         enabled,
-        egui::Button::new(text)
-            .fill(if enabled {
-                theme::ACCENT
-            } else {
-                theme::SURFACE
-            })
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
     )
     .clicked()
 }
 
 fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
-    let text = RichText::new(label)
-        .font(theme::semibold(13.5))
-        .color(theme::TEXT);
-    ui.add_enabled(
+    crate::ui::controls::button(
+        ui,
+        label,
+        crate::ui::controls::ButtonVariant::Secondary,
         enabled,
-        egui::Button::new(text)
-            .fill(theme::SURFACE_ELEVATED)
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
     )
     .clicked()
 }
 
 fn loading_state(ui: &mut egui::Ui, s: &'static Strings) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(36.0);
-        ui.spinner();
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(s.common_loading)
-                .font(theme::regular(13.5))
-                .color(theme::TEXT_SECONDARY),
-        );
-    });
+    widgets::loading_state(ui, s.common_loading);
 }
 
 fn empty_message(ui: &mut egui::Ui, message: &str) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(28.0);
-        ui.label(
-            RichText::new(message)
-                .font(theme::regular(14.0))
-                .color(theme::TEXT_SECONDARY),
-        );
-    });
+    widgets::empty_state(ui, widgets::EmptyIcon::Music, message);
 }
 
 fn error_state(ui: &mut egui::Ui, message: &str, retry_label: &str, on_retry: impl FnOnce()) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(28.0);
-        ui.label(
-            RichText::new(message)
-                .font(theme::regular(14.0))
-                .color(theme::ERROR),
-        );
-        ui.add_space(10.0);
-        let button = egui::Button::new(
-            RichText::new(retry_label)
-                .font(theme::semibold(13.5))
-                .color(theme::TEXT),
-        )
-        .fill(theme::SURFACE_ELEVATED)
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-        if ui.add(button).clicked() {
-            on_retry();
-        }
-    });
+    widgets::error_state(ui, message, retry_label, on_retry);
 }
 
 fn inline_error(ui: &mut egui::Ui, message: &str, retry_label: &str, on_retry: impl FnOnce()) {
-    egui::Frame::new()
-        .fill(theme::SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, theme::ERROR))
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(message)
-                        .font(theme::regular(13.0))
-                        .color(theme::ERROR),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = egui::Button::new(
-                        RichText::new(retry_label)
-                            .font(theme::regular(13.0))
-                            .color(theme::TEXT),
-                    )
-                    .fill(theme::SURFACE);
-                    if ui.add(button).clicked() {
-                        on_retry();
-                    }
-                });
-            });
-        });
+    widgets::error_banner(ui, message, retry_label, on_retry);
 }
 
 /// Inline Retry banner for a favorite/follow membership lookup that failed:
@@ -206,89 +135,106 @@ fn album_header(
     state: &AlbumDetailState,
     s: &'static Strings,
 ) {
-    ui.horizontal(|ui| {
-        widgets::show_cover(
-            ui,
-            app,
-            cover,
-            CoverSize::Large,
-            ALBUM_COVER_PX,
-            f32::from(theme::RADIUS_LG),
-        );
-        ui.add_space(4.0);
-        ui.vertical(|ui| {
-            ui.set_max_width(ui.available_width());
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&album.title)
-                        .font(theme::semibold(26.0))
-                        .color(theme::TEXT),
-                )
-                .wrap(),
+    widgets::hero_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
+            widgets::show_cover(
+                ui,
+                app,
+                cover,
+                CoverSize::Large,
+                ALBUM_COVER_PX,
+                f32::from(theme::RADIUS_LG),
             );
-            let artist = album.artist_name().trim();
-            if !artist.is_empty() {
-                ui.label(
-                    RichText::new(artist)
-                        .font(theme::regular(15.0))
-                        .color(theme::TEXT_SECONDARY),
+            ui.vertical(|ui| {
+                ui.set_max_width(ui.available_width());
+                egui::Frame::new()
+                    .fill(theme::ACCENT_SOFT)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(7, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(s.view_album)
+                                .font(theme::semibold(10.5))
+                                .color(theme::ACCENT),
+                        );
+                    });
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&album.title)
+                            .font(theme::semibold(30.0))
+                            .color(theme::TEXT),
+                    )
+                    .wrap(),
                 );
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if let Some(year) = release_year(album) {
+                let artist = album.artist_name().trim();
+                if !artist.is_empty() {
                     ui.label(
-                        RichText::new(year)
-                            .font(theme::regular(12.5))
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                    ui.label(
-                        RichText::new("·")
-                            .font(theme::regular(12.5))
+                        RichText::new(artist)
+                            .font(theme::regular(15.0))
                             .color(theme::TEXT_SECONDARY),
                     );
                 }
-                let count = if !state.tracks.is_empty() {
-                    Some(state.tracks.len())
-                } else {
-                    album.number_of_tracks.map(|count| count as usize)
-                };
-                if let Some(count) = count {
-                    ui.label(
-                        RichText::new(s.library_track_count.replace("{count}", &count.to_string()))
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(year) = release_year(album) {
+                        ui.label(
+                            RichText::new(year)
+                                .font(theme::regular(12.5))
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.label(
+                            RichText::new("·")
+                                .font(theme::regular(12.5))
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    }
+                    let count = if !state.tracks.is_empty() {
+                        Some(state.tracks.len())
+                    } else {
+                        album.number_of_tracks.map(|count| count as usize)
+                    };
+                    if let Some(count) = count {
+                        ui.label(
+                            RichText::new(
+                                s.library_track_count.replace("{count}", &count.to_string()),
+                            )
                             .font(theme::regular(12.5))
                             .color(theme::TEXT_SECONDARY),
-                    );
-                }
-                widgets::quality_badge(ui, album.quality_badge());
-            });
-            ui.add_space(10.0);
-            let has_tracks = !state.tracks.is_empty();
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if primary_button(ui, s.play, has_tracks) {
-                    let tracks = state.tracks.clone();
-                    app.play_now(&tracks, 0, false);
-                }
-                if secondary_button(ui, s.shuffle, has_tracks) {
-                    let tracks = state.tracks.clone();
-                    app.play_now(&tracks, 0, true);
-                }
-                if secondary_button(ui, s.download, has_tracks) {
-                    let tracks = state.tracks.clone();
-                    app.download_tracks(&tracks, Some(album.id));
-                }
-                let favorite_known = app.library.loaded[LibraryTab::Albums.index()];
-                let is_favorite = app.is_album_favorite(album.id);
-                let toggled = std::cell::Cell::new(false);
-                let _ = widgets::heart_button_enabled(ui, is_favorite, favorite_known, || {
-                    toggled.set(true)
+                        );
+                    }
+                    widgets::quality_badge(ui, album.quality_badge());
                 });
-                if toggled.get() {
-                    app.set_album_favorite(album.id, !is_favorite);
-                }
-                menus::album_overflow_button(ui, app, album);
+                ui.add_space(14.0);
+                let has_tracks = !state.tracks.is_empty();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if primary_button(ui, s.play, has_tracks) {
+                        let tracks = state.tracks.clone();
+                        app.play_now(&tracks, 0, false);
+                    }
+                    if secondary_button(ui, s.shuffle, has_tracks) {
+                        let tracks = state.tracks.clone();
+                        app.play_now(&tracks, 0, true);
+                    }
+                    if secondary_button(ui, s.download, has_tracks) {
+                        let tracks = state.tracks.clone();
+                        app.download_tracks(&tracks, Some(album.id));
+                    }
+                    let favorite_known = app.library.loaded[LibraryTab::Albums.index()];
+                    let is_favorite = app.is_album_favorite(album.id);
+                    let toggled = std::cell::Cell::new(false);
+                    let _ = widgets::heart_button_enabled(ui, is_favorite, favorite_known, || {
+                        toggled.set(true)
+                    });
+                    if toggled.get() {
+                        app.set_album_favorite(album.id, !is_favorite);
+                    }
+                    menus::album_overflow_button(ui, app, album);
+                });
             });
         });
     });
@@ -397,67 +343,56 @@ fn artist_header(
     state: &ArtistDetailState,
     s: &'static Strings,
 ) {
-    ui.horizontal(|ui| {
-        widgets::show_cover(
-            ui,
-            app,
-            state.picture.as_deref(),
-            CoverSize::Large,
-            ARTIST_PICTURE_PX,
-            ARTIST_PICTURE_PX / 2.0,
-        );
-        ui.add_space(4.0);
-        ui.vertical(|ui| {
-            ui.set_max_width(ui.available_width());
-            ui.add(
-                egui::Label::new(
-                    RichText::new(name)
-                        .font(theme::semibold(28.0))
-                        .color(theme::TEXT),
-                )
-                .wrap(),
+    widgets::hero_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
+            widgets::show_cover(
+                ui,
+                app,
+                state.picture.as_deref(),
+                CoverSize::Large,
+                ARTIST_PICTURE_PX,
+                ARTIST_PICTURE_PX / 2.0,
             );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let known = app.library.loaded[LibraryTab::Artists.index()];
-                let following = app.is_artist_followed(artist_id);
-                let label = if following { s.following } else { s.follow };
-                let follow_text =
-                    RichText::new(label)
-                        .font(theme::semibold(13.5))
-                        .color(if following {
-                            theme::TEXT
-                        } else if known {
-                            theme::BG
-                        } else {
-                            theme::TEXT_SECONDARY
-                        });
-                let follow_button = egui::Button::new(follow_text)
-                    .fill(if following {
-                        theme::SURFACE_ELEVATED
-                    } else if known {
-                        theme::ACCENT
+            ui.vertical(|ui| {
+                ui.set_max_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(name)
+                            .font(theme::semibold(30.0))
+                            .color(theme::TEXT),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let known = app.library.loaded[LibraryTab::Artists.index()];
+                    let following = app.is_artist_followed(artist_id);
+                    let label = if following { s.following } else { s.follow };
+                    let variant = if following {
+                        crate::ui::controls::ButtonVariant::Secondary
                     } else {
-                        theme::SURFACE
-                    })
-                    .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-                if ui.add_enabled(known, follow_button).clicked() {
-                    app.set_artist_follow(artist_id, !following);
-                }
-                if secondary_button(ui, s.artist_radio, true) {
-                    app.start_radio_artist(artist_id);
+                        crate::ui::controls::ButtonVariant::Primary
+                    };
+                    if crate::ui::controls::button(ui, label, variant, known).clicked() {
+                        app.set_artist_follow(artist_id, !following);
+                    }
+                    if secondary_button(ui, s.artist_radio, true) {
+                        app.start_radio_artist(artist_id);
+                    }
+                });
+                if let Some(bio) = state
+                    .bio
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|bio| !bio.is_empty())
+                {
+                    ui.add_space(12.0);
+                    artist_bio(ui, artist_id, bio, s);
                 }
             });
-            if let Some(bio) = state
-                .bio
-                .as_deref()
-                .map(str::trim)
-                .filter(|bio| !bio.is_empty())
-            {
-                ui.add_space(10.0);
-                artist_bio(ui, artist_id, bio, s);
-            }
         });
     });
 }
@@ -485,45 +420,11 @@ fn artist_bio(ui: &mut egui::Ui, artist_id: u64, bio: &str, s: &'static Strings)
     );
     if truncatable {
         let label = if expanded { s.show_less } else { s.show_more };
-        if ui
-            .link(
-                RichText::new(label)
-                    .font(theme::semibold(12.5))
-                    .color(theme::ACCENT),
-            )
-            .clicked()
-        {
+        if crate::ui::controls::link(ui, label).clicked() {
             expanded = !expanded;
             ui.ctx().data_mut(|data| data.insert_temp(key, expanded));
         }
     }
-}
-
-fn tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let text = RichText::new(label)
-        .font(if selected {
-            theme::semibold(13.5)
-        } else {
-            theme::regular(13.5)
-        })
-        .color(if selected {
-            theme::BG
-        } else {
-            theme::TEXT_SECONDARY
-        });
-    let button = egui::Button::new(text)
-        .fill(if selected {
-            theme::ACCENT
-        } else {
-            theme::SURFACE
-        })
-        .stroke(if selected {
-            Stroke::NONE
-        } else {
-            Stroke::new(1.0, theme::SURFACE_ELEVATED)
-        })
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-    ui.add(button)
 }
 
 fn artist_tabs(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
@@ -537,7 +438,9 @@ fn artist_tabs(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                 ArtistTab::Eps => s.artist_eps,
                 ArtistTab::Singles => s.artist_singles,
             };
-            if tab_button(ui, label, tab == current).clicked() && tab != current {
+            if crate::ui::controls::tab_button(ui, label, tab == current).clicked()
+                && tab != current
+            {
                 app.artist_detail.tab = tab;
             }
         }
@@ -611,59 +514,84 @@ fn artist_album_grid(
 }
 
 fn album_card(ui: &mut egui::Ui, app: &mut App, album: &Album, tile: f32) {
-    let scope = ui.allocate_ui_with_layout(
-        Vec2::new(tile, tile + CARD_INFO_HEIGHT),
-        Layout::top_down(Align::Min),
-        |ui| {
-            ui.set_width(tile);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            widgets::show_cover(
-                ui,
-                app,
-                album.cover.as_deref(),
-                CoverSize::Thumb,
-                tile,
-                f32::from(theme::RADIUS_LG),
-            );
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&album.title)
-                        .font(theme::semibold(13.5))
-                        .color(theme::TEXT),
-                )
-                .truncate(),
-            );
-            let mut parts: Vec<String> = Vec::new();
-            let artist = album.artist_name().trim();
-            if !artist.is_empty() {
-                parts.push(artist.to_owned());
-            }
-            if let Some(year) = release_year(album) {
-                parts.push(year.to_owned());
-            }
-            if parts.is_empty() {
-                ui.add_space(15.0);
-            } else {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(parts.join(" · "))
-                            .font(theme::regular(12.0))
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .truncate(),
-                );
-            }
-            widgets::quality_badge(ui, album.quality_badge());
-        },
+    let size = Vec2::new(tile, tile + CARD_INFO_HEIGHT);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let response = ui.interact(
+        rect,
+        egui::Id::unique(("album_card", album.id)),
+        Sense::click(),
     );
-    let response = ui
-        .interact(
-            scope.response.rect,
-            egui::Id::unique(("album_card", album.id)),
-            Sense::click(),
+    let hovered = response.hovered();
+    let focused = response.has_focus();
+    let pressed = response.is_pointer_button_down_on();
+    let radius = CornerRadius::same(theme::RADIUS_XL);
+    let fill = if pressed {
+        theme::ACTIVE_FILL
+    } else if hovered || focused {
+        theme::SURFACE_ELEVATED
+    } else {
+        theme::SURFACE
+    };
+    let border = if focused {
+        Stroke::new(1.5, theme::ACCENT)
+    } else if hovered {
+        Stroke::new(1.0, theme::accent_outline())
+    } else {
+        Stroke::new(1.0, theme::BORDER)
+    };
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter()
+        .rect_stroke(rect, radius, border, egui::StrokeKind::Inside);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min))
+            .id_salt(("album_card_content", album.id)),
+    );
+    child.spacing_mut().item_spacing.y = 4.0;
+    widgets::show_cover(
+        &mut child,
+        app,
+        album.cover.as_deref(),
+        CoverSize::Thumb,
+        tile,
+        f32::from(theme::RADIUS_LG),
+    );
+    child.add(
+        egui::Label::new(
+            RichText::new(&album.title)
+                .font(theme::semibold(14.0))
+                .color(theme::TEXT),
         )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.clicked() {
+        .truncate(),
+    );
+    let mut parts: Vec<String> = Vec::new();
+    let artist = album.artist_name().trim();
+    if !artist.is_empty() {
+        parts.push(artist.to_owned());
+    }
+    if let Some(year) = release_year(album) {
+        parts.push(year.to_owned());
+    }
+    if parts.is_empty() {
+        child.add_space(15.0);
+    } else {
+        child.add(
+            egui::Label::new(
+                RichText::new(parts.join(" · "))
+                    .font(theme::regular(12.0))
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .truncate(),
+        );
+    }
+    widgets::quality_badge(&mut child, album.quality_badge());
+    controls::pointer_on_hover(ui, &response);
+    let keyboard_activate = response.has_focus()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+        });
+    if response.clicked() || keyboard_activate {
         app.open_album(album.id);
     }
 }

@@ -1,12 +1,13 @@
 //! Login view: OAuth device flow embedded in the shell content area.
 
-use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText, Vec2};
+use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
 
 use crate::api::{
     ACCESS_DENIED_CODE, EXPIRED_CODE, INCOMPLETE_SESSION_CODE, INVALID_DEVICE_LIFETIME_CODE,
 };
 use crate::app::{App, LoginUiState};
 use crate::i18n::{self, Strings};
+use crate::ui::controls::{self, ButtonVariant};
 use crate::ui::theme;
 
 const LOGIN_CARD_MAX_INNER_WIDTH: f32 = 420.0;
@@ -74,18 +75,37 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 
     let mut action = LoginAction::None;
     ui.vertical_centered(|ui| {
-        ui.add_space(36.0);
+        ui.add_space(22.0);
+        let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
+        ui.put(
+            logo_rect,
+            egui::Image::from_bytes(
+                "bytes://rustidal-login-logo.png",
+                include_bytes!("../../assets/icon.png"),
+            )
+            .fit_to_exact_size(Vec2::splat(64.0))
+            .corner_radius(CornerRadius::same(16)),
+        );
+        ui.painter().rect_stroke(
+            logo_rect,
+            CornerRadius::same(16),
+            Stroke::new(1.0, theme::BORDER_STRONG),
+            egui::StrokeKind::Inside,
+        );
+        ui.add_space(12.0);
         ui.label(
             RichText::new(s.login_title)
-                .font(theme::semibold(24.0))
+                .font(theme::semibold(26.0))
                 .color(theme::TEXT),
         );
-        ui.add_space(20.0);
+        ui.add_space(18.0);
 
         let (card_inner_width, padding_x) = login_card_layout(ui.available_width());
         egui::Frame::new()
             .fill(theme::SURFACE)
-            .corner_radius(CornerRadius::same(theme::RADIUS_LG))
+            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+            .corner_radius(CornerRadius::same(theme::RADIUS_XL))
+            .shadow(theme::card_shadow())
             .inner_margin(Margin::symmetric(padding_x, 28))
             .show(ui, |ui| {
                 ui.set_width(card_inner_width);
@@ -98,7 +118,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                     LoginUiState::Requesting => {
                         spinner_row(ui, s.common_loading);
                         ui.add_space(18.0);
-                        if ui.add(secondary_button(s.login_cancel)).clicked() {
+                        if secondary_button(ui, s.login_cancel).clicked() {
                             action = LoginAction::Cancel;
                         }
                     }
@@ -118,7 +138,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                             .wrap(),
                         );
                         ui.add_space(18.0);
-                        if ui.add(primary_button(s.login_open_browser)).clicked()
+                        if primary_button(ui, s.login_open_browser, true).clicked()
                             && let Err(err) = open::that(url)
                         {
                             tracing::warn!("no se pudo abrir el navegador: {err}");
@@ -126,7 +146,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         ui.add_space(18.0);
                         spinner_row(ui, s.login_waiting);
                         ui.add_space(18.0);
-                        if ui.add(secondary_button(s.login_cancel)).clicked() {
+                        if secondary_button(ui, s.login_cancel).clicked() {
                             action = LoginAction::Cancel;
                         }
                     }
@@ -144,7 +164,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                                 .color(theme::ERROR),
                         );
                         ui.add_space(18.0);
-                        if ui.add(primary_button(s.login_retry)).clicked() {
+                        if primary_button(ui, s.login_retry, true).clicked() {
                             action = LoginAction::Begin;
                         }
                     }
@@ -178,26 +198,12 @@ fn spinner_row(ui: &mut egui::Ui, label: &str) {
     );
 }
 
-fn primary_button(label: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(label.to_owned())
-            .font(theme::semibold(14.0))
-            .color(theme::BG),
-    )
-    .fill(theme::ACCENT)
-    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-    .min_size(Vec2::new(220.0, 38.0))
+fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    controls::button(ui, label, ButtonVariant::Primary, enabled)
 }
 
-fn secondary_button(label: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(label.to_owned())
-            .font(theme::regular(14.0))
-            .color(theme::TEXT),
-    )
-    .fill(theme::SURFACE_ELEVATED)
-    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-    .min_size(Vec2::new(160.0, 36.0))
+fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    controls::button(ui, label, ButtonVariant::Secondary, true)
 }
 
 #[cfg(test)]

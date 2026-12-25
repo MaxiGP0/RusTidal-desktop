@@ -17,8 +17,10 @@ use crate::covers::CoverSize;
 use crate::i18n::{self, Strings};
 use crate::ui::theme;
 
-/// Height of the bottom panel in points.
-pub const NOW_PLAYING_HEIGHT: f32 = 96.0;
+/// Height of the bottom panel in points (includes the floating dock margin).
+pub const NOW_PLAYING_HEIGHT: f32 = 108.0;
+const DOCK_MARGIN_X: i8 = 14;
+const NOW_PLAYING_MARGIN_Y: i8 = 8;
 /// Repaint cadence while a track is playing so the progress bar advances.
 pub const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -93,7 +95,7 @@ pub fn quality_badge_text(stream: &StreamInfo, s: &'static Strings) -> String {
     }
 }
 
-/// Paints the full-width bottom now-playing panel.
+/// Paints the full-width bottom panel with the floating now-playing dock.
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let s = i18n::strings(app.lang);
     egui::Panel::bottom("now_playing")
@@ -102,10 +104,22 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         .show_separator_line(false)
         .frame(
             egui::Frame::new()
-                .fill(theme::SURFACE_ELEVATED)
-                .inner_margin(Margin::symmetric(20, 12)),
+                .fill(theme::BG)
+                .inner_margin(Margin::symmetric(DOCK_MARGIN_X, NOW_PLAYING_MARGIN_Y)),
         )
-        .show(ui, |ui| bar(ui, app, s));
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .fill(theme::SURFACE_ELEVATED)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(CornerRadius::same(theme::RADIUS_XL))
+                .shadow(theme::card_shadow())
+                .inner_margin(Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                    let width = ui.available_width();
+                    ui.set_min_width(width);
+                    bar(ui, app, s);
+                });
+        });
     if app.playback.status == PlaybackStatus::Playing {
         ui.ctx().request_repaint_after(REPAINT_INTERVAL);
     }
@@ -115,29 +129,43 @@ fn bar(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     let total_w = ui.available_width();
     let total_h = ui.available_height().max(64.0);
     let gap = 16.0;
-    let left_w = (total_w * 0.24).clamp(190.0, 290.0);
+    let left_w = (total_w * 0.24).clamp(190.0, 296.0);
     let right_w = (total_w * 0.34).clamp(270.0, 360.0);
     let center_w = (total_w - left_w - right_w - gap * 2.0).max(180.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui_with_layout(
-            Vec2::new(left_w, total_h),
-            Layout::left_to_right(Align::Center),
-            |ui| left_section(ui, app, s),
-        );
-        ui.add_space(gap);
-        ui.allocate_ui_with_layout(
-            Vec2::new(center_w, total_h),
-            Layout::top_down(Align::Center),
-            |ui| center_section(ui, app, s, center_w),
-        );
-        ui.add_space(gap);
-        ui.allocate_ui_with_layout(
-            Vec2::new(right_w, total_h),
-            Layout::left_to_right(Align::Center),
-            |ui| right_section(ui, app, s),
-        );
-    });
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+    let left_rect = Rect::from_min_size(rect.min, Vec2::new(left_w, total_h));
+    let center_rect = Rect::from_min_size(
+        Pos2::new(left_rect.right() + gap, rect.top()),
+        Vec2::new(center_w, total_h),
+    );
+    let right_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - right_w, rect.top()),
+        Vec2::new(right_w, total_h),
+    );
+
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(Layout::left_to_right(Align::Center))
+            .id_salt("now_playing_left"),
+    );
+    left_section(&mut left_ui, app, s);
+
+    let mut center_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(center_rect)
+            .layout(Layout::top_down(Align::Center))
+            .id_salt("now_playing_center"),
+    );
+    center_section(&mut center_ui, app, s, center_w);
+
+    let mut right_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(Layout::left_to_right(Align::Center))
+            .id_salt("now_playing_right"),
+    );
+    right_section(&mut right_ui, app, s);
 }
 
 /// Places `widget` in a fixed `width x height` slot, left-aligned, so
@@ -168,7 +196,7 @@ fn left_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         app,
         cover,
         CoverSize::Thumb,
-        64.0,
+        62.0,
         f32::from(theme::RADIUS_MD),
     );
     ui.add_space(12.0);
@@ -236,7 +264,7 @@ fn left_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                 egui::Label::new(
                     RichText::new(&t.album)
                         .font(theme::regular(12.0))
-                        .color(theme::TEXT_SECONDARY),
+                        .color(theme::TEXT_MUTED),
                 )
                 .truncate()
                 .sense(clickable),
@@ -263,7 +291,7 @@ fn center_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings, width: 
     ui.add_space(2.0);
 
     // Transport row: shuffle, previous, play/pause, next, repeat.
-    let controls_w = 30.0 * 4.0 + 40.0 + 4.0 * 6.0;
+    let controls_w = 30.0 * 4.0 + 42.0 + 4.0 * 6.0;
     let pad = ((width - controls_w) / 2.0).max(0.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -343,7 +371,7 @@ fn center_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings, width: 
             egui::Label::new(
                 RichText::new(elapsed)
                     .font(theme::regular(11.5))
-                    .color(theme::TEXT_SECONDARY),
+                    .color(theme::TEXT_MUTED),
             ),
         );
         ui.spacing_mut().slider_width = slider_w;
@@ -353,8 +381,8 @@ fn center_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings, width: 
         } else {
             0.0
         };
-        let slider = egui::Slider::new(&mut value, 0.0..=duration.max(0.001)).show_value(false);
-        let response = ui.add_enabled(enabled, slider);
+        let response =
+            crate::ui::controls::slider(ui, &mut value, 0.0..=duration.max(0.001), enabled);
         if response.changed() {
             app.seek_to(value);
         }
@@ -365,7 +393,7 @@ fn center_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings, width: 
             egui::Label::new(
                 RichText::new(total)
                     .font(theme::regular(11.5))
-                    .color(theme::TEXT_SECONDARY),
+                    .color(theme::TEXT_MUTED),
             ),
         );
     });
@@ -382,25 +410,32 @@ fn play_pause_button(
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(40.0), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(42.0), sense);
     let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let time = ui.input(|i| i.time) as f32;
     let painter = ui.painter();
     let fill = if !enabled {
-        theme::groove()
+        theme::GROOVE
+    } else if pressed {
+        theme::ACCENT_PRESSED
     } else if hovered {
-        theme::ACCENT.gamma_multiply(0.9)
+        theme::ACCENT_HOVER
     } else {
         theme::ACCENT
     };
-    painter.circle_filled(rect.center(), 18.0, fill);
+    let center = rect.center();
+    if enabled {
+        painter.circle_stroke(center, 20.0, Stroke::new(1.0, theme::accent_outline()));
+    }
+    painter.circle_filled(center, 19.0, fill);
     let icon_color = if enabled {
         theme::BG
     } else {
-        theme::TEXT_SECONDARY.gamma_multiply(0.55)
+        theme::TEXT_MUTED
     };
     match status {
         PlaybackStatus::Loading => paint_spinner(painter, rect, icon_color, time),
@@ -412,6 +447,9 @@ fn play_pause_button(
         PlaybackStatus::Playing => s.pause,
         _ => s.play,
     };
+    if enabled {
+        crate::ui::controls::focus_ring(ui, &response, rect.shrink(3.0), 20);
+    }
     response.on_hover_text(tip)
 }
 
@@ -438,10 +476,10 @@ fn right_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         }
 
         ui.spacing_mut().slider_width = 72.0;
-        let mut vol = volume.min(100) as u32;
-        let response = ui.add(egui::Slider::new(&mut vol, 0..=100).show_value(false));
+        let mut vol = volume.min(100) as f64;
+        let response = crate::ui::controls::slider(ui, &mut vol, 0.0..=100.0, true);
         if response.changed() {
-            app.set_volume(vol.min(100) as u8);
+            app.set_volume(vol.round().clamp(0.0, 100.0) as u8);
             if !response.dragged() {
                 app.persist_prefs();
             }
@@ -459,17 +497,14 @@ fn right_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
 
         if let Some(stream) = &quality {
             let text = quality_badge_text(stream, s);
-            egui::Frame::new()
-                .fill(theme::SURFACE)
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(7, 3))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(text)
-                            .font(theme::semibold(10.5))
-                            .color(theme::ACCENT),
-                    );
-                });
+            crate::ui::widgets::badge_pill(
+                ui,
+                &text,
+                theme::SURFACE,
+                Stroke::new(1.0, theme::BORDER_STRONG),
+                theme::ACCENT,
+                theme::semibold(10.5),
+            );
         }
     });
 }
@@ -493,15 +528,45 @@ fn icon_button(
     };
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), sense);
     let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let painter = ui.painter();
-    if hovered {
-        painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), theme::SURFACE);
+    let pill = rect.shrink(1.0);
+    if active && enabled {
+        painter.rect_filled(
+            pill,
+            CornerRadius::same(theme::RADIUS_SM),
+            theme::ACCENT_SOFT,
+        );
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(theme::RADIUS_SM),
+            Stroke::new(1.0, theme::accent_outline()),
+            egui::StrokeKind::Inside,
+        );
+    } else if pressed {
+        painter.rect_filled(
+            pill,
+            CornerRadius::same(theme::RADIUS_SM),
+            theme::ACTIVE_FILL,
+        );
+    } else if hovered {
+        painter.rect_filled(
+            pill,
+            CornerRadius::same(theme::RADIUS_SM),
+            theme::SURFACE_HOVER,
+        );
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(theme::RADIUS_SM),
+            Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
+        );
     }
     let color = if !enabled {
-        theme::TEXT_SECONDARY.gamma_multiply(0.45)
+        theme::TEXT_MUTED.gamma_multiply(0.65)
     } else if active {
         theme::ACCENT
     } else if hovered {
@@ -510,6 +575,9 @@ fn icon_button(
         theme::TEXT_SECONDARY
     };
     paint(painter, rect, color);
+    if enabled {
+        crate::ui::controls::focus_ring(ui, &response, rect, theme::RADIUS_SM);
+    }
     response.on_hover_text(tooltip)
 }
 

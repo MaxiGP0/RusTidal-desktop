@@ -6,11 +6,12 @@
 //! playlist and add the track in one step. Every visible label comes from
 //! [`crate::i18n::strings`].
 
-use eframe::egui::{self, CornerRadius, RichText, Stroke};
+use eframe::egui::{self, CornerRadius, Margin, RichText};
 
 use crate::app::{App, LibraryTab};
 use crate::i18n::{self, Strings};
-use crate::ui::theme;
+use crate::ui::controls::{self, ButtonVariant};
+use crate::ui::{theme, widgets};
 
 /// Consumes `pending_add_to_playlist` and renders the picker modal when open.
 pub fn show(ctx: &egui::Context, app: &mut App) {
@@ -23,70 +24,57 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
     app.ensure_membership_loaded(LibraryTab::Playlists);
     let s = i18n::strings(app.lang);
     let mut close_requested = false;
-    let modal = egui::Modal::new(egui::Id::unique("playlist_picker_modal")).show(ctx, |ui| {
-        ui.set_width(420.0);
-        ui.label(
-            RichText::new(s.picker_title)
-                .font(theme::semibold(18.0))
-                .color(theme::TEXT),
-        );
-        ui.add_space(10.0);
-        picker_body(ui, app, s);
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(s.picker_new_playlist)
-                .font(theme::regular(12.5))
-                .color(theme::TEXT_SECONDARY),
-        );
-        let busy = app.playlist_picker.busy;
-        let response = ui.add_enabled(
-            !busy,
-            egui::TextEdit::singleline(&mut app.playlist_picker.new_name)
-                .hint_text(s.playlist_name)
-                .desired_width(f32::INFINITY),
-        );
-        let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let valid = !busy && !app.playlist_picker.new_name.trim().is_empty();
-            let text = RichText::new(s.picker_create_add)
-                .font(theme::semibold(13.5))
-                .color(if valid {
-                    theme::BG
-                } else {
-                    theme::TEXT_SECONDARY
-                });
-            let create = ui.add_enabled(
-                valid,
-                egui::Button::new(text)
-                    .fill(if valid { theme::ACCENT } else { theme::SURFACE })
-                    .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+    let modal = egui::Modal::new(egui::Id::unique("playlist_picker_modal"))
+        .frame(widgets::modal_frame())
+        .backdrop_color(theme::SCRIM)
+        .show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(
+                RichText::new(s.picker_title)
+                    .font(theme::semibold(19.0))
+                    .color(theme::TEXT),
             );
-            if create.clicked() || (enter && valid) {
-                let name = app.playlist_picker.new_name.clone();
-                if let Some(track_id) = app.playlist_picker.track_id {
-                    // Closes the picker on request; the add outcome arrives
-                    // as a toast once the new playlist is created.
-                    app.create_playlist(name, Some(track_id));
+            ui.add_space(10.0);
+            picker_body(ui, app, s);
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(s.picker_new_playlist)
+                    .font(theme::regular(12.5))
+                    .color(theme::TEXT_SECONDARY),
+            );
+            let busy = app.playlist_picker.busy;
+            ui.add_space(4.0);
+            let response = ui.add_enabled(
+                !busy,
+                egui::TextEdit::singleline(&mut app.playlist_picker.new_name)
+                    .hint_text(s.playlist_name)
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 7)),
+            );
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let valid = !busy && !app.playlist_picker.new_name.trim().is_empty();
+                if controls::button(ui, s.picker_create_add, ButtonVariant::Primary, valid)
+                    .clicked()
+                    || (enter && valid)
+                {
+                    let name = app.playlist_picker.new_name.clone();
+                    if let Some(track_id) = app.playlist_picker.track_id {
+                        // Closes the picker on request; the add outcome arrives
+                        // as a toast once the new playlist is created.
+                        app.create_playlist(name, Some(track_id));
+                    }
                 }
-            }
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(s.common_cancel)
-                            .font(theme::regular(13.5))
-                            .color(theme::TEXT),
-                    )
-                    .fill(theme::SURFACE_ELEVATED),
-                )
-                .clicked()
-            {
-                close_requested = true;
-            }
+                if controls::button(ui, s.common_cancel, ButtonVariant::Secondary, true).clicked() {
+                    close_requested = true;
+                }
+            });
         });
-    });
     if modal.should_close() {
         close_requested = true;
     }
@@ -171,11 +159,14 @@ fn picker_body(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                         .font(theme::regular(13.5))
                         .color(theme::TEXT),
                 )
-                .fill(theme::SURFACE_ELEVATED)
-                .stroke(Stroke::new(1.0, theme::SURFACE_ELEVATED))
                 .corner_radius(CornerRadius::same(theme::RADIUS_SM))
                 .min_size(egui::vec2(ui.available_width(), 34.0));
-                let response = ui.add_enabled(!app.playlist_picker.busy, button);
+                let enabled = !app.playlist_picker.busy;
+                let response = ui.add_enabled(enabled, button);
+                if enabled {
+                    controls::pointer_on_hover(ui, &response);
+                    controls::focus_ring(ui, &response, response.rect, theme::RADIUS_SM);
+                }
                 if response.clicked()
                     && let Some(track_id) = app.playlist_picker.track_id
                 {
@@ -187,21 +178,8 @@ fn picker_body(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
 }
 
 fn picker_error(ui: &mut egui::Ui, app: &mut App, message: &str, s: &'static Strings) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(message)
-                .font(theme::regular(13.0))
-                .color(theme::ERROR),
-        );
-        let retry = egui::Button::new(
-            RichText::new(s.common_retry)
-                .font(theme::regular(12.5))
-                .color(theme::TEXT),
-        )
-        .fill(theme::SURFACE);
-        if ui.add(retry).clicked() {
-            app.retry_library_tab(LibraryTab::Playlists);
-        }
+    widgets::error_banner(ui, message, s.common_retry, || {
+        app.retry_library_tab(LibraryTab::Playlists);
     });
 }
 
