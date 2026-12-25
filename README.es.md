@@ -20,7 +20,7 @@ Cliente de escritorio nativo para **TIDAL**, escrito en Rust con **egui/eframe**
 
 ## Instalación y compilación
 
-Los scripts auxiliares de PowerShell, el empaquetador `dist` de 12 archivos, el armado del instalador y el workflow de release son sólo para Windows; en Linux y macOS compilá directamente con Cargo.
+Los scripts auxiliares de PowerShell, el empaquetador `dist` de 12 archivos y el armado del instalador de Windows son sólo para Windows; el workflow de release corre en `windows-latest` (instalador y manifiesto firmado) y `ubuntu-latest` (tarball de Linux). En macOS compilá directamente con Cargo (todavía sin asset precompilado).
 
 ### Instalador de Windows y releases
 
@@ -91,8 +91,10 @@ target/release/tidal-desktop
 GitHub Releases también publica `RusTidal-<versión>-linux-x86_64.tar.gz` con un checksum `.sha256` (compilado en `ubuntu-latest`). El archivo contiene `tidal-desktop`, `README.md`, `README.es.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` y un `THIRD_PARTY_LICENSES.txt` generado para `x86_64-unknown-linux-gnu` al empaquetar. `mpv` 0.41+ **no** se empaqueta en Linux: instalalo con el gestor de paquetes (ver Requisitos arriba), luego extraé y ejecutá:
 
 ```bash
-tar -xzf RusTidal-<versión>-linux-x86_64.tar.gz
-./RusTidal-<versión>-linux-x86_64/tidal-desktop
+# Usá la versión que descargaste (0.2.0 para esta release):
+sha256sum -c RusTidal-0.2.0-linux-x86_64.tar.gz.sha256
+tar -xzf RusTidal-0.2.0-linux-x86_64.tar.gz
+./RusTidal-0.2.0-linux-x86_64/tidal-desktop
 ```
 
 Las builds de Linux consultan el manifiesto firmado de actualizaciones pero no se autoinstalan: cuando hay una versión nueva ofrecen **Abrir página de versiones**.

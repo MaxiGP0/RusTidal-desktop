@@ -6,7 +6,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -314,11 +314,16 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # All platform assets must be ready before publishing so the release and the
+  # updater's latest.json are never partial. If a producer fails, rerun that job;
+  # its verified artifacts remain available for 3 days, then this job publishes.
   publish:
     name: Publish GitHub release
     needs: [windows-release, linux-release]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
 
     steps:
       - name: Download Windows release assets

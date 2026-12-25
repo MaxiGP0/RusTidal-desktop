@@ -20,7 +20,7 @@ English | [Español](README.es.md)
 
 ## Installation and build
 
-The PowerShell helper scripts, the 12-file `dist` packager, the installer build and the release workflow are Windows-only; on Linux and macOS build directly with Cargo.
+The PowerShell helper scripts, the 12-file `dist` packager and the Windows installer build are Windows-only; the release workflow runs on `windows-latest` (installer and signed manifest) and `ubuntu-latest` (Linux tarball). On macOS build directly with Cargo (no prebuilt release asset yet).
 
 ### Windows installer and releases
 
@@ -91,8 +91,10 @@ target/release/tidal-desktop
 GitHub Releases also publish `RusTidal-<version>-linux-x86_64.tar.gz` with a `.sha256` checksum (built on `ubuntu-latest`). The archive contains `tidal-desktop`, `README.md`, `README.es.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` and a `THIRD_PARTY_LICENSES.txt` generated for `x86_64-unknown-linux-gnu` at packaging time. `mpv` 0.41+ is **not** bundled on Linux: install it with your package manager (see Requirements above), then extract and run:
 
 ```bash
-tar -xzf RusTidal-<version>-linux-x86_64.tar.gz
-./RusTidal-<version>-linux-x86_64/tidal-desktop
+# Use the version you downloaded (0.2.0 for this release):
+sha256sum -c RusTidal-0.2.0-linux-x86_64.tar.gz.sha256
+tar -xzf RusTidal-0.2.0-linux-x86_64.tar.gz
+./RusTidal-0.2.0-linux-x86_64/tidal-desktop
 ```
 
 Linux builds check the signed update manifest but do not self-install: when a newer version is available they offer **Open releases page**.

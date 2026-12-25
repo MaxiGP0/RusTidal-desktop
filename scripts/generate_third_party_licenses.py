@@ -439,6 +439,21 @@ def build_document(repo: Path, target: str = TARGET) -> tuple[str, dict]:
     return document, stats
 
 
+def shell_arg(value: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_./:@%+=,-]+", value):
+        return value
+    return '"' + value.replace('"', '\\"') + '"'
+
+
+def regeneration_command(target: str, output: str) -> str:
+    parts = ["python", "scripts/generate_third_party_licenses.py"]
+    if target != TARGET:
+        parts.extend(["--target", target])
+    if output != OUTPUT_NAME:
+        parts.extend(["--output", output])
+    return " ".join(shell_arg(part) for part in parts)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -461,6 +476,7 @@ def main(argv: list[str]) -> int:
     output_path = Path(args.output)
     if not output_path.is_absolute():
         output_path = repo / output_path
+    recovery = regeneration_command(args.target, args.output)
     document, stats = build_document(repo, args.target)
     print(
         f"Packages: {stats['packages']}; unique license texts: {stats['texts']}; "
@@ -469,12 +485,12 @@ def main(argv: list[str]) -> int:
     )
     if args.check:
         if not output_path.is_file():
-            print(f"{output_path} is missing", file=sys.stderr)
+            print(f"{output_path} is missing; run {recovery}", file=sys.stderr)
             return 1
         current = output_path.read_text(encoding="utf-8")
         if current != document:
             print(
-                f"{output_path} is out of date; run scripts/generate_third_party_licenses.py",
+                f"{output_path} is out of date; run {recovery}",
                 file=sys.stderr,
             )
             return 1
