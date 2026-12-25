@@ -3,7 +3,7 @@
 //! Every visible label comes from [`crate::i18n::strings`]; this module never
 //! hardcodes user-facing copy.
 
-use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke};
+use eframe::egui::{self, Align, Layout, RichText};
 
 use crate::api::PlaylistKind;
 use crate::app::{App, LibraryTab, View};
@@ -29,17 +29,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let mut tab = app.library.tab;
 
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(s.nav_library)
-                    .font(theme::semibold(26.0))
-                    .color(theme::TEXT),
-            );
-            let (underline, _) =
-                ui.allocate_exact_size(egui::vec2(44.0, 3.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(underline, CornerRadius::same(2), theme::ACCENT);
-        });
+        widgets::page_title(ui, s.nav_library);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             sort_combo(ui, app, tab, s);
             ui.add_space(6.0);
@@ -50,12 +40,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             );
         });
     });
-    ui.add_space(14.0);
+    ui.add_space(16.0);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         for candidate in LibraryTab::ALL {
-            if tab_button(ui, tab_label(candidate, s), candidate == tab).clicked() {
+            if crate::ui::controls::tab_button(ui, tab_label(candidate, s), candidate == tab)
+                .clicked()
+            {
                 app.open_library_tab(candidate);
             }
         }
@@ -100,33 +92,6 @@ fn tab_label(tab: LibraryTab, s: &'static Strings) -> &'static str {
     }
 }
 
-fn tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let text = RichText::new(label)
-        .font(if selected {
-            theme::semibold(13.5)
-        } else {
-            theme::regular(13.5)
-        })
-        .color(if selected {
-            theme::BG
-        } else {
-            theme::TEXT_SECONDARY
-        });
-    let button = egui::Button::new(text)
-        .fill(if selected {
-            theme::ACCENT
-        } else {
-            theme::SURFACE
-        })
-        .stroke(if selected {
-            Stroke::NONE
-        } else {
-            Stroke::new(1.0, theme::SURFACE_ELEVATED)
-        })
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-    ui.add(button)
-}
-
 /// Available sort keys for `tab` (By artist only applies to Tracks/Albums).
 fn sort_options(tab: LibraryTab) -> &'static [SortKey] {
     match tab {
@@ -158,8 +123,12 @@ fn effective_sort(tab: LibraryTab, key: SortKey) -> SortKey {
 fn sort_combo(ui: &mut egui::Ui, app: &mut App, tab: LibraryTab, s: &'static Strings) {
     let current = effective_sort(tab, app.library_sort(tab));
     egui::ComboBox::from_id_salt(("library_sort", tab))
-        .selected_text(sort_label(current, s))
-        .width(140.0)
+        .selected_text(
+            RichText::new(sort_label(current, s))
+                .font(theme::regular(13.5))
+                .color(theme::TEXT),
+        )
+        .width(150.0)
         .show_ui(ui, |ui| {
             for key in sort_options(tab).iter().copied() {
                 if ui
@@ -174,16 +143,7 @@ fn sort_combo(ui: &mut egui::Ui, app: &mut App, tab: LibraryTab, s: &'static Str
 }
 
 fn loading_state(ui: &mut egui::Ui, s: &'static Strings) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(48.0);
-        ui.spinner();
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(s.common_loading)
-                .font(theme::regular(13.5))
-                .color(theme::TEXT_SECONDARY),
-        );
-    });
+    widgets::loading_state(ui, s.common_loading);
 }
 
 fn error_state(
@@ -193,24 +153,8 @@ fn error_state(
     tab: LibraryTab,
     s: &'static Strings,
 ) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(48.0);
-        ui.label(
-            RichText::new(message)
-                .font(theme::regular(14.0))
-                .color(theme::ERROR),
-        );
-        ui.add_space(10.0);
-        let button = egui::Button::new(
-            RichText::new(s.common_retry)
-                .font(theme::semibold(13.5))
-                .color(theme::TEXT),
-        )
-        .fill(theme::SURFACE_ELEVATED)
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-        if ui.add(button).clicked() {
-            app.retry_library_tab(tab);
-        }
+    widgets::error_state(ui, message, s.common_retry, || {
+        app.retry_library_tab(tab);
     });
 }
 
@@ -221,43 +165,14 @@ fn inline_error(
     tab: LibraryTab,
     s: &'static Strings,
 ) {
-    egui::Frame::new()
-        .fill(theme::SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, theme::ERROR))
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(message)
-                        .font(theme::regular(13.0))
-                        .color(theme::ERROR),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = egui::Button::new(
-                        RichText::new(s.common_retry)
-                            .font(theme::regular(13.0))
-                            .color(theme::TEXT),
-                    )
-                    .fill(theme::SURFACE);
-                    if ui.add(button).clicked() {
-                        app.retry_library_tab(tab);
-                    }
-                });
-            });
-        });
+    widgets::error_banner(ui, message, s.common_retry, || {
+        app.retry_library_tab(tab);
+    });
     ui.add_space(10.0);
 }
 
 fn empty_state(ui: &mut egui::Ui, s: &'static Strings) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(48.0);
-        ui.label(
-            RichText::new(s.empty_library)
-                .font(theme::regular(14.0))
-                .color(theme::TEXT_SECONDARY),
-        );
-    });
+    widgets::empty_state(ui, widgets::EmptyIcon::Music, s.empty_library);
 }
 
 fn tracks_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {

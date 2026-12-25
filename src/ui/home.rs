@@ -14,11 +14,11 @@ use crate::ui::theme;
 use crate::ui::widgets;
 
 const HOME_COVER_PX: f32 = 160.0;
-const CARD_PADDING: f32 = 8.0;
+const CARD_PADDING: f32 = 10.0;
 const CARD_WIDTH: f32 = HOME_COVER_PX + CARD_PADDING * 2.0;
 const CARD_TEXT_GAP: f32 = 6.0;
 const CARD_HEIGHT: f32 = CARD_PADDING * 2.0 + HOME_COVER_PX + CARD_TEXT_GAP * 2.0 + 42.0;
-const CARD_GAP: f32 = 12.0;
+const CARD_GAP: f32 = 14.0;
 
 /// Stable egui id of a mix card widget (also used by UI tests to focus it).
 pub(crate) fn mix_card_id(section: HomeSection, uuid: &str) -> egui::Id {
@@ -32,7 +32,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     // re-requested every frame.
     app.ensure_home_loaded();
     let s = i18n::strings(app.lang);
-    header(ui, s);
+    widgets::page_title(ui, s.home_greeting);
     ui.add_space(18.0);
     egui::ScrollArea::vertical()
         .id_salt("home_sections")
@@ -42,18 +42,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 home_section(ui, app, section, s);
             }
         });
-}
-
-fn header(ui: &mut egui::Ui, s: &'static Strings) {
-    ui.label(
-        RichText::new(s.home_greeting)
-            .font(theme::semibold(26.0))
-            .color(theme::TEXT),
-    );
-    ui.add_space(2.0);
-    let (underline, _) = ui.allocate_exact_size(egui::vec2(44.0, 3.0), Sense::hover());
-    ui.painter()
-        .rect_filled(underline, CornerRadius::same(2), theme::ACCENT);
 }
 
 fn section_title(section: HomeSection, s: &'static Strings) -> &'static str {
@@ -84,15 +72,15 @@ fn home_section(ui: &mut egui::Ui, app: &mut App, section: HomeSection, s: &'sta
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(section_title(section, s))
-                .font(theme::semibold(18.0))
+                .font(theme::semibold(19.0))
                 .color(theme::TEXT),
         );
         if state.loading && state.is_loaded() {
             ui.add_space(4.0);
-            ui.spinner();
+            ui.add(egui::Spinner::new().size(16.0).color(theme::ACCENT));
         }
     });
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
     if state.loading && !state.is_loaded() {
         loading_state(ui, s);
@@ -180,23 +168,27 @@ fn mix_card(
     }
     let focused = response.has_focus();
     let painter = ui.painter();
-    painter.rect_filled(
+    let radius = CornerRadius::same(theme::RADIUS_XL);
+    let fill = if response.is_pointer_button_down_on() {
+        theme::ACTIVE_FILL
+    } else if hovered || focused {
+        theme::SURFACE_ELEVATED
+    } else {
+        theme::SURFACE
+    };
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(
         rect,
-        CornerRadius::same(theme::RADIUS_LG),
-        if hovered || focused {
-            theme::SURFACE_ELEVATED
+        radius,
+        if focused {
+            Stroke::new(1.5, theme::ACCENT)
+        } else if hovered {
+            Stroke::new(1.0, theme::accent_outline())
         } else {
-            theme::SURFACE
+            Stroke::new(1.0, theme::BORDER)
         },
+        egui::StrokeKind::Inside,
     );
-    if focused {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(theme::RADIUS_LG),
-            Stroke::new(1.0, theme::ACCENT),
-            egui::StrokeKind::Inside,
-        );
-    }
 
     let inner = rect.shrink(CARD_PADDING);
     let mut child = ui.new_child(
@@ -216,13 +208,13 @@ fn mix_card(
         playlist.cover.as_deref(),
         CoverSize::Thumb,
         HOME_COVER_PX,
-        f32::from(theme::RADIUS_MD),
+        f32::from(theme::RADIUS_LG),
     );
     child.add_sized(
         [HOME_COVER_PX, 18.0],
         egui::Label::new(
             RichText::new(&playlist.title)
-                .font(theme::semibold(13.5))
+                .font(theme::semibold(14.0))
                 .color(theme::TEXT),
         )
         .truncate()
@@ -233,7 +225,7 @@ fn mix_card(
             [HOME_COVER_PX, 16.0],
             egui::Label::new(
                 RichText::new(subtitle)
-                    .font(theme::regular(12.0))
+                    .font(theme::regular(12.5))
                     .color(theme::TEXT_SECONDARY),
             )
             .truncate()
@@ -251,32 +243,55 @@ fn mix_card(
 
 fn loading_state(ui: &mut egui::Ui, s: &'static Strings) {
     ui.horizontal(|ui| {
-        ui.spinner();
+        ui.add(egui::Spinner::new().size(16.0).color(theme::ACCENT));
         ui.label(
             RichText::new(s.common_loading)
                 .font(theme::regular(13.5))
                 .color(theme::TEXT_SECONDARY),
         );
     });
-}
-
-fn retry_button(
-    ui: &mut egui::Ui,
-    label: &'static str,
-    fill: egui::Color32,
-    semibold: bool,
-) -> bool {
-    let font = if semibold {
-        theme::semibold(13.5)
-    } else {
-        theme::regular(13.0)
-    };
-    ui.add(
-        egui::Button::new(RichText::new(label).font(font).color(theme::TEXT))
-            .fill(fill)
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
-    )
-    .clicked()
+    ui.add_space(8.0);
+    let available = ui.available_width();
+    let count = (((available + CARD_GAP) / (CARD_WIDTH + CARD_GAP)).floor() as usize).clamp(1, 4);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = CARD_GAP;
+        for _ in 0..count {
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(CARD_WIDTH, CARD_HEIGHT), Sense::hover());
+            let painter = ui.painter();
+            let radius = CornerRadius::same(theme::RADIUS_XL);
+            painter.rect_filled(rect, radius, theme::SURFACE);
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, theme::BORDER),
+                egui::StrokeKind::Inside,
+            );
+            let inner = rect.shrink(CARD_PADDING);
+            let cover = egui::Rect::from_min_size(inner.min, Vec2::splat(HOME_COVER_PX));
+            painter.rect_filled(
+                cover,
+                CornerRadius::same(theme::RADIUS_LG),
+                theme::skeleton(),
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(inner.left(), cover.bottom() + CARD_TEXT_GAP + 3.0),
+                    Vec2::new(110.0, 10.0),
+                ),
+                CornerRadius::same(5),
+                theme::skeleton(),
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(inner.left(), cover.bottom() + CARD_TEXT_GAP + 22.0),
+                    Vec2::new(70.0, 8.0),
+                ),
+                CornerRadius::same(4),
+                theme::skeleton(),
+            );
+        }
+    });
 }
 
 /// Error shown in place of a section that has never loaded (`data == None`).
@@ -287,15 +302,8 @@ fn error_state(
     section: HomeSection,
     s: &'static Strings,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(message)
-                .font(theme::regular(13.5))
-                .color(theme::ERROR),
-        );
-        if retry_button(ui, s.common_retry, theme::SURFACE_ELEVATED, true) {
-            app.reload_home_section(section);
-        }
+    widgets::error_banner(ui, message, s.common_retry, || {
+        app.reload_home_section(section);
     });
 }
 
@@ -307,23 +315,9 @@ fn inline_error(
     section: HomeSection,
     s: &'static Strings,
 ) {
-    egui::Frame::new()
-        .fill(theme::SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, theme::ERROR))
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(message)
-                        .font(theme::regular(13.0))
-                        .color(theme::ERROR),
-                );
-                if retry_button(ui, s.common_retry, theme::SURFACE, false) {
-                    app.reload_home_section(section);
-                }
-            });
-        });
+    widgets::error_banner(ui, message, s.common_retry, || {
+        app.reload_home_section(section);
+    });
 }
 
 #[cfg(test)]

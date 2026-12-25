@@ -52,7 +52,7 @@ cargo build --release
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 # 5) Opcional: armar el instalador por usuario desde dist\tidal-desktop (requiere Inno Setup 6.3+).
-powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 0.2.0
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 0.3.0
 ```
 
 `scripts\build-installer.ps1 -Version X.Y.Z` necesita el `dist\tidal-desktop` de 12 archivos del paso 4 e Inno Setup 6.3+; genera `dist\RusTidal-Setup-X.Y.Z.exe`.
@@ -91,10 +91,10 @@ target/release/tidal-desktop
 GitHub Releases también publica `RusTidal-<versión>-linux-x86_64.tar.gz` con un checksum `.sha256` (compilado en `ubuntu-latest`). El archivo contiene `tidal-desktop`, `README.md`, `README.es.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` y un `THIRD_PARTY_LICENSES.txt` generado para `x86_64-unknown-linux-gnu` al empaquetar. `mpv` 0.41+ **no** se empaqueta en Linux: instalalo con el gestor de paquetes (ver Requisitos arriba), luego extraé y ejecutá:
 
 ```bash
-# Usá la versión que descargaste (0.2.0 para esta release):
-sha256sum -c RusTidal-0.2.0-linux-x86_64.tar.gz.sha256
-tar -xzf RusTidal-0.2.0-linux-x86_64.tar.gz
-./RusTidal-0.2.0-linux-x86_64/tidal-desktop
+# Usá la versión que descargaste (0.3.0 para esta release):
+sha256sum -c RusTidal-0.3.0-linux-x86_64.tar.gz.sha256
+tar -xzf RusTidal-0.3.0-linux-x86_64.tar.gz
+./RusTidal-0.3.0-linux-x86_64/tidal-desktop
 ```
 
 Las builds de Linux consultan el manifiesto firmado de actualizaciones pero no se autoinstalan: cuando hay una versión nueva ofrecen **Abrir página de versiones**.

@@ -11,6 +11,7 @@ use crate::app::App;
 use crate::covers::CoverSize;
 use crate::i18n::Strings;
 use crate::queue::QueueTrack;
+use crate::ui::controls::{self, ButtonVariant};
 use crate::ui::{now_playing, theme, widgets};
 
 const ROW_HEIGHT: f32 = 44.0;
@@ -94,20 +95,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             ui.horizontal(|ui| {
                 widgets::section_header(ui, s.queue_up_next);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let color = if clear_upcoming_enabled {
-                        theme::TEXT
-                    } else {
-                        theme::TEXT_SECONDARY.gamma_multiply(0.55)
-                    };
-                    let button = egui::Button::new(
-                        RichText::new(s.queue_clear_upcoming)
-                            .font(theme::regular(12.0))
-                            .color(color),
+                    if controls::small_button(
+                        ui,
+                        s.queue_clear_upcoming,
+                        ButtonVariant::Secondary,
+                        clear_upcoming_enabled,
                     )
-                    .fill(theme::SURFACE_ELEVATED)
-                    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                    .stroke(Stroke::NONE);
-                    if ui.add_enabled(clear_upcoming_enabled, button).clicked() {
+                    .clicked()
+                    {
                         app.queue_clear_upcoming();
                     }
                 });
@@ -150,7 +145,11 @@ fn track_text(ui: &mut egui::Ui, track: &QueueTrack, width: f32, highlighted: bo
                 egui::Label::new(
                     RichText::new(&track.title)
                         .font(theme::semibold(13.0))
-                        .color(theme::TEXT),
+                        .color(if highlighted {
+                            theme::ACCENT
+                        } else {
+                            theme::TEXT
+                        }),
                 )
                 .truncate(),
             );
@@ -183,9 +182,9 @@ fn current_row(
 ) {
     egui::Frame::new()
         .fill(theme::SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.45)))
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-        .inner_margin(Margin::symmetric(8, 6))
+        .stroke(Stroke::new(1.0, theme::accent_outline()))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -230,10 +229,17 @@ fn upcoming_row(
         Rect::from_min_max(Pos2::new(inner.max.x - controls_w, inner.min.y), inner.max);
     let row_id = ui.scope_id().with(("queue_upcoming_row", order_pos));
     if ui.rect_contains_pointer(left_rect) {
+        let pill = rect.shrink2(Vec2::new(0.0, 2.0));
         ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(theme::RADIUS_SM),
+            pill,
+            CornerRadius::same(theme::RADIUS_MD),
             theme::SURFACE_ELEVATED,
+        );
+        ui.painter().rect_stroke(
+            pill,
+            CornerRadius::same(theme::RADIUS_MD),
+            Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
         );
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -282,21 +288,19 @@ fn upcoming_row(
     // wins pointer clicks on the title/cover area, while remaining disjoint
     // from the controls rect on the right.
     let row = ui.interact(left_rect, row_id, Sense::click());
-    if row.clicked() && !acted {
+    crate::ui::controls::pointer_on_hover(ui, &row);
+    crate::ui::controls::focus_ring(ui, &row, left_rect, theme::RADIUS_MD);
+    let keyboard_activate = row.has_focus()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+        });
+    if (row.clicked() || keyboard_activate) && !acted {
         app.queue_jump(order_pos);
     }
 }
 
 fn control_button(ui: &mut egui::Ui, glyph: &str, tooltip: &str, enabled: bool) -> egui::Response {
-    let color = if enabled {
-        theme::TEXT_SECONDARY
-    } else {
-        theme::TEXT_SECONDARY.gamma_multiply(0.38)
-    };
-    let button = egui::Button::new(RichText::new(glyph).font(theme::regular(13.0)).color(color))
-        .frame(false)
-        .min_size(Vec2::splat(CTRL_SIZE));
-    ui.add_enabled(enabled, button).on_hover_text(tooltip)
+    controls::icon_glyph_button(ui, glyph, CTRL_SIZE, enabled).on_hover_text(tooltip)
 }
 
 #[cfg(test)]

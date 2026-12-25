@@ -5,13 +5,14 @@
 //! Every visible label comes from [`crate::i18n::strings`]; this module never
 //! hardcodes user-facing copy.
 
-use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Stroke};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Vec2};
 
 use crate::app::{App, UpdaterStatus};
 use crate::config::QualityPref;
 use crate::i18n::{self, LanguagePref, Strings};
+use crate::ui::controls::{self, ButtonVariant};
 use crate::ui::downloads::format_bytes;
-use crate::ui::theme;
+use crate::ui::{theme, widgets};
 
 /// Localized label of a preferred-quality option.
 pub fn quality_label(pref: QualityPref, s: &Strings) -> &'static str {
@@ -39,12 +40,13 @@ pub fn cache_size_text(bytes: u64, s: &Strings) -> String {
 /// in and signed out.
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let s = i18n::strings(app.lang);
-    header(ui, s);
-    ui.add_space(14.0);
+    widgets::page_title(ui, s.settings_title);
+    ui.add_space(16.0);
     egui::ScrollArea::vertical()
         .id_salt("settings_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(780.0));
             account_section(ui, app, s);
             playback_section(ui, app, s);
             downloads_section(ui, app, s);
@@ -55,34 +57,27 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         });
 }
 
-fn header(ui: &mut egui::Ui, s: &'static Strings) {
-    ui.label(
-        RichText::new(s.settings_title)
-            .font(theme::semibold(26.0))
-            .color(theme::TEXT),
-    );
-    let (underline, _) = ui.allocate_exact_size(egui::vec2(44.0, 3.0), Sense::hover());
-    ui.painter()
-        .rect_filled(underline, CornerRadius::same(2), theme::ACCENT);
-}
-
 fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     let width = ui.available_width();
-    egui::Frame::new()
-        .fill(theme::SURFACE)
-        .corner_radius(CornerRadius::same(theme::RADIUS_LG))
-        .inner_margin(Margin::same(16))
+    widgets::card_frame()
+        .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            ui.set_width((width - 32.0).max(120.0));
-            ui.label(
-                RichText::new(title)
-                    .font(theme::semibold(16.0))
-                    .color(theme::TEXT),
-            );
-            ui.add_space(8.0);
+            ui.set_width((width - 36.0).max(120.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (marker, _) = ui.allocate_exact_size(Vec2::new(3.0, 16.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(marker, CornerRadius::same(2), theme::ACCENT);
+                ui.label(
+                    RichText::new(title)
+                        .font(theme::semibold(16.0))
+                        .color(theme::TEXT),
+                );
+            });
+            ui.add_space(10.0);
             add(ui);
         });
-    ui.add_space(12.0);
+    ui.add_space(14.0);
 }
 
 fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
@@ -112,16 +107,6 @@ fn note(ui: &mut egui::Ui, text: &str) {
     );
 }
 
-fn secondary_button(text: &str, color: egui::Color32) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(text.to_owned())
-            .font(theme::regular(13.5))
-            .color(color),
-    )
-    .fill(theme::SURFACE_ELEVATED)
-    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-}
-
 fn account_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     section(ui, s.settings_account, |ui| {
         if app.signed_in() {
@@ -143,9 +128,7 @@ fn account_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             ui.add_space(6.0);
             note(ui, s.settings_plan_note);
             ui.add_space(10.0);
-            let button =
-                secondary_button(s.sign_out, theme::ERROR).stroke(Stroke::new(1.0, theme::ERROR));
-            if ui.add(button).clicked() {
+            if controls::button(ui, s.sign_out, ButtonVariant::Danger, true).clicked() {
                 app.settings.confirm_sign_out = true;
             }
         } else {
@@ -164,12 +147,14 @@ fn playback_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         ui.add_space(4.0);
         let mut selected = app.config.prefs.quality_pref;
         let before = selected;
-        ui.radio_value(
+        controls::radio_value(
+            ui,
             &mut selected,
             QualityPref::LosslessPreferred,
             quality_label(QualityPref::LosslessPreferred, s),
         );
-        ui.radio_value(
+        controls::radio_value(
+            ui,
             &mut selected,
             QualityPref::High,
             quality_label(QualityPref::High, s),
@@ -215,12 +200,12 @@ fn downloads_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             )
             .truncate(),
         );
-        ui.add_space(6.0);
-        let change = secondary_button(s.settings_change_folder, theme::TEXT);
-        if ui.add(change).clicked() {
+        ui.add_space(8.0);
+        if controls::button(ui, s.settings_change_folder, ButtonVariant::Secondary, true).clicked()
+        {
             crate::ui::downloads::pick_download_dir(app);
         }
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         note(ui, s.settings_folder_note);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -233,26 +218,14 @@ fn downloads_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             let current = app.config.prefs.concurrent_downloads.clamp(1, 4);
             for value in 1..=4u8 {
                 let selected = value == current;
-                let text = RichText::new(value.to_string())
-                    .font(if selected {
-                        theme::semibold(13.0)
-                    } else {
-                        theme::regular(13.0)
-                    })
-                    .color(if selected {
-                        theme::BG
-                    } else {
-                        theme::TEXT_SECONDARY
-                    });
-                let button = egui::Button::new(text)
-                    .fill(if selected {
-                        theme::ACCENT
-                    } else {
-                        theme::SURFACE_ELEVATED
-                    })
-                    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                    .min_size(egui::vec2(32.0, 28.0));
-                if ui.add(button).clicked() && !selected {
+                let variant = if selected {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                };
+                if controls::small_button(ui, &value.to_string(), variant, true).clicked()
+                    && !selected
+                {
                     app.set_concurrency(value);
                 }
             }
@@ -270,17 +243,20 @@ fn appearance_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         ui.add_space(4.0);
         let mut selected = app.config.prefs.language;
         let before = selected;
-        ui.radio_value(
+        controls::radio_value(
+            ui,
             &mut selected,
             LanguagePref::System,
             language_pref_label(LanguagePref::System, s),
         );
-        ui.radio_value(
+        controls::radio_value(
+            ui,
             &mut selected,
             LanguagePref::Es,
             language_pref_label(LanguagePref::Es, s),
         );
-        ui.radio_value(
+        controls::radio_value(
+            ui,
             &mut selected,
             LanguagePref::En,
             language_pref_label(LanguagePref::En, s),
@@ -303,8 +279,7 @@ fn storage_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                 .color(theme::TEXT),
         );
         ui.add_space(8.0);
-        let clear = secondary_button(s.clear_cache, theme::TEXT);
-        if ui.add(clear).clicked() {
+        if controls::button(ui, s.clear_cache, ButtonVariant::Secondary, true).clicked() {
             app.clear_cover_cache();
         }
     });
@@ -313,44 +288,37 @@ fn storage_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
 fn updates_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     section(ui, s.settings_updates, |ui| {
         let mut auto_update = app.config.prefs.auto_update;
-        if ui
-            .checkbox(&mut auto_update, s.settings_auto_update)
-            .changed()
-        {
+        if controls::checkbox(ui, &mut auto_update, s.settings_auto_update).changed() {
             app.set_auto_update(auto_update);
         }
         ui.add_space(4.0);
         note(ui, s.settings_updates_note);
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.label(
             RichText::new(app.updater_status(s))
                 .font(theme::regular(13.5))
                 .color(theme::TEXT),
         );
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let busy = app.updater.is_busy();
             let check_enabled =
                 !busy && (app.updater.handle.is_some() || app.updater.worker_config.is_some());
-            let check_color = if check_enabled {
-                theme::TEXT
-            } else {
-                theme::TEXT_SECONDARY
-            };
-            let check = secondary_button(s.updater_check, check_color);
-            if ui.add_enabled(check_enabled, check).clicked() {
+            if controls::button(ui, s.updater_check, ButtonVariant::Secondary, check_enabled)
+                .clicked()
+            {
                 app.check_for_updates(ui.ctx());
             }
             let available_url = match &app.updater.status {
                 UpdaterStatus::Available { releases_url, .. } => Some(releases_url.clone()),
                 _ => None,
             };
-            if let Some(url) = available_url {
-                let open = secondary_button(s.updater_open_releases, theme::TEXT);
-                if ui.add(open).clicked() {
-                    app.open_releases_page(&url);
-                }
+            if let Some(url) = available_url
+                && controls::button(ui, s.updater_open_releases, ButtonVariant::Secondary, true)
+                    .clicked()
+            {
+                app.open_releases_page(&url);
             }
             let manual_ready = matches!(
                 app.updater.status,
@@ -359,11 +327,11 @@ fn updates_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                     ..
                 }
             );
-            if manual_ready {
-                let restart = secondary_button(s.updater_restart_install, theme::TEXT);
-                if ui.add(restart).clicked() {
-                    app.restart_to_install_update(ui.ctx());
-                }
+            if manual_ready
+                && controls::button(ui, s.updater_restart_install, ButtonVariant::Primary, true)
+                    .clicked()
+            {
+                app.restart_to_install_update(ui.ctx());
             }
         });
     });
@@ -396,12 +364,14 @@ pub fn show_sign_out_confirm(ctx: &egui::Context, app: &mut App) {
     let s = i18n::strings(app.lang);
     let mut confirm = false;
     let mut cancel = false;
-    let modal =
-        egui::Modal::new(egui::Id::unique("settings_sign_out_confirm_modal")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("settings_sign_out_confirm_modal"))
+        .frame(widgets::modal_frame())
+        .backdrop_color(theme::SCRIM)
+        .show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label(
                 RichText::new(s.sign_out)
-                    .font(theme::semibold(18.0))
+                    .font(theme::semibold(19.0))
                     .color(theme::TEXT),
             );
             ui.add_space(8.0);
@@ -413,25 +383,15 @@ pub fn show_sign_out_confirm(ctx: &egui::Context, app: &mut App) {
                 )
                 .wrap(),
             );
-            ui.add_space(12.0);
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
-                let confirm_button = egui::Button::new(
-                    RichText::new(s.sign_out_confirm_yes)
-                        .font(theme::semibold(13.5))
-                        .color(theme::TEXT),
-                )
-                .fill(theme::ERROR)
-                .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-                if ui.add(confirm_button).clicked() {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if controls::button(ui, s.sign_out_confirm_yes, ButtonVariant::Danger, true)
+                    .clicked()
+                {
                     confirm = true;
                 }
-                let cancel_button = egui::Button::new(
-                    RichText::new(s.common_cancel)
-                        .font(theme::regular(13.5))
-                        .color(theme::TEXT),
-                )
-                .fill(theme::SURFACE_ELEVATED);
-                if ui.add(cancel_button).clicked() {
+                if controls::button(ui, s.common_cancel, ButtonVariant::Secondary, true).clicked() {
                     cancel = true;
                 }
             });

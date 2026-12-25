@@ -1,11 +1,12 @@
 //! Shared UI widgets reused across views (cover art, rows, badges, buttons).
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+    self, Align, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Sense,
+    Stroke, Vec2,
 };
 
 use crate::api::{Album, Artist, Playlist, Track};
-use crate::app::{App, LibraryTab};
+use crate::app::{App, LibraryTab, PlaybackStatus};
 use crate::covers::{
     CoverSize, cache_file_name, cover_bytes_uri_for_name, cover_header_valid, read_cached_cover,
 };
@@ -32,6 +33,38 @@ const TRACK_COVER_PX: f32 = 40.0;
 const MEDIA_ROW_HEIGHT: f32 = 64.0;
 const MEDIA_COVER_PX: f32 = 48.0;
 
+/// Compact rounded pill with fixed content-sized bounds.
+pub fn badge_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    fill: Color32,
+    stroke: Stroke,
+    text_color: Color32,
+    font: egui::FontId,
+) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, text_color);
+    let size = galley.size();
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(size.x + 14.0, size.y + 4.0), Sense::hover());
+    let radius = CornerRadius::same(6);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, fill);
+    if stroke.width > 0.0 {
+        painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+    }
+    painter.galley(
+        Pos2::new(
+            rect.center().x - size.x / 2.0,
+            rect.center().y - size.y / 2.0,
+        ),
+        galley,
+        text_color,
+    );
+    response
+}
+
 /// Localized `"MAX"` / `"HI-FI"` pill with a quality tooltip. `None` or blank
 /// badges render nothing.
 pub fn quality_badge(ui: &mut egui::Ui, badge: Option<&str>) {
@@ -39,29 +72,29 @@ pub fn quality_badge(ui: &mut egui::Ui, badge: Option<&str>) {
         return;
     };
     let strings = i18n::strings(current_language(ui));
-    let (fill, fg, tooltip) = if badge.eq_ignore_ascii_case("MAX") {
-        (theme::ACCENT, theme::BG, strings.quality_max_tooltip)
+    let (fill, fg, stroke, tooltip) = if badge.eq_ignore_ascii_case("MAX") {
+        (
+            theme::ACCENT,
+            theme::BG,
+            Stroke::NONE,
+            strings.quality_max_tooltip,
+        )
     } else {
         (
             theme::SURFACE_ELEVATED,
             theme::ACCENT,
+            Stroke::new(1.0, theme::BORDER_STRONG),
             strings.quality_hifi_tooltip,
         )
     };
-    let response = egui::Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(badge).font(theme::semibold(10.0)).color(fg));
-        })
-        .response;
+    let response = badge_pill(ui, badge, fill, stroke, fg, theme::semibold(9.5));
     response.on_hover_text(tooltip);
 }
 
 /// Paints a heart toggle button (`active` = filled accent heart). `on_click`
 /// runs once per click; the returned response carries the click state,
 /// pointing-hand cursor and localized tooltip.
+#[allow(dead_code)]
 pub fn heart_button(ui: &mut egui::Ui, active: bool, on_click: impl FnOnce()) -> egui::Response {
     heart_button_enabled(ui, active, true, on_click)
 }
@@ -82,32 +115,58 @@ pub fn heart_button_enabled(
     };
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
     let hovered = enabled && response.hovered();
-    if hovered {
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let bg_radius = CornerRadius::same(theme::RADIUS_SM);
+    if active && enabled {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), theme::SURFACE);
+            .rect_filled(rect, bg_radius, theme::ACCENT_SOFT);
+        ui.painter().rect_stroke(
+            rect,
+            bg_radius,
+            Stroke::new(1.0, theme::accent_outline()),
+            egui::StrokeKind::Inside,
+        );
+    } else if pressed {
+        ui.painter()
+            .rect_filled(rect, bg_radius, theme::ACTIVE_FILL);
+    } else if hovered {
+        ui.painter()
+            .rect_filled(rect, bg_radius, theme::SURFACE_HOVER);
+        ui.painter().rect_stroke(
+            rect,
+            bg_radius,
+            Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
+        );
     }
     let color = if !enabled {
-        theme::TEXT_SECONDARY.gamma_multiply(0.35)
+        theme::TEXT_MUTED
     } else if active {
-        theme::ACCENT
+        if hovered {
+            theme::ACCENT_HOVER
+        } else {
+            theme::ACCENT
+        }
     } else if hovered {
         theme::TEXT
     } else {
         theme::TEXT_SECONDARY
     };
     paint_heart(ui.painter(), rect.center(), 17.0, color, active);
+    if enabled {
+        crate::ui::controls::focus_ring(ui, &response, rect, theme::RADIUS_SM);
+    }
     if !enabled {
         return response;
     }
+    crate::ui::controls::pointer_on_hover(ui, &response);
     let strings = i18n::strings(current_language(ui));
     let tooltip = if active {
         strings.favorite_remove
     } else {
         strings.favorite_add
     };
-    let response = response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip);
+    let response = response.on_hover_text(tooltip);
     if response.clicked() {
         on_click();
     }
@@ -152,11 +211,262 @@ fn paint_heart(painter: &egui::Painter, center: Pos2, size: f32, color: Color32,
     }
 }
 
+/// Page heading (30 px SemiBold) with the accent rule underneath.
+pub fn page_title(ui: &mut egui::Ui, title: &str) -> egui::Response {
+    ui.vertical(|ui| {
+        let response = ui.label(
+            RichText::new(title)
+                .font(theme::semibold(30.0))
+                .color(theme::TEXT),
+        );
+        ui.add_space(2.0);
+        let (underline, _) = ui.allocate_exact_size(Vec2::new(40.0, 3.0), Sense::hover());
+        ui.painter()
+            .rect_filled(underline, CornerRadius::same(2), theme::ACCENT);
+        response
+    })
+    .inner
+}
+
+/// Standard card frame: surface, hairline border, 12 px radius.
+pub fn card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::SURFACE)
+        .stroke(Stroke::new(1.0, theme::BORDER))
+        .corner_radius(CornerRadius::same(theme::RADIUS_LG))
+        .inner_margin(Margin::same(16))
+}
+
+/// Hero frame used by album/artist/playlist headers.
+pub fn hero_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::SURFACE)
+        .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+        .corner_radius(CornerRadius::same(theme::RADIUS_XL))
+        .inner_margin(Margin::same(20))
+        .shadow(theme::card_shadow())
+}
+
+/// Dialog frame for `egui::Modal`: elevated surface, strong border, shadow.
+pub fn modal_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::SURFACE_ELEVATED)
+        .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+        .corner_radius(CornerRadius::same(theme::RADIUS_XL))
+        .inner_margin(Margin::same(20))
+        .shadow(theme::card_shadow())
+}
+
+/// Framed input surface (search, filters, dialog fields).
+pub fn input_frame(focused: bool) -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::SURFACE)
+        .stroke(if focused {
+            Stroke::new(1.5, theme::ACCENT)
+        } else {
+            Stroke::new(1.0, theme::BORDER)
+        })
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+        .inner_margin(Margin::symmetric(12, 7))
+}
+
+/// Icon used by [`empty_state`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmptyIcon {
+    Search,
+    Music,
+    Download,
+    Playlist,
+    Error,
+}
+
+/// Centered empty/placeholder state with a vector icon badge.
+pub fn empty_state(ui: &mut egui::Ui, icon: EmptyIcon, message: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(28.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+        let painter = ui.painter();
+        painter.circle_filled(rect.center(), 28.0, theme::SURFACE_ELEVATED);
+        painter.circle_stroke(rect.center(), 28.0, Stroke::new(1.0, theme::BORDER));
+        paint_empty_icon(painter, rect, icon, theme::TEXT_SECONDARY);
+        ui.add_space(10.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(message)
+                    .font(theme::regular(13.5))
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .wrap(),
+        );
+        ui.add_space(16.0);
+    });
+}
+
+fn paint_empty_icon(p: &egui::Painter, rect: Rect, icon: EmptyIcon, color: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.7, color);
+    let accent = theme::ACCENT;
+    match icon {
+        EmptyIcon::Search => {
+            p.circle_stroke(c + Vec2::new(-2.0, -2.0), 8.0, stroke);
+            p.line_segment(
+                [c + Vec2::new(4.0, 4.0), c + Vec2::new(10.0, 10.0)],
+                Stroke::new(2.0, accent),
+            );
+        }
+        EmptyIcon::Music => {
+            p.line_segment(
+                [c + Vec2::new(-6.0, 6.0), c + Vec2::new(-6.0, -8.0)],
+                stroke,
+            );
+            p.line_segment([c + Vec2::new(6.0, 3.0), c + Vec2::new(6.0, -11.0)], stroke);
+            p.line_segment(
+                [c + Vec2::new(-6.0, -8.0), c + Vec2::new(6.0, -11.0)],
+                Stroke::new(2.0, accent),
+            );
+            p.circle_filled(c + Vec2::new(-9.0, 7.0), 3.2, accent);
+            p.circle_filled(c + Vec2::new(3.0, 4.0), 3.2, accent);
+        }
+        EmptyIcon::Download => {
+            p.line_segment([c + Vec2::new(0.0, -11.0), c + Vec2::new(0.0, 4.0)], stroke);
+            p.line_segment([c + Vec2::new(-5.0, -1.0), c + Vec2::new(0.0, 4.0)], stroke);
+            p.line_segment([c + Vec2::new(5.0, -1.0), c + Vec2::new(0.0, 4.0)], stroke);
+            p.line_segment(
+                [c + Vec2::new(-10.0, 9.0), c + Vec2::new(10.0, 9.0)],
+                Stroke::new(2.0, accent),
+            );
+        }
+        EmptyIcon::Playlist => {
+            for offset in [-8.0_f32, -2.0, 4.0] {
+                p.line_segment(
+                    [c + Vec2::new(-11.0, offset), c + Vec2::new(4.0, offset)],
+                    stroke,
+                );
+            }
+            p.circle_stroke(c + Vec2::new(8.0, 7.0), 4.5, Stroke::new(1.7, accent));
+            p.circle_filled(c + Vec2::new(8.0, 7.0), 1.5, accent);
+        }
+        EmptyIcon::Error => {
+            p.circle_stroke(c, 11.0, Stroke::new(1.8, theme::ERROR));
+            p.line_segment(
+                [c + Vec2::new(0.0, -5.0), c + Vec2::new(0.0, 2.0)],
+                Stroke::new(2.0, theme::ERROR),
+            );
+            p.circle_filled(c + Vec2::new(0.0, 6.0), 1.4, theme::ERROR);
+        }
+    }
+}
+
+/// Centered error state with icon, wrapped message and a Retry button.
+pub fn error_state(ui: &mut egui::Ui, message: &str, retry_label: &str, on_retry: impl FnOnce()) {
+    let mut retry = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(36.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+        let painter = ui.painter();
+        painter.circle_filled(rect.center(), 28.0, theme::ERROR_SOFT);
+        painter.circle_stroke(
+            rect.center(),
+            28.0,
+            Stroke::new(1.0, theme::ERROR.gamma_multiply(0.55)),
+        );
+        paint_empty_icon(painter, rect, EmptyIcon::Error, theme::ERROR);
+        ui.add_space(12.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(message)
+                    .font(theme::regular(13.5))
+                    .color(theme::ERROR),
+            )
+            .wrap(),
+        );
+        ui.add_space(12.0);
+        if crate::ui::controls::button(
+            ui,
+            retry_label,
+            crate::ui::controls::ButtonVariant::Secondary,
+            true,
+        )
+        .clicked()
+        {
+            retry = true;
+        }
+        ui.add_space(12.0);
+    });
+    if retry {
+        on_retry();
+    }
+}
+
+/// Inline error banner with a retry action (replaces ad-hoc error frames).
+pub fn error_banner(ui: &mut egui::Ui, message: &str, retry_label: &str, on_retry: impl FnOnce()) {
+    egui::Frame::new()
+        .fill(theme::SURFACE_ELEVATED)
+        .stroke(Stroke::new(1.0, theme::ERROR.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                let painter = ui.painter();
+                painter.circle_filled(icon_rect.center(), 11.0, theme::ERROR_SOFT);
+                painter.circle_stroke(
+                    icon_rect.center(),
+                    11.0,
+                    Stroke::new(1.0, theme::ERROR.gamma_multiply(0.6)),
+                );
+                painter.text(
+                    icon_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "!",
+                    theme::semibold(12.0),
+                    theme::ERROR,
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(message)
+                            .font(theme::regular(13.0))
+                            .color(theme::ERROR),
+                    )
+                    .wrap(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if crate::ui::controls::small_button(
+                        ui,
+                        retry_label,
+                        crate::ui::controls::ButtonVariant::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        on_retry();
+                    }
+                });
+            });
+        });
+}
+
+/// Consistent loading row used by simple loading states.
+pub fn loading_state(ui: &mut egui::Ui, label: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(24.0);
+        ui.add(egui::Spinner::new().size(20.0).color(theme::ACCENT));
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(label)
+                .font(theme::regular(13.5))
+                .color(theme::TEXT_SECONDARY),
+        );
+        ui.add_space(12.0);
+    });
+}
+
 /// Section heading used by grouped lists (Playlists, detail views).
 pub fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.label(
         RichText::new(title)
-            .font(theme::semibold(15.0))
+            .font(theme::semibold(16.0))
             .color(theme::TEXT),
     );
 }
@@ -190,14 +500,22 @@ pub fn track_duplicate_ordinal(tracks: &[Track], index: usize) -> u32 {
 fn allocate_row(ui: &mut egui::Ui, height: f32) -> (Rect, egui::Response) {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(theme::RADIUS_SM),
-            theme::SURFACE_ELEVATED,
+    let pill = rect.shrink2(Vec2::new(0.0, 3.0));
+    let radius = CornerRadius::same(theme::RADIUS_LG);
+    if response.is_pointer_button_down_on() {
+        ui.painter().rect_filled(pill, radius, theme::ACTIVE_FILL);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(pill, radius, theme::SURFACE_ELEVATED);
+        ui.painter().rect_stroke(
+            pill,
+            radius,
+            Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
         );
     }
+    crate::ui::controls::focus_ring(ui, &response, pill, theme::RADIUS_LG);
+    crate::ui::controls::pointer_on_hover(ui, &response);
     (rect, response)
 }
 
@@ -314,32 +632,38 @@ fn two_line_text(
     subtitle: &str,
     title_size: f32,
     subtitle_size: f32,
+    title_color: Color32,
 ) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(width, 42.0),
-        Layout::top_down(egui::Align::Min),
-        |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+    ui.allocate_ui_with_layout(Vec2::new(width, 42.0), Layout::top_down(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add(
+            egui::Label::new(
+                RichText::new(title)
+                    .font(theme::semibold(title_size))
+                    .color(title_color),
+            )
+            .truncate(),
+        );
+        if !subtitle.is_empty() {
             ui.add(
                 egui::Label::new(
-                    RichText::new(title)
-                        .font(theme::semibold(title_size))
-                        .color(theme::TEXT),
+                    RichText::new(subtitle)
+                        .font(theme::regular(subtitle_size))
+                        .color(theme::TEXT_SECONDARY),
                 )
                 .truncate(),
             );
-            if !subtitle.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(subtitle)
-                            .font(theme::regular(subtitle_size))
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .truncate(),
-                );
-            }
-        },
-    );
+        }
+    });
+}
+
+fn paint_play_glyph(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let points = vec![
+        center + Vec2::new(-size * 0.38, -size * 0.55),
+        center + Vec2::new(size * 0.62, 0.0),
+        center + Vec2::new(-size * 0.38, size * 0.55),
+    ];
+    painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
 fn track_subtitle(track: &Track) -> String {
@@ -365,7 +689,21 @@ pub fn show_track_row(
     actions: TrackRowActions,
 ) -> bool {
     let strings = i18n::strings(app.lang);
+    let is_current = app.playback.status != PlaybackStatus::Stopped
+        && app
+            .playback
+            .track
+            .as_ref()
+            .is_some_and(|current| current.id == track.id);
     let (rect, row) = allocate_row(ui, TRACK_ROW_HEIGHT);
+    if is_current {
+        let bar = Rect::from_center_size(
+            Pos2::new(rect.left() + 4.0, rect.center().y),
+            Vec2::new(3.0, 20.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(2), theme::ACCENT);
+    }
     let mut child = row_contents(ui, rect, ("track", track.id, index));
     let total = child.available_width();
     let index_w = if index.is_some() { 26.0 } else { 0.0 };
@@ -373,17 +711,25 @@ pub fn show_track_row(
     let fixed = index_w + TRACK_COVER_PX + 44.0 + 50.0 + 28.0 + 28.0 + 6.0 * 10.0;
     let text_w = (total - fixed).max(80.0);
     if let Some(number) = index {
-        child.allocate_ui_with_layout(
-            Vec2::new(26.0, 20.0),
-            Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new(number.to_string())
-                        .font(theme::regular(12.5))
-                        .color(theme::TEXT_SECONDARY),
-                );
-            },
-        );
+        let (idx_rect, _) = child.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::hover());
+        let show_play = row.hovered() || row.has_focus();
+        let painter = child.painter();
+        if is_current || show_play {
+            let color = if is_current {
+                theme::ACCENT
+            } else {
+                theme::TEXT
+            };
+            paint_play_glyph(painter, idx_rect.center(), 11.0, color);
+        } else {
+            painter.text(
+                idx_rect.right_center() - Vec2::new(2.0, 0.0),
+                Align2::RIGHT_CENTER,
+                number.to_string(),
+                theme::regular(12.5),
+                theme::TEXT_MUTED,
+            );
+        }
     }
     show_cover(
         &mut child,
@@ -394,24 +740,27 @@ pub fn show_track_row(
         f32::from(theme::RADIUS_SM),
     );
     let subtitle = track_subtitle(track);
-    two_line_text(&mut child, text_w, &track.title, &subtitle, 13.5, 12.0);
+    two_line_text(
+        &mut child,
+        text_w,
+        &track.title,
+        &subtitle,
+        14.0,
+        12.0,
+        if is_current {
+            theme::ACCENT
+        } else {
+            theme::TEXT
+        },
+    );
     let mut more = MoreTrigger {
         clicked: false,
         keyboard: false,
         rect,
     };
-    child.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+    child.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let response = ui
-            .add(
-                egui::Button::new(
-                    RichText::new("⋯")
-                        .font(theme::regular(16.0))
-                        .color(theme::TEXT_SECONDARY),
-                )
-                .frame(false)
-                .min_size(Vec2::splat(28.0)),
-            )
+        let response = crate::ui::controls::icon_glyph_button(ui, "⋯", 28.0, true)
             .on_hover_text(strings.more_actions);
         more = more_trigger(&response);
         let toggle_enabled = membership_known(app, LibraryTab::Tracks);
@@ -425,7 +774,7 @@ pub fn show_track_row(
         ui.label(
             RichText::new(track.duration_display())
                 .font(theme::regular(12.5))
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::TEXT_MUTED),
         );
     });
     let requested = row_activated(ui, &row);
@@ -469,24 +818,16 @@ pub fn show_album_row(ui: &mut egui::Ui, app: &mut App, album: &Album) -> bool {
         album.artist_name(),
         14.0,
         12.5,
+        theme::TEXT,
     );
     let mut more = MoreTrigger {
         clicked: false,
         keyboard: false,
         rect,
     };
-    child.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+    child.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let response = ui
-            .add(
-                egui::Button::new(
-                    RichText::new("⋯")
-                        .font(theme::regular(16.0))
-                        .color(theme::TEXT_SECONDARY),
-                )
-                .frame(false)
-                .min_size(Vec2::splat(28.0)),
-            )
+        let response = crate::ui::controls::icon_glyph_button(ui, "⋯", 28.0, true)
             .on_hover_text(strings.more_actions);
         more = more_trigger(&response);
         let toggle_enabled = membership_known(app, LibraryTab::Albums);
@@ -528,7 +869,15 @@ pub fn show_artist_row(ui: &mut egui::Ui, app: &mut App, artist: &Artist) -> boo
         MEDIA_COVER_PX,
         MEDIA_COVER_PX / 2.0,
     );
-    two_line_text(&mut child, text_w, &artist.name, "", 14.0, 12.5);
+    two_line_text(
+        &mut child,
+        text_w,
+        &artist.name,
+        "",
+        14.0,
+        12.5,
+        theme::TEXT,
+    );
     child.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let toggle_enabled = membership_known(app, LibraryTab::Artists);
@@ -594,23 +943,22 @@ fn show_playlist_row_inner(
         (false, None) => count,
         (true, None) => String::new(),
     };
-    two_line_text(&mut child, text_w, &playlist.title, &subtitle, 14.0, 12.5);
+    two_line_text(
+        &mut child,
+        text_w,
+        &playlist.title,
+        &subtitle,
+        14.0,
+        12.5,
+        theme::TEXT,
+    );
     let mut more = MoreTrigger {
         clicked: false,
         keyboard: false,
         rect,
     };
     child.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-        let response = ui
-            .add(
-                egui::Button::new(
-                    RichText::new("⋯")
-                        .font(theme::regular(16.0))
-                        .color(theme::TEXT_SECONDARY),
-                )
-                .frame(false)
-                .min_size(Vec2::splat(28.0)),
-            )
+        let response = crate::ui::controls::icon_glyph_button(ui, "⋯", 28.0, true)
             .on_hover_text(strings.more_actions);
         more = more_trigger(&response);
     });
@@ -754,6 +1102,7 @@ fn show_cover_with(
                 .fit_to_exact_size(Vec2::splat(px))
                 .corner_radius(radius);
             ui.put(rect, image);
+            paint_cover_border(ui, rect, radius);
             return;
         }
         let cached = if allow_fetch {
@@ -783,6 +1132,7 @@ fn show_cover_with(
                                 .fit_to_exact_size(Vec2::splat(px))
                                 .corner_radius(radius);
                             ui.put(rect, image);
+                            paint_cover_border(ui, rect, radius);
                             return;
                         }
                         Err(err) if loader_unavailable(&err) => {
@@ -800,11 +1150,16 @@ fn show_cover_with(
     }
     let painter = ui.painter();
     painter.rect_filled(rect, radius, theme::SURFACE);
+    paint_cover_border(ui, rect, radius);
     if px >= 12.0 {
+        if px >= 24.0 {
+            ui.painter()
+                .circle_filled(rect.center(), px * 0.32, theme::SURFACE_ELEVATED);
+        }
         // Matches the historical 64 px bar placeholder (24 pt semibold) and
         // scales down/up for smaller rows and larger detail headers.
         let font_px = (px * 0.375).clamp(10.0, 64.0);
-        painter.text(
+        ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
             placeholder_initial(cover),
@@ -812,6 +1167,15 @@ fn show_cover_with(
             theme::ACCENT,
         );
     }
+}
+
+fn paint_cover_border(ui: &egui::Ui, rect: Rect, radius: CornerRadius) {
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
 }
 
 #[cfg(test)]

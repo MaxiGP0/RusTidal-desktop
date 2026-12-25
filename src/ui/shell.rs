@@ -15,7 +15,7 @@ use crate::ui::theme;
 
 pub const SIDEBAR_WIDTH: f32 = 232.0;
 pub const RIGHT_PANEL_WIDTH: f32 = 340.0;
-pub const TOP_BAR_HEIGHT: f32 = 56.0;
+pub const TOP_BAR_HEIGHT: f32 = 44.0;
 
 const SIDEBAR_MARGIN: i8 = 16;
 pub(crate) const CONTENT_MARGIN: i8 = 28;
@@ -171,21 +171,26 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             .frame(
                 egui::Frame::new()
                     .fill(theme::SURFACE)
-                    .inner_margin(Margin::same(16)),
+                    .inner_margin(Margin::symmetric(16, 14)),
             )
             .show(ui, |ui| crate::ui::right_panel(ui, app, s));
     }
 
-    egui::Panel::top("top_bar")
-        .exact_size(TOP_BAR_HEIGHT)
-        .resizable(false)
-        .show_separator_line(false)
-        .frame(
-            egui::Frame::new()
-                .fill(theme::BG)
-                .inner_margin(Margin::symmetric(28, 10)),
-        )
-        .show(ui, |ui| top_bar(ui, app, s));
+    // Context bar: appears only when it carries information (history back
+    // button or offline status), so top-level views keep their own editorial
+    // header without a duplicated title strip.
+    if !app.nav_stack.is_empty() || app.offline {
+        egui::Panel::top("top_bar")
+            .exact_size(TOP_BAR_HEIGHT)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(24, 5)),
+            )
+            .show(ui, |ui| top_bar(ui, app, s));
+    }
 
     egui::CentralPanel::default()
         .frame(
@@ -211,29 +216,28 @@ fn persistence_banner(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     };
     egui::Frame::new()
         .fill(theme::SURFACE_ELEVATED)
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+        .stroke(Stroke::new(1.0, theme::ERROR.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
                 ui.label(
                     RichText::new(message)
-                        .font(theme::semibold(13.5))
+                        .font(theme::regular(13.0))
                         .color(theme::ERROR),
                 );
                 // The error banner stays visible while a session write is
                 // pending, but Retry is disabled until its outcome resolves so
                 // a click cannot race the acknowledgement.
                 let retry_enabled = !app.session_write_pending();
-                if ui
-                    .add_enabled(
-                        retry_enabled,
-                        egui::Button::new(
-                            RichText::new(s.common_retry)
-                                .font(theme::regular(13.0))
-                                .color(theme::TEXT),
-                        ),
-                    )
-                    .clicked()
+                if crate::ui::controls::small_button(
+                    ui,
+                    s.common_retry,
+                    crate::ui::controls::ButtonVariant::Secondary,
+                    retry_enabled,
+                )
+                .clicked()
                 {
                     app.retry_persistence();
                 }
@@ -249,29 +253,45 @@ fn persistence_banner(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
 fn top_bar(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     ui.horizontal_centered(|ui| {
         if !app.nav_stack.is_empty() {
-            let back = egui::Button::new(
-                RichText::new(format!("← {}", s.back))
-                    .font(theme::regular(13.5))
-                    .color(theme::TEXT),
+            let back_label = format!("← {}", s.back);
+            if crate::ui::controls::button(
+                ui,
+                &back_label,
+                crate::ui::controls::ButtonVariant::Ghost,
+                true,
             )
-            .fill(theme::SURFACE)
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-            if ui.add(back).clicked() {
+            .clicked()
+            {
                 app.back();
             }
-            ui.add_space(4.0);
         }
-        ui.label(
-            RichText::new(view_title(&app.view, s))
-                .font(theme::semibold(17.0))
-                .color(theme::TEXT),
-        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if app.offline {
-                ui.label(
-                    RichText::new(s.offline_banner)
-                        .font(theme::semibold(12.5))
-                        .color(theme::ERROR),
+                let galley = ui.painter().layout_no_wrap(
+                    s.offline_banner.to_owned(),
+                    theme::semibold(12.0),
+                    theme::ERROR,
+                );
+                let size = Vec2::new(galley.size().x + 36.0, galley.size().y + 8.0);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                let radius = CornerRadius::same(10);
+                let painter = ui.painter();
+                painter.rect_filled(rect, radius, theme::ERROR_SOFT);
+                painter.rect_stroke(
+                    rect,
+                    radius,
+                    Stroke::new(1.0, theme::ERROR.gamma_multiply(0.55)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.circle_filled(
+                    Pos2::new(rect.left() + 12.0, rect.center().y),
+                    3.5,
+                    theme::ERROR,
+                );
+                painter.galley(
+                    Pos2::new(rect.left() + 22.0, rect.center().y - galley.size().y / 2.0),
+                    galley,
+                    theme::ERROR,
                 );
             }
         });
@@ -295,21 +315,31 @@ fn sidebar(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         // Settings stays pinned to the bottom of the sidebar.
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             nav_item(ui, app, NavItem::Settings, s.nav_settings);
+            ui.add_space(6.0);
+            ui.separator();
         });
     });
 }
 
 fn logo(ui: &mut egui::Ui, s: &'static Strings) {
     ui.horizontal(|ui| {
-        ui.add(
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+        ui.put(
+            rect,
             egui::Image::from_bytes(
                 "bytes://rustidal-logo.png",
                 include_bytes!("../../assets/icon.png"),
             )
-            .fit_to_exact_size(Vec2::splat(34.0))
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+            .fit_to_exact_size(Vec2::splat(36.0))
+            .corner_radius(CornerRadius::same(10)),
         );
-        ui.add_space(2.0);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, theme::BORDER_STRONG),
+            egui::StrokeKind::Inside,
+        );
+        ui.add_space(4.0);
         ui.label(
             RichText::new(s.app_name)
                 .font(theme::semibold(18.0))
@@ -328,7 +358,12 @@ fn nav_item(ui: &mut egui::Ui, app: &mut App, item: NavItem, label: &'static str
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, NAV_ROW_HEIGHT), sense);
-    if enabled && response.clicked() {
+    let keyboard_activate = enabled
+        && response.has_focus()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+        });
+    if enabled && (response.clicked() || keyboard_activate) {
         if item == NavItem::Library {
             app.open_library_tab(LibraryTab::Tracks);
         } else {
@@ -343,28 +378,33 @@ fn nav_item(ui: &mut egui::Ui, app: &mut App, item: NavItem, label: &'static str
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let p = ui.painter();
+    let painter = ui.painter();
+    let radius = CornerRadius::same(theme::RADIUS_MD);
     if selected {
-        p.rect_filled(
+        painter.rect_filled(rect, radius, theme::ACCENT_SOFT);
+        painter.rect_stroke(
             rect,
-            CornerRadius::same(theme::RADIUS_SM),
-            theme::SURFACE_ELEVATED,
+            radius,
+            Stroke::new(1.0, theme::accent_outline()),
+            egui::StrokeKind::Inside,
         );
         let indicator = Rect::from_center_size(
-            Pos2::new(rect.left() + 2.0, rect.center().y),
-            Vec2::new(3.0, 18.0),
+            Pos2::new(rect.left() + 3.0, rect.center().y),
+            Vec2::new(3.0, 20.0),
         );
-        p.rect_filled(indicator, CornerRadius::same(2), theme::ACCENT);
+        painter.rect_filled(indicator, CornerRadius::same(2), theme::ACCENT);
     } else if hovered {
-        p.rect_filled(
+        painter.rect_filled(rect, radius, theme::SURFACE_HOVER);
+        painter.rect_stroke(
             rect,
-            CornerRadius::same(theme::RADIUS_SM),
-            theme::SURFACE_ELEVATED,
+            radius,
+            Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
         );
     }
 
     let fg = if !enabled {
-        theme::TEXT_SECONDARY.gamma_multiply(0.45)
+        theme::TEXT_MUTED.gamma_multiply(0.6)
     } else if selected {
         theme::ACCENT
     } else if hovered {
@@ -374,23 +414,26 @@ fn nav_item(ui: &mut egui::Ui, app: &mut App, item: NavItem, label: &'static str
     };
 
     let icon_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + 24.0, rect.center().y),
+        Pos2::new(rect.left() + 26.0, rect.center().y),
         Vec2::splat(18.0),
     );
-    paint_nav_icon(p, icon_rect, item, fg);
+    paint_nav_icon(painter, icon_rect, item, fg);
 
     let font = if selected {
         theme::semibold(14.5)
     } else {
         theme::regular(14.5)
     };
-    p.text(
-        Pos2::new(rect.left() + 44.0, rect.center().y),
+    painter.text(
+        Pos2::new(rect.left() + 46.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         font,
         fg,
     );
+    if enabled {
+        crate::ui::controls::focus_ring(ui, &response, rect, theme::RADIUS_MD);
+    }
 }
 
 fn paint_nav_icon(p: &egui::Painter, rect: Rect, item: NavItem, color: Color32) {
@@ -519,15 +562,7 @@ fn content(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
 }
 
 fn placeholder_content(ui: &mut egui::Ui, title: &str) {
-    ui.label(
-        RichText::new(title)
-            .font(theme::semibold(26.0))
-            .color(theme::TEXT),
-    );
-    ui.add_space(2.0);
-    let (underline, _) = ui.allocate_exact_size(Vec2::new(44.0, 3.0), Sense::hover());
-    ui.painter()
-        .rect_filled(underline, CornerRadius::same(2), theme::ACCENT);
+    crate::ui::widgets::page_title(ui, title);
     ui.add_space(16.0);
 
     // Cover grid placeholder (up to 6 tiles, fewer when the width is narrow).

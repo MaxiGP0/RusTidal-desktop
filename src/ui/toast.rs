@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align2, CornerRadius, Margin, RichText, Stroke};
+use eframe::egui::{self, Align2, CornerRadius, Margin, RichText, Sense, Stroke};
 
 use crate::app::App;
 use crate::ui::theme;
@@ -110,18 +110,24 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
                     egui::Frame::new()
                         .fill(theme::SURFACE_ELEVATED)
                         .stroke(Stroke::new(1.0, color))
-                        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_max_width(TOAST_MAX_WIDTH - 28.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&toast.text)
-                                        .font(theme::regular(13.0))
-                                        .color(theme::TEXT),
-                                )
-                                .wrap(),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                let (dot, _) =
+                                    ui.allocate_exact_size(egui::Vec2::splat(10.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 4.0, color);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&toast.text)
+                                            .font(theme::regular(13.0))
+                                            .color(theme::TEXT),
+                                    )
+                                    .wrap(),
+                                );
+                            });
                         });
                 }
             });

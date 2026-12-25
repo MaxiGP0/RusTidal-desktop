@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke};
+use eframe::egui::{self, Margin, RichText, Sense, Stroke, Vec2};
 
 use crate::api::SearchKind;
 use crate::app::{App, LibraryTab};
@@ -44,19 +44,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             .request_repaint_after(remaining.max(Duration::from_millis(1)));
     }
 
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(s.nav_search)
-                    .font(theme::semibold(26.0))
-                    .color(theme::TEXT),
-            );
-            let (underline, _) =
-                ui.allocate_exact_size(egui::vec2(44.0, 3.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(underline, CornerRadius::same(2), theme::ACCENT);
-        });
-    });
+    widgets::page_title(ui, s.nav_search);
     ui.add_space(14.0);
 
     let input_id = search_input_id();
@@ -70,42 +58,46 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let mut submit = false;
     let mut clear_and_focus = false;
     let mut clear_and_unfocus = false;
-
-    ui.horizontal(|ui| {
-        let field_width = (ui.available_width() - 46.0).max(120.0);
-        let field = egui::TextEdit::singleline(&mut app.search.query)
-            .id(input_id)
-            .hint_text(s.search_placeholder)
-            .desired_width(field_width)
-            .font(theme::regular(14.5));
-        let response = ui.add(field);
-        if response.changed() {
-            let now = Instant::now();
-            let query = app.search.query.clone();
-            app.search.on_text_changed(query, now);
-            if app.search.query.trim().chars().count() < SEARCH_MIN_CHARS {
-                app.clear_search_results();
+    let focused_last_frame = ui.memory(|memory| memory.has_focus(input_id));
+    widgets::input_frame(focused_last_frame).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+            paint_search_icon(ui.painter(), icon_rect, theme::TEXT_MUTED);
+            let has_query = !app.search.query.is_empty();
+            let clear_w = if has_query { 36.0 } else { 0.0 };
+            let field_width = (ui.available_width() - clear_w).max(120.0);
+            let field = egui::TextEdit::singleline(&mut app.search.query)
+                .id(input_id)
+                .hint_text(s.search_placeholder)
+                .desired_width(field_width)
+                .font(theme::regular(14.5))
+                .frame(egui::Frame::NONE)
+                .margin(Margin::symmetric(0, 4));
+            let response = ui.add(field);
+            if response.changed() {
+                let now = Instant::now();
+                let query = app.search.query.clone();
+                app.search.on_text_changed(query, now);
+                if app.search.query.trim().chars().count() < SEARCH_MIN_CHARS {
+                    app.clear_search_results();
+                }
             }
-        }
-        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-        if enter && (response.has_focus() || response.lost_focus()) {
-            submit = true;
-        }
-        if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            clear_and_unfocus = true;
-        }
-        if !app.search.query.is_empty() {
-            let clear = egui::Button::new(
-                RichText::new("✕")
-                    .font(theme::regular(13.0))
-                    .color(theme::TEXT_SECONDARY),
-            )
-            .fill(theme::SURFACE)
-            .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-            if ui.add(clear).on_hover_text(s.search_clear).clicked() {
+            let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if enter && (response.has_focus() || response.lost_focus()) {
+                submit = true;
+            }
+            if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                clear_and_unfocus = true;
+            }
+            if has_query
+                && crate::ui::controls::icon_glyph_button(ui, "✕", 28.0, true)
+                    .on_hover_text(s.search_clear)
+                    .clicked()
+            {
                 clear_and_focus = true;
             }
-        }
+        });
     });
 
     if clear_and_focus || clear_and_unfocus {
@@ -130,7 +122,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         for kind in SEARCH_TABS {
             let selected = app.search.tab == kind;
             let label = tab_label(app, kind, s);
-            if tab_button(ui, &label, selected).clicked() {
+            if crate::ui::controls::tab_button(ui, &label, selected).clicked() {
                 app.select_search_tab(kind);
             }
         }
@@ -144,7 +136,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     }
 
     if app.search.last_searched.is_none() {
-        centered_message(ui, s.search_hint, theme::TEXT_SECONDARY);
+        widgets::empty_state(ui, widgets::EmptyIcon::Search, s.search_hint);
         return;
     }
 
@@ -191,34 +183,54 @@ fn membership_error(ui: &mut egui::Ui, app: &mut App, tab: LibraryTab, s: &'stat
     let Some(message) = app.library.errors[index].clone() else {
         return;
     };
-    egui::Frame::new()
-        .fill(theme::SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, theme::ERROR))
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(&message)
-                        .font(theme::regular(13.0))
-                        .color(theme::ERROR),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = egui::Button::new(
-                        RichText::new(s.common_retry)
-                            .font(theme::regular(13.0))
-                            .color(theme::TEXT),
-                    )
-                    .fill(theme::SURFACE);
-                    if ui.add(button).clicked() {
-                        app.retry_library_tab(tab);
-                    }
-                });
-            });
-        });
+    widgets::error_banner(ui, &message, s.common_retry, || {
+        app.retry_library_tab(tab);
+    });
     ui.add_space(10.0);
 }
 
+fn paint_search_icon(painter: &egui::Painter, rect: egui::Rect, color: eframe::egui::Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.6, color);
+    painter.circle_stroke(c + Vec2::new(-2.0, -2.0), 5.2, stroke);
+    painter.line_segment(
+        [c + Vec2::new(1.8, 1.8), c + Vec2::new(6.0, 6.0)],
+        Stroke::new(1.8, color),
+    );
+}
+
+fn centered_message(ui: &mut egui::Ui, message: &str, _color: eframe::egui::Color32) {
+    widgets::empty_state(ui, widgets::EmptyIcon::Music, message);
+}
+
+fn loading_state(ui: &mut egui::Ui, s: &'static Strings) {
+    widgets::loading_state(ui, s.common_loading);
+}
+
+fn error_state(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    message: &str,
+    tab: SearchKind,
+    s: &'static Strings,
+) {
+    widgets::error_state(ui, message, s.common_retry, || {
+        app.retry_search_tab(tab);
+    });
+}
+
+fn inline_error(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    message: &str,
+    tab: SearchKind,
+    s: &'static Strings,
+) {
+    widgets::error_banner(ui, message, s.common_retry, || {
+        app.retry_search_tab(tab);
+    });
+    ui.add_space(10.0);
+}
 fn tab_base_label(kind: SearchKind, s: &'static Strings) -> &'static str {
     match kind {
         SearchKind::Tracks => s.library_tracks,
@@ -255,120 +267,6 @@ fn tab_label(app: &App, kind: SearchKind, s: &'static Strings) -> String {
     }
 }
 
-fn tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let text = RichText::new(label)
-        .font(if selected {
-            theme::semibold(13.5)
-        } else {
-            theme::regular(13.5)
-        })
-        .color(if selected {
-            theme::BG
-        } else {
-            theme::TEXT_SECONDARY
-        });
-    let button = egui::Button::new(text)
-        .fill(if selected {
-            theme::ACCENT
-        } else {
-            theme::SURFACE
-        })
-        .stroke(if selected {
-            Stroke::NONE
-        } else {
-            Stroke::new(1.0, theme::SURFACE_ELEVATED)
-        })
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-    ui.add(button)
-}
-
-fn centered_message(ui: &mut egui::Ui, message: &str, color: eframe::egui::Color32) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(48.0);
-        ui.label(
-            RichText::new(message)
-                .font(theme::regular(14.0))
-                .color(color),
-        );
-    });
-}
-
-fn loading_state(ui: &mut egui::Ui, s: &'static Strings) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(48.0);
-        ui.spinner();
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(s.common_loading)
-                .font(theme::regular(13.5))
-                .color(theme::TEXT_SECONDARY),
-        );
-    });
-}
-
-fn error_state(
-    ui: &mut egui::Ui,
-    app: &mut App,
-    message: &str,
-    tab: SearchKind,
-    s: &'static Strings,
-) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(48.0);
-        ui.label(
-            RichText::new(message)
-                .font(theme::regular(14.0))
-                .color(theme::ERROR),
-        );
-        ui.add_space(10.0);
-        let button = egui::Button::new(
-            RichText::new(s.common_retry)
-                .font(theme::semibold(13.5))
-                .color(theme::TEXT),
-        )
-        .fill(theme::SURFACE_ELEVATED)
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-        if ui.add(button).clicked() {
-            app.retry_search_tab(tab);
-        }
-    });
-}
-
-fn inline_error(
-    ui: &mut egui::Ui,
-    app: &mut App,
-    message: &str,
-    tab: SearchKind,
-    s: &'static Strings,
-) {
-    egui::Frame::new()
-        .fill(theme::SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, theme::ERROR))
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(message)
-                        .font(theme::regular(13.0))
-                        .color(theme::ERROR),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = egui::Button::new(
-                        RichText::new(s.common_retry)
-                            .font(theme::regular(13.0))
-                            .color(theme::TEXT),
-                    )
-                    .fill(theme::SURFACE);
-                    if ui.add(button).clicked() {
-                        app.retry_search_tab(tab);
-                    }
-                });
-            });
-        });
-    ui.add_space(10.0);
-}
-
 fn load_more_footer(
     ui: &mut egui::Ui,
     app: &mut App,
@@ -382,19 +280,19 @@ fn load_more_footer(
     }
     ui.add_space(10.0);
     ui.vertical_centered(|ui| {
-        let button = egui::Button::new(
-            RichText::new(s.load_more)
-                .font(theme::semibold(13.5))
-                .color(theme::TEXT),
+        if crate::ui::controls::button(
+            ui,
+            s.load_more,
+            crate::ui::controls::ButtonVariant::Secondary,
+            !loading,
         )
-        .fill(theme::SURFACE_ELEVATED)
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-        if ui.add_enabled(!loading, button).clicked() {
+        .clicked()
+        {
             app.load_more_search(kind);
         }
         if loading {
             ui.add_space(6.0);
-            ui.spinner();
+            ui.add(egui::Spinner::new().size(16.0).color(theme::ACCENT));
         }
     });
     ui.add_space(8.0);
@@ -590,31 +488,14 @@ fn playlists_tab(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
 /// Inline Retry banner shown when Search's playlist ownership lookup failed;
 /// until it succeeds playlist rows cannot be opened (no wrong `kind`).
 fn ownership_error(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
-    egui::Frame::new()
-        .fill(theme::SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, theme::ERROR))
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(s.search_playlist_ownership_failed)
-                        .font(theme::regular(13.0))
-                        .color(theme::ERROR),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = egui::Button::new(
-                        RichText::new(s.common_retry)
-                            .font(theme::regular(13.0))
-                            .color(theme::TEXT),
-                    )
-                    .fill(theme::SURFACE);
-                    if ui.add(button).clicked() {
-                        app.retry_search_ownership();
-                    }
-                });
-            });
-        });
+    widgets::error_banner(
+        ui,
+        s.search_playlist_ownership_failed,
+        s.common_retry,
+        || {
+            app.retry_search_ownership();
+        },
+    );
     ui.add_space(10.0);
 }
 

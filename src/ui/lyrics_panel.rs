@@ -4,7 +4,7 @@
 //! Every visible label comes from [`crate::i18n::strings`]; this module never
 //! hardcodes user-facing copy.
 
-use eframe::egui::{self, Align, RichText, Sense};
+use eframe::egui::{self, Align, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 
 use crate::app::{App, LyricsState};
 use crate::i18n::Strings;
@@ -51,7 +51,17 @@ fn loading(ui: &mut egui::Ui, s: &'static Strings) {
 
 fn status_message(ui: &mut egui::Ui, text: &str, color: eframe::egui::Color32) {
     ui.add_space(8.0);
-    ui.add(egui::Label::new(RichText::new(text).font(theme::regular(13.5)).color(color)).wrap());
+    egui::Frame::new()
+        .fill(theme::SURFACE)
+        .stroke(Stroke::new(1.0, theme::BORDER))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).font(theme::regular(13.5)).color(color))
+                    .wrap(),
+            );
+        });
 }
 
 fn show_loaded(
@@ -102,9 +112,10 @@ fn show_synced(ui: &mut egui::Ui, app: &mut App, synced: &[lyrics::LyricLine], t
         .animated(false)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.spacing_mut().item_spacing.y = 6.0;
             for (index, line) in synced.iter().enumerate() {
                 let is_active = active == Some(index);
+                let clickable = line.time_secs.is_some();
                 let color = if is_active {
                     theme::ACCENT
                 } else {
@@ -117,22 +128,35 @@ fn show_synced(ui: &mut egui::Ui, app: &mut App, synced: &[lyrics::LyricLine], t
                         theme::regular(14.0)
                     })
                     .color(color);
-                let label = egui::Label::new(rich).wrap();
-                let label = if line.time_secs.is_some() {
-                    label.sense(Sense::click())
+                let frame = if is_active {
+                    egui::Frame::new()
+                        .fill(theme::ACCENT_SOFT)
+                        .stroke(Stroke::new(1.0, theme::accent_outline()))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                        .inner_margin(Margin::symmetric(10, 7))
                 } else {
-                    label
+                    egui::Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                        .inner_margin(Margin::symmetric(10, 7))
                 };
-                let response = ui.add(label);
-                let response = if line.time_secs.is_some() {
-                    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                let response = frame
+                    .show(ui, |ui| ui.add(egui::Label::new(rich).wrap()))
+                    .response;
+                let response = if clickable {
+                    response.interact(Sense::click())
                 } else {
                     response
                 };
-                if line.time_secs.is_some() && response.clicked() {
-                    if let Some(secs) = line.time_secs {
-                        app.seek_to(secs);
-                    }
+                if clickable {
+                    crate::ui::controls::pointer_on_hover(ui, &response);
+                    crate::ui::controls::focus_ring(ui, &response, response.rect, theme::RADIUS_MD);
+                }
+                if clickable
+                    && response.clicked()
+                    && let Some(secs) = line.time_secs
+                {
+                    app.seek_to(secs);
                 }
                 if is_active && active_changed {
                     // Only when the highlighted line moves (never on every
