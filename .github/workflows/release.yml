@@ -6,7 +6,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   windows-release:
-    name: Windows installer and release
+    name: Windows installer
     runs-on: windows-latest
     timeout-minutes: 60
 
@@ -211,28 +211,160 @@ jobs:
           }
           Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
 
-      - name: Publish GitHub release
+      - name: Stage Windows release assets
         shell: pwsh
+        run: |
+          $upload = 'dist\release-upload'
+          New-Item -ItemType Directory -Force -Path $upload | Out-Null
+          Copy-Item -LiteralPath "dist\RusTidal-Setup-$($env:RELEASE_VERSION).exe" -Destination $upload -Force
+          Copy-Item -LiteralPath 'dist\release-assets\latest.json' -Destination $upload -Force
+          Copy-Item -LiteralPath 'dist\release-assets\latest.json.sig' -Destination $upload -Force
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: dist/release-upload/*
+          if-no-files-found: error
+          retention-days: 3
+
+  linux-release:
+    name: Linux tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libdbus-1-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxrandr-dev \
+            pkg-config
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate tag against Cargo.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "${tag}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Release tags must look like vX.Y.Z: ${tag}" >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ -z "${cargo_version}" || "${cargo_version}" != "${version}" ]]; then
+            echo "Tag ${tag} does not match Cargo.toml version '${cargo_version}'" >&2
+            exit 1
+          fi
+          {
+            echo "RELEASE_VERSION=${version}"
+            echo "RELEASE_TAG=${tag}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build Linux release binary
+        run: cargo build --release --locked --bin tidal-desktop
+
+      - name: Package Linux tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION:?}"
+          name="RusTidal-${version}-linux-x86_64"
+          stage="dist/${name}"
+          mkdir -p "${stage}/licenses"
+          install -m 0755 target/release/tidal-desktop "${stage}/tidal-desktop"
+          install -m 0644 README.md README.es.md LICENSE THIRD_PARTY_NOTICES.md "${stage}/"
+          python3 scripts/generate_third_party_licenses.py \
+            --target x86_64-unknown-linux-gnu \
+            --output "${stage}/THIRD_PARTY_LICENSES.txt"
+          test -s "${stage}/THIRD_PARTY_LICENSES.txt"
+          install -m 0644 assets/fonts/OFL.txt "${stage}/licenses/OFL-Inter.txt"
+          install -m 0644 assets/licenses/mpv-Copyright.txt assets/licenses/GPL-2.0.txt assets/licenses/LGPL-2.1.txt "${stage}/licenses/"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
+          ls -l "dist/${name}.tar.gz" "dist/${name}.tar.gz.sha256"
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-assets
+          path: |
+            dist/RusTidal-*-linux-x86_64.tar.gz
+            dist/RusTidal-*-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  # All platform assets must be ready before publishing so the release and the
+  # updater's latest.json are never partial. If a producer fails, rerun that job;
+  # its verified artifacts remain available for 3 days, then this job publishes.
+  publish:
+    name: Publish GitHub release
+    needs: [windows-release, linux-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Windows release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-assets
+
+      - name: Download Linux release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release-assets
+          path: release-assets
+
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          $tag = $env:RELEASE_TAG
-          $version = $env:RELEASE_VERSION
-          $assets = @(
-            "dist\RusTidal-Setup-$version.exe",
-            "dist\release-assets\latest.json",
-            "dist\release-assets\latest.json.sig"
+          set -euo pipefail
+          shopt -s nullglob
+          windows_installers=(release-assets/RusTidal-Setup-*.exe)
+          linux_tarballs=(release-assets/RusTidal-*-linux-x86_64.tar.gz)
+          linux_checksums=(release-assets/RusTidal-*-linux-x86_64.tar.gz.sha256)
+          if [[ ${#windows_installers[@]} -ne 1 || ${#linux_tarballs[@]} -ne 1 || ${#linux_checksums[@]} -ne 1 ]]; then
+            echo "Expected exactly one Windows installer, one Linux tarball and one Linux checksum" >&2
+            exit 1
+          fi
+          assets=(
+            "${windows_installers[0]}"
+            "${linux_tarballs[0]}"
+            "${linux_checksums[0]}"
+            release-assets/latest.json
+            release-assets/latest.json.sig
           )
-          foreach ($asset in $assets) {
-            if (-not (Test-Path -LiteralPath $asset -PathType Leaf) -or (Get-Item -LiteralPath $asset).Length -le 0) {
-              throw "Missing or empty release asset: $asset"
-            }
-          }
-          gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --draft --title "RusTidal $tag" --generate-notes
-          if ($LASTEXITCODE -ne 0) {
-            throw "gh release create failed with exit code $LASTEXITCODE"
-          }
-          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest
-          if ($LASTEXITCODE -ne 0) {
-            throw "gh release edit failed with exit code $LASTEXITCODE"
-          }
+          for asset in "${assets[@]}"; do
+            if [[ ! -s "${asset}" ]]; then
+              echo "Missing or empty release asset: ${asset}" >&2
+              exit 1
+            fi
+          done
+          gh release create "${RELEASE_TAG}" "${assets[@]}" --draft --title "RusTidal ${RELEASE_TAG}" --generate-notes
+          gh release edit "${RELEASE_TAG}" --draft=false --latest

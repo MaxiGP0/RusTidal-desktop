@@ -2,15 +2,17 @@
 """Generate THIRD_PARTY_LICENSES.txt from Cargo metadata and local crate packages.
 
 The output contains the copyright/license notices shipped in the Cargo packages
-that make up the release binary (runtime and build dependencies for
-x86_64-pc-windows-gnu), with identical license texts deduplicated. Packages that
-do not ship a license file fall back to the canonical SPDX text stored in
-scripts/third_party_canonical_licenses.json.
+that make up the release binary (runtime and build dependencies for the selected
+target; default x86_64-pc-windows-gnu, the Windows release), with identical
+license texts deduplicated. Packages that do not ship a license file fall back to
+the canonical SPDX text stored in scripts/third_party_canonical_licenses.json.
 
 Usage (from any directory):
     python scripts/generate_third_party_licenses.py [--check]
+    python scripts/generate_third_party_licenses.py --target x86_64-unknown-linux-gnu \
+        --output dist/THIRD_PARTY_LICENSES.txt
 
---check regenerates in memory and exits 1 if THIRD_PARTY_LICENSES.txt differs.
+--check regenerates in memory and exits 1 if the output file differs.
 """
 from __future__ import annotations
 
@@ -42,8 +44,8 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def run_cargo_metadata(repo: Path) -> dict:
-    base = ["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET]
+def run_cargo_metadata(repo: Path, target: str) -> dict:
+    base = ["cargo", "metadata", "--format-version", "1", "--filter-platform", target]
     last_error = ""
     # Prefer --offline when every required package is already cached; fall back
     # to an online metadata call if something is missing.
@@ -293,8 +295,8 @@ class TextRegistry:
         return labels[0] if labels else "License text"
 
 
-def build_document(repo: Path) -> tuple[str, dict]:
-    meta = run_cargo_metadata(repo)
+def build_document(repo: Path, target: str = TARGET) -> tuple[str, dict]:
+    meta = run_cargo_metadata(repo, target)
     canonical_path = repo / "scripts" / CANONICAL_NAME
     canonical = json.loads(canonical_path.read_text(encoding="utf-8"))
     registry = TextRegistry(canonical)
@@ -344,22 +346,31 @@ def build_document(repo: Path) -> tuple[str, dict]:
     if missing_dirs:
         raise SystemExit(
             "Some crate sources are not downloaded; run `cargo fetch --target "
-            + TARGET
+            + target
             + "` while online and retry:\n  "
             + "\n  ".join(missing_dirs)
         )
 
+    app_version = next(
+        (
+            str(pkg.get("version") or "")
+            for pkg in meta["packages"]
+            if pkg.get("name") == "tidal-desktop"
+        ),
+        "",
+    )
+    binary_name = "tidal-desktop.exe" if "windows" in target else "tidal-desktop"
     lines: list[str] = []
     lines.extend(
         [
             "THIRD-PARTY LICENSES AND NOTICES",
             "================================",
             "",
-            "RusTidal / Tidal Desktop (tidal-desktop 0.1.0)",
+            f"RusTidal / Tidal Desktop (tidal-desktop {app_version})",
             "",
             "This file contains the copyright, attribution and license notices of the",
-            "third-party Rust crates used to build tidal-desktop.exe: direct and transitive",
-            f"runtime and build dependencies for {TARGET}, as resolved by Cargo.lock and",
+            f"third-party Rust crates used to build {binary_name}: direct and transitive",
+            f"runtime and build dependencies for {target}, as resolved by Cargo.lock and",
             "reported by `cargo metadata` at generation time.",
             "",
             f"Packages: {len(package_entries)}",
@@ -428,17 +439,45 @@ def build_document(repo: Path) -> tuple[str, dict]:
     return document, stats
 
 
+def shell_arg(value: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_./:@%+=,-]+", value):
+        return value
+    return '"' + value.replace('"', '\\"') + '"'
+
+
+def regeneration_command(target: str, output: str) -> str:
+    parts = ["python", "scripts/generate_third_party_licenses.py"]
+    if target != TARGET:
+        parts.extend(["--target", target])
+    if output != OUTPUT_NAME:
+        parts.extend(["--output", output])
+    return " ".join(shell_arg(part) for part in parts)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--check",
         action="store_true",
-        help=f"verify that {OUTPUT_NAME} matches the current Cargo dependencies",
+        help="verify that the output file matches the current Cargo dependencies",
+    )
+    parser.add_argument(
+        "--target",
+        default=TARGET,
+        help=f"Cargo target triple passed to cargo metadata (default: {TARGET})",
+    )
+    parser.add_argument(
+        "--output",
+        default=OUTPUT_NAME,
+        help=f"output file, absolute or relative to the repository root (default: {OUTPUT_NAME})",
     )
     args = parser.parse_args(argv)
     repo = repo_root()
-    output_path = repo / OUTPUT_NAME
-    document, stats = build_document(repo)
+    output_path = Path(args.output)
+    if not output_path.is_absolute():
+        output_path = repo / output_path
+    recovery = regeneration_command(args.target, args.output)
+    document, stats = build_document(repo, args.target)
     print(
         f"Packages: {stats['packages']}; unique license texts: {stats['texts']}; "
         f"canonical-fallback packages: {stats['fallback_packages']}; "
@@ -446,17 +485,18 @@ def main(argv: list[str]) -> int:
     )
     if args.check:
         if not output_path.is_file():
-            print(f"{OUTPUT_NAME} is missing", file=sys.stderr)
+            print(f"{output_path} is missing; run {recovery}", file=sys.stderr)
             return 1
         current = output_path.read_text(encoding="utf-8")
         if current != document:
             print(
-                f"{OUTPUT_NAME} is out of date; run scripts/generate_third_party_licenses.py",
+                f"{output_path} is out of date; run {recovery}",
                 file=sys.stderr,
             )
             return 1
-        print(f"{OUTPUT_NAME} is up to date")
+        print(f"{output_path} is up to date")
         return 0
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(document)
     print(f"Wrote {output_path}")

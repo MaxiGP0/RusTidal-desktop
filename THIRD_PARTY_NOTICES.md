@@ -1,12 +1,12 @@
 # Avisos de terceros (Third-Party Notices)
 
-RusTidal / Tidal Desktop (`tidal-desktop` 0.1.0) se distribuye bajo la **GNU General Public License v3.0 o posterior** (`GPL-3.0-or-later`); el texto completo está en [`LICENSE`](LICENSE).
+RusTidal / Tidal Desktop (`tidal-desktop` 0.2.0) se distribuye bajo la **GNU General Public License v3.0 o posterior** (`GPL-3.0-or-later`); el texto completo está en [`LICENSE`](LICENSE).
 
 Este documento enumera los componentes de terceros usados por la aplicación, su licencia y su origen. Las versiones de los crates de Rust corresponden a `Cargo.lock` y su licencia se tomó de los metadatos publicados en crates.io. Los textos completos de licencias y avisos de copyright quedan incluidos en el repositorio y en la carpeta de release así:
 
 - [`LICENSE`](LICENSE): texto completo de la GPLv3 (licencia del proyecto).
 - [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt) (en la release: [`licenses/OFL-Inter.txt`](licenses/OFL-Inter.txt)): texto completo de la SIL OFL 1.1 de la fuente Inter.
-- [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt): avisos de copyright, autores, licencias SPDX y textos completos de las licencias/avisos de los **341 crates de Rust** usados para compilar y empaquetar `tidal-desktop.exe` (dependencias directas y transitivas de runtime y build para `x86_64-pc-windows-gnu`), con textos idénticos deduplicados. Se genera con `scripts/generate_third_party_licenses.py` a partir de `cargo metadata` y de los archivos `LICENSE*`/`COPYING*`/`NOTICE*` de cada paquete; los crates que no traen archivo de licencia usan el texto canónico SPDX correspondiente. Los crates sólo de desarrollo/pruebas no se distribuyen y no se incluyen.
+- [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt): avisos de copyright, autores, licencias SPDX y textos completos de las licencias/avisos de los **341 crates de Rust** usados para compilar y empaquetar `tidal-desktop.exe` (dependencias directas y transitivas de runtime y build para `x86_64-pc-windows-gnu`), con textos idénticos deduplicados. Se genera con `scripts/generate_third_party_licenses.py` a partir de `cargo metadata` y de los archivos `LICENSE*`/`COPYING*`/`NOTICE*` de cada paquete; los crates que no traen archivo de licencia usan el texto canónico SPDX correspondiente. Los crates sólo de desarrollo/pruebas no se distribuyen y no se incluyen. El tarball de Linux incluye su propia copia generada al empaquetar con `--target x86_64-unknown-linux-gnu` (el archivo versionado en el repositorio corresponde al target Windows).
 - [`assets/licenses/`](assets/licenses/) (en la release: `licenses/`): `mpv-Copyright.txt`, `GPL-2.0.txt` y `LGPL-2.1.txt` (textos completos upstream de mpv), que acompañan al ejecutable separado `mpv\mpv.exe`; `scripts/build-release.ps1` valida la copia de mpv en staging y registra la versión empaquetada en `mpv\VERSION.txt`. La oferta escrita de código fuente correspondiente (GPLv2 §3(b)) para mpv está en la sección dedicada de este documento.
 
 Los componentes que no se distribuyen como código (Riptide como referencia, tidalapi/tiddl como origen de credenciales) se documentan en este archivo con sus enlaces. Si hubiera alguna discrepancia, prevalece la licencia del componente original.
@@ -69,7 +69,7 @@ Fuentes correspondientes y ubicaciones:
 
 ## Dependencias de Rust (runtime y build)
 
-Todas se obtienen de crates.io. Las licencias de la tabla son las declaradas en los metadatos de cada crate directo; los avisos de copyright, autores, repositorio y textos completos de todos los crates empaquetados (directos y transitivos, 341 paquetes) están en [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt).
+Todas se obtienen de crates.io. Las licencias de la tabla son las declaradas en los metadatos de cada crate directo; los avisos de copyright, autores, repositorio y textos completos de todos los crates empaquetados para Windows (directos y transitivos, 341 paquetes) están en [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt); el tarball de Linux incluye un archivo equivalente generado para `x86_64-unknown-linux-gnu`.
 
 | Crate | Versión | Licencia (SPDX) | Origen |
 |---|---|---|---|
@@ -118,7 +118,7 @@ Estos crates no forman parte del binario release ni de `THIRD_PARTY_LICENSES.txt
 
 ## Dependencias transitivas
 
-Además de las dependencias directas, el binario release incluye crates transitivos resueltos en `Cargo.lock` (el lockfile lista 576 paquetes de crates.io, incluidos los de compilación, tests y plataformas que no son Windows). Para `x86_64-pc-windows-gnu`, `THIRD_PARTY_LICENSES.txt` cubre los 341 paquetes de runtime y build efectivamente resueltos (excluye los 9 paquetes sólo de desarrollo/pruebas), con textos deduplicados: predominan MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, Unlicense, CC0 y BSL-1.0; también hay componentes bajo MPL-2.0 (`option-ext`, transitiva de `dirs`) y la pila criptográfica de `rustls`. Para el detalle exacto de cada crate, versión y licencia, ver `THIRD_PARTY_LICENSES.txt` y `Cargo.lock`.
+Además de las dependencias directas, el binario release incluye crates transitivos resueltos en `Cargo.lock` (el lockfile lista 576 paquetes de crates.io, incluidos los de compilación, tests y plataformas que no son Windows). Para `x86_64-pc-windows-gnu`, `THIRD_PARTY_LICENSES.txt` cubre los 341 paquetes de runtime y build efectivamente resueltos (excluye los 9 paquetes sólo de desarrollo/pruebas), con textos deduplicados: predominan MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, Unlicense, CC0 y BSL-1.0; también hay componentes bajo MPL-2.0 (`option-ext`, transitiva de `dirs`) y la pila criptográfica de `rustls`. El tarball de Linux incluye una copia de `THIRD_PARTY_LICENSES.txt` generada para `x86_64-unknown-linux-gnu` con los paquetes resueltos para ese target. Para el detalle exacto de cada crate, versión y licencia, ver `THIRD_PARTY_LICENSES.txt` y `Cargo.lock`.
 
 ## Marcas y contenido
 
