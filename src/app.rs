@@ -1472,22 +1472,6 @@ fn initial_session_state(config: &Config, now: DateTime<Utc>) -> (bool, bool) {
     )
 }
 
-/// Native main-window handle for the media-controls thread. Windows SMTC
-/// requires an HWND; other platforms ignore it.
-#[cfg(target_os = "windows")]
-fn main_window_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match cc.window_handle().map(|handle| handle.as_raw()) {
-        Ok(RawWindowHandle::Win32(handle)) => Some(handle.hwnd.get() as isize),
-        _ => None,
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn main_window_hwnd(_cc: &eframe::CreationContext<'_>) -> Option<isize> {
-    None
-}
-
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         ui::theme::apply(&cc.egui_ctx);
@@ -1514,12 +1498,9 @@ impl App {
         // change detection.
         let window_size = config.prefs.window_size.map(config::clamp_window_size);
         config.prefs.window_size = window_size;
-        // OS media controls (SMTC) need the main window HWND on Windows; the
-        // handle comes from the eframe creation context and is passed to the
-        // dedicated media-controls thread.
-        if let Some(hwnd) = main_window_hwnd(cc) {
-            media_controls::register_window_handle(&cc.egui_ctx, hwnd);
-        }
+        // OS media controls run on a dedicated thread that owns its own native
+        // window on Windows (SMTC callbacks need that thread's message loop),
+        // so the app's main window handle is not needed here.
         let (media_cmds, media_events) = media_controls::spawn_media_controls(cc.egui_ctx.clone());
         let neutral_media_cover = match media_controls::prepare_neutral_artwork_url() {
             Ok(url) => Some(url),

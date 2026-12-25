@@ -1,8 +1,10 @@
 //! OS media controls and media-key bridge for Windows, Linux and macOS.
 //!
 //! Production spawns one dedicated thread that owns `souvlaki::MediaControls`:
-//! Windows SMTC (created for the main window HWND), Linux MPRIS on the session
-//! D-Bus (souvlaki built with the pure-Rust `use_zbus` feature) and the macOS
+//! Windows SMTC (on an STA thread with its own hidden top-level window and a
+//! Win32 message pump, so button/media-key events are delivered even when the
+//! app window is in the background), Linux MPRIS on the session D-Bus
+//! (souvlaki built with the pure-Rust `use_zbus` feature) and the macOS
 //! platform backend. The thread applies [`MediaCmd`] updates on a std channel
 //! and forwards OS media events back to the egui app through a tokio unbounded
 //! channel. Unit tests exercise the pure mapping and the command loop with an
@@ -32,10 +34,6 @@ pub const NEUTRAL_ARTWORK_FILE_NAME: &str = "media-placeholder.png";
 const NEUTRAL_ARTWORK_BYTES: &[u8] = include_bytes!("../assets/media_placeholder.png");
 /// Bounded interval between best-effort retries of a failed [`MediaCmd::Clear`].
 const CLEAR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
-
-/// Egui temporary-data key under which [`register_window_handle`] stores the
-/// main window's native handle for the next [`spawn_media_controls`] call.
-const MEDIA_HWND_KEY: &str = "tidal_desktop_main_window_hwnd";
 
 /// Commands sent from the app to the OS media-controls thread.
 #[derive(Clone, Debug)]
@@ -73,24 +71,15 @@ pub enum MediaControlEvent {
     SeekBy(i64),
 }
 
-/// Registers the main window's native handle (HWND on Windows) in `ctx` so the
-/// next [`spawn_media_controls`] call can create media controls. Windows SMTC
-/// requires an HWND (`souvlaki::MediaControls::new` panics without one), so the
-/// handle is passed explicitly instead of letting the media thread create
-/// controls for no window; Linux MPRIS and the macOS platform backend do not
-/// require it.
-pub fn register_window_handle(ctx: &egui::Context, hwnd: isize) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(MEDIA_HWND_KEY), hwnd));
-}
-
 /// Spawns the dedicated OS media-controls thread and returns the command
 /// sender for the app plus the receiver of mapped OS media events.
 ///
-/// The thread creates the platform `souvlaki::MediaControls` (Windows SMTC,
-/// Linux MPRIS via `zbus` on the session D-Bus, or the macOS platform backend).
-/// If the main window handle was registered with [`register_window_handle`]
-/// (required on Windows), the thread creates controls for it and attaches the event
-/// callback (which maps events, forwards them on the tokio channel and calls
+/// The thread creates the platform `souvlaki::MediaControls`: on Windows an
+/// STA thread with its own hidden top-level window and Win32 message pump (SMTC
+/// event callbacks require a message loop owned by the controls thread; the
+/// app's main window handle is not used), on Linux MPRIS via `zbus` on the
+/// session D-Bus, or the macOS platform backend. It attaches the event callback
+/// (which maps events, forwards them on the tokio channel and calls
 /// `ctx.request_repaint()`). Any failure to create or attach the platform
 /// controls is logged as a warning and ends the thread gracefully; the
 /// returned sender stays usable (sends fail and are ignored by the app) and
@@ -98,19 +87,11 @@ pub fn register_window_handle(ctx: &egui::Context, hwnd: isize) {
 pub fn spawn_media_controls(
     ctx: egui::Context,
 ) -> (Sender<MediaCmd>, UnboundedReceiver<MediaControlEvent>) {
-    let hwnd = ctx.data(|data| data.get_temp::<isize>(egui::Id::unique(MEDIA_HWND_KEY)));
-    spawn_media_controls_with_hwnd(ctx, hwnd)
-}
-
-fn spawn_media_controls_with_hwnd(
-    ctx: egui::Context,
-    hwnd: Option<isize>,
-) -> (Sender<MediaCmd>, UnboundedReceiver<MediaControlEvent>) {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let (event_tx, event_rx) = unbounded_channel();
     let spawn_result = std::thread::Builder::new()
         .name("tidal-media-controls".to_owned())
-        .spawn(move || run_media_thread(ctx, hwnd, cmd_rx, event_tx));
+        .spawn(move || run_media_thread(ctx, cmd_rx, event_tx));
     if let Err(err) = spawn_result {
         tracing::warn!(
             reason = %err,
@@ -122,14 +103,32 @@ fn spawn_media_controls_with_hwnd(
 
 fn run_media_thread(
     ctx: egui::Context,
-    hwnd: Option<isize>,
     cmd_rx: Receiver<MediaCmd>,
     event_tx: UnboundedSender<MediaControlEvent>,
 ) {
     // COM/WinRT must be initialized on this thread before souvlaki asks for
-    // the SMTC interop factory. The guard balances CoUninitialize on exit.
+    // the SMTC interop factory. The STA apartment plus the hidden window's
+    // message pump below let SMTC deliver ButtonPressed/media-key callbacks on
+    // this thread. The guard balances CoUninitialize on exit.
     #[cfg(target_os = "windows")]
     let _com = com::ComInit::acquire();
+
+    // SMTC needs a top-level window owned by this thread, and its callbacks
+    // need this thread to pump Windows messages. The hidden window belongs to
+    // the media thread (never the app's UI thread), so callbacks keep working
+    // regardless of main-window focus or state.
+    #[cfg(target_os = "windows")]
+    let hidden_window = match HiddenWindow::create() {
+        Ok(window) => Some(window),
+        Err(reason) => {
+            tracing::warn!(reason = %reason, "controles multimedia del sistema no disponibles");
+            return;
+        }
+    };
+    #[cfg(target_os = "windows")]
+    let hwnd = hidden_window.as_ref().map(HiddenWindow::raw);
+    #[cfg(not(target_os = "windows"))]
+    let hwnd: Option<isize> = None;
 
     let mut controls = match create_platform_controls(hwnd) {
         Ok(controls) => controls,
@@ -184,6 +183,15 @@ fn run_media_thread(
         #[cfg(all(unix, not(target_os = "macos")))]
         terminal_error: false,
     };
+    #[cfg(target_os = "windows")]
+    run_command_loop_with_wait(
+        &mut backend,
+        cmd_rx,
+        neutral_artwork.as_deref(),
+        CLEAR_RETRY_INTERVAL,
+        wait_pumping_windows_messages,
+    );
+    #[cfg(not(target_os = "windows"))]
     run_command_loop(
         &mut backend,
         cmd_rx,
@@ -202,7 +210,7 @@ fn run_media_thread(
 fn create_platform_controls(hwnd: Option<isize>) -> Result<souvlaki::MediaControls, String> {
     #[cfg(target_os = "windows")]
     if hwnd.is_none() {
-        return Err("no se recibió el HWND de la ventana principal".to_owned());
+        return Err("no hay una ventana oculta válida para SMTC".to_owned());
     }
     let config = souvlaki::PlatformConfig {
         display_name: MEDIA_DISPLAY_NAME,
@@ -211,6 +219,112 @@ fn create_platform_controls(hwnd: Option<isize>) -> Result<souvlaki::MediaContro
     };
     souvlaki::MediaControls::new(config)
         .map_err(|err| format!("no se pudieron crear los controles multimedia: {err}"))
+}
+
+/// Hidden top-level window owned by the Windows media-controls thread. SMTC
+/// requires a top-level window from the calling process; creating it on the
+/// media thread (instead of reusing eframe's UI-thread window) keeps the
+/// controls and their message loop together.
+#[cfg(target_os = "windows")]
+struct HiddenWindow {
+    hwnd: windows::Win32::Foundation::HWND,
+}
+
+#[cfg(target_os = "windows")]
+impl HiddenWindow {
+    fn create() -> Result<Self, String> {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        use windows::core::w;
+
+        // SAFETY: plain Win32 window creation with the built-in STATIC class;
+        // the window is never shown and is destroyed in `Drop`.
+        unsafe {
+            let instance = GetModuleHandleW(None).map_err(|err| {
+                format!(
+                    "no se pudo obtener el módulo para la ventana de controles multimedia: {err}"
+                )
+            })?;
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Tidal Desktop Media Controls"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|err| {
+                format!("no se pudo crear la ventana oculta de controles multimedia: {err}")
+            })?;
+            Ok(Self { hwnd })
+        }
+    }
+
+    fn raw(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for HiddenWindow {
+    fn drop(&mut self) {
+        // SAFETY: `hwnd` was created by `HiddenWindow::create` on this thread.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// Dispatches every Win32 message currently queued for the media thread
+/// (including SMTC invocation callbacks delivered through its window).
+#[cfg(target_os = "windows")]
+fn pump_windows_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+
+    // SAFETY: standard non-blocking Win32 message pump on this thread.
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Windows command wait: pumps the Win32 message queue while polling the
+/// command channel so SMTC callbacks run promptly and commands still apply in
+/// order. Polling at 10 ms keeps the media thread idle-friendly without
+/// requiring a second wake channel.
+#[cfg(target_os = "windows")]
+fn wait_pumping_windows_messages(
+    cmd_rx: &Receiver<MediaCmd>,
+    timeout: Option<Duration>,
+) -> Result<MediaCmd, RecvTimeoutError> {
+    let deadline = timeout.map(|duration| std::time::Instant::now() + duration);
+    loop {
+        pump_windows_messages();
+        match cmd_rx.try_recv() {
+            Ok(cmd) => return Ok(cmd),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(RecvTimeoutError::Timeout);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Maps OS media-control events onto the app's playback events. Unsupported
@@ -594,18 +708,42 @@ fn apply_dirty<B: MediaControlsBackend>(
 /// reapplying stale blank/stopped values. On `Shutdown`/channel close a pending
 /// withdrawal gets one final best-effort attempt (both halves); otherwise any
 /// remaining dirty state gets one best-effort application.
+#[cfg(any(test, not(target_os = "windows")))]
 fn run_command_loop<B: MediaControlsBackend>(
     backend: &mut B,
     cmd_rx: Receiver<MediaCmd>,
     neutral_cover_url: Option<&str>,
     clear_retry_interval: Duration,
 ) {
+    run_command_loop_with_wait(
+        backend,
+        cmd_rx,
+        neutral_cover_url,
+        clear_retry_interval,
+        |rx, timeout| match timeout {
+            Some(interval) => rx.recv_timeout(interval),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        },
+    );
+}
+
+/// Same command loop as [`run_command_loop`] with an injectable wait so the
+/// Windows media thread can pump its Win32 message queue between commands.
+fn run_command_loop_with_wait<B: MediaControlsBackend, W>(
+    backend: &mut B,
+    cmd_rx: Receiver<MediaCmd>,
+    neutral_cover_url: Option<&str>,
+    clear_retry_interval: Duration,
+    mut wait: W,
+) where
+    W: FnMut(&Receiver<MediaCmd>, Option<Duration>) -> Result<MediaCmd, RecvTimeoutError>,
+{
     let mut desired = DesiredMediaState::default();
     loop {
         let next = if desired.has_pending() {
-            cmd_rx.recv_timeout(clear_retry_interval)
+            wait(&cmd_rx, Some(clear_retry_interval))
         } else {
-            cmd_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            wait(&cmd_rx, None)
         };
         let cmd = match next {
             Ok(cmd) => cmd,
@@ -666,10 +804,12 @@ fn run_command_loop<B: MediaControlsBackend>(
 /// Minimal COM/WinRT initialization for the dedicated media thread.
 ///
 /// `souvlaki::MediaControls::new` activates the SMTC interop factory through
-/// WinRT, which requires the calling thread to be in a COM apartment. eframe's
-/// UI thread is initialized by winit, but a freshly spawned `std::thread` is
-/// not, so the media thread calls `CoInitializeEx(COINIT_MULTITHREADED)`
-/// before creating controls and `CoUninitialize` when the thread exits.
+/// WinRT, which requires the calling thread to be in a COM apartment. The
+/// media thread uses a single-threaded apartment (STA) and pumps its hidden
+/// window's message queue, so SMTC button/media-key callbacks are delivered on
+/// the thread that owns the controls. A freshly spawned `std::thread` is not
+/// initialized, so the media thread calls `CoInitializeEx` before creating
+/// controls and `CoUninitialize` when the thread exits.
 #[cfg(target_os = "windows")]
 mod com {
     use core::ffi::c_void;
@@ -680,7 +820,7 @@ mod com {
         fn CoUninitialize();
     }
 
-    const COINIT_MULTITHREADED: u32 = 0x0;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
     const S_OK: i32 = 0;
     const S_FALSE: i32 = 1;
 
@@ -691,7 +831,7 @@ mod com {
     impl ComInit {
         pub(super) fn acquire() -> Self {
             // SAFETY: plain Win32 COM initialization on the current thread.
-            let hr = unsafe { CoInitializeEx(core::ptr::null_mut(), COINIT_MULTITHREADED) };
+            let hr = unsafe { CoInitializeEx(core::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
             Self {
                 // RPC_E_CHANGED_MODE (already initialized differently) must
                 // NOT be balanced with CoUninitialize; S_OK/S_FALSE must.
@@ -1677,5 +1817,39 @@ mod tests {
             map_playback(MediaPlaybackState::Stopped),
             souvlaki::MediaPlayback::Stopped
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_media_thread_owns_hidden_window_and_pumps_messages() {
+        let window = HiddenWindow::create().expect("hidden media window must be created");
+        assert_ne!(window.raw(), 0);
+        pump_windows_messages();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_media_wait_pumps_commands_timeouts_and_disconnect() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(MediaCmd::Shutdown).unwrap();
+        let started = std::time::Instant::now();
+        match wait_pumping_windows_messages(&rx, Some(Duration::from_secs(2))) {
+            Ok(MediaCmd::Shutdown) => {}
+            other => panic!("expected queued Shutdown, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            wait_pumping_windows_messages(&rx, Some(Duration::from_millis(30))),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(20));
+
+        drop(tx);
+        assert!(matches!(
+            wait_pumping_windows_messages(&rx, None),
+            Err(RecvTimeoutError::Disconnected)
+        ));
     }
 }
