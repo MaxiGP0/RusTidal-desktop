@@ -114,6 +114,20 @@ impl Track {
         self.album.as_ref().and_then(|album| album.cover.as_deref())
     }
 
+    /// Primary navigable artist: first credited artist carrying a valid Tidal
+    /// id, falling back to the single `artist` field.
+    pub fn artist_target(&self) -> Option<(u64, String)> {
+        self.artists
+            .iter()
+            .chain(self.artist.iter())
+            .find_map(|artist| artist.artist_id().map(|id| (id, artist.name.clone())))
+    }
+
+    /// Numeric Tidal id of the primary artist when known.
+    pub fn primary_artist_id(&self) -> Option<u64> {
+        self.artist_target().map(|(id, _)| id)
+    }
+
     /// Duration as `m:ss`.
     pub fn duration_display(&self) -> String {
         let minutes = self.duration / 60;

@@ -98,6 +98,7 @@ pub fn quality_badge_text(stream: &StreamInfo, s: &'static Strings) -> String {
 /// Paints the full-width bottom panel with the floating now-playing dock.
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let s = i18n::strings(app.lang);
+    app.ensure_playback_details();
     egui::Panel::bottom("now_playing")
         .exact_size(NOW_PLAYING_HEIGHT)
         .resizable(false)
@@ -188,6 +189,28 @@ fn text_slot(
 // Left: cover art + track metadata
 // ---------------------------------------------------------------------------
 
+/// Same fixed slot as [`text_slot`] but renders a clickable text link
+/// (pointer cursor, focus ring, Enter/Space activation and tooltip).
+fn link_slot(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    hover_color: Color32,
+) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_max_width(width);
+            crate::ui::controls::text_link(ui, text, font, color, hover_color)
+        },
+    )
+    .inner
+}
+
 fn left_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     let track = app.playback.track.clone();
     let cover = track.as_ref().and_then(|t| t.cover.as_deref());
@@ -218,65 +241,96 @@ fn left_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             return;
         };
         let album_id = t.album_id;
-        let clickable = if album_id.is_some() {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
+        let mut open_info = false;
+        let mut open_artist: Option<(u64, String)> = None;
         let mut open_album = false;
 
-        let title = text_slot(
+        // Title: opens the song info view.
+        let title = link_slot(
             ui,
             text_w,
             19.0,
-            egui::Label::new(
-                RichText::new(&t.title)
-                    .font(theme::semibold(14.0))
-                    .color(theme::TEXT),
-            )
-            .truncate()
-            .sense(clickable),
-        );
-        if album_id.is_some() {
-            let title = title.on_hover_cursor(egui::CursorIcon::PointingHand);
-            if title.clicked() {
+            &t.title,
+            theme::semibold(14.0),
+            theme::TEXT,
+            theme::ACCENT_HOVER,
+        )
+        .on_hover_text(s.track_info_tooltip);
+        if title.clicked() {
+            open_info = true;
+        }
+
+        // Artists: clickable when the primary artist id is known.
+        if !t.artists.is_empty() {
+            if let Some(artist_id) = t.artist_id {
+                let artist = link_slot(
+                    ui,
+                    text_w,
+                    16.0,
+                    &t.artists,
+                    theme::regular(12.5),
+                    theme::TEXT_SECONDARY,
+                    theme::ACCENT_HOVER,
+                )
+                .on_hover_text(s.go_to_artist);
+                if artist.clicked() {
+                    let name = if t.artist.trim().is_empty() {
+                        t.artists.clone()
+                    } else {
+                        t.artist.clone()
+                    };
+                    open_artist = Some((artist_id, name));
+                }
+            } else {
+                text_slot(
+                    ui,
+                    text_w,
+                    16.0,
+                    egui::Label::new(
+                        RichText::new(&t.artists)
+                            .font(theme::regular(12.5))
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .truncate(),
+                );
+            }
+        }
+
+        if !t.album.is_empty() {
+            let album = if album_id.is_some() {
+                link_slot(
+                    ui,
+                    text_w,
+                    16.0,
+                    &t.album,
+                    theme::regular(12.0),
+                    theme::TEXT_MUTED,
+                    theme::ACCENT,
+                )
+                .on_hover_text(s.go_to_album)
+            } else {
+                text_slot(
+                    ui,
+                    text_w,
+                    16.0,
+                    egui::Label::new(
+                        RichText::new(&t.album)
+                            .font(theme::regular(12.0))
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .truncate(),
+                )
+            };
+            if album_id.is_some() && album.clicked() {
                 open_album = true;
             }
         }
-        if !t.artists.is_empty() {
-            text_slot(
-                ui,
-                text_w,
-                16.0,
-                egui::Label::new(
-                    RichText::new(&t.artists)
-                        .font(theme::regular(12.5))
-                        .color(theme::TEXT_SECONDARY),
-                )
-                .truncate(),
-            );
-        }
-        if !t.album.is_empty() {
-            let album = text_slot(
-                ui,
-                text_w,
-                16.0,
-                egui::Label::new(
-                    RichText::new(&t.album)
-                        .font(theme::regular(12.0))
-                        .color(theme::TEXT_MUTED),
-                )
-                .truncate()
-                .sense(clickable),
-            );
-            if album_id.is_some() {
-                let album = album.on_hover_cursor(egui::CursorIcon::PointingHand);
-                if album.clicked() {
-                    open_album = true;
-                }
-            }
-        }
-        if open_album && let Some(id) = album_id {
+
+        if open_info {
+            app.open_track(t.id);
+        } else if let Some((id, name)) = open_artist {
+            app.open_artist(id, name);
+        } else if open_album && let Some(id) = album_id {
             app.open_album(id);
         }
     });
@@ -854,6 +908,7 @@ fn paint_spinner(p: &egui::Painter, rect: Rect, color: Color32, time: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::QueueTrack;
 
     #[test]
     fn format_time_cases() {
@@ -1115,5 +1170,306 @@ mod tests {
         }
         assert!(decoded);
         assert_eq!(app.playback.status, PlaybackStatus::Paused);
+    }
+
+    fn dock_test_app(
+        dir: &tempfile::TempDir,
+        track: Option<QueueTrack>,
+    ) -> (
+        App,
+        tokio::sync::mpsc::UnboundedReceiver<crate::api::worker::WorkerCmd>,
+    ) {
+        use crate::app::{App, LoginUiState};
+        use crate::config::{APP_DIR, Config, ConfigWriter, Paths};
+        use crate::i18n::Language;
+
+        let paths = Paths::at(
+            dir.path().join("roaming").join(APP_DIR),
+            dir.path().join("local").join(APP_DIR),
+        );
+        let config = Config {
+            access_token: Some("access".into()),
+            refresh_token: Some("refresh".into()),
+            expires_at: Some("2030-01-01T00:00:00Z".into()),
+            user_id: Some(1),
+            ..Config::default()
+        };
+        let (cmds, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_event_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = ConfigWriter::spawn(paths.clone());
+        let mut app = App::new_for_tests(
+            paths,
+            config,
+            Language::En,
+            crate::api::ApiHandle { cmds },
+            api_rx,
+            writer,
+            LoginUiState::Idle,
+        );
+        if let Some(track) = track {
+            app.queue.play_now(std::slice::from_ref(&track), 0);
+            app.playback.track = Some(track);
+            app.playback.status = PlaybackStatus::Paused;
+        }
+        (app, cmd_rx)
+    }
+
+    fn dock_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        }
+    }
+
+    fn dock_output(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
+        ctx.run_ui(dock_input(), |ui| show(ui, app))
+            .drop_without_applying_deltas();
+        ctx.run_ui(dock_input(), |ui| show(ui, app))
+    }
+
+    fn shape_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &Shape, out: &mut Vec<String>) {
+            match shape {
+                Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn shape_text_center(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+        fn walk(shape: &Shape, needle: &str, out: &mut Option<Pos2>) {
+            match shape {
+                Shape::Text(text) => {
+                    if out.is_none() && text.galley.text() == needle {
+                        *out = Some(text.pos + text.galley.size() / 2.0);
+                    }
+                }
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn click_dock_text(ctx: &egui::Context, app: &mut App, needle: &str) {
+        let output = dock_output(ctx, app);
+        let pos = shape_text_center(&output, needle).unwrap_or_else(|| {
+            panic!(
+                "dock text {needle:?} not rendered; texts: {:?}",
+                shape_texts(&output)
+            )
+        });
+        output.drop_without_applying_deltas();
+        for pressed in [true, false] {
+            let input = egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                ..dock_input()
+            };
+            ctx.run_ui(input, |ui| show(ui, app))
+                .drop_without_applying_deltas();
+        }
+    }
+
+    fn drain_api_requests(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::api::worker::WorkerCmd>,
+    ) -> Vec<(u64, crate::api::ApiRequest)> {
+        let mut out = Vec::new();
+        while let Ok(crate::api::worker::WorkerCmd::Request { id, req }) = rx.try_recv() {
+            out.push((id, req));
+        }
+        out
+    }
+
+    #[test]
+    fn dock_title_opens_song_info_and_artist_opens_artist_view() {
+        use crate::app::View;
+        use crate::queue::QueueTrack;
+
+        let cover = "http://127.0.0.1:9/dock-cover.jpg";
+        let track = QueueTrack {
+            id: 42,
+            title: "Blue Monday".into(),
+            artists: "New Order".into(),
+            artist: "New Order".into(),
+            artist_id: Some(88),
+            album: "Power, Corruption & Lies".into(),
+            album_id: Some(3),
+            cover: Some(cover.into()),
+            duration: 450,
+            ..QueueTrack::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = dock_test_app(&dir, Some(track.clone()));
+        let ctx = egui::Context::default();
+        let output = dock_output(&ctx, &mut app);
+        let texts = shape_texts(&output);
+        output.drop_without_applying_deltas();
+        for expected in ["Blue Monday", "New Order", "Power, Corruption & Lies"] {
+            assert!(texts.iter().any(|text| text == expected), "{texts:?}");
+        }
+        click_dock_text(&ctx, &mut app, "Blue Monday");
+        assert_eq!(app.view, View::Track(42));
+
+        let dir_artist = tempfile::tempdir().unwrap();
+        let (mut app_artist, _rx_artist) = dock_test_app(&dir_artist, Some(track.clone()));
+        let ctx_artist = egui::Context::default();
+        click_dock_text(&ctx_artist, &mut app_artist, "New Order");
+        assert_eq!(
+            app_artist.view,
+            View::Artist {
+                id: 88,
+                name: "New Order".into()
+            }
+        );
+
+        let dir_album = tempfile::tempdir().unwrap();
+        let (mut app_album, _rx_album) = dock_test_app(&dir_album, Some(track));
+        let ctx_album = egui::Context::default();
+        click_dock_text(&ctx_album, &mut app_album, "Power, Corruption & Lies");
+        assert_eq!(app_album.view, View::Album(3));
+    }
+
+    #[test]
+    fn dock_enriches_missing_cover_and_artist_from_track_details() {
+        use crate::api::{Album, ApiEvent, ApiPayload, ApiRequest, ArtistRef, Track};
+        use crate::queue::QueueTrack;
+
+        let track = QueueTrack {
+            id: 77,
+            title: "Song".into(),
+            artists: "Unknown".into(),
+            artist: String::new(),
+            artist_id: None,
+            album: "Album".into(),
+            album_id: Some(5),
+            cover: None,
+            duration: 180,
+            ..QueueTrack::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = dock_test_app(&dir, Some(track));
+        let ctx = egui::Context::default();
+
+        // The rendered dock asks once for the missing metadata.
+        let output = dock_output(&ctx, &mut app);
+        output.drop_without_applying_deltas();
+        let reqs = drain_api_requests(&mut cmd_rx);
+        let req_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::TrackDetails { id: track_id } if *track_id == 77 => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("dock must request missing TrackDetails: {reqs:?}"));
+
+        // Rendering again while the request is in flight neither duplicates it
+        // nor retries after a failure.
+        let output = dock_output(&ctx, &mut app);
+        output.drop_without_applying_deltas();
+        assert!(drain_api_requests(&mut cmd_rx).is_empty());
+
+        let cover = "https://resources.tidal.com/images/abc/640x640.jpg";
+        let resolved = Track {
+            id: 77,
+            title: "Song".into(),
+            duration: 180,
+            artist: Some(ArtistRef {
+                id: Some(88),
+                name: "New Order".into(),
+            }),
+            artists: vec![ArtistRef {
+                id: Some(88),
+                name: "New Order".into(),
+            }],
+            album: Some(Album {
+                id: 5,
+                title: "Album".into(),
+                cover: Some(cover.into()),
+                ..Album::default()
+            }),
+            ..Track::default()
+        };
+        app.handle_api_event(ApiEvent::Response {
+            id: req_id,
+            session_generation: 1,
+            result: Ok(ApiPayload::TrackDetail {
+                track: resolved,
+                cover: Some(cover.into()),
+            }),
+        });
+        let current = app.playback.track.as_ref().expect("current track");
+        assert_eq!(current.cover.as_deref(), Some(cover));
+        assert_eq!(current.artist_id, Some(88));
+        assert_eq!(current.artist, "New Order");
+        assert_eq!(current.album_id, Some(5));
+        assert_eq!(app.view, crate::app::View::Home);
+
+        // A failed optional enrichment leaves the dock usable and never
+        // flips the shell offline or retries every frame.
+        let dir_fail = tempfile::tempdir().unwrap();
+        let (mut app_fail, mut rx_fail) = dock_test_app(
+            &dir_fail,
+            Some(QueueTrack {
+                id: 78,
+                title: "Other".into(),
+                ..QueueTrack::default()
+            }),
+        );
+        let ctx_fail = egui::Context::default();
+        let output = dock_output(&ctx_fail, &mut app_fail);
+        output.drop_without_applying_deltas();
+        let req_id = drain_api_requests(&mut rx_fail)
+            .into_iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::TrackDetails { id: 78 } => Some(id),
+                _ => None,
+            })
+            .expect("failed track details request");
+        app_fail.handle_api_event(ApiEvent::Response {
+            id: req_id,
+            session_generation: 1,
+            result: Err(crate::api::ApiError::Transport("offline".into())),
+        });
+        assert!(
+            !app_fail.offline,
+            "optional dock enrichment must not mark offline"
+        );
+        assert_eq!(
+            app_fail.playback.track.as_ref().map(|t| t.cover.clone()),
+            Some(None)
+        );
+        let output = dock_output(&ctx_fail, &mut app_fail);
+        output.drop_without_applying_deltas();
+        assert!(
+            drain_api_requests(&mut rx_fail).is_empty(),
+            "a failed enrichment must not be retried every frame"
+        );
     }
 }

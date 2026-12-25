@@ -117,6 +117,7 @@ pub(crate) fn view_title(view: &View, s: &'static Strings) -> String {
         View::Downloads => s.nav_downloads.to_owned(),
         View::Settings => s.settings_title.to_owned(),
         View::Album(_) => s.view_album.to_owned(),
+        View::Track(_) => s.view_track.to_owned(),
         View::Artist { name, .. } => name.clone(),
         View::Playlist { title, .. } => {
             if title.trim().is_empty() {
@@ -537,6 +538,10 @@ fn content(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         crate::ui::detail::show_album(ui, app, id);
         return;
     }
+    if let View::Track(id) = app.view {
+        crate::ui::track::show(ui, app, id);
+        return;
+    }
     if let View::Artist { id, name } = app.view.clone() {
         crate::ui::detail::show_artist(ui, app, id, &name);
         return;
@@ -639,6 +644,7 @@ mod tests {
             View::Library(LibraryTab::Playlists),
             View::Playlists,
             View::Album(1),
+            View::Track(1),
             View::Artist {
                 id: 2,
                 name: "Daft Punk".into(),
@@ -699,6 +705,8 @@ mod tests {
         );
         assert_eq!(view_title(&View::Album(7), es), "Álbum");
         assert_eq!(view_title(&View::Album(7), en), "Album");
+        assert_eq!(view_title(&View::Track(7), es), "Canción");
+        assert_eq!(view_title(&View::Track(7), en), "Song");
         assert_eq!(
             view_title(
                 &View::Artist {

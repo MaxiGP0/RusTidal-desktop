@@ -25,7 +25,14 @@ use crate::config::RepeatMode;
 pub struct QueueTrack {
     pub id: u64,
     pub title: String,
+    /// All artists joined for display.
     pub artists: String,
+    /// Primary (first navigable) artist name, used when opening the artist page.
+    #[serde(default)]
+    pub artist: String,
+    /// Numeric Tidal id of the primary artist when known.
+    #[serde(default)]
+    pub artist_id: Option<u64>,
     pub album: String,
     pub album_id: Option<u64>,
     pub cover: Option<String>,
@@ -42,6 +49,8 @@ impl Default for QueueTrack {
             id: 0,
             title: String::new(),
             artists: String::new(),
+            artist: String::new(),
+            artist_id: None,
             album: String::new(),
             album_id: None,
             cover: None,
@@ -58,6 +67,8 @@ impl From<&Track> for QueueTrack {
             id: track.id,
             title: track.title.clone(),
             artists: track.artist_names(),
+            artist: track.artist_name().to_owned(),
+            artist_id: track.primary_artist_id(),
             album: track.album_title().to_owned(),
             album_id: track.album_id(),
             cover: track.cover().map(str::to_owned),
@@ -604,6 +615,8 @@ mod tests {
             id,
             title: format!("Track {id}"),
             artists: format!("Artist {id}"),
+            artist: format!("Artist {id}"),
+            artist_id: Some(id),
             album: format!("Album {id}"),
             album_id: Some(1_000 + id),
             cover: Some(format!("cover-{id}")),
@@ -2056,6 +2069,8 @@ mod tests {
                 id: 42,
                 title: "Ocean Drive".to_owned(),
                 artists: "Duke Dumont, Feature".to_owned(),
+                artist: "Duke Dumont".to_owned(),
+                artist_id: None,
                 album: "Deluxe".to_owned(),
                 album_id: Some(7),
                 cover: Some("a-b-c".to_owned()),
@@ -2083,6 +2098,8 @@ mod tests {
                 id: 5,
                 title: "Bare".to_owned(),
                 artists: String::new(),
+                artist: String::new(),
+                artist_id: None,
                 album: String::new(),
                 album_id: None,
                 cover: None,

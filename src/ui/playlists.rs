@@ -326,46 +326,59 @@ fn detail_header(
                 }
                 ui.add_space(12.0);
                 let has_tracks = !state.tracks.is_empty();
-                let pagination_complete = state.next.is_none() && !state.loading_more;
                 let fresh = !app.playlist_tracks_is_stale(uuid);
-                let playback_ready = pagination_complete && fresh;
-                let can_play = has_tracks && playback_ready;
-                let play_hint =
-                    (!can_play && has_tracks).then_some(s.playlist_playback_incomplete_hint);
+                let draining = app.playlist_drain_in_progress(uuid);
+                let can_act = has_tracks && fresh && !draining;
+                let auto_hint =
+                    (can_act && state.next.is_some()).then_some(s.playlist_load_rest_hint);
+                let stale_hint =
+                    (!fresh && has_tracks).then_some(s.playlist_playback_incomplete_hint);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let play = primary_button_response(ui, s.play, can_play);
-                    let play = match play_hint {
+                    let play = primary_button_response(ui, s.play, can_act);
+                    let play = match auto_hint {
                         Some(hint) => play.on_hover_text(hint),
-                        None => play,
+                        None => match stale_hint {
+                            Some(hint) => play.on_disabled_hover_text(hint),
+                            None => play,
+                        },
                     };
                     if play.clicked() {
-                        let tracks = app.playlist_detail.tracks.clone();
-                        app.play_now(&tracks, 0, false);
+                        app.request_playlist_play(0, false);
                     }
-                    let shuffle = secondary_button_response(ui, s.shuffle, can_play);
-                    let shuffle = match play_hint {
+                    let shuffle = secondary_button_response(ui, s.shuffle, can_act);
+                    let shuffle = match auto_hint {
                         Some(hint) => shuffle.on_hover_text(hint),
-                        None => shuffle,
+                        None => match stale_hint {
+                            Some(hint) => shuffle.on_disabled_hover_text(hint),
+                            None => shuffle,
+                        },
                     };
                     if shuffle.clicked() {
-                        let tracks = app.playlist_detail.tracks.clone();
-                        app.play_now(&tracks, 0, true);
+                        app.request_playlist_play(0, true);
                     }
-                    // Downloading requires the complete, fresh track list too: a
-                    // partial or stale snapshot would silently download the wrong
-                    // collection. Same readiness gate as Play/Shuffle with a
-                    // download-specific hint.
+                    // Downloading loads any remaining pages first too, so a
+                    // partial snapshot can never download the wrong collection.
                     let download_hint =
-                        (!can_play && has_tracks).then_some(s.download_playlist_incomplete_hint);
-                    let download = secondary_button_response(ui, s.download, can_play);
-                    let download = match download_hint {
+                        (!fresh && has_tracks).then_some(s.download_playlist_incomplete_hint);
+                    let download = secondary_button_response(ui, s.download, can_act);
+                    let download = match auto_hint {
                         Some(hint) => download.on_hover_text(hint),
-                        None => download,
+                        None => match download_hint {
+                            Some(hint) => download.on_disabled_hover_text(hint),
+                            None => download,
+                        },
                     };
                     if download.clicked() {
-                        let tracks = app.playlist_detail.tracks.clone();
-                        app.download_tracks(&tracks, None);
+                        app.request_playlist_download();
+                    }
+                    if draining {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(s.playlist_loading_remaining)
+                                .font(theme::regular(12.0))
+                                .color(theme::TEXT_SECONDARY),
+                        );
                     }
                     let owned = state.owned || kind == PlaylistKind::Yours;
                     if kind != PlaylistKind::Mix && !owned {
@@ -395,28 +408,20 @@ fn detail_overflow_menu(
     s: &'static Strings,
 ) {
     let has_tracks = !state.tracks.is_empty();
-    let pagination_complete = state.next.is_none() && !state.loading_more;
     let fresh = !app.playlist_tracks_is_stale(uuid);
-    let add_all_enabled = has_tracks && pagination_complete && fresh;
+    let draining = app.playlist_drain_in_progress(uuid);
+    let add_all_enabled = has_tracks && fresh && !draining;
     let add_all =
         controls::small_button(ui, s.add_all_queue, ButtonVariant::Ghost, add_all_enabled);
-    let add_all = if !add_all_enabled && has_tracks {
-        let hint = if !pagination_complete {
-            s.add_all_queue_incomplete_hint
-        } else {
-            s.playlist_playback_incomplete_hint
-        };
-        add_all.on_hover_text(hint)
+    let add_all = if add_all_enabled && state.next.is_some() {
+        add_all.on_hover_text(s.playlist_load_rest_hint)
+    } else if !add_all_enabled && has_tracks && !draining {
+        add_all.on_disabled_hover_text(s.add_all_queue_incomplete_hint)
     } else {
         add_all
     };
     if add_all.clicked() {
-        let tracks = app.playlist_detail.tracks.clone();
-        app.enqueue_tracks(&tracks);
-        app.toast(
-            crate::ui::toast::ToastLevel::Success,
-            s.toast_added_to_queue,
-        );
+        app.request_playlist_add_all_to_queue();
         ui.close();
     }
     if kind != PlaylistKind::Mix && menu_item(ui, s.copy_link, true) {
@@ -484,9 +489,10 @@ fn tracks_section(
 
     let tracks = state.tracks.clone();
     let editable = state.owned && kind != PlaylistKind::Mix;
-    let playback_ready =
-        state.next.is_none() && !state.loading_more && !app.playlist_tracks_is_stale(uuid);
-    let move_busy = app.playlist_move_busy() || app.playlist_tracks_is_stale(uuid);
+    let fresh = !app.playlist_tracks_is_stale(uuid);
+    let draining = app.playlist_drain_in_progress(uuid);
+    let can_activate = fresh && !draining;
+    let move_busy = app.playlist_move_busy() || !fresh;
     for (index, track) in tracks.iter().enumerate() {
         let ordinal = widgets::track_duplicate_ordinal(&tracks, index);
         if editable {
@@ -533,8 +539,8 @@ fn tracks_section(
                     activated
                 })
                 .inner;
-            if activated && playback_ready {
-                app.play_now(&tracks, index, false);
+            if activated && can_activate {
+                app.request_playlist_play(index, false);
             }
         } else {
             let activated = widgets::show_track_row(
@@ -547,13 +553,13 @@ fn tracks_section(
                     duplicate_ordinal: ordinal,
                 },
             );
-            if activated && playback_ready {
-                app.play_now(&tracks, index, false);
+            if activated && can_activate {
+                app.request_playlist_play(index, false);
             }
         }
     }
 
-    if kind != PlaylistKind::Mix && (state.loading_more || state.next.is_some()) {
+    if state.loading_more || state.next.is_some() {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -1762,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn playlist_detail_add_all_to_queue_requires_complete_pagination() {
+    fn playlist_detail_add_all_to_queue_auto_loads_remaining_pages() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut cmd_rx) = test_app(&dir);
         let ctx = egui::Context::default();
@@ -1771,6 +1777,7 @@ mod tests {
         let mut paginated = detail_state("p1", PlaylistKind::Yours);
         paginated.owned = true;
         paginated.next = Some("/next".to_owned());
+        paginated.total = 3;
         app.playlist_detail = paginated;
         let draw = |ui: &mut egui::Ui, app: &mut App| {
             show_detail(
@@ -1782,45 +1789,49 @@ mod tests {
             );
         };
 
-        // Open the header overflow menu and try the disabled action.
+        // With a continuation page pending, Add all to queue starts loading
+        // the remaining pages instead of doing nothing.
         let output = click_label(&ctx, &mut app, "⋯", &draw);
         output.drop_without_applying_deltas();
         run_frame(&ctx, screen_input(vec![]), &mut app, &draw).drop_without_applying_deltas();
         let output = click_label(&ctx, &mut app, "Add all to queue", &draw);
         output.drop_without_applying_deltas();
+        let reqs = requests_since(&mut cmd_rx);
+        let next_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::PlaylistTracks {
+                    uuid,
+                    next: Some(next),
+                } if uuid == "p1" && next == "/next" => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Add all to queue must load the next page: {reqs:?}"));
         assert_eq!(
             app.queue.len(),
             0,
-            "Add all to queue must be disabled while a continuation page remains"
+            "nothing is queued until every page is loaded"
         );
         assert!(
             app.toasts.items.is_empty(),
-            "disabled Add all to queue must not report success"
+            "the success toast waits for the complete queue action"
         );
-        let _ = requests_since(&mut cmd_rx);
 
-        // Complete playlist: action queues every loaded track and toasts once.
-        let mut complete = detail_state("p1", PlaylistKind::Yours);
-        complete.owned = true;
-        complete.next = None;
-        complete.total = 3;
-        complete.tracks = vec![
-            detail_track(1, "First Song", Some("item-1")),
-            detail_track(2, "Second Song", Some("item-2")),
-            detail_track(3, "Third Song", Some("item-3")),
-        ];
-        app.playlist_detail = complete;
-        // Fresh frame/context click so any previous popup state is closed.
-        let ctx2 = egui::Context::default();
-        let output = click_label(&ctx2, &mut app, "⋯", &draw);
-        output.drop_without_applying_deltas();
-        run_frame(&ctx2, screen_input(vec![]), &mut app, &draw).drop_without_applying_deltas();
-        let output = click_label(&ctx2, &mut app, "Add all to queue", &draw);
-        output.drop_without_applying_deltas();
-        assert_eq!(
-            app.queue.len(),
+        // The final page completes the list; the deferred action enqueues all
+        // tracks and toasts exactly once.
+        app.handle_api_event(page_event(
+            next_id,
+            vec![detail_track(3, "Third Song", Some("item-3"))],
             3,
-            "complete playlist must enqueue all loaded tracks"
+            None,
+        ));
+        assert_eq!(
+            app.queue
+                .playback_order()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
         );
         let toast_text = i18n::strings(app.lang).toast_added_to_queue;
         assert_eq!(
@@ -1832,6 +1843,26 @@ mod tests {
             1,
             "Add all to queue must toast once for the complete playlist"
         );
+
+        // A complete, fresh playlist still enqueues immediately in one click.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut app2, _cmd_rx2) = test_app(&dir2);
+        let ctx2 = egui::Context::default();
+        loaded_library(&mut app2);
+        let mut complete = detail_state("p1", PlaylistKind::Yours);
+        complete.owned = true;
+        complete.next = None;
+        complete.total = 3;
+        complete
+            .tracks
+            .push(detail_track(3, "Third Song", Some("item-3")));
+        app2.playlist_detail = complete;
+        let output = click_label(&ctx2, &mut app2, "⋯", &draw);
+        output.drop_without_applying_deltas();
+        run_frame(&ctx2, screen_input(vec![]), &mut app2, &draw).drop_without_applying_deltas();
+        let output = click_label(&ctx2, &mut app2, "Add all to queue", &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(app2.queue.len(), 3);
     }
 
     #[test]
@@ -1851,8 +1882,8 @@ mod tests {
             );
         };
 
-        // Partial pagination: Play, Shuffle, row activation and Add all to
-        // queue are all disabled and never touch the queue.
+        // Partial pagination: Play starts draining the missing page, and no
+        // action queues partial tracks before the list is complete.
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut cmd_rx) = test_app(&dir);
         let ctx = egui::Context::default();
@@ -1865,38 +1896,65 @@ mod tests {
         app.playlist_detail = partial;
         let output = click_label(&ctx, &mut app, "Play", &draw);
         output.drop_without_applying_deltas();
+        let reqs = requests_since(&mut cmd_rx);
+        let next_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::PlaylistTracks {
+                    uuid,
+                    next: Some(next),
+                } if uuid == "p1" && next == "/next" => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Play must start loading the next page: {reqs:?}"));
         assert_eq!(
             app.queue.len(),
             0,
-            "Play must be disabled while pagination is incomplete"
+            "Play must wait for the complete playlist before starting"
         );
+        assert!(
+            !reqs
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { .. })),
+            "a partial playlist must not resolve streams: {reqs:?}"
+        );
+        // Extra clicks while the playlist is draining are ignored.
         let output = click_label(&ctx, &mut app, "Shuffle", &draw);
         output.drop_without_applying_deltas();
-        assert_eq!(
-            app.queue.len(),
-            0,
-            "Shuffle must be disabled while pagination is incomplete"
-        );
         let output = row_double_click(&ctx, &mut app, 1, &draw);
         output.drop_without_applying_deltas();
-        assert_eq!(
-            app.queue.len(),
-            0,
-            "row activation must be disabled while pagination is incomplete"
-        );
         let output = click_label(&ctx, &mut app, "⋯", &draw);
         output.drop_without_applying_deltas();
         run_frame(&ctx, screen_input(vec![]), &mut app, &draw).drop_without_applying_deltas();
         let output = click_label(&ctx, &mut app, "Add all to queue", &draw);
         output.drop_without_applying_deltas();
-        assert_eq!(
-            app.queue.len(),
-            0,
-            "Add all to queue must be disabled while pagination is incomplete"
-        );
+        assert_eq!(app.queue.len(), 0);
         assert!(
             requests_since(&mut cmd_rx).is_empty(),
-            "blocked partial playback/queue must not request streams or queue work"
+            "clicks while draining must not start extra work"
+        );
+        // Completing the last page starts full in-order playback from track 1.
+        app.handle_api_event(page_event(
+            next_id,
+            vec![detail_track(4, "Fourth Song", Some("item-4"))],
+            4,
+            None,
+        ));
+        assert_eq!(
+            app.queue
+                .playback_order()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4],
+            "draining Play must queue every page in order"
+        );
+        assert_eq!(app.queue.current().map(|t| t.id), Some(1));
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(
+            reqs.iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 1, .. })),
+            "draining Play must resolve the first track: {reqs:?}"
         );
 
         // Complete playlist: Play queues all tracks in order and starts track 1.
@@ -2040,24 +2098,55 @@ mod tests {
             );
         };
 
-        // Incomplete pagination (a next page is still pending): Download is
-        // rendered but disabled and never enqueues a partial playlist.
+        // Incomplete pagination (a next page is still pending): Download starts
+        // loading the remaining page and never enqueues a partial playlist.
         let mut state = detail_state("p1", PlaylistKind::User);
+        state.total = 3;
         assert!(state.next.is_some());
         app.playlist_detail = state.clone();
         let texts = run_texts(&ctx, &mut app, &draw);
         assert!(has(&texts, "Download"), "{texts:?}");
         let output = click_label(&ctx, &mut app, "Download", &draw);
         output.drop_without_applying_deltas();
+        let reqs = requests_since(&mut cmd_rx);
+        let next_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::PlaylistTracks {
+                    uuid,
+                    next: Some(next),
+                } if uuid == "p1" && next == "/next-page" => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Download must load the remaining page first: {reqs:?}"));
         assert!(
             dl_rx.try_recv().is_err(),
             "incomplete playlist must not be enqueued"
         );
-        let _ = requests_since(&mut cmd_rx);
 
-        // Complete, fresh detail: Download enqueues every loaded track.
+        // The final page completes the list and triggers the deferred download
+        // with every track in order.
+        app.handle_api_event(page_event(
+            next_id,
+            vec![detail_track(3, "Third Song", Some("item-3"))],
+            3,
+            None,
+        ));
+        match dl_rx.try_recv().expect("playlist EnqueueTracks command") {
+            DownloadCmd::EnqueueTracks { tracks, album_id } => {
+                assert_eq!(
+                    tracks.iter().map(|t| t.id).collect::<Vec<_>>(),
+                    vec![1, 2, 3]
+                );
+                assert_eq!(album_id, None);
+            }
+            other => panic!("expected EnqueueTracks, got {other:?}"),
+        }
+
+        // Complete, fresh detail: Download enqueues every loaded track at once.
         state.next = None;
         state.loading_more = false;
+        state.total = 2;
         app.playlist_detail = state;
         let output = click_label(&ctx, &mut app, "Download", &draw);
         output.drop_without_applying_deltas();
@@ -2068,5 +2157,351 @@ mod tests {
             }
             other => panic!("expected EnqueueTracks, got {other:?}"),
         }
+    }
+
+    fn page_event(
+        id: u64,
+        tracks: Vec<Track>,
+        total: u32,
+        next: Option<&str>,
+    ) -> crate::api::ApiEvent {
+        crate::api::ApiEvent::Response {
+            id,
+            session_generation: 1,
+            result: Ok(crate::api::ApiPayload::PlaylistPage(
+                crate::api::PlaylistPage {
+                    tracks,
+                    total,
+                    next: next.map(str::to_owned),
+                    description: None,
+                    cover: None,
+                },
+            )),
+        }
+    }
+
+    #[test]
+    fn playlist_partial_play_auto_loads_remaining_pages_then_starts_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        let ctx = egui::Context::default();
+        loaded_library(&mut app);
+        let draw = |ui: &mut egui::Ui, app: &mut App| {
+            show_detail(
+                ui,
+                app,
+                "p1".to_owned(),
+                PlaylistKind::Yours,
+                "Road Trip".to_owned(),
+            );
+        };
+        let mut partial = detail_state("p1", PlaylistKind::Yours);
+        partial.owned = true;
+        partial.total = 4;
+        app.playlist_detail = partial;
+
+        // Play stays actionable when more pages exist: the click starts loading
+        // the remaining pages instead of silently doing nothing.
+        let output = click_label(&ctx, &mut app, "Play", &draw);
+        output.drop_without_applying_deltas();
+        let reqs = requests_since(&mut cmd_rx);
+        let first_next_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::PlaylistTracks {
+                    uuid,
+                    next: Some(next),
+                } if uuid == "p1" && next == "/next-page" => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("Play on a partial playlist must request the next page: {reqs:?}")
+            });
+        assert_eq!(
+            app.queue.len(),
+            0,
+            "nothing plays until every page has been loaded"
+        );
+        assert!(
+            app.playlist_detail.loading_more,
+            "the page request must be visible as in-flight"
+        );
+
+        // A continuation page that still has a next link keeps draining
+        // automatically, without another click.
+        app.handle_api_event(page_event(
+            first_next_id,
+            vec![detail_track(3, "Third Song", Some("item-3"))],
+            4,
+            Some("/page-3"),
+        ));
+        let reqs = requests_since(&mut cmd_rx);
+        let second_next_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::PlaylistTracks {
+                    uuid,
+                    next: Some(next),
+                } if uuid == "p1" && next == "/page-3" => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("draining must continue automatically: {reqs:?}"));
+        assert_eq!(app.queue.len(), 0);
+
+        // The final page completes the playlist and immediately starts full
+        // in-order playback from the first track.
+        app.handle_api_event(page_event(
+            second_next_id,
+            vec![detail_track(4, "Fourth Song", Some("item-4"))],
+            4,
+            None,
+        ));
+        assert_eq!(
+            app.queue
+                .playback_order()
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4],
+            "every page must be queued once draining completes"
+        );
+        assert_eq!(app.queue.current().map(|track| track.id), Some(1));
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(
+            reqs.iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 1, .. })),
+            "the first track must start resolving once complete: {reqs:?}"
+        );
+    }
+
+    #[test]
+    fn mix_with_next_page_shows_load_more_and_plays_after_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        let ctx = egui::Context::default();
+        loaded_library(&mut app);
+        let draw = |ui: &mut egui::Ui, app: &mut App| {
+            show_detail(
+                ui,
+                app,
+                "m1".to_owned(),
+                PlaylistKind::Mix,
+                "Daily Mix".to_owned(),
+            );
+        };
+        let mut mix = detail_state("m1", PlaylistKind::Mix);
+        mix.total = 3;
+        app.playlist_detail = mix;
+
+        let texts = run_texts(&ctx, &mut app, &draw);
+        assert!(
+            has(&texts, "Load more"),
+            "mixes with a continuation link must offer Load more: {texts:?}"
+        );
+        let output = click_label(&ctx, &mut app, "Load more", &draw);
+        output.drop_without_applying_deltas();
+        let reqs = requests_since(&mut cmd_rx);
+        let next_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::PlaylistTracks {
+                    uuid,
+                    next: Some(next),
+                } if uuid == "m1" && next == "/next-page" => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("Mix load more must request the continuation page: {reqs:?}")
+            });
+        app.handle_api_event(page_event(
+            next_id,
+            vec![detail_track(3, "Third Song", Some("item-3"))],
+            3,
+            None,
+        ));
+        assert_eq!(app.playlist_detail.tracks.len(), 3);
+        assert!(!app.playlist_detail.loading_more);
+
+        let output = click_label(&ctx, &mut app, "Play", &draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.queue
+                .playback_order()
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(
+            reqs.iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 1, .. }))
+        );
+    }
+
+    #[test]
+    fn playlist_drain_failure_and_repeated_next_cancel_the_deferred_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        let ctx = egui::Context::default();
+        loaded_library(&mut app);
+        let draw = |ui: &mut egui::Ui, app: &mut App| {
+            show_detail(
+                ui,
+                app,
+                "p1".to_owned(),
+                PlaylistKind::Yours,
+                "Road Trip".to_owned(),
+            );
+        };
+        app.playlist_detail = detail_state("p1", PlaylistKind::Yours);
+
+        // A failed continuation page cancels the deferred Play and surfaces the
+        // retryable error instead of leaving a stuck spinner.
+        let output = click_label(&ctx, &mut app, "Play", &draw);
+        output.drop_without_applying_deltas();
+        let reqs = requests_since(&mut cmd_rx);
+        let next_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::PlaylistTracks {
+                    uuid,
+                    next: Some(_),
+                } if uuid == "p1" => Some(*id),
+                _ => None,
+            })
+            .expect("Play must request the next page");
+        app.handle_api_event(crate::api::ApiEvent::Response {
+            id: next_id,
+            session_generation: 1,
+            result: Err(crate::api::ApiError::Transport("offline".to_owned())),
+        });
+        assert!(!app.playlist_drain_in_progress("p1"));
+        assert!(!app.playlist_detail.loading_more);
+        assert_eq!(app.queue.len(), 0);
+        assert!(app.playlist_detail.error.is_some());
+        assert!(
+            app.playlist_detail.next.is_some(),
+            "the pending link stays available for Retry/Load more"
+        );
+
+        // A server repeating the exact link just requested must not make the
+        // auto-drain loop: pagination stops, the action is cancelled and the
+        // error is shown.
+        app.playlist_detail = detail_state("p1", PlaylistKind::Yours);
+        let output = click_label(&ctx, &mut app, "Play", &draw);
+        output.drop_without_applying_deltas();
+        let reqs = requests_since(&mut cmd_rx);
+        let next_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::PlaylistTracks {
+                    uuid,
+                    next: Some(_),
+                } if uuid == "p1" => Some(*id),
+                _ => None,
+            })
+            .expect("Play must request the next page");
+        app.handle_api_event(page_event(
+            next_id,
+            vec![detail_track(3, "Third Song", Some("item-3"))],
+            4,
+            Some("/next-page"),
+        ));
+        assert!(!app.playlist_drain_in_progress("p1"));
+        assert_eq!(app.queue.len(), 0);
+        assert!(app.playlist_detail.next.is_none());
+        assert!(app.playlist_detail.error.is_some());
+        assert!(
+            requests_since(&mut cmd_rx).is_empty(),
+            "the repeated cursor must not be requested again"
+        );
+    }
+
+    #[test]
+    fn playlist_partial_row_activation_and_shuffle_wait_for_complete_tracks() {
+        let draw = |ui: &mut egui::Ui, app: &mut App| {
+            show_detail(
+                ui,
+                app,
+                "p1".to_owned(),
+                PlaylistKind::Yours,
+                "Road Trip".to_owned(),
+            );
+        };
+
+        // Row activation remembers the chosen row while the remaining page loads.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app(&dir);
+        let ctx = egui::Context::default();
+        loaded_library(&mut app);
+        app.playlist_detail = detail_state("p1", PlaylistKind::Yours);
+        let output = row_double_click(&ctx, &mut app, 2, &draw);
+        output.drop_without_applying_deltas();
+        let reqs = requests_since(&mut cmd_rx);
+        let next_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::PlaylistTracks {
+                    uuid,
+                    next: Some(_),
+                } if uuid == "p1" => Some(*id),
+                _ => None,
+            })
+            .expect("row activation must load the remaining page");
+        assert_eq!(app.queue.len(), 0);
+        app.handle_api_event(page_event(
+            next_id,
+            vec![detail_track(3, "Third Song", Some("item-3"))],
+            3,
+            None,
+        ));
+        assert_eq!(
+            app.queue.current().map(|track| track.id),
+            Some(2),
+            "deferred row activation must start at the activated row"
+        );
+        assert_eq!(app.queue.len(), 3);
+        let reqs = requests_since(&mut cmd_rx);
+        assert!(
+            reqs.iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 2, .. }))
+        );
+
+        // Shuffle applies to the complete list, not just the loaded prefix.
+        let dir_shuffle = tempfile::tempdir().unwrap();
+        let (mut app_shuffle, mut rx_shuffle) = test_app(&dir_shuffle);
+        let ctx_shuffle = egui::Context::default();
+        loaded_library(&mut app_shuffle);
+        app_shuffle.playlist_detail = detail_state("p1", PlaylistKind::Yours);
+        let output = click_label(&ctx_shuffle, &mut app_shuffle, "Shuffle", &draw);
+        output.drop_without_applying_deltas();
+        let reqs = requests_since(&mut rx_shuffle);
+        let next_id = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                ApiRequest::PlaylistTracks {
+                    uuid,
+                    next: Some(_),
+                } if uuid == "p1" => Some(*id),
+                _ => None,
+            })
+            .expect("Shuffle must load the remaining page");
+        assert_eq!(app_shuffle.queue.len(), 0);
+        app_shuffle.handle_api_event(page_event(
+            next_id,
+            vec![detail_track(3, "Third Song", Some("item-3"))],
+            3,
+            None,
+        ));
+        let mut ids: Vec<u64> = app_shuffle
+            .queue
+            .playback_order()
+            .iter()
+            .map(|track| track.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert!(app_shuffle.queue.shuffle_enabled());
     }
 }
