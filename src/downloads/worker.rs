@@ -80,6 +80,7 @@ use tokio::task::JoinHandle;
 use crate::api::models::{DeliveredQuality, StreamCodec, cover_art_url};
 use crate::api::{ApiError, StreamInfo, Track};
 use crate::config::Paths;
+use crate::covers::cover_destination_allowed;
 
 use super::store::{
     DownloadEntry, DownloadIndex, DownloadLoadError, DownloadsLock, DownloadsLockError,
@@ -459,6 +460,9 @@ struct Worker {
     /// blocking tagging closure for journal ownership refresh).
     lock: Arc<DownloadsLock>,
     client: reqwest::Client,
+    /// Dedicated client for cover downloads: redirects are disabled so every
+    /// hop is checked against the cover destination policy before connecting.
+    cover_client: Option<reqwest::Client>,
     events: UnboundedSender<DownloadEvent>,
     ctx: egui::Context,
     task_tx: UnboundedSender<TaskUpdate>,
@@ -541,6 +545,16 @@ async fn run_worker(
             reqwest::Client::new()
         }
     };
+    let cover_client = match build_cover_client() {
+        Ok(client) => Some(client),
+        Err(err) => {
+            tracing::warn!(
+                reason = %err,
+                "no se pudo crear el cliente HTTP de portadas; las descargas seguirán sin portada"
+            );
+            None
+        }
+    };
     let DownloadSettings {
         download_dir,
         concurrency,
@@ -560,6 +574,7 @@ async fn run_worker(
         retiring: BTreeMap::new(),
         lock,
         client,
+        cover_client,
         events,
         ctx,
         task_tx,
@@ -862,6 +877,7 @@ impl Worker {
 
         let token = self.next_token();
         let client = self.client.clone();
+        let cover_client = self.cover_client.clone();
         let tx = self.task_tx.clone();
         let task_track = track;
         let codec = stream.codec;
@@ -874,7 +890,17 @@ impl Worker {
         let ended_tx = tx.clone();
         let handle = tokio::spawn(async move {
             let part_removed = run_download_task(
-                track_id, token, task_track, urls, part, task_flag, task_rx, task_lock, client, tx,
+                track_id,
+                token,
+                task_track,
+                urls,
+                part,
+                task_flag,
+                task_rx,
+                task_lock,
+                client,
+                cover_client,
+                tx,
             )
             .await;
             done_flag.store(true, Ordering::SeqCst);
@@ -1480,10 +1506,26 @@ async fn cancel_notified(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Best-effort cover download: bounded by timeout and maximum size, never
+/// Maximum redirects followed for a cover download; each hop is re-checked
+/// against the cover destination policy before connecting.
+const MAX_COVER_REDIRECTS: usize = 4;
+
+/// Dedicated cover HTTP client: redirects are never followed automatically so
+/// [`fetch_cover_with_limit`] can validate every hop before sending a request.
+fn build_cover_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+/// Best-effort cover download: bounded by timeout and maximum size, restricted
+/// to trusted TIDAL cover destinations (including every redirect hop), never
 /// logs the URL (CDN URLs may carry query credentials).
-async fn fetch_cover(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
-    let future = fetch_cover_with_limit(client, url, MAX_COVER_BYTES);
+async fn fetch_cover(client: Option<&reqwest::Client>, url: &str) -> Option<Vec<u8>> {
+    let client = client?;
+    let future = fetch_cover_with_limit(client, url, MAX_COVER_BYTES, false);
     tokio::time::timeout(COVER_FETCH_TIMEOUT, future)
         .await
         .ok()
@@ -1492,33 +1534,57 @@ async fn fetch_cover(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
 
 /// Streams the cover body, refusing bodies that declare or accumulate more
 /// than `limit` bytes before they can be buffered beyond that bound (responses
-/// without `Content-Length` are enforced chunk by chunk).
+/// without `Content-Length` are enforced chunk by chunk). Every request URL and
+/// redirect target is validated against the cover destination policy before it
+/// is contacted; `allow_loopback_http` is only enabled by unit tests using
+/// loopback mock servers.
 async fn fetch_cover_with_limit(
     client: &reqwest::Client,
     url: &str,
     limit: usize,
+    allow_loopback_http: bool,
 ) -> Option<Vec<u8>> {
-    let mut resp = client.get(url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    if resp.content_length().is_some_and(|len| len > limit as u64) {
-        return None;
-    }
-    let mut body: Vec<u8> = Vec::new();
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                if body.len().saturating_add(chunk.len()) > limit {
-                    return None;
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(_) => return None,
+    let mut current = reqwest::Url::parse(url).ok()?;
+    for redirects in 0..=MAX_COVER_REDIRECTS {
+        if !cover_destination_allowed(current.as_str(), allow_loopback_http) {
+            return None;
         }
+        let mut resp = client.get(current.clone()).send().await.ok()?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if redirects == MAX_COVER_REDIRECTS {
+                return None;
+            }
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)?
+                .to_str()
+                .ok()?;
+            current = current.join(location).ok()?;
+            continue;
+        }
+        if !status.is_success() {
+            return None;
+        }
+        if resp.content_length().is_some_and(|len| len > limit as u64) {
+            return None;
+        }
+        let mut body: Vec<u8> = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if body.len().saturating_add(chunk.len()) > limit {
+                        return None;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return None,
+            }
+        }
+        return Some(body);
     }
-    Some(body)
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -1538,6 +1604,7 @@ async fn run_download_task(
     mut cancel_rx: watch::Receiver<bool>,
     lock: Arc<DownloadsLock>,
     client: reqwest::Client,
+    cover_client: Option<reqwest::Client>,
     tx: UnboundedSender<TaskUpdate>,
 ) -> bool {
     let cleanup = |part: &Path| {
@@ -1592,7 +1659,7 @@ async fn run_download_task(
         Some(cover) => {
             let url = cover_art_url(cover, 640);
             let fetched = tokio::select! {
-                fetched = fetch_cover(&client, &url) => fetched,
+                fetched = fetch_cover(cover_client.as_ref(), &url) => fetched,
                 _ = cancel_notified(&mut cancel_rx) => None,
             };
             if is_cancelled(&cancel_flag) {
@@ -2223,6 +2290,7 @@ mod tests {
         chunk_size: usize,
         chunk_delay: Duration,
         declared_length: bool,
+        location: Option<String>,
     }
 
     impl Reply {
@@ -2233,6 +2301,7 @@ mod tests {
                 chunk_size: 0,
                 chunk_delay: Duration::ZERO,
                 declared_length: true,
+                location: None,
             }
         }
 
@@ -2243,6 +2312,18 @@ mod tests {
                 chunk_size: 0,
                 chunk_delay: Duration::ZERO,
                 declared_length: true,
+                location: None,
+            }
+        }
+
+        fn redirect(status: u16, location: &str) -> Self {
+            Self {
+                status,
+                body: Vec::new(),
+                chunk_size: 0,
+                chunk_delay: Duration::ZERO,
+                declared_length: true,
+                location: Some(location.to_owned()),
             }
         }
 
@@ -2253,6 +2334,7 @@ mod tests {
                 chunk_size,
                 chunk_delay,
                 declared_length: true,
+                location: None,
             }
         }
 
@@ -2265,6 +2347,7 @@ mod tests {
                 chunk_size,
                 chunk_delay,
                 declared_length: false,
+                location: None,
             }
         }
     }
@@ -2337,6 +2420,9 @@ mod tests {
                         );
                         if reply.declared_length {
                             header.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
+                        }
+                        if let Some(location) = &reply.location {
+                            header.push_str(&format!("Location: {location}\r\n"));
                         }
                         header.push_str("\r\n");
                         if stream.write_all(header.as_bytes()).is_err() {
@@ -3558,7 +3644,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cover_fetch_is_best_effort_and_uses_cover_art_url() {
+    async fn cover_fetch_skips_untrusted_destination_and_download_remains_best_effort() {
         let server = TestServer::start(|path, _| match path {
             "/cover" => Reply::status(404),
             "/audio" => Reply::ok(b"AUDIO-WITHOUT-COVER"),
@@ -3597,8 +3683,8 @@ mod tests {
         assert_eq!(entry.cover, Some(server.url("/cover")));
         assert_eq!(
             server.requests_for("/cover"),
-            1,
-            "cover fetch attempted once"
+            0,
+            "untrusted loopback cover destination must be skipped before connecting"
         );
         assert!(part_files(&download_dir).is_empty());
         stop_worker(handle, &mut rx).await;
@@ -4196,32 +4282,94 @@ mod tests {
             "/declared" => Reply::ok(b"1234567890"),
             _ => Reply::status(404),
         });
-        let client = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .build()
-            .unwrap();
+        let client = build_cover_client().unwrap();
 
         // Declared Content-Length above the limit is rejected before reading.
         assert_eq!(
-            fetch_cover_with_limit(&client, &server.url("/declared"), 4).await,
+            fetch_cover_with_limit(&client, &server.url("/declared"), 4, true).await,
             None
         );
         // Unknown Content-Length: chunks are accumulated only until the limit
         // would be crossed, then the body is dropped.
         assert_eq!(
-            fetch_cover_with_limit(&client, &server.url("/oversized"), 1024).await,
+            fetch_cover_with_limit(&client, &server.url("/oversized"), 1024, true).await,
             None
         );
         // A valid unknown-length body within the limit is returned intact.
         assert_eq!(
-            fetch_cover_with_limit(&client, &server.url("/valid"), 1024).await,
+            fetch_cover_with_limit(&client, &server.url("/valid"), 1024, true).await,
             Some(valid.clone())
         );
-        // The production entry point accepts the valid body under its default limit.
+        // The loopback-enabled helper accepts the valid body under the default limit.
         assert_eq!(
-            fetch_cover(&client, &server.url("/valid")).await,
-            Some(valid)
+            fetch_cover_with_limit(&client, &server.url("/valid"), MAX_COVER_BYTES, true).await,
+            Some(valid.clone())
+        );
+        // The production entry point rejects the non-TIDAL loopback destination
+        // before sending any request.
+        let before = server.requests_for("/valid");
+        assert_eq!(
+            fetch_cover(Some(&client), &server.url("/valid")).await,
+            None
+        );
+        assert_eq!(server.requests_for("/valid"), before);
+    }
+
+    #[tokio::test]
+    async fn cover_fetch_rejects_untrusted_destinations_before_contacting_them() {
+        let server = TestServer::start(|_, _| Reply::ok(b"SECRET"));
+        let client = build_cover_client().unwrap();
+        let loopback = server.url("/cover");
+
+        // Production entry point rejects plain HTTP loopback (not a TIDAL host).
+        assert_eq!(fetch_cover(Some(&client), &loopback).await, None);
+        // Even the loopback-enabled test policy rejects userinfo tricks.
+        let userinfo = loopback.replacen("http://", "http://resources.tidal.com@", 1);
+        assert_eq!(
+            fetch_cover_with_limit(&client, &userinfo, 1024, true).await,
+            None
+        );
+        // Non-TIDAL HTTPS hosts and non-HTTP schemes are untrusted too.
+        assert_eq!(
+            fetch_cover_with_limit(&client, "https://evil.example/cover.jpg", 1024, true).await,
+            None
+        );
+        assert_eq!(
+            fetch_cover_with_limit(&client, "file:///etc/passwd", 1024, true).await,
+            None
+        );
+        assert_eq!(server.requests_for("/cover"), 0);
+    }
+
+    #[tokio::test]
+    async fn cover_fetch_validates_redirect_hops_and_caps_redirects() {
+        let server = TestServer::start(|path, _| match path {
+            "/start" => Reply::redirect(302, "/hop"),
+            "/hop" => Reply::ok(b"REDIRECTED-COVER"),
+            "/to-untrusted" => Reply::redirect(302, "https://evil.example/cover.jpg"),
+            "/loop" => Reply::redirect(302, "/loop"),
+            _ => Reply::status(404),
+        });
+        let client = build_cover_client().unwrap();
+        assert_eq!(
+            fetch_cover_with_limit(&client, &server.url("/start"), 1024, true).await,
+            Some(b"REDIRECTED-COVER".to_vec())
+        );
+        // A redirect to a non-TIDAL host is rejected without contacting it.
+        assert_eq!(
+            fetch_cover_with_limit(&client, &server.url("/to-untrusted"), 1024, true).await,
+            None
+        );
+        assert_eq!(server.requests_for("/to-untrusted"), 1);
+        // Redirect chains are bounded.
+        assert_eq!(
+            fetch_cover_with_limit(&client, &server.url("/loop"), 1024, true).await,
+            None
+        );
+        assert_eq!(
+            server.requests_for("/loop"),
+            MAX_COVER_REDIRECTS + 1,
+            "one initial request plus at most MAX_COVER_REDIRECTS followed hops"
         );
     }
 

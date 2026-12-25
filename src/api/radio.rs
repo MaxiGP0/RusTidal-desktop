@@ -100,7 +100,7 @@ impl ApiClient {
                     ("locale", "en-US".to_owned()),
                     (
                         "include",
-                        "radio.items.albums,radio.items.artists".to_owned(),
+                        "radio.items.albums.coverArt,radio.items.artists".to_owned(),
                     ),
                 ],
             )
@@ -191,7 +191,7 @@ mod tests {
             .and(query_param("locale", "en-US"))
             .and(query_param(
                 "include",
-                "radio.items.albums,radio.items.artists",
+                "radio.items.albums.coverArt,radio.items.artists",
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(TRACK_RADIO)))
             .expect(1)
@@ -203,7 +203,7 @@ mod tests {
             .and(query_param("locale", "en-US"))
             .and(query_param(
                 "include",
-                "radio.items.albums,radio.items.artists",
+                "radio.items.albums.coverArt,radio.items.artists",
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(ARTIST_RADIO)))
             .expect(1)
@@ -254,7 +254,7 @@ mod tests {
                 ("locale".to_owned(), "en-US".to_owned()),
                 (
                     "include".to_owned(),
-                    "radio.items.albums,radio.items.artists".to_owned()
+                    "radio.items.albums.coverArt,radio.items.artists".to_owned()
                 ),
             ]
         );
@@ -267,7 +267,7 @@ mod tests {
                 ("locale".to_owned(), "en-US".to_owned()),
                 (
                     "include".to_owned(),
-                    "radio.items.albums,radio.items.artists".to_owned()
+                    "radio.items.albums.coverArt,radio.items.artists".to_owned()
                 ),
             ]
         );
