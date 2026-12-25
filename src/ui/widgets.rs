@@ -710,8 +710,27 @@ pub fn show_track_row(
     let mut child = row_contents(ui, rect, ("track", track.id, index));
     let total = child.available_width();
     let index_w = if index.is_some() { 26.0 } else { 0.0 };
-    // index + cover + duration + badge + heart + ⋯ + gaps.
-    let fixed = index_w + TRACK_COVER_PX + 44.0 + 50.0 + 28.0 + 28.0 + 6.0 * 10.0;
+    // Layout budget: keep room for the title/subtitle first, then fit the
+    // optional metadata/actions only when the row is wide enough. This keeps
+    // rows readable inside a narrow content area (for example with the right
+    // panel open) instead of letting columns overlap.
+    let base_items = if index.is_some() { 4.0 } else { 3.0 };
+    let mut fixed = index_w + TRACK_COVER_PX + 28.0 + (base_items - 1.0) * 10.0;
+    let mut budget = total - fixed - 110.0;
+    let show_heart = budget >= 38.0;
+    if show_heart {
+        budget -= 38.0;
+        fixed += 38.0;
+    }
+    let show_duration = budget >= 54.0;
+    if show_duration {
+        budget -= 54.0;
+        fixed += 54.0;
+    }
+    let show_badge = budget >= 60.0;
+    if show_badge {
+        fixed += 60.0;
+    }
     let text_w = (total - fixed).max(80.0);
     if let Some(number) = index {
         let (idx_rect, _) = child.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::hover());
@@ -766,19 +785,25 @@ pub fn show_track_row(
         let response = crate::ui::controls::icon_glyph_button(ui, "⋯", 28.0, true)
             .on_hover_text(strings.more_actions);
         more = more_trigger(&response);
-        let toggle_enabled = membership_known(app, LibraryTab::Tracks);
-        let active = app.is_track_favorite(track.id);
-        let toggled = std::cell::Cell::new(false);
-        let _ = heart_button_enabled(ui, active, toggle_enabled, || toggled.set(true));
-        if toggled.get() {
-            app.set_track_favorite(track.id, !active);
+        if show_heart {
+            let toggle_enabled = membership_known(app, LibraryTab::Tracks);
+            let active = app.is_track_favorite(track.id);
+            let toggled = std::cell::Cell::new(false);
+            let _ = heart_button_enabled(ui, active, toggle_enabled, || toggled.set(true));
+            if toggled.get() {
+                app.set_track_favorite(track.id, !active);
+            }
         }
-        quality_badge(ui, track.quality_badge());
-        ui.label(
-            RichText::new(track.duration_display())
-                .font(theme::regular(12.5))
-                .color(theme::TEXT_MUTED),
-        );
+        if show_badge {
+            quality_badge(ui, track.quality_badge());
+        }
+        if show_duration {
+            ui.label(
+                RichText::new(track.duration_display())
+                    .font(theme::regular(12.5))
+                    .color(theme::TEXT_MUTED),
+            );
+        }
     });
     let requested = row_activated(ui, &row);
     row_context_menu(

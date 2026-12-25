@@ -63,128 +63,157 @@ fn header(
     let palette = app.palette_for_cover(cover, CoverSize::Large);
     widgets::hero_frame_with_palette(palette.as_ref()).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 20.0;
+        // With the right panel open (or a narrow window) a 200 px cover plus a
+        // 20 px gap leaves too little room for the title and action buttons:
+        // stack the cover above the metadata and wrap whole buttons instead.
+        let compact = ui.available_width() < 560.0;
+        let cover_px = if compact { 132.0 } else { TRACK_COVER_PX };
+        let title_size = if compact { 24.0 } else { 30.0 };
+
+        let info = |ui: &mut egui::Ui, app: &mut App| {
+            egui::Frame::new()
+                .fill(theme::ACCENT_SOFT)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(7, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(s.view_track)
+                            .font(theme::semibold(10.5))
+                            .color(theme::ACCENT),
+                    );
+                });
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&track.title)
+                        .font(theme::semibold(title_size))
+                        .color(theme::TEXT),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            artist_links(ui, app, track);
+            if !track.album_title().trim().is_empty() {
+                ui.add_space(2.0);
+                let album_id = track.album_id().filter(|id| *id != 0);
+                if let Some(album_id) = album_id {
+                    let response = controls::text_link(
+                        ui,
+                        track.album_title(),
+                        theme::regular(13.5),
+                        theme::TEXT_SECONDARY,
+                        theme::ACCENT_HOVER,
+                    )
+                    .on_hover_text(s.go_to_album);
+                    if response.clicked() {
+                        app.open_album(album_id);
+                    }
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(track.album_title())
+                                .font(theme::regular(13.5))
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if track.duration > 0 {
+                    ui.label(
+                        RichText::new(track.duration_display())
+                            .font(theme::regular(12.5))
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                }
+                if let Some(year) = release_year(track) {
+                    if track.duration > 0 {
+                        ui.label(
+                            RichText::new("·")
+                                .font(theme::regular(12.5))
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(year)
+                            .font(theme::regular(12.5))
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                }
+                widgets::quality_badge(ui, track.quality_badge());
+            });
+            ui.add_space(14.0);
+            let tracks = std::slice::from_ref(track);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.y = 8.0;
+                if controls::button(ui, s.play, ButtonVariant::Primary, true).clicked() {
+                    app.play_now(tracks, 0, false);
+                }
+                if controls::button(ui, s.play_next, ButtonVariant::Secondary, true).clicked() {
+                    app.play_next_track(track);
+                }
+                if controls::button(ui, s.add_to_queue, ButtonVariant::Secondary, true).clicked() {
+                    app.enqueue_tracks(tracks);
+                    app.toast(
+                        crate::ui::toast::ToastLevel::Success,
+                        s.toast_added_to_queue,
+                    );
+                }
+                if controls::button(ui, s.download, ButtonVariant::Secondary, true).clicked() {
+                    app.download_tracks(tracks, track.album_id().filter(|id| *id != 0));
+                }
+                let favorite_known = app.library.loaded[LibraryTab::Tracks.index()];
+                let is_favorite = app.is_track_favorite(track.id);
+                let toggled = std::cell::Cell::new(false);
+                let _ = widgets::heart_button_enabled(ui, is_favorite, favorite_known, || {
+                    toggled.set(true)
+                });
+                if toggled.get() {
+                    app.set_track_favorite(track.id, !is_favorite);
+                }
+                let overflow =
+                    controls::icon_glyph_button(ui, "⋯", 30.0, true).on_hover_text(s.more_actions);
+                egui::Popup::menu(&overflow).show(|ui| {
+                    overflow_menu(ui, app, track, s);
+                });
+            });
+        };
+
+        if compact {
             widgets::show_cover(
                 ui,
                 app,
                 cover,
                 CoverSize::Large,
-                TRACK_COVER_PX,
+                cover_px,
                 f32::from(theme::RADIUS_LG),
             );
+            ui.add_space(12.0);
             ui.vertical(|ui| {
                 ui.set_max_width(ui.available_width());
-                egui::Frame::new()
-                    .fill(theme::ACCENT_SOFT)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(7, 2))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(s.view_track)
-                                .font(theme::semibold(10.5))
-                                .color(theme::ACCENT),
-                        );
-                    });
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&track.title)
-                            .font(theme::semibold(30.0))
-                            .color(theme::TEXT),
-                    )
-                    .wrap(),
+                info(ui, app);
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 20.0;
+                widgets::show_cover(
+                    ui,
+                    app,
+                    cover,
+                    CoverSize::Large,
+                    cover_px,
+                    f32::from(theme::RADIUS_LG),
                 );
-                ui.add_space(4.0);
-                artist_links(ui, app, track);
-                if !track.album_title().trim().is_empty() {
-                    ui.add_space(2.0);
-                    let album_id = track.album_id().filter(|id| *id != 0);
-                    if let Some(album_id) = album_id {
-                        let response = controls::text_link(
-                            ui,
-                            track.album_title(),
-                            theme::regular(13.5),
-                            theme::TEXT_SECONDARY,
-                            theme::ACCENT_HOVER,
-                        )
-                        .on_hover_text(s.go_to_album);
-                        if response.clicked() {
-                            app.open_album(album_id);
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new(track.album_title())
-                                .font(theme::regular(13.5))
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    }
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if track.duration > 0 {
-                        ui.label(
-                            RichText::new(track.duration_display())
-                                .font(theme::regular(12.5))
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    }
-                    if let Some(year) = release_year(track) {
-                        if track.duration > 0 {
-                            ui.label(
-                                RichText::new("·")
-                                    .font(theme::regular(12.5))
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                        }
-                        ui.label(
-                            RichText::new(year)
-                                .font(theme::regular(12.5))
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    }
-                    widgets::quality_badge(ui, track.quality_badge());
-                });
-                ui.add_space(14.0);
-                let tracks = std::slice::from_ref(track);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if controls::button(ui, s.play, ButtonVariant::Primary, true).clicked() {
-                        app.play_now(tracks, 0, false);
-                    }
-                    if controls::button(ui, s.play_next, ButtonVariant::Secondary, true).clicked() {
-                        app.play_next_track(track);
-                    }
-                    if controls::button(ui, s.add_to_queue, ButtonVariant::Secondary, true)
-                        .clicked()
-                    {
-                        app.enqueue_tracks(tracks);
-                        app.toast(
-                            crate::ui::toast::ToastLevel::Success,
-                            s.toast_added_to_queue,
-                        );
-                    }
-                    if controls::button(ui, s.download, ButtonVariant::Secondary, true).clicked() {
-                        app.download_tracks(tracks, track.album_id().filter(|id| *id != 0));
-                    }
-                    let favorite_known = app.library.loaded[LibraryTab::Tracks.index()];
-                    let is_favorite = app.is_track_favorite(track.id);
-                    let toggled = std::cell::Cell::new(false);
-                    let _ = widgets::heart_button_enabled(ui, is_favorite, favorite_known, || {
-                        toggled.set(true)
-                    });
-                    if toggled.get() {
-                        app.set_track_favorite(track.id, !is_favorite);
-                    }
-                    let overflow = controls::icon_glyph_button(ui, "⋯", 30.0, true)
-                        .on_hover_text(s.more_actions);
-                    egui::Popup::menu(&overflow).show(|ui| {
-                        overflow_menu(ui, app, track, s);
-                    });
+                ui.vertical(|ui| {
+                    ui.set_max_width(ui.available_width());
+                    info(ui, app);
                 });
             });
-        });
+        }
     });
 }
 

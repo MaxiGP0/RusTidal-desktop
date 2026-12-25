@@ -1901,6 +1901,45 @@ pub(crate) fn resolve_profile_art(
     resolve_relationship_artwork(obj, "profileArt", artwork_map)
 }
 
+/// Enriches a track's album metadata from included `albums`/`artworks` maps:
+/// title, release date, track count and the resolved still `coverArt` URL.
+/// Listings that request album covers through nested includes (for example
+/// `items.albums.coverArt`) use this so every track row can show its real
+/// artwork without a per-track detail request.
+pub(crate) fn fill_track_album_metadata(
+    track: &mut Track,
+    album_map: &HashMap<String, Value>,
+    artwork_map: &HashMap<String, Value>,
+) {
+    let Some(album) = track.album.as_mut() else {
+        return;
+    };
+    let Some(album_obj) = album_map.get(&album.id.to_string()) else {
+        return;
+    };
+    if album.title.trim().is_empty()
+        && let Some(title) = album_obj
+            .pointer("/attributes/title")
+            .and_then(Value::as_str)
+    {
+        album.title = title.to_owned();
+    }
+    if album.cover.is_none() {
+        album.cover = resolve_cover_art(album_obj, artwork_map);
+    }
+    if album.release_date.is_none() {
+        album.release_date = album_obj
+            .pointer("/attributes/releaseDate")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    if album.number_of_tracks.is_none() {
+        album.number_of_tracks = value_u32(album_obj.pointer("/attributes/numberOfTracks"))
+            .or_else(|| value_u32(album_obj.pointer("/attributes/numberOfTrackItems")))
+            .or_else(|| value_u32(album_obj.pointer("/attributes/numberOfItems")));
+    }
+}
+
 /// Riptide-style fallback: scans `included` artworks for a still image when
 /// the object did not carry a resolvable artwork relationship. Keys are sorted
 /// so the choice is deterministic.
@@ -4139,7 +4178,10 @@ mod tests {
             .and(bearer_token("short-search"))
             .and(query_param("countryCode", "UY"))
             .and(query_param("sessionId", "sess-short-search"))
-            .and(query_param("include", "tracks.artists"))
+            .and(query_param(
+                "include",
+                "tracks.albums.coverArt,tracks.artists",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
             .expect(1)
             .mount(&server)
@@ -4169,7 +4211,10 @@ mod tests {
             .and(query_param("countryCode", "AR"))
             .and(query_param("sessionId", "sess-old"))
             .and(query_param("filter[query]", "q"))
-            .and(query_param("include", "tracks.artists"))
+            .and(query_param(
+                "include",
+                "tracks.albums.coverArt,tracks.artists",
+            ))
             .respond_with(
                 ResponseTemplate::new(401)
                     .set_body_json(json!({"errors": [{"detail": "Token expired"}]})),
@@ -4203,7 +4248,10 @@ mod tests {
             .and(query_param("countryCode", "UY"))
             .and(query_param("sessionId", "sess-new"))
             .and(query_param("filter[query]", "q"))
-            .and(query_param("include", "tracks.artists"))
+            .and(query_param(
+                "include",
+                "tracks.albums.coverArt,tracks.artists",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
             .expect(1)
             .mount(&server)

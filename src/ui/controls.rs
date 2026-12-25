@@ -138,6 +138,14 @@ fn install_visuals(style: &mut egui::Style, states: [WidgetVisuals; 4]) {
     };
 }
 
+fn with_style<R>(ui: &mut Ui, style: egui::Style, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let original = ui.style().clone();
+    ui.set_style(style);
+    let result = add(ui);
+    ui.set_style(original);
+    result
+}
+
 fn label_font(variant: ButtonVariant, small: bool) -> egui::FontId {
     match (variant, small) {
         (ButtonVariant::Ghost, _) => theme::regular(if small { 12.5 } else { 13.5 }),
@@ -176,15 +184,16 @@ fn styled_button(
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
     }
     let min_height = if small { 28.0 } else { 34.0 };
-    let response = ui
-        .scope(|ui| {
-            ui.set_style(style);
-            let button = egui::Button::new(text)
-                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
-                .min_size(egui::vec2(0.0, min_height));
-            ui.add_enabled(enabled, button)
-        })
-        .inner;
+    let response = with_style(ui, style, |ui| {
+        let button = egui::Button::new(text)
+            .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+            .min_size(egui::vec2(0.0, min_height))
+            // Keep the whole label on one line so `horizontal_wrapped`
+            // moves the entire button to the next row instead of squeezing
+            // its text into one-character columns.
+            .wrap_mode(egui::TextWrapMode::Extend);
+        ui.add_enabled(enabled, button)
+    });
     if enabled {
         pointer_on_hover(ui, &response);
     }
@@ -255,20 +264,17 @@ pub fn tab_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let mut style = ui.style().as_ref().clone();
     install_visuals(&mut style, states);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
-    let response = ui
-        .scope(|ui| {
-            ui.set_style(style);
-            ui.add(
-                egui::Button::new(RichText::new(label.to_owned()).font(if selected {
-                    theme::semibold(13.5)
-                } else {
-                    theme::regular(13.5)
-                }))
-                .corner_radius(radius)
-                .min_size(egui::vec2(0.0, 30.0)),
-            )
-        })
-        .inner;
+    let response = with_style(ui, style, |ui| {
+        ui.add(
+            egui::Button::new(RichText::new(label.to_owned()).font(if selected {
+                theme::semibold(13.5)
+            } else {
+                theme::regular(13.5)
+            }))
+            .corner_radius(radius)
+            .min_size(egui::vec2(0.0, 30.0)),
+        )
+    });
     pointer_on_hover(ui, &response);
     focus_ring(ui, &response, response.rect, theme::RADIUS_MD);
     response
@@ -347,12 +353,9 @@ pub fn slider(
     if !enabled {
         style.visuals.interact_cursor = None;
     }
-    let response = ui
-        .scope(|ui| {
-            ui.set_style(style);
-            ui.add_enabled(enabled, egui::Slider::new(value, range).show_value(false))
-        })
-        .inner;
+    let response = with_style(ui, style, |ui| {
+        ui.add_enabled(enabled, egui::Slider::new(value, range).show_value(false))
+    });
     if enabled {
         pointer_on_hover(ui, &response);
     }
@@ -386,16 +389,13 @@ pub fn link(ui: &mut Ui, label: &str) -> Response {
     let mut style = ui.style().as_ref().clone();
     install_visuals(&mut style, states);
     style.spacing.button_padding = egui::vec2(3.0, 1.0);
-    let response = ui
-        .scope(|ui| {
-            ui.set_style(style);
-            ui.add(
-                egui::Button::new(RichText::new(label.to_owned()).font(theme::semibold(12.5)))
-                    .frame(false)
-                    .corner_radius(radius),
-            )
-        })
-        .inner;
+    let response = with_style(ui, style, |ui| {
+        ui.add(
+            egui::Button::new(RichText::new(label.to_owned()).font(theme::semibold(12.5)))
+                .frame(false)
+                .corner_radius(radius),
+        )
+    });
     pointer_on_hover(ui, &response);
     focus_ring(ui, &response, response.rect, theme::RADIUS_SM);
     response
@@ -429,17 +429,14 @@ pub fn text_link(
     // Size the link to its text (the dock places it in a compact slot); the
     // default 40x34 interact size would overflow those text-height rows.
     style.spacing.interact_size = egui::vec2(0.0, 0.0);
-    let response = ui
-        .scope(|ui| {
-            ui.set_style(style);
-            ui.add(
-                egui::Button::new(RichText::new(label.to_owned()).font(font))
-                    .frame(false)
-                    .truncate()
-                    .corner_radius(radius),
-            )
-        })
-        .inner;
+    let response = with_style(ui, style, |ui| {
+        ui.add(
+            egui::Button::new(RichText::new(label.to_owned()).font(font))
+                .frame(false)
+                .truncate()
+                .corner_radius(radius),
+        )
+    });
     pointer_on_hover(ui, &response);
     focus_ring(ui, &response, response.rect, 4);
     response
@@ -487,17 +484,14 @@ pub fn icon_glyph_button(ui: &mut Ui, glyph: &str, size: f32, enabled: bool) -> 
     if !enabled {
         style.visuals.interact_cursor = None;
     }
-    let response = ui
-        .scope(|ui| {
-            ui.set_style(style);
-            ui.add_enabled(
-                enabled,
-                egui::Button::new(RichText::new(glyph.to_owned()).font(theme::regular(16.0)))
-                    .corner_radius(radius)
-                    .min_size(egui::vec2(size, size)),
-            )
-        })
-        .inner;
+    let response = with_style(ui, style, |ui| {
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(RichText::new(glyph.to_owned()).font(theme::regular(16.0)))
+                .corner_radius(radius)
+                .min_size(egui::vec2(size, size)),
+        )
+    });
     if enabled {
         pointer_on_hover(ui, &response);
     }
@@ -603,5 +597,62 @@ mod tests {
             pointer_on_hover(ui, &response);
         });
         output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn wrapped_action_row_breaks_between_whole_buttons() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut rects = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(360.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_max_width(340.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    rects.push(button(ui, "Reproducir", ButtonVariant::Primary, true).rect);
+                    rects.push(
+                        button(
+                            ui,
+                            "Reproducir a continuación",
+                            ButtonVariant::Secondary,
+                            true,
+                        )
+                        .rect,
+                    );
+                    rects.push(button(ui, "Añadir a la cola", ButtonVariant::Secondary, true).rect);
+                    rects.push(button(ui, "Descargar", ButtonVariant::Secondary, true).rect);
+                });
+            });
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(rects.len(), 4);
+        // Every button stays a single-line control (no vertical text column).
+        for rect in &rects {
+            assert!(
+                rect.height() <= 36.0,
+                "button must stay single-line, got {rect:?}"
+            );
+            assert!(rect.width() >= 70.0, "button must keep its width: {rect:?}");
+        }
+        // At least one pair must be on different rows because the labels cannot
+        // all fit in 340 px, and wrapped rows start again at the left edge.
+        assert!(
+            rects.iter().any(|r| (r.top() - rects[0].top()).abs() > 1.0),
+            "expected wrapped rows, got {rects:?}"
+        );
+        assert!(
+            rects.windows(2).any(|pair| {
+                pair[1].top() > pair[0].top() + 1.0
+                    && (pair[1].left() - rects[0].left()).abs() < 1.0
+            }),
+            "wrapped button must start at the row's left edge: {rects:?}"
+        );
     }
 }
