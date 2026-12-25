@@ -1,6 +1,6 @@
 # Avisos de terceros (Third-Party Notices)
 
-RusTidal / Tidal Desktop (`tidal-desktop` 0.4.1) se distribuye bajo la **GNU General Public License v3.0 o posterior** (`GPL-3.0-or-later`); el texto completo está en [`LICENSE`](LICENSE).
+RusTidal / Tidal Desktop (`tidal-desktop` 0.4.2) se distribuye bajo la **GNU General Public License v3.0 o posterior** (`GPL-3.0-or-later`); el texto completo está en [`LICENSE`](LICENSE).
 
 Este documento enumera los componentes de terceros usados por la aplicación, su licencia y su origen. Las versiones de los crates de Rust corresponden a `Cargo.lock` y su licencia se tomó de los metadatos publicados en crates.io. Los textos completos de licencias y avisos de copyright quedan incluidos en el repositorio y en la carpeta de release así:
 
@@ -88,7 +88,7 @@ Todas se obtienen de crates.io. Las licencias de la tabla son las declaradas en 
 | `chrono` | 0.4.46 | MIT OR Apache-2.0 | <https://github.com/chronotope/chrono> |
 | `dirs` | 7.0.0 | MIT OR Apache-2.0 | <https://codeberg.org/dirs/dirs-rs> |
 | `open` | 5.4.5 | MIT | <https://github.com/Byron/open-rs> |
-| `raw-window-handle` | 0.6.2 | MIT OR Apache-2.0 OR Zlib | <https://github.com/rust-windowing/raw-window-handle> |
+| `windows` | 0.62.2 | MIT OR Apache-2.0 | <https://github.com/microsoft/windows-rs> |
 | `sys-locale` | 0.3.2 | MIT OR Apache-2.0 | <https://github.com/1Password/sys-locale> |
 | `tracing` | 0.1.45 | MIT | <https://github.com/tokio-rs/tracing> |
 | `tracing-subscriber` | 0.3.24 | MIT | <https://github.com/tokio-rs/tracing> |
@@ -104,7 +104,7 @@ Todas se obtienen de crates.io. Las licencias de la tabla son las declaradas en 
 - `rfd`: selector nativo de carpeta para las descargas.
 - `reqwest` (con `rustls`): cliente HTTP; arrastra dependencias criptográficas transitivas (por ejemplo `rustls`, `ring`/`aws-lc-rs`) con sus propias licencias permisivas (ISC, OpenSSL, MIT, Apache-2.0, BSD).
 - `tokio`: runtime asíncrono de los workers de API y descargas.
-- `raw-window-handle`: obtención del HWND de la ventana principal para SMTC.
+- `windows`: ventana oculta propia y bombeo de mensajes Win32 del hilo de controles multimedia para SMTC en Windows (API WinRT/Win32).
 - `ed25519-dalek`: verificación Ed25519 (`verify_strict`) de la firma del manifiesto de actualizaciones `latest.json` publicado en las releases; `sha2`: SHA-256 del instalador descargado y de otros hashes internos.
 
 ### Sólo para desarrollo y pruebas (no se distribuyen)

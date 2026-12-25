@@ -20,6 +20,17 @@ pub(crate) fn search_input_id() -> egui::Id {
     egui::Id::unique("search_input")
 }
 
+/// Maximum width available to the search field plus its clear button. The bar
+/// stays compact on wide windows and shrinks with the content area when a side
+/// panel is open or the window is narrow.
+const SEARCH_FIELD_MAX_WIDTH: f32 = 520.0;
+const SEARCH_FIELD_MIN_WIDTH: f32 = 120.0;
+const SEARCH_CLEAR_WIDTH: f32 = 36.0;
+
+fn search_field_width(available_width: f32, clear_w: f32) -> f32 {
+    (available_width.min(SEARCH_FIELD_MAX_WIDTH) - clear_w).max(SEARCH_FIELD_MIN_WIDTH)
+}
+
 /// Paints the Search view and drives debounce timing, lazy tab loads and
 /// focus consumption for the current frame.
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
@@ -59,46 +70,48 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let mut clear_and_focus = false;
     let mut clear_and_unfocus = false;
     let focused_last_frame = ui.memory(|memory| memory.has_focus(input_id));
-    widgets::input_frame(focused_last_frame).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-            paint_search_icon(ui.painter(), icon_rect, theme::TEXT_MUTED);
-            let has_query = !app.search.query.is_empty();
-            let clear_w = if has_query { 36.0 } else { 0.0 };
-            let field_width = (ui.available_width() - clear_w).max(120.0);
-            let field = egui::TextEdit::singleline(&mut app.search.query)
-                .id(input_id)
-                .hint_text(s.search_placeholder)
-                .desired_width(field_width)
-                .font(theme::regular(14.5))
-                .frame(egui::Frame::NONE)
-                .margin(Margin::symmetric(0, 4));
-            let response = ui.add(field);
-            if response.changed() {
-                let now = Instant::now();
-                let query = app.search.query.clone();
-                app.search.on_text_changed(query, now);
-                if app.search.query.trim().chars().count() < SEARCH_MIN_CHARS {
-                    app.clear_search_results();
+    widgets::input_frame(focused_last_frame)
+        .inner_margin(Margin::symmetric(12, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                paint_search_icon(ui.painter(), icon_rect, theme::TEXT_MUTED);
+                let has_query = !app.search.query.is_empty();
+                let clear_w = if has_query { SEARCH_CLEAR_WIDTH } else { 0.0 };
+                let field_width = search_field_width(ui.available_width(), clear_w);
+                let field = egui::TextEdit::singleline(&mut app.search.query)
+                    .id(input_id)
+                    .hint_text(s.search_placeholder)
+                    .desired_width(field_width)
+                    .font(theme::regular(14.5))
+                    .frame(egui::Frame::NONE)
+                    .margin(Margin::symmetric(0, 2));
+                let response = ui.add(field);
+                if response.changed() {
+                    let now = Instant::now();
+                    let query = app.search.query.clone();
+                    app.search.on_text_changed(query, now);
+                    if app.search.query.trim().chars().count() < SEARCH_MIN_CHARS {
+                        app.clear_search_results();
+                    }
                 }
-            }
-            let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-            if enter && (response.has_focus() || response.lost_focus()) {
-                submit = true;
-            }
-            if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                clear_and_unfocus = true;
-            }
-            if has_query
-                && crate::ui::controls::icon_glyph_button(ui, "✕", 28.0, true)
-                    .on_hover_text(s.search_clear)
-                    .clicked()
-            {
-                clear_and_focus = true;
-            }
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if enter && (response.has_focus() || response.lost_focus()) {
+                    submit = true;
+                }
+                if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    clear_and_unfocus = true;
+                }
+                if has_query
+                    && crate::ui::controls::icon_glyph_button(ui, "✕", 28.0, true)
+                        .on_hover_text(s.search_clear)
+                        .clicked()
+                {
+                    clear_and_focus = true;
+                }
+            });
         });
-    });
 
     if clear_and_focus || clear_and_unfocus {
         app.search.query.clear();
@@ -575,6 +588,100 @@ mod tests {
 
     fn has(texts: &[String], needle: &str) -> bool {
         texts.iter().any(|text| text == needle)
+    }
+
+    /// Widest framed input surface (`theme::SURFACE` rounded rect of search-bar
+    /// height) painted in the frame.
+    fn search_frame_width(output: &egui::FullOutput) -> f32 {
+        fn walk(shape: &Shape, best: &mut f32) {
+            match shape {
+                Shape::Rect(rect)
+                    if rect.fill == theme::SURFACE
+                        && rect.rect.width() > 100.0
+                        && (25.0..=70.0).contains(&rect.rect.height()) =>
+                {
+                    *best = best.max(rect.rect.width());
+                }
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, best);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut best = 0.0;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut best);
+        }
+        best
+    }
+
+    fn run_frame_in(app: &mut App, width: f32) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 800.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| show(ui, app));
+            },
+        )
+    }
+
+    #[test]
+    fn search_field_width_caps_on_wide_pages_and_shrinks_with_available_space() {
+        // Wide desktop: the bar stays compact instead of stretching edge to edge.
+        assert_eq!(search_field_width(1200.0, 0.0), SEARCH_FIELD_MAX_WIDTH);
+        assert_eq!(
+            search_field_width(1200.0, SEARCH_CLEAR_WIDTH),
+            SEARCH_FIELD_MAX_WIDTH - SEARCH_CLEAR_WIDTH
+        );
+        // Narrow page / side panel open: it follows the available width.
+        assert_eq!(search_field_width(320.0, 0.0), 320.0);
+        assert_eq!(search_field_width(320.0, SEARCH_CLEAR_WIDTH), 284.0);
+        // Extreme narrow widths keep a usable minimum.
+        assert_eq!(search_field_width(80.0, 0.0), SEARCH_FIELD_MIN_WIDTH);
+    }
+
+    #[test]
+    fn search_bar_stays_compact_on_wide_pages_and_shrinks_on_narrow_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmd_rx) = test_app(&dir);
+        app.view = View::Search;
+
+        let mut wide = run_frame_in(&mut app, 1600.0);
+        let wide_width = search_frame_width(&wide);
+        wide.drop_without_applying_deltas();
+        assert!(
+            (540.0..=600.0).contains(&wide_width),
+            "wide search bar must stay compact, got {wide_width}"
+        );
+
+        // Adding the clear button shrinks the field inside the same capped bar.
+        app.search.query = "daft".to_owned();
+        let mut wide_query = run_frame_in(&mut app, 1600.0);
+        let wide_query_width = search_frame_width(&wide_query);
+        wide_query.drop_without_applying_deltas();
+        assert!(
+            (wide_query_width - wide_width).abs() <= 2.0,
+            "clear button must not grow the capped bar: {wide_query_width} vs {wide_width}"
+        );
+
+        // A narrow page gets a proportionally smaller bar that still fits.
+        app.search.query.clear();
+        let mut narrow = run_frame_in(&mut app, 440.0);
+        let narrow_width = search_frame_width(&narrow);
+        narrow.drop_without_applying_deltas();
+        assert!(
+            narrow_width < wide_width,
+            "narrow search bar must shrink: {narrow_width} vs {wide_width}"
+        );
+        assert!(
+            narrow_width > 200.0 && narrow_width <= 440.0,
+            "narrow search bar must fit the page, got {narrow_width}"
+        );
     }
 
     fn track(id: u64, title: &str) -> Track {

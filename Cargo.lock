@@ -4442,7 +4442,7 @@ dependencies = [
 
 [[package]]
 name = "tidal-desktop"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4458,7 +4458,6 @@ dependencies = [
  "lofty",
  "open",
  "rand 0.8.8",
- "raw-window-handle",
  "reqwest",
  "rfd",
  "serde",
@@ -4472,6 +4471,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "windows",
  "wiremock",
 ]
 
