@@ -271,6 +271,8 @@ pub struct Strings {
     pub settings_concurrency: &'static str,
     pub settings_theme: &'static str,
     pub settings_theme_dark: &'static str,
+    pub settings_adaptive_background: &'static str,
+    pub settings_adaptive_background_note: &'static str,
     pub cache_size: &'static str,
     pub clear_cache: &'static str,
     pub cache_cleared: &'static str,
@@ -593,6 +595,8 @@ pub static STRINGS_ES: Strings = Strings {
     settings_concurrency: "Descargas simultáneas",
     settings_theme: "Tema",
     settings_theme_dark: "Oscuro",
+    settings_adaptive_background: "Fondo adaptativo según la portada",
+    settings_adaptive_background_note: "Tiñe el fondo, los encabezados y el reproductor con los colores de la portada actual, manteniendo el texto y los controles legibles.",
     cache_size: "Caché de portadas: {size}",
     clear_cache: "Borrar caché",
     cache_cleared: "Caché borrada",
@@ -878,6 +882,8 @@ pub static STRINGS_EN: Strings = Strings {
     settings_concurrency: "Simultaneous downloads",
     settings_theme: "Theme",
     settings_theme_dark: "Dark",
+    settings_adaptive_background: "Adaptive artwork background",
+    settings_adaptive_background_note: "Tints the background, headers and player with the current cover's colors while keeping text and controls readable.",
     cache_size: "Cover cache: {size}",
     clear_cache: "Clear cache",
     cache_cleared: "Cache cleared",
@@ -1196,6 +1202,8 @@ mod tests {
             settings_concurrency,
             settings_theme,
             settings_theme_dark,
+            settings_adaptive_background,
+            settings_adaptive_background_note,
             cache_size,
             clear_cache,
             cache_cleared,
@@ -1492,6 +1500,11 @@ mod tests {
             ("settings_concurrency", settings_concurrency),
             ("settings_theme", settings_theme),
             ("settings_theme_dark", settings_theme_dark),
+            ("settings_adaptive_background", settings_adaptive_background),
+            (
+                "settings_adaptive_background_note",
+                settings_adaptive_background_note,
+            ),
             ("cache_size", cache_size),
             ("clear_cache", clear_cache),
             ("cache_cleared", cache_cleared),
@@ -1533,7 +1546,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 282, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 284, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

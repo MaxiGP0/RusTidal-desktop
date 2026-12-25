@@ -60,7 +60,8 @@ fn header(
     s: &'static Strings,
 ) {
     let cover = cover.or_else(|| track.cover());
-    widgets::hero_frame().show(ui, |ui| {
+    let palette = app.palette_for_cover(cover, CoverSize::Large);
+    widgets::hero_frame_with_palette(palette.as_ref()).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 20.0;

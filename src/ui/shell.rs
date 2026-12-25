@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 
 use crate::app::{App, LibraryTab, StorageErrorKind, View};
+use crate::covers::{ArtworkPalette, CoverSize};
 use crate::i18n::{self, Strings};
 use crate::ui::theme;
 
@@ -193,6 +194,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             .show(ui, |ui| top_bar(ui, app, s));
     }
 
+    let backdrop = active_backdrop_palette(app);
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
@@ -200,9 +202,56 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 .inner_margin(Margin::same(CONTENT_MARGIN)),
         )
         .show(ui, |ui| {
+            if let Some(palette) = backdrop.as_ref() {
+                let rect = ui.max_rect().expand(f32::from(CONTENT_MARGIN));
+                theme::paint_adaptive_backdrop(ui.painter(), rect, palette);
+            }
             persistence_banner(ui, app, s);
             content(ui, app, s);
         });
+}
+
+/// Palette that tints the central canvas: the active detail artwork when the
+/// current view has one, otherwise the currently playing track's cover.
+fn active_backdrop_palette(app: &App) -> Option<ArtworkPalette> {
+    if !app.config.prefs.adaptive_art_background {
+        return None;
+    }
+    let detail = match &app.view {
+        View::Album(_) => app
+            .album_detail
+            .cover
+            .as_deref()
+            .or_else(|| {
+                app.album_detail
+                    .album
+                    .as_ref()
+                    .and_then(|album| album.cover.as_deref())
+            })
+            .and_then(|cover| app.palette_for_cover(Some(cover), CoverSize::Large)),
+        View::Track(id) => (app.track_detail.id == *id)
+            .then_some(app.track_detail.cover.as_deref())
+            .flatten()
+            .and_then(|cover| app.palette_for_cover(Some(cover), CoverSize::Large)),
+        View::Artist { .. } => app
+            .artist_detail
+            .picture
+            .as_deref()
+            .and_then(|cover| app.palette_for_cover(Some(cover), CoverSize::Large)),
+        View::Playlist { .. } => app
+            .playlist_detail
+            .cover
+            .as_deref()
+            .and_then(|cover| app.palette_for_cover(Some(cover), CoverSize::Large)),
+        _ => None,
+    };
+    detail.or_else(|| {
+        app.playback
+            .track
+            .as_ref()
+            .and_then(|track| track.cover.as_deref())
+            .and_then(|cover| app.palette_for_cover(Some(cover), CoverSize::Thumb))
+    })
 }
 
 /// Surfaces failed background persistence (save/clear) with a Retry action;

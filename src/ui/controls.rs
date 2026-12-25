@@ -426,6 +426,9 @@ pub fn text_link(
     let mut style = ui.style().as_ref().clone();
     install_visuals(&mut style, states);
     style.spacing.button_padding = egui::vec2(0.0, 0.0);
+    // Size the link to its text (the dock places it in a compact slot); the
+    // default 40x34 interact size would overflow those text-height rows.
+    style.spacing.interact_size = egui::vec2(0.0, 0.0);
     let response = ui
         .scope(|ui| {
             ui.set_style(style);

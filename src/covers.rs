@@ -149,6 +149,24 @@ const MAX_COVER_DIMENSION: u32 = 2048;
 /// Decoder allocation budget while validating one cover image.
 const DECODE_MAX_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 
+/// In-memory bound for extracted artwork palettes (one tiny entry per cover,
+/// keyed by cache file name/size).
+pub const PALETTE_CACHE_CAPACITY: usize = 128;
+
+/// Downsampled edge used when extracting a cover's color palette.
+const PALETTE_SAMPLE_EDGE: u32 = 48;
+
+/// Minimum Manhattan RGB distance between dominant and accent colors.
+const PALETTE_ACCENT_DISTANCE: i32 = 96;
+
+/// Dominant and accent colors extracted from a cover image. Colors are raw
+/// sRGB averages; theme helpers derive subtle, contrast-safe tints from them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArtworkPalette {
+    pub dominant: [u8; 3],
+    pub accent: [u8; 3],
+}
+
 /// Monotonic sequence used to build per-write staging file names.
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -303,6 +321,71 @@ fn cover_image_valid(bytes: &[u8]) -> bool {
     reader.decode().is_ok()
 }
 
+/// Extracts a small dominant/accent palette from one cover image, decoding it
+/// under the same bounded limits as cache validation and sampling a 48 px
+/// thumbnail. Fully transparent or undecodable images return `None`.
+pub(crate) fn extract_artwork_palette(bytes: &[u8]) -> Option<ArtworkPalette> {
+    if !cover_header_valid(bytes) {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    if !supported_cover_format(reader.format()) {
+        return None;
+    }
+    reader.limits(decode_limits());
+    let decoded = reader.decode().ok()?.to_rgba8();
+    let sample = image::imageops::thumbnail(&decoded, PALETTE_SAMPLE_EDGE, PALETTE_SAMPLE_EDGE);
+    let mut buckets: HashMap<u16, (u64, u64, u64, u64)> = HashMap::new();
+    for pixel in sample.pixels() {
+        let [r, g, b, a] = pixel.0;
+        if a < 128 {
+            continue;
+        }
+        let key = ((u16::from(r) >> 4) << 8) | ((u16::from(g) >> 4) << 4) | (u16::from(b) >> 4);
+        let bucket = buckets.entry(key).or_insert((0, 0, 0, 0));
+        bucket.0 += 1;
+        bucket.1 += u64::from(r);
+        bucket.2 += u64::from(g);
+        bucket.3 += u64::from(b);
+    }
+    if buckets.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<([u8; 3], f32)> = buckets
+        .into_values()
+        .map(|(count, sum_r, sum_g, sum_b)| {
+            let rgb = [
+                (sum_r as f64 / count as f64).round() as u8,
+                (sum_g as f64 / count as f64).round() as u8,
+                (sum_b as f64 / count as f64).round() as u8,
+            ];
+            let max = rgb.iter().copied().max().unwrap_or(0) as f32;
+            let min = rgb.iter().copied().min().unwrap_or(0) as f32;
+            let saturation = if max > 0.0 { (max - min) / max } else { 0.0 };
+            // Area dominates, with a modest boost for chromatic buckets so a
+            // small vivid region is not drowned by a large neutral background.
+            (rgb, count as f32 * (0.40 + 0.60 * saturation))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let dominant = candidates.first()?.0;
+    let accent = candidates
+        .iter()
+        .skip(1)
+        .find(|(rgb, _)| color_distance(dominant, *rgb) >= PALETTE_ACCENT_DISTANCE)
+        .map(|(rgb, _)| *rgb)
+        .unwrap_or(dominant);
+    Some(ArtworkPalette { dominant, accent })
+}
+
+fn color_distance(a: [u8; 3], b: [u8; 3]) -> i32 {
+    (i32::from(a[0]) - i32::from(b[0])).abs()
+        + (i32::from(a[1]) - i32::from(b[1])).abs()
+        + (i32::from(a[2]) - i32::from(b[2])).abs()
+}
+
 /// Reads at most `max` bytes from `path`. Rejects non-files and files whose
 /// metadata length exceeds `max`, and still caps the actual read so a file
 /// growing concurrently can never be buffered without bound.
@@ -365,6 +448,9 @@ struct CacheShared {
     /// Bumped by [`CoverCache::cancel_pending`]; jobs carry the generation
     /// that queued them.
     generation: u64,
+    /// Bounded in-memory cache of extracted cover palettes keyed by cache file
+    /// name (cover + size). Invalidated whenever the matching cover is removed.
+    palettes: HashMap<String, Option<ArtworkPalette>>,
 }
 
 impl CacheShared {
@@ -373,6 +459,7 @@ impl CacheShared {
             pending: HashSet::new(),
             cooldowns: HashMap::new(),
             generation: 0,
+            palettes: HashMap::new(),
         }
     }
 }
@@ -530,6 +617,32 @@ impl CoverCache {
         path.is_file().then_some(path)
     }
 
+    /// Returns the cached cover's extracted palette, reading and decoding the
+    /// image at most once per cached file. Only already-cached covers yield a
+    /// palette (never queues a download); missing files are not negatively
+    /// cached so the palette appears once the cover download lands.
+    pub fn palette(&self, cover: &str, size: CoverSize) -> Option<ArtworkPalette> {
+        let cover = cover.trim();
+        if cover.is_empty() {
+            return None;
+        }
+        let name = cache_file_name(cover, size);
+        if let Some(cached) = shared_guard(&self.shared).palettes.get(&name).copied() {
+            return cached;
+        }
+        let path = self.dir.join(&name);
+        let Ok(bytes) = read_cached_cover(&path) else {
+            return None;
+        };
+        let palette = extract_artwork_palette(&bytes);
+        let mut state = shared_guard(&self.shared);
+        if state.palettes.len() >= PALETTE_CACHE_CAPACITY && !state.palettes.contains_key(&name) {
+            state.palettes.clear();
+        }
+        state.palettes.insert(name, palette);
+        palette
+    }
+
     /// Removes the cached file for `cover` at `size` (if present), clears its
     /// failure cooldown and forgets its egui image state so the next
     /// [`get`](Self::get) queues a fresh download and decodes it afresh.
@@ -543,8 +656,12 @@ impl CoverCache {
         }
         let name = cache_file_name(cover, size);
         // Explicit invalidation lifts any failure backoff so recovery can start
-        // immediately.
-        shared_guard(&self.shared).cooldowns.remove(&name);
+        // immediately, and drops any cached palette for the discarded bytes.
+        {
+            let mut state = shared_guard(&self.shared);
+            state.cooldowns.remove(&name);
+            state.palettes.remove(&name);
+        }
         let path = self.dir.join(&name);
         match std::fs::remove_file(&path) {
             Ok(()) => tracing::debug!("portada inválida descartada: {name}"),
@@ -570,6 +687,7 @@ impl CoverCache {
         state.generation = state.generation.wrapping_add(1);
         state.pending.clear();
         state.cooldowns.clear();
+        state.palettes.clear();
     }
 
     #[allow(dead_code)] // Used by the Settings view cache summary (Task 20).
@@ -676,8 +794,12 @@ impl CoverCache {
                 self.ctx.forget_image(&cover_bytes_uri_for_name(&name));
             }
         }
-        // A cleared cache holds no failed-cover cooldowns any more.
-        shared_guard(&self.shared).cooldowns.clear();
+        // A cleared cache holds no failed-cover cooldowns or palettes any more.
+        {
+            let mut state = shared_guard(&self.shared);
+            state.cooldowns.clear();
+            state.palettes.clear();
+        }
         Ok(())
     }
 
@@ -963,6 +1085,7 @@ fn run_worker(
     for path in prune_cache(&dir, config.max_cache_bytes, None) {
         if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
             ctx.forget_image(&cover_bytes_uri_for_name(name));
+            shared_guard(&shared).palettes.remove(name);
         }
     }
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -1075,6 +1198,7 @@ fn run_worker(
                 for path in prune_cache(&dir, config.max_cache_bytes, Some(&job.path)) {
                     if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
                         ctx.forget_image(&cover_bytes_uri_for_name(name));
+                        shared_guard(&shared).palettes.remove(name);
                     }
                 }
                 ctx.request_repaint();
@@ -2933,5 +3057,154 @@ mod tests {
         .expect("new-generation get after cancel_pending should fetch");
         assert_eq!(std::fs::read(&found).unwrap(), jpeg_b);
         assert_eq!(server.request_count(), 7);
+    }
+
+    fn encode_rgb_image(
+        width: u32,
+        height: u32,
+        pixels: impl Fn(u32, u32) -> [u8; 3],
+    ) -> image::RgbImage {
+        image::RgbImage::from_fn(width, height, |x, y| image::Rgb(pixels(x, y)))
+    }
+
+    fn encode_image(image: &image::RgbImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image.clone())
+            .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn artwork_palette_extracts_dominant_and_distinct_accent() {
+        // Three quarters red, one quarter blue: red dominates and blue is the
+        // distinct accent.
+        let two_tone = encode_rgb_image(
+            32,
+            32,
+            |x, _| {
+                if x < 24 { [220, 30, 40] } else { [30, 80, 230] }
+            },
+        );
+        let png = encode_image(&two_tone, image::ImageFormat::Png);
+        let palette = extract_artwork_palette(&png).expect("valid PNG palette");
+        assert!(
+            palette.dominant[0] > 180 && palette.dominant[1] < 70 && palette.dominant[2] < 80,
+            "dominant should be red: {:?}",
+            palette
+        );
+        assert!(
+            palette.accent[2] > 180 && palette.accent[0] < 90,
+            "accent should be blue: {:?}",
+            palette
+        );
+        assert_ne!(palette.dominant, palette.accent);
+
+        // JPEG decoding goes through the same bounded path.
+        let jpeg = encode_image(&two_tone, image::ImageFormat::Jpeg);
+        let palette_jpeg = extract_artwork_palette(&jpeg).expect("valid JPEG palette");
+        assert!(palette_jpeg.dominant[0] > 160 && palette_jpeg.accent[2] > 160);
+
+        // Solid color: dominant and accent are the same color.
+        let solid = encode_image(
+            &encode_rgb_image(16, 16, |_, _| [30, 200, 220]),
+            image::ImageFormat::Png,
+        );
+        let palette = extract_artwork_palette(&solid).expect("solid palette");
+        assert_eq!(palette.dominant, [30, 200, 220]);
+        assert_eq!(palette.accent, [30, 200, 220]);
+
+        // Grayscale stays neutral (no invented hue).
+        let gray = encode_image(
+            &encode_rgb_image(16, 16, |x, _| {
+                let v = 40 + (x * 12) as u8;
+                [v, v, v]
+            }),
+            image::ImageFormat::Png,
+        );
+        let palette = extract_artwork_palette(&gray).expect("gray palette");
+        let [r, g, b] = palette.dominant;
+        assert!(r.abs_diff(g) <= 1 && g.abs_diff(b) <= 1, "{palette:?}");
+    }
+
+    #[test]
+    fn artwork_palette_rejects_transparent_and_corrupt_images() {
+        assert!(extract_artwork_palette(b"").is_none());
+        assert!(extract_artwork_palette(b"not an image at all").is_none());
+
+        let transparent = image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 10, 10, 0]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(transparent)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(
+            extract_artwork_palette(&bytes).is_none(),
+            "fully transparent image has no visible palette"
+        );
+    }
+
+    #[test]
+    fn palette_cache_reads_cached_cover_and_invalidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = new_test_cache_without_worker(dir.path());
+        let cover = "https://resources.tidal.com/images/abc/cover.jpg";
+        let red = encode_image(
+            &encode_rgb_image(16, 16, |_, _| [230, 20, 30]),
+            image::ImageFormat::Png,
+        );
+        let blue = encode_image(
+            &encode_rgb_image(16, 16, |_, _| [20, 40, 230]),
+            image::ImageFormat::Png,
+        );
+        let path = cache.cover_path(cover, CoverSize::Thumb);
+
+        // Missing cached file: no palette and no cached negative result.
+        assert!(cache.palette(cover, CoverSize::Thumb).is_none());
+        std::fs::write(&path, &red).unwrap();
+        let palette = cache.palette(cover, CoverSize::Thumb).expect("red palette");
+        assert!(palette.dominant[0] > 200);
+
+        // Replacing the file behind the cache's back does not re-decode until
+        // the entry is invalidated.
+        std::fs::write(&path, &blue).unwrap();
+        let cached = cache.palette(cover, CoverSize::Thumb).expect("cached red");
+        assert!(
+            cached.dominant[0] > 200,
+            "palette must be served from memory"
+        );
+        cache.invalidate(cover, CoverSize::Thumb);
+        assert!(cache.palette(cover, CoverSize::Thumb).is_none());
+        std::fs::write(&path, &blue).unwrap();
+        let palette = cache
+            .palette(cover, CoverSize::Thumb)
+            .expect("blue palette");
+        assert!(palette.dominant[2] > 200);
+
+        // Clearing the cache drops both files and in-memory palettes.
+        cache.clear().unwrap();
+        assert!(cache.palette(cover, CoverSize::Thumb).is_none());
+        assert!(shared_guard(&cache.shared).palettes.is_empty());
+    }
+
+    #[test]
+    fn palette_cache_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = new_test_cache_without_worker(dir.path());
+        let png = encode_image(
+            &encode_rgb_image(4, 4, |_, _| [120, 80, 200]),
+            image::ImageFormat::Png,
+        );
+        for index in 0..(PALETTE_CACHE_CAPACITY + 8) {
+            let cover = format!("https://resources.tidal.com/images/c{index}/cover.jpg");
+            std::fs::write(cache.cover_path(&cover, CoverSize::Thumb), &png).unwrap();
+            assert!(cache.palette(&cover, CoverSize::Thumb).is_some());
+            assert!(
+                shared_guard(&cache.shared).palettes.len() <= PALETTE_CACHE_CAPACITY,
+                "palette cache exceeded its bound"
+            );
+        }
     }
 }

@@ -8,7 +8,8 @@ use eframe::egui::{
 use crate::api::{Album, Artist, Playlist, Track};
 use crate::app::{App, LibraryTab, PlaybackStatus};
 use crate::covers::{
-    CoverSize, cache_file_name, cover_bytes_uri_for_name, cover_header_valid, read_cached_cover,
+    ArtworkPalette, CoverSize, cache_file_name, cover_bytes_uri_for_name, cover_header_valid,
+    read_cached_cover,
 };
 use crate::i18n::{self, Language};
 use crate::ui::menus;
@@ -237,11 +238,13 @@ pub fn card_frame() -> egui::Frame {
         .inner_margin(Margin::same(16))
 }
 
-/// Hero frame used by album/artist/playlist headers.
-pub fn hero_frame() -> egui::Frame {
+/// Hero frame used by album/artist/playlist/song headers. The surface is
+/// tinted subtly with the current artwork palette; `None` yields the static
+/// Midnight Deck surface.
+pub fn hero_frame_with_palette(palette: Option<&ArtworkPalette>) -> egui::Frame {
     egui::Frame::new()
-        .fill(theme::SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+        .fill(theme::hero_fill(palette))
+        .stroke(Stroke::new(1.0, theme::hero_stroke(palette)))
         .corner_radius(CornerRadius::same(theme::RADIUS_XL))
         .inner_margin(Margin::same(20))
         .shadow(theme::card_shadow())

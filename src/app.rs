@@ -18,7 +18,7 @@ use crate::config::{
     self, Config, ConfigWriter, CredentialBinding, Paths, QualityPref, RepeatMode, RightPanelTab,
     SortKey, WriteOutcome,
 };
-use crate::covers::{CoverCache, CoverSize};
+use crate::covers::{ArtworkPalette, CoverCache, CoverSize};
 use crate::downloads::store::{DownloadEntry, DownloadIndex, file_identity};
 use crate::downloads::worker::{
     DownloadCmd, DownloadEvent, DownloadHandle, DownloadJobState, DownloadSettings,
@@ -7005,6 +7005,40 @@ impl App {
         self.config.prefs.language = pref;
         self.lang = i18n::resolve_language(pref, sys_locale::get_locale().as_deref());
         self.persist_prefs();
+    }
+
+    /// Enables or disables the cover-palette adaptive backgrounds and persists
+    /// the preference through the ordered conditional writer.
+    pub fn set_adaptive_art_background(&mut self, enabled: bool) {
+        if self.config.prefs.adaptive_art_background == enabled {
+            return;
+        }
+        self.config.prefs.adaptive_art_background = enabled;
+        self.persist_prefs();
+    }
+
+    /// Extracts (or reads from the bounded cache) the palette of a cached cover
+    /// when adaptive artwork backgrounds are enabled. Missing covers yield
+    /// `None`, so callers naturally keep the static Midnight Deck fallback.
+    pub fn palette_for_cover(
+        &self,
+        cover: Option<&str>,
+        size: CoverSize,
+    ) -> Option<ArtworkPalette> {
+        if !self.config.prefs.adaptive_art_background {
+            return None;
+        }
+        let cover = cover?.trim();
+        if cover.is_empty() {
+            return None;
+        }
+        let fallback = match size {
+            CoverSize::Thumb => CoverSize::Large,
+            CoverSize::Large => CoverSize::Thumb,
+        };
+        self.covers
+            .palette(cover, size)
+            .or_else(|| self.covers.palette(cover, fallback))
     }
 
     /// Updates the preferred stream quality used by future `ResolveStream`
@@ -33351,5 +33385,54 @@ mod tests {
         assert!(app3.updater.armed_manually);
         app3.launch_pending_installer(true, true);
         assert_eq!(app3.updater.test_spawned_installers, vec![installer3]);
+    }
+
+    #[test]
+    fn palette_for_cover_respects_preference_and_cached_palette() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        let cover = "https://resources.tidal.com/images/palette-cover/cover.jpg";
+        // Not cached yet: no palette and no download is queued by the helper.
+        assert!(
+            app.palette_for_cover(Some(cover), CoverSize::Large)
+                .is_none()
+        );
+        assert!(app.covers.get_cached(cover, CoverSize::Large).is_none());
+
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            8,
+            8,
+            image::Rgb([220, 30, 40]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+        std::fs::write(app.covers.cover_path(cover, CoverSize::Large), &png).unwrap();
+        let palette = app
+            .palette_for_cover(Some(cover), CoverSize::Large)
+            .expect("cached cover palette");
+        assert!(palette.dominant[0] > 180, "{palette:?}");
+        assert_eq!(
+            app.palette_for_cover(Some(cover), CoverSize::Thumb),
+            Some(palette),
+            "the other cached size falls back to the extracted palette"
+        );
+
+        app.set_adaptive_art_background(false);
+        assert!(
+            app.palette_for_cover(Some(cover), CoverSize::Large)
+                .is_none(),
+            "disabled preference keeps the static fallback"
+        );
+        app.set_adaptive_art_background(true);
+        assert!(
+            app.palette_for_cover(Some(cover), CoverSize::Large)
+                .is_some()
+        );
+        assert!(app.palette_for_cover(None, CoverSize::Large).is_none());
+        assert!(
+            app.palette_for_cover(Some("  "), CoverSize::Large)
+                .is_none()
+        );
     }
 }

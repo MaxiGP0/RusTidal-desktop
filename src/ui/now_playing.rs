@@ -99,6 +99,11 @@ pub fn quality_badge_text(stream: &StreamInfo, s: &'static Strings) -> String {
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let s = i18n::strings(app.lang);
     app.ensure_playback_details();
+    let palette = app
+        .playback
+        .track
+        .as_ref()
+        .and_then(|track| app.palette_for_cover(track.cover.as_deref(), CoverSize::Thumb));
     egui::Panel::bottom("now_playing")
         .exact_size(NOW_PLAYING_HEIGHT)
         .resizable(false)
@@ -110,8 +115,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         )
         .show(ui, |ui| {
             egui::Frame::new()
-                .fill(theme::SURFACE_ELEVATED)
-                .stroke(Stroke::new(1.0, theme::BORDER))
+                .fill(theme::dock_fill(palette.as_ref()))
+                .stroke(Stroke::new(1.0, theme::dock_stroke(palette.as_ref())))
                 .corner_radius(CornerRadius::same(theme::RADIUS_XL))
                 .shadow(theme::card_shadow())
                 .inner_margin(Margin::symmetric(16, 10))

@@ -216,6 +216,9 @@ pub struct Prefs {
     pub sorts: SortsPrefs,
     /// Check for updates automatically on startup (default true).
     pub auto_update: bool,
+    /// Tint the background, headers and now-playing dock with the current
+    /// artwork's palette (default true).
+    pub adaptive_art_background: bool,
 }
 
 impl Prefs {
@@ -242,6 +245,7 @@ impl Default for Prefs {
             window_size: None,
             sorts: SortsPrefs::default(),
             auto_update: true,
+            adaptive_art_background: true,
         }
     }
 }
@@ -1069,6 +1073,7 @@ mod tests {
         assert_eq!(p.concurrent_downloads, 2);
         assert!(p.window_size.is_none());
         assert!(p.auto_update);
+        assert!(p.adaptive_art_background);
         assert_eq!(
             p.sorts,
             SortsPrefs {
@@ -1138,6 +1143,7 @@ mod tests {
                 concurrent_downloads: 4,
                 window_size: Some([1024.0, 680.0]),
                 auto_update: false,
+                adaptive_art_background: false,
                 sorts: SortsPrefs {
                     tracks: SortKey::Date,
                     albums: SortKey::Artist,
@@ -1311,6 +1317,7 @@ mod tests {
         assert_eq!(cfg.prefs.language, LanguagePref::Es);
         assert_eq!(cfg.prefs.concurrent_downloads, 2);
         assert!(cfg.prefs.auto_update);
+        assert!(cfg.prefs.adaptive_art_background);
         assert_eq!(cfg.prefs.sorts.tracks, SortKey::Alpha);
         assert_eq!(cfg.country_code, "US");
         assert_eq!(cfg.refresh_token.as_deref(), Some("r"));

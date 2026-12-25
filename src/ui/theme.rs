@@ -7,12 +7,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use eframe::egui::epaint::Shadow;
+use eframe::egui::epaint::{Mesh, Shadow};
 use eframe::egui::style::WidgetVisuals;
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Margin,
-    Spacing, Stroke, TextStyle, Theme, ThemePreference, Vec2, Visuals,
+    Pos2, Rect, Shape, Spacing, Stroke, TextStyle, Theme, ThemePreference, Vec2, Visuals,
 };
+
+use crate::covers::ArtworkPalette;
 
 // --- Design tokens ---------------------------------------------------------
 
@@ -270,6 +272,179 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_style_of(Theme::Light, style);
 }
 
+// ---------------------------------------------------------------------------
+// Adaptive artwork palette helpers (Phase B)
+// ---------------------------------------------------------------------------
+
+/// Scales a raw palette color so its brightest channel never exceeds
+/// `max_channel`. Keeping tints in a controlled low range means even a white
+/// or neon cover produces only a subtle dark wash behind text.
+fn palette_tone(rgb: [u8; 3], max_channel: f32) -> [f32; 3] {
+    let max = rgb.iter().copied().max().unwrap_or(0) as f32;
+    let scale = if max > max_channel && max > 0.0 {
+        max_channel / max
+    } else {
+        1.0
+    };
+    [
+        f32::from(rgb[0]) * scale,
+        f32::from(rgb[1]) * scale,
+        f32::from(rgb[2]) * scale,
+    ]
+}
+
+fn mix_rgb(base: Color32, tint: [f32; 3], ratio: f32) -> Color32 {
+    let [br, bg, bb, _] = base.to_array();
+    let ratio = ratio.clamp(0.0, 1.0);
+    let mix = |base: u8, tint: f32| -> u8 {
+        ((f32::from(base) + (tint - f32::from(base)) * ratio)
+            .round()
+            .clamp(0.0, 255.0)) as u8
+    };
+    Color32::from_rgb(mix(br, tint[0]), mix(bg, tint[1]), mix(bb, tint[2]))
+}
+
+/// Top color of the adaptive central canvas (deep, cover-tinted wash).
+pub fn adaptive_canvas_top(palette: &ArtworkPalette) -> Color32 {
+    mix_rgb(BG, palette_tone(palette.dominant, 150.0), 0.20)
+}
+
+/// Bottom color of the adaptive central canvas (fades back to the base BG).
+pub fn adaptive_canvas_bottom(palette: &ArtworkPalette) -> Color32 {
+    mix_rgb(BG, palette_tone(palette.dominant, 120.0), 0.04)
+}
+
+/// Surface fill for detail heroes (album/artist/playlist/song).
+pub fn hero_fill(palette: Option<&ArtworkPalette>) -> Color32 {
+    match palette {
+        Some(palette) => mix_rgb(SURFACE, palette_tone(palette.dominant, 150.0), 0.24),
+        None => SURFACE,
+    }
+}
+
+/// Hairline stroke for detail heroes.
+pub fn hero_stroke(palette: Option<&ArtworkPalette>) -> Color32 {
+    match palette {
+        Some(palette) => mix_rgb(BORDER_STRONG, palette_tone(palette.accent, 160.0), 0.35),
+        None => BORDER_STRONG,
+    }
+}
+
+/// Elevated surface fill for the now-playing dock.
+pub fn dock_fill(palette: Option<&ArtworkPalette>) -> Color32 {
+    match palette {
+        Some(palette) => mix_rgb(
+            SURFACE_ELEVATED,
+            palette_tone(palette.dominant, 150.0),
+            0.20,
+        ),
+        None => SURFACE_ELEVATED,
+    }
+}
+
+/// Hairline stroke for the now-playing dock.
+pub fn dock_stroke(palette: Option<&ArtworkPalette>) -> Color32 {
+    match palette {
+        Some(palette) => mix_rgb(BORDER, palette_tone(palette.accent, 160.0), 0.30),
+        None => BORDER,
+    }
+}
+
+fn linear_gradient_mesh(rect: Rect, top: Color32, bottom: Color32) -> Mesh {
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(2, 1, 3);
+    mesh
+}
+
+fn radial_glow_mesh(center: Pos2, radius: f32, color: Color32) -> Mesh {
+    const SEGMENTS: usize = 28;
+    let [r, g, b, a] = color.to_array();
+    let inner = Color32::from_rgba_unmultiplied(r, g, b, (f32::from(a) * 0.45).round() as u8);
+    let outer = Color32::from_rgba_unmultiplied(r, g, b, 0);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, color);
+    for (ring_radius, ring_color) in [(radius * 0.45, inner), (radius, outer)] {
+        for index in 0..SEGMENTS {
+            let angle = std::f32::consts::TAU * index as f32 / SEGMENTS as f32;
+            mesh.colored_vertex(
+                Pos2::new(
+                    center.x + angle.cos() * ring_radius,
+                    center.y + angle.sin() * ring_radius,
+                ),
+                ring_color,
+            );
+        }
+    }
+    for index in 0..SEGMENTS {
+        let next = (index + 1) % SEGMENTS;
+        let inner_a = 1 + index as u32;
+        let inner_b = 1 + next as u32;
+        let outer_a = 1 + SEGMENTS as u32 + index as u32;
+        let outer_b = 1 + SEGMENTS as u32 + next as u32;
+        mesh.add_triangle(0, inner_a, inner_b);
+        mesh.add_triangle(inner_a, outer_a, inner_b);
+        mesh.add_triangle(inner_b, outer_a, outer_b);
+    }
+    mesh
+}
+
+/// Layered backdrop for the central content area: a dark cover-tinted vertical
+/// gradient plus two soft radial glows (accent top-right, dominant bottom-left).
+/// The shapes stay well below the text-contrast ceiling and never animate, so
+/// they cost three static meshes per frame and trigger no extra repaints.
+pub fn paint_adaptive_backdrop(painter: &egui::Painter, rect: Rect, palette: &ArtworkPalette) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let gradient = linear_gradient_mesh(
+        rect,
+        adaptive_canvas_top(palette),
+        adaptive_canvas_bottom(palette),
+    );
+    painter.add(Shape::mesh(gradient));
+
+    let accent = palette_tone(palette.accent, 160.0);
+    let accent_glow = Color32::from_rgba_unmultiplied(
+        accent[0].round() as u8,
+        accent[1].round() as u8,
+        accent[2].round() as u8,
+        42,
+    );
+    let accent_radius = rect.width().max(rect.height()) * 0.55;
+    let accent_center = Pos2::new(
+        rect.right() - rect.width() * 0.16,
+        rect.top() + rect.height() * 0.06,
+    );
+    painter.add(Shape::mesh(radial_glow_mesh(
+        accent_center,
+        accent_radius,
+        accent_glow,
+    )));
+
+    let dominant = palette_tone(palette.dominant, 150.0);
+    let dominant_glow = Color32::from_rgba_unmultiplied(
+        dominant[0].round() as u8,
+        dominant[1].round() as u8,
+        dominant[2].round() as u8,
+        28,
+    );
+    let dominant_radius = rect.width().max(rect.height()) * 0.48;
+    let dominant_center = Pos2::new(
+        rect.left() + rect.width() * 0.10,
+        rect.bottom() - rect.height() * 0.04,
+    );
+    painter.add(Shape::mesh(radial_glow_mesh(
+        dominant_center,
+        dominant_radius,
+        dominant_glow,
+    )));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +506,112 @@ mod tests {
             style.text_styles[&TextStyle::Heading].family,
             semibold_family()
         );
+    }
+
+    fn relative_luminance(color: Color32) -> f32 {
+        let [r, g, b, _] = color.to_array();
+        let channel = |value: u8| {
+            let s = f32::from(value) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn adaptive_palette_helpers_fall_back_to_static_tokens() {
+        assert_eq!(hero_fill(None), SURFACE);
+        assert_eq!(hero_stroke(None), BORDER_STRONG);
+        assert_eq!(dock_fill(None), SURFACE_ELEVATED);
+        assert_eq!(dock_stroke(None), BORDER);
+    }
+
+    #[test]
+    fn adaptive_palette_tints_stay_dark_and_legible_for_any_cover() {
+        let palettes = [
+            ArtworkPalette {
+                dominant: [255, 255, 255],
+                accent: [255, 255, 255],
+            },
+            ArtworkPalette {
+                dominant: [255, 240, 40],
+                accent: [255, 60, 220],
+            },
+            ArtworkPalette {
+                dominant: [230, 30, 40],
+                accent: [30, 90, 230],
+            },
+            ArtworkPalette {
+                dominant: [0, 0, 0],
+                accent: [0, 0, 0],
+            },
+            ArtworkPalette {
+                dominant: [120, 120, 120],
+                accent: [90, 140, 110],
+            },
+        ];
+        for palette in palettes {
+            let top = adaptive_canvas_top(&palette);
+            let hero = hero_fill(Some(&palette));
+            let dock = dock_fill(Some(&palette));
+            assert!(
+                contrast_ratio(top, TEXT) >= 7.0,
+                "canvas top {top:?} must keep primary text legible: {}",
+                contrast_ratio(top, TEXT)
+            );
+            for (surface, name) in [(top, "canvas"), (hero, "hero"), (dock, "dock")] {
+                assert!(
+                    contrast_ratio(surface, TEXT_SECONDARY) >= 4.5,
+                    "{name} {surface:?} must keep secondary text legible for {palette:?}: {}",
+                    contrast_ratio(surface, TEXT_SECONDARY)
+                );
+            }
+        }
+        // Colorful covers actually tint the surfaces; a black cover is nearly
+        // a no-op fallback rather than darkening the UI noticeably.
+        let red = ArtworkPalette {
+            dominant: [220, 40, 60],
+            accent: [40, 120, 230],
+        };
+        assert_ne!(adaptive_canvas_top(&red), BG);
+        assert_ne!(hero_fill(Some(&red)), SURFACE);
+        assert_ne!(dock_fill(Some(&red)), SURFACE_ELEVATED);
+        let black = ArtworkPalette {
+            dominant: [0, 0, 0],
+            accent: [0, 0, 0],
+        };
+        let black_top = adaptive_canvas_top(&black);
+        assert!(black_top.to_array()[0] <= BG.to_array()[0] + 2);
+    }
+
+    #[test]
+    fn adaptive_backdrop_paints_three_static_meshes() {
+        let ctx = egui::Context::default();
+        let palette = ArtworkPalette {
+            dominant: [200, 40, 60],
+            accent: [30, 120, 220],
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(420.0, 320.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            paint_adaptive_backdrop(ui.painter(), ui.max_rect(), &palette);
+        });
+        let meshes = output
+            .shapes
+            .iter()
+            .filter(|clipped| matches!(clipped.shape, Shape::Mesh(_)))
+            .count();
+        assert_eq!(meshes, 3, "expected gradient + two radial glow meshes");
+        output.drop_without_applying_deltas();
     }
 }

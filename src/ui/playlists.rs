@@ -264,7 +264,8 @@ fn detail_header(
     state: &PlaylistDetailState,
     s: &'static Strings,
 ) {
-    widgets::hero_frame().show(ui, |ui| {
+    let palette = app.palette_for_cover(state.cover.as_deref(), CoverSize::Large);
+    widgets::hero_frame_with_palette(palette.as_ref()).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 20.0;
