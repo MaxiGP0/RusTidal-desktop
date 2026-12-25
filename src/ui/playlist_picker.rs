@@ -162,7 +162,14 @@ fn picker_body(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                 .corner_radius(CornerRadius::same(theme::RADIUS_SM))
                 .min_size(egui::vec2(ui.available_width(), 34.0));
                 let enabled = !app.playlist_picker.busy;
-                let response = ui.add_enabled(enabled, button);
+                let response = ui
+                    .scope(|ui| {
+                        if !enabled {
+                            ui.visuals_mut().interact_cursor = None;
+                        }
+                        ui.add_enabled(enabled, button)
+                    })
+                    .inner;
                 if enabled {
                     controls::pointer_on_hover(ui, &response);
                     controls::focus_ring(ui, &response, response.rect, theme::RADIUS_SM);
