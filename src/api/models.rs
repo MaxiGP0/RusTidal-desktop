@@ -123,11 +123,6 @@ impl Track {
             .find_map(|artist| artist.artist_id().map(|id| (id, artist.name.clone())))
     }
 
-    /// Numeric Tidal id of the primary artist when known.
-    pub fn primary_artist_id(&self) -> Option<u64> {
-        self.artist_target().map(|(id, _)| id)
-    }
-
     /// Duration as `m:ss`.
     pub fn duration_display(&self) -> String {
         let minutes = self.duration / 60;

@@ -63,12 +63,17 @@ impl Default for QueueTrack {
 
 impl From<&Track> for QueueTrack {
     fn from(track: &Track) -> Self {
+        let target = track.artist_target();
+        let artist_id = target.as_ref().map(|(id, _)| *id);
+        let artist = target
+            .map(|(_, name)| name)
+            .unwrap_or_else(|| track.artist_name().to_owned());
         Self {
             id: track.id,
             title: track.title.clone(),
             artists: track.artist_names(),
-            artist: track.artist_name().to_owned(),
-            artist_id: track.primary_artist_id(),
+            artist,
+            artist_id,
             album: track.album_title().to_owned(),
             album_id: track.album_id(),
             cover: track.cover().map(str::to_owned),
@@ -2084,6 +2089,31 @@ mod tests {
         assert_eq!(converted.album_id, source.album_id());
         assert_eq!(converted.cover.as_deref(), source.cover());
         assert_eq!(converted.quality_badge.as_deref(), source.quality_badge());
+
+        // Primary artist target: name and id always come from the same credit.
+        let partial_credit = Track {
+            id: 43,
+            title: "Partial".to_owned(),
+            artist: Some(ArtistRef {
+                id: None,
+                name: "Fallback".to_owned(),
+            }),
+            artists: vec![
+                ArtistRef {
+                    id: None,
+                    name: "First".to_owned(),
+                },
+                ArtistRef {
+                    id: Some(88),
+                    name: "Second".to_owned(),
+                },
+            ],
+            ..Default::default()
+        };
+        let picked = QueueTrack::from(&partial_credit);
+        assert_eq!(picked.artists, "First, Second");
+        assert_eq!(picked.artist, "Second");
+        assert_eq!(picked.artist_id, Some(88));
 
         // Bare track: empty strings and None options.
         let bare = Track {

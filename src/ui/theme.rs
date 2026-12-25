@@ -363,9 +363,8 @@ fn linear_gradient_mesh(rect: Rect, top: Color32, bottom: Color32) -> Mesh {
 
 fn radial_glow_mesh(center: Pos2, radius: f32, color: Color32) -> Mesh {
     const SEGMENTS: usize = 28;
-    let [r, g, b, a] = color.to_array();
-    let inner = Color32::from_rgba_unmultiplied(r, g, b, (f32::from(a) * 0.45).round() as u8);
-    let outer = Color32::from_rgba_unmultiplied(r, g, b, 0);
+    let inner = color.gamma_multiply(0.45);
+    let outer = Color32::TRANSPARENT;
     let mut mesh = Mesh::default();
     mesh.colored_vertex(center, color);
     for (ring_radius, ring_color) in [(radius * 0.45, inner), (radius, outer)] {

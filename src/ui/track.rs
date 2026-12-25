@@ -100,18 +100,24 @@ fn header(
                 if !track.album_title().trim().is_empty() {
                     ui.add_space(2.0);
                     let album_id = track.album_id().filter(|id| *id != 0);
-                    let response = controls::text_link(
-                        ui,
-                        track.album_title(),
-                        theme::regular(13.5),
-                        theme::TEXT_SECONDARY,
-                        theme::ACCENT_HOVER,
-                    )
-                    .on_hover_text(s.go_to_album);
-                    if response.clicked()
-                        && let Some(album_id) = album_id
-                    {
-                        app.open_album(album_id);
+                    if let Some(album_id) = album_id {
+                        let response = controls::text_link(
+                            ui,
+                            track.album_title(),
+                            theme::regular(13.5),
+                            theme::TEXT_SECONDARY,
+                            theme::ACCENT_HOVER,
+                        )
+                        .on_hover_text(s.go_to_album);
+                        if response.clicked() {
+                            app.open_album(album_id);
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(track.album_title())
+                                .font(theme::regular(13.5))
+                                .color(theme::TEXT_SECONDARY),
+                        );
                     }
                 }
                 ui.add_space(8.0);

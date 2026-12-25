@@ -172,6 +172,7 @@ pub struct Strings {
     pub add_all_queue: &'static str,
     pub add_all_queue_incomplete_hint: &'static str,
     pub playlist_playback_incomplete_hint: &'static str,
+    pub playlist_pagination_incomplete_hint: &'static str,
     pub playlist_load_rest_hint: &'static str,
     pub playlist_loading_remaining: &'static str,
     pub move_up: &'static str,
@@ -496,6 +497,7 @@ pub static STRINGS_ES: Strings = Strings {
     add_all_queue: "Añadir todo a la cola",
     add_all_queue_incomplete_hint: "Actualizando las pistas de la playlist. Esperá la actualización antes de añadirla a la cola.",
     playlist_playback_incomplete_hint: "Actualizando las pistas de la playlist. Esperá la actualización antes de reproducir.",
+    playlist_pagination_incomplete_hint: "No se pudieron cargar todas las páginas. Recargá la playlist para continuar.",
     playlist_load_rest_hint: "Se cargarán automáticamente las pistas restantes.",
     playlist_loading_remaining: "Cargando pistas restantes…",
     move_up: "Subir",
@@ -783,6 +785,7 @@ pub static STRINGS_EN: Strings = Strings {
     add_all_queue: "Add all to queue",
     add_all_queue_incomplete_hint: "Playlist tracks are being refreshed. Wait for the refresh before adding the playlist to the queue.",
     playlist_playback_incomplete_hint: "Playlist tracks are being refreshed. Wait for the refresh before playing.",
+    playlist_pagination_incomplete_hint: "Could not load every page. Reload the playlist to continue.",
     playlist_load_rest_hint: "Remaining tracks will load automatically.",
     playlist_loading_remaining: "Loading remaining tracks…",
     move_up: "Move up",
@@ -1103,6 +1106,7 @@ mod tests {
             add_all_queue,
             add_all_queue_incomplete_hint,
             playlist_playback_incomplete_hint,
+            playlist_pagination_incomplete_hint,
             playlist_load_rest_hint,
             playlist_loading_remaining,
             move_up,
@@ -1398,6 +1402,10 @@ mod tests {
                 "playlist_playback_incomplete_hint",
                 playlist_playback_incomplete_hint,
             ),
+            (
+                "playlist_pagination_incomplete_hint",
+                playlist_pagination_incomplete_hint,
+            ),
             ("playlist_load_rest_hint", playlist_load_rest_hint),
             ("playlist_loading_remaining", playlist_loading_remaining),
             ("move_up", move_up),
@@ -1546,7 +1554,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 284, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 285, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

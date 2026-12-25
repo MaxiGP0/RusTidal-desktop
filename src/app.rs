@@ -200,6 +200,10 @@ pub struct PlaylistDetailState {
     pub total: u32,
     pub tracks: Vec<Track>,
     pub next: Option<String>,
+    /// True when pagination stopped because the server repeated an already
+    /// visited continuation link. Whole-playlist actions and boundary edits
+    /// stay blocked until a fresh first-page reload succeeds.
+    pub pagination_incomplete: bool,
     pub loading: bool,
     pub loading_more: bool,
     pub error: Option<String>,
@@ -1226,6 +1230,9 @@ pub struct App {
     /// Continuation link sent by the in-flight load-more request, used to stop
     /// auto-draining when a server repeats the same cursor forever.
     playlist_more_requested_next: Option<String>,
+    /// Continuation links whose pages were already applied during the current
+    /// playlist load/refresh; a link seen again is a pagination cycle.
+    playlist_more_seen: HashSet<String>,
     /// Request id owning `playlist_picker.busy` (create+add or picker add).
     playlist_picker_request: Option<RequestId>,
     /// Owned playlists whose deletion outcome was unknown and await an
@@ -1639,6 +1646,7 @@ impl App {
             playlist_tracks_stale: HashSet::new(),
             playlist_pending_action: None,
             playlist_more_requested_next: None,
+            playlist_more_seen: HashSet::new(),
             playlists_collection_loaded: false,
             playlists_meta_request: None,
             playlists_load_discarded: false,
@@ -1792,6 +1800,7 @@ impl App {
             playlist_tracks_stale: HashSet::new(),
             playlist_pending_action: None,
             playlist_more_requested_next: None,
+            playlist_more_seen: HashSet::new(),
             playlists_collection_loaded: false,
             playlists_meta_request: None,
             playlists_load_discarded: false,
@@ -3011,12 +3020,20 @@ impl App {
         {
             current.cover = Some(url);
         }
-        if let Some(artist_id) = track.primary_artist_id() {
-            current.artist_id = Some(artist_id);
-        }
-        let primary = track.artist_name();
-        if !primary.is_empty() {
-            current.artist = primary.to_owned();
+        // The navigable name and id must come from the same artist credit.
+        match track.artist_target() {
+            Some((artist_id, name)) => {
+                current.artist_id = Some(artist_id);
+                current.artist = name;
+            }
+            None => {
+                if current.artist.trim().is_empty() {
+                    let fallback = track.artist_name();
+                    if !fallback.is_empty() {
+                        current.artist = fallback.to_owned();
+                    }
+                }
+            }
         }
         let names = track.artist_names();
         if !names.is_empty() {
@@ -3613,6 +3630,7 @@ impl App {
     /// Starts a track radio station (`RadioTrack` -> `PendingKind::RadioTracks`).
     /// A newer radio request supersedes any earlier pending one.
     pub fn start_radio_track(&mut self, track_id: u64) {
+        self.cancel_pending_playlist_play();
         self.radio_intent = None;
         // A new radio request supersedes the previous station's pending
         // confirmation (existing playback keeps going; only the stale success
@@ -3630,6 +3648,7 @@ impl App {
     /// Starts an artist radio station (`RadioArtist` -> `PendingKind::RadioTracks`).
     /// A newer radio request supersedes any earlier pending one.
     pub fn start_radio_artist(&mut self, artist_id: u64) {
+        self.cancel_pending_playlist_play();
         self.radio_intent = None;
         // See `start_radio_track`: cancel any obsolete pending confirmation.
         self.radio_confirm_attempt = None;
@@ -3824,15 +3843,18 @@ impl App {
         self.playlist_tracks_stale.clear();
         self.playlist_pending_action = None;
         self.playlist_more_requested_next = None;
+        self.playlist_more_seen.clear();
         self.pending
             .retain(|_, kind| !is_playlist_pending_kind(kind));
     }
 
     /// True when the open playlist's retained tracks must not be consumed by
-    /// playback/queue actions: a confirmed edit awaits its authoritative
-    /// refresh, a track mutation is still in flight, or a refresh failed.
+    /// playback/queue/edit actions: a confirmed edit awaits its authoritative
+    /// refresh, a track mutation is still in flight, a refresh failed, or
+    /// pagination stopped on a continuation cycle until a fresh reload.
     pub fn playlist_tracks_is_stale(&self, uuid: &str) -> bool {
         self.playlist_tracks_stale.contains(uuid)
+            || (self.playlist_detail.uuid == uuid && self.playlist_detail.pagination_incomplete)
             || self.pending.values().any(|kind| match kind {
                 PendingKind::MovePlaylistItem { uuid: pending, .. }
                 | PendingKind::RemoveFromPlaylist { uuid: pending, .. }
@@ -3957,6 +3979,7 @@ impl App {
         self.playlist_picker.busy = false;
         self.playlist_pending_action = None;
         self.playlist_more_requested_next = None;
+        self.playlist_more_seen.clear();
         self.pending
             .retain(|_, kind| !is_playlist_pending_kind(kind));
     }
@@ -4204,6 +4227,7 @@ impl App {
         self.playlist_tracks_request = None;
         self.playlist_pending_action = None;
         self.playlist_more_requested_next = None;
+        self.playlist_more_seen.clear();
         // `playlist_move_request` is intentionally preserved across reopens so
         // a move that settles later still bumps revisions and refreshes this
         // reopened detail.
@@ -4289,6 +4313,10 @@ impl App {
         if self.playlist_tracks_is_stale(&uuid) {
             return;
         }
+        if self.playlist_more_seen.contains(&next) {
+            self.fail_playlist_pagination_cycle();
+            return;
+        }
         let load_rev = self.playlist_tracks_rev(&uuid);
         match self.try_send(
             ApiRequest::PlaylistTracks {
@@ -4330,6 +4358,7 @@ impl App {
         }
         self.playlist_tracks_request = None;
         self.playlist_more_requested_next = None;
+        self.playlist_more_seen.clear();
         let strings = i18n::strings(self.lang);
         match self.try_send(
             ApiRequest::PlaylistTracks {
@@ -4506,11 +4535,19 @@ impl App {
             self.playlist_more_requested_next = None;
             None
         };
-        let looped = append
-            && requested_next
-                .as_deref()
-                .zip(page.next.as_deref())
-                .is_some_and(|(requested, returned)| requested == returned);
+        let mut looped = false;
+        if append {
+            if let Some(requested) = requested_next.as_ref() {
+                // Remember every continuation whose page succeeded so cycles
+                // of any length (A -> B -> A) are detected before re-requesting.
+                self.playlist_more_seen.insert(requested.clone());
+                if let Some(next) = page.next.as_deref() {
+                    looped = self.playlist_more_seen.contains(next);
+                }
+            }
+        } else {
+            self.playlist_more_seen.clear();
+        }
         let detail = &mut self.playlist_detail;
         if append {
             detail.tracks.extend(page.tracks);
@@ -4522,7 +4559,7 @@ impl App {
             detail.tracks = page.tracks;
             detail.total = page.total;
         }
-        // A server repeating the exact continuation link would make the
+        // A cycle back to an already fetched continuation would make the
         // automatic drain loop forever: stop paginating and surface an error.
         detail.next = if looped { None } else { page.next };
         if page.description.is_some() {
@@ -4542,20 +4579,36 @@ impl App {
             // A complete first page/refresh owns the tracks + pagination
             // errors and clears the stale post-edit block; a metadata failure
             // stays visible.
+            detail.pagination_incomplete = false;
             self.playlist_tracks_error = None;
             self.playlist_more_error = None;
             self.clear_playlist_tracks_stale(&detail_uuid);
         }
-        if looped {
-            self.playlist_pending_action = None;
-            self.playlist_more_error = Some(
-                i18n::strings(self.lang)
-                    .playlist_tracks_load_failed
-                    .to_owned(),
-            );
-        }
         self.sync_playlist_detail_error();
+        if looped {
+            self.fail_playlist_pagination_cycle();
+            return;
+        }
         self.advance_playlist_pending_action();
+    }
+
+    /// Marks the open playlist's pagination as incomplete after a continuation
+    /// cycle: the partial snapshot is no longer treated as complete and stays
+    /// blocked for whole-playlist actions and boundary edits until a fresh
+    /// first-page reload succeeds.
+    fn fail_playlist_pagination_cycle(&mut self) {
+        let detail = &mut self.playlist_detail;
+        detail.next = None;
+        detail.loading_more = false;
+        detail.pagination_incomplete = true;
+        self.playlist_more_requested_next = None;
+        self.playlist_pending_action = None;
+        self.playlist_more_error = Some(
+            i18n::strings(self.lang)
+                .playlist_tracks_load_failed
+                .to_owned(),
+        );
+        self.sync_playlist_detail_error();
     }
 
     fn set_playlist_tracks_error(&mut self, append: bool, message: &str) {
@@ -8107,7 +8160,19 @@ impl App {
     /// starts it: retires the current mpv lifecycle, sets `Loading` and waits
     /// for the new attempt's `Started`.
     pub fn start_track(&mut self, track: QueueTrack) {
+        self.cancel_pending_playlist_play();
         self.begin_track(track, true);
+    }
+
+    /// Drops a deferred playlist Play/Shuffle once a newer explicit playback
+    /// selection takes over; independent Add-to-queue/Download intents stay.
+    fn cancel_pending_playlist_play(&mut self) {
+        if matches!(
+            self.playlist_pending_action,
+            Some(PlaylistPendingAction::Play { .. })
+        ) {
+            self.playlist_pending_action = None;
+        }
     }
 
     /// Natural-EOF advance: mpv already ended the previous entry and is waiting
@@ -11090,6 +11155,7 @@ mod tests {
             playlist_tracks_stale: HashSet::new(),
             playlist_pending_action: None,
             playlist_more_requested_next: None,
+            playlist_more_seen: HashSet::new(),
             playlists_collection_loaded: false,
             playlists_meta_request: None,
             playlists_load_discarded: false,

@@ -1401,18 +1401,26 @@ mod tests {
         assert!(drain_api_requests(&mut cmd_rx).is_empty());
 
         let cover = "https://resources.tidal.com/images/abc/640x640.jpg";
+        // The first credit has no id; the navigable name and id must both come
+        // from the second credit instead of mixing "Ghost Writer" with id 88.
         let resolved = Track {
             id: 77,
             title: "Song".into(),
             duration: 180,
             artist: Some(ArtistRef {
-                id: Some(88),
-                name: "New Order".into(),
+                id: None,
+                name: "Ghost Writer".into(),
             }),
-            artists: vec![ArtistRef {
-                id: Some(88),
-                name: "New Order".into(),
-            }],
+            artists: vec![
+                ArtistRef {
+                    id: None,
+                    name: "Ghost Writer".into(),
+                },
+                ArtistRef {
+                    id: Some(88),
+                    name: "New Order".into(),
+                },
+            ],
             album: Some(Album {
                 id: 5,
                 title: "Album".into(),
