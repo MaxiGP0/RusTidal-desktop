@@ -713,7 +713,24 @@ fn sweep_updates_dir(updates_dir: &Path, keep: Option<&str>) {
 /// Refreshes a cache-hit installer's modification time so another instance's
 /// age-based startup sweep does not immediately prune a recently verified file.
 fn refresh_installer_retention(path: &Path) {
-    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        // Request only attribute-write access and share read/write/delete so
+        // another instance executing the installer is not blocked by this
+        // brief timestamp refresh.
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::OpenOptions::new().write(true).open(path);
+    if let Ok(file) = file {
         let _ = file.set_modified(std::time::SystemTime::now());
     }
 }

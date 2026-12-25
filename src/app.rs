@@ -467,9 +467,10 @@ pub struct DownloadsUiState {
     /// `track_id -> (title, state)` for queued/in-flight and recent terminal
     /// (failed/cancelled) jobs. Completed/removed tracks are dropped.
     pub jobs: BTreeMap<u64, (String, DownloadJobState)>,
-    /// Short grace window after a successful enqueue command so an automatic
-    /// update cannot close the app before the worker reports the queued job.
-    pub enqueue_guard_until: Option<Instant>,
+    /// Count of accepted `EnqueueTracks` commands sent to the worker. An
+    /// enqueue remains outstanding until the worker's processed counter catches
+    /// up, so automatic updates cannot close before the worker receives it.
+    pub enqueue_sent_commands: u64,
     /// `Some` after `App::new` spawns the worker; cleared on fatal worker error.
     pub handle: Option<DownloadHandle>,
     /// Filter text of the Downloads view's «Descargadas» list.
@@ -2115,9 +2116,10 @@ impl App {
     /// True while download work exists that an exit would abort (queued,
     /// resolving, downloading, tagging, or just enqueued to the worker).
     fn has_active_download_work(&self) -> bool {
-        self.downloads
-            .enqueue_guard_until
-            .is_some_and(|until| Instant::now() < until)
+        let pending_enqueues = self.downloads.handle.as_ref().is_some_and(|handle| {
+            self.downloads.enqueue_sent_commands > handle.processed_enqueue_count()
+        });
+        pending_enqueues
             || self.downloads.jobs.values().any(|(_, state)| {
                 matches!(
                     state,
@@ -2159,7 +2161,8 @@ impl App {
         };
         match result {
             Ok(()) => {
-                self.downloads.enqueue_guard_until = Some(Instant::now() + Duration::from_secs(15));
+                self.downloads.enqueue_sent_commands =
+                    self.downloads.enqueue_sent_commands.saturating_add(1);
                 self.toast(ToastLevel::Info, strings.toast_download_started);
             }
             Err(_) => {
@@ -6553,6 +6556,15 @@ impl App {
     /// preference stays disabled (consistent with `load_config`).
     pub fn set_auto_update(&mut self, enabled: bool) {
         if self.config.prefs.auto_update == enabled {
+            if !enabled
+                && !crate::config::updates_disabled_by_marker(&self.paths)
+                && let Err(err) = crate::config::set_updates_opt_out_marker(&self.paths, true)
+            {
+                tracing::warn!(
+                    reason = %err,
+                    "no se pudo persistir el marcador de opt-out de autoactualización"
+                );
+            }
             return;
         }
         if enabled {
@@ -6693,41 +6705,89 @@ impl App {
     /// Emits the pending automatic `Close` after the frame's UI actions have
     /// been handled, rechecking that the automatic launch is still armed and
     /// enabled. Called from `eframe::App::ui` after `ui::show`.
+    fn config_write_clean(&self) -> bool {
+        self.persistence_error.is_none()
+            && self.session_write.is_none()
+            && !self.session_write_dirty
+            && !self.renewal_desired
+            && self.clear_desired.is_none()
+    }
+
+    fn login_save_done(&self) -> bool {
+        self.pending_login_save
+            .as_ref()
+            .is_none_or(|pending| pending.committed.is_some() && pending.ack.is_none())
+    }
+
+    /// Flushes pending configuration writes and persists the playback session
+    /// before committing to the automatic update close. Returns false (leaving
+    /// the app open) when the profile/session could not be preserved.
+    fn prepare_auto_update_close(&mut self) -> bool {
+        if self.has_active_download_work() {
+            return false;
+        }
+        self.drain_api_events();
+        self.poll_persistence();
+        self.poll_login_persistence();
+        self.sync_session_disk();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let _ = self.config_writer.flush_until(deadline);
+        self.poll_persistence();
+        self.poll_login_persistence();
+        if !self.config_write_clean() || !self.login_save_done() {
+            tracing::warn!(
+                "no se cierra automáticamente para actualizar: configuración/sesión sin guardar"
+            );
+            return false;
+        }
+        if !self.save_session_on_exit(deadline, None) {
+            tracing::warn!(
+                "no se cierra automáticamente para actualizar: sesión de reproducción sin guardar"
+            );
+            return false;
+        }
+        !self.has_active_download_work()
+    }
+
+    /// Converts an armed automatic close into the manual "Restart and install"
+    /// offer without closing the window.
+    fn downgrade_auto_update_to_manual(&mut self) {
+        let had_auto = self.updater.launch_on_exit && !self.updater.armed_manually;
+        self.updater.launch_on_exit = false;
+        if let Some(ready) = self.updater.ready.as_mut() {
+            ready.auto_install = false;
+        }
+        if let UpdaterStatus::Ready { auto_install, .. } = &mut self.updater.status {
+            *auto_install = false;
+        }
+        if had_auto
+            && let Some(version) = self
+                .updater
+                .ready
+                .as_ref()
+                .map(|ready| ready.version.clone())
+        {
+            let message = i18n::strings(self.lang)
+                .updater_status_ready
+                .replace("{version}", &version);
+            self.toast(ToastLevel::Success, message);
+        }
+    }
+
     pub(crate) fn flush_pending_auto_close(&mut self, ctx: &egui::Context) {
         if !self.updater.pending_auto_close {
             return;
         }
         self.updater.pending_auto_close = false;
-        if self.has_active_download_work()
-            && !self.updater.armed_manually
-            && self.updater.launch_on_exit
-        {
-            // A download started in the same frame (or is already active):
-            // do not close automatically and abort it. Keep the verified
-            // update as a manual "Restart and install" offer instead.
-            self.updater.launch_on_exit = false;
-            let version = if let Some(ready) = self.updater.ready.as_mut() {
-                ready.auto_install = false;
-                Some(ready.version.clone())
-            } else {
-                None
-            };
-            if let UpdaterStatus::Ready { auto_install, .. } = &mut self.updater.status {
-                *auto_install = false;
-            }
-            if let Some(version) = version {
-                let message = i18n::strings(self.lang)
-                    .updater_status_ready
-                    .replace("{version}", &version);
-                self.toast(ToastLevel::Success, message);
-            }
-            return;
-        }
         if self.updater.launch_on_exit
             && !self.updater.armed_manually
             && self.config.prefs.auto_update
         {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if self.prepare_auto_update_close() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            self.downgrade_auto_update_to_manual();
         }
     }
 
@@ -10155,9 +10215,12 @@ impl App {
         let deadline =
             std::time::Instant::now() + self.shutdown_timeout + self.shutdown_flush_timeout;
         self.config_writer.set_shutdown_deadline(deadline);
-        if self.shutdown_timeout.is_zero() {
+        let api_shutdown_ok = if self.shutdown_timeout.is_zero() {
             self.api.shutdown();
-        } else if !self.api.shutdown_and_wait(self.shutdown_timeout) {
+            true
+        } else if self.api.shutdown_and_wait(self.shutdown_timeout) {
+            true
+        } else {
             // The Shutdown command stops the command loop and invalidates the
             // generation under the state lock; the token forwarder checks that
             // generation under the same lock before each send. A renewal can
@@ -10166,7 +10229,8 @@ impl App {
             tracing::error!(
                 "el worker de API no confirmó el cierre; puede faltar una renovación de sesión"
             );
-        }
+            false
+        };
         for _ in 0..8 {
             while let Ok(ev) = self.api_rx.try_recv() {
                 self.handle_api_event(ev);
@@ -10178,7 +10242,6 @@ impl App {
             let flush_result = self.config_writer.flush_until(deadline);
             self.poll_persistence();
             self.poll_login_persistence();
-            let flush_ok = flush_result.is_ok();
             if let Err(err) = flush_result {
                 tracing::error!(reason = %err, "no se pudo persistir la configuración al salir");
             }
@@ -10188,7 +10251,11 @@ impl App {
                 .is_none_or(|pending| pending.committed.is_some() && pending.ack.is_none());
             if self.session_write.is_none() && !self.session_write_dirty && login_done {
                 let session_ok = self.save_session_on_exit(deadline, Some(frozen_exit));
-                self.launch_pending_installer(flush_ok && session_ok, had_active_downloads);
+                let work_preserved = api_shutdown_ok
+                    && self.config_write_clean()
+                    && self.login_save_done()
+                    && session_ok;
+                self.launch_pending_installer(work_preserved, had_active_downloads);
                 return;
             }
             if std::time::Instant::now() >= deadline {
@@ -10202,15 +10269,10 @@ impl App {
         // Drain any acknowledgement that landed just before the deadline.
         self.poll_persistence();
         self.poll_login_persistence();
-        let login_done = self
-            .pending_login_save
-            .as_ref()
-            .is_none_or(|pending| pending.committed.is_some() && pending.ack.is_none());
         let session_ok = self.save_session_on_exit(deadline, Some(frozen_exit));
-        self.launch_pending_installer(
-            final_flush.is_ok() && login_done && session_ok,
-            had_active_downloads,
-        );
+        let work_preserved =
+            api_shutdown_ok && self.config_write_clean() && self.login_save_done() && session_ok;
+        self.launch_pending_installer(work_preserved, had_active_downloads);
     }
 }
 
@@ -27738,7 +27800,7 @@ mod tests {
     ) {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        app.downloads.handle = Some(DownloadHandle { cmds: cmd_tx });
+        app.downloads.handle = Some(DownloadHandle::new(cmd_tx));
         app.downloads.rx = Some(ev_rx);
         (cmd_rx, ev_tx)
     }
@@ -31775,7 +31837,7 @@ mod tests {
         // those waits must not count as playback time.
         let (download_tx, mut download_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadCmd>();
         let (_download_events_tx, download_events_rx) = tokio::sync::mpsc::unbounded_channel();
-        env.app.downloads.handle = Some(DownloadHandle { cmds: download_tx });
+        env.app.downloads.handle = Some(DownloadHandle::new(download_tx));
         env.app.downloads.rx = Some(download_events_rx);
         env.app.shutdown_timeout = Duration::from_millis(120);
         env.app.shutdown_flush_timeout = Duration::from_millis(120);
@@ -31870,7 +31932,7 @@ mod tests {
         // Fake download worker that stays alive until it receives Shutdown.
         let (download_tx, mut download_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadCmd>();
         let (_download_events_tx, download_events_rx) = tokio::sync::mpsc::unbounded_channel();
-        env.app.downloads.handle = Some(DownloadHandle { cmds: download_tx });
+        env.app.downloads.handle = Some(DownloadHandle::new(download_tx));
         env.app.downloads.rx = Some(download_events_rx);
         let (media_rx, _media_events_tx) = env.app.install_test_media();
 
@@ -31974,7 +32036,7 @@ mod tests {
         // test channels never acknowledge shutdown either.
         let (download_tx, mut download_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadCmd>();
         let (_download_events_tx, download_events_rx) = tokio::sync::mpsc::unbounded_channel();
-        env.app.downloads.handle = Some(DownloadHandle { cmds: download_tx });
+        env.app.downloads.handle = Some(DownloadHandle::new(download_tx));
         env.app.downloads.rx = Some(download_events_rx);
         let (media_rx, _media_events_tx) = env.app.install_test_media();
         env.app.shutdown_timeout = Duration::from_millis(80);
@@ -32645,7 +32707,9 @@ mod tests {
             .unwrap();
         app2.poll_updater_events(&ctx2);
         assert!(app2.updater.pending_auto_close);
-        app2.downloads.enqueue_guard_until = Some(Instant::now() + Duration::from_secs(15));
+        let (dl_tx, _dl_rx) = tokio::sync::mpsc::unbounded_channel();
+        app2.downloads.handle = Some(DownloadHandle::new(dl_tx));
+        app2.downloads.enqueue_sent_commands = 1;
         let commands = run_pass(&ctx2, egui::RawInput::default(), |ui| {
             app2.flush_pending_auto_close(ui.ctx());
         });

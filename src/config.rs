@@ -425,8 +425,16 @@ pub fn load_config(paths: &Paths) -> Config {
             Config::default()
         }
     };
-    if updates_disabled_by_marker(paths) {
+    if updates_disabled_by_marker(paths) || !config.prefs.auto_update {
         config.prefs.auto_update = false;
+        if !updates_disabled_by_marker(paths)
+            && let Err(err) = set_updates_opt_out_marker(paths, true)
+        {
+            tracing::warn!(
+                reason = %err,
+                "no se pudo persistir el marcador de opt-out de autoactualización"
+            );
+        }
     }
     config
 }
@@ -1818,6 +1826,29 @@ mod tests {
         let waiting = shutdown_timeout_message(false);
         assert!(waiting.contains("sin guardar"), "{waiting}");
         assert!(!waiting.contains("indeterminado"), "{waiting}");
+    }
+
+    #[test]
+    fn config_file_disabled_auto_update_creates_marker_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("config"), dir.path().join("cache"));
+        let mut cfg = Config::default();
+        cfg.prefs.auto_update = false;
+        save_config(&paths, &cfg).unwrap();
+        let marker = paths.updates_disabled_file();
+        assert!(!marker.exists());
+        assert!(!load_config(&paths).prefs.auto_update);
+        assert!(
+            marker.is_file(),
+            "load_config debe materializar el opt-out del config.json en el marcador"
+        );
+
+        // An older writer that drops auto_update from config.json cannot
+        // re-enable unattended updates because the sidecar remains.
+        let legacy = r#"{"prefs":{"language":"system"}}"#;
+        std::fs::write(paths.config_file(), legacy).unwrap();
+        assert!(!load_config(&paths).prefs.auto_update);
+        assert!(marker.is_file());
     }
 
     #[test]

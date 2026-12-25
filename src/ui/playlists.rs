@@ -2158,7 +2158,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut cmd_rx) = test_app(&dir);
         let (dl_tx, mut dl_rx) = tokio::sync::mpsc::unbounded_channel();
-        app.downloads.handle = Some(crate::downloads::worker::DownloadHandle { cmds: dl_tx });
+        app.downloads.handle = Some(crate::downloads::worker::DownloadHandle::new(dl_tx));
         let ctx = egui::Context::default();
         let draw = |ui: &mut egui::Ui, app: &mut App| {
             show_detail(
