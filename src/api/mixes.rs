@@ -122,7 +122,10 @@ impl ApiClient {
         let resp: Value = self
             .get_openapi(
                 &format!("/playlists/{mix_id}"),
-                &[("include", "items.artists,coverArt".to_owned())],
+                &[(
+                    "include",
+                    "items.artists,items.albums.coverArt,coverArt".to_owned(),
+                )],
             )
             .await?;
         Ok(parse_playlist_page(&resp, Some(mix_id)))
@@ -399,7 +402,10 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/playlists/mix-123"))
             .and(query_param("countryCode", "US"))
-            .and(query_param("include", "items.artists,coverArt"))
+            .and(query_param(
+                "include",
+                "items.artists,items.albums.coverArt,coverArt",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(MIX_TRACKS)))
             .expect(1)
             .mount(&server)
@@ -439,7 +445,10 @@ mod tests {
             query_pairs(&requests[0]),
             vec![
                 ("countryCode".to_owned(), "US".to_owned()),
-                ("include".to_owned(), "items.artists,coverArt".to_owned()),
+                (
+                    "include".to_owned(),
+                    "items.artists,items.albums.coverArt,coverArt".to_owned()
+                ),
             ]
         );
     }

@@ -96,6 +96,8 @@ fn parse_search_tracks_page(resp: &Value, fallback_path: Option<&str>) -> Search
     let env = search_envelope(resp, "tracks", fallback_path);
     let track_map = build_included_map(resp, "tracks");
     let artist_map = build_artist_map(resp);
+    let album_map = build_included_map(resp, "albums");
+    let artwork_map = build_included_map(resp, "artworks");
     let mut items = Vec::new();
     for item_ref in env.refs {
         let Some(id) = item_ref.get("id").and_then(Value::as_str) else {
@@ -104,7 +106,8 @@ fn parse_search_tracks_page(resp: &Value, fallback_path: Option<&str>) -> Search
         let Some(track_obj) = track_map.get(id) else {
             continue;
         };
-        if let Some(track) = build_track(id, track_obj, &artist_map) {
+        if let Some(mut track) = build_track(id, track_obj, &artist_map) {
+            fill_track_album_metadata(&mut track, &album_map, &artwork_map);
             items.push(track);
         }
     }
@@ -250,7 +253,9 @@ impl ApiClient {
         next: Option<&str>,
     ) -> Result<SearchPage<Track>, ApiError> {
         let fallback = continuation_path(next);
-        let resp = self.search_request(query, next, "tracks.artists").await?;
+        let resp = self
+            .search_request(query, next, "tracks.albums.coverArt,tracks.artists")
+            .await?;
         Ok(parse_search_tracks_page(&resp, fallback.as_deref()))
     }
 
@@ -306,7 +311,7 @@ mod tests {
               {"id": "431291038", "type": "tracks"},
               {"id": "60258234", "type": "tracks"}
             ],
-            "links": {"next": "/searchResults/2Lem3lJg/relationships/tracks?countryCode=US&page%5Bcursor%5D=trk-next&include=tracks.artists"}
+            "links": {"next": "/searchResults/2Lem3lJg/relationships/tracks?countryCode=US&page%5Bcursor%5D=trk-next&include=tracks.albums.coverArt,tracks.artists"}
           }
         }
       }],
@@ -318,7 +323,15 @@ mod tests {
          "attributes": {"title": "Get Lucky", "duration": "PT6M9S", "mediaTags": ["LOSSLESS"], "trackNumber": 8, "album": {"title": "Random Access Memories"}},
          "relationships": {"artists": {"data": [{"id": "8847", "type": "artists"}, {"id": "555", "type": "artists"}]}, "albums": {"data": [{"id": "20115556", "type": "albums"}]}}},
         {"id": "8847", "type": "artists", "attributes": {"name": "Daft Punk"}},
-        {"id": "555", "type": "artists", "attributes": {"name": "Pharrell Williams"}}
+        {"id": "555", "type": "artists", "attributes": {"name": "Pharrell Williams"}},
+        {"id": "55", "type": "albums", "attributes": {"title": "Discovery"},
+         "relationships": {"coverArt": {"data": [{"id": "art-55", "type": "artworks"}]}}},
+        {"id": "20115556", "type": "albums", "attributes": {"title": "Random Access Memories"},
+         "relationships": {"coverArt": {"data": [{"id": "art-ram", "type": "artworks"}]}}},
+        {"id": "art-55", "type": "artworks", "attributes": {"mediaType": "IMAGE",
+          "files": [{"href": "https://resources.tidal.com/images/search-55/320x320.jpg", "meta": {"width": 320, "height": 320}}]}},
+        {"id": "art-ram", "type": "artworks", "attributes": {"mediaType": "IMAGE",
+          "files": [{"href": "https://resources.tidal.com/images/search-ram/320x320.jpg", "meta": {"width": 320, "height": 320}}]}}
       ]
     }"#;
 
@@ -419,7 +432,10 @@ mod tests {
         // Each search type requests a different include; mount one mock per type.
         Mock::given(method("GET"))
             .and(path("/v2/searchResults"))
-            .and(query_param("include", "tracks.artists"))
+            .and(query_param(
+                "include",
+                "tracks.albums.coverArt,tracks.artists",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(SEARCH_TRACKS)))
             .expect(1)
             .mount(&server)
@@ -466,7 +482,7 @@ mod tests {
         assert_eq!(
             tracks.next.as_deref(),
             Some(
-                "/searchResults/2Lem3lJg/relationships/tracks?countryCode=US&page%5Bcursor%5D=trk-next&include=tracks.artists"
+                "/searchResults/2Lem3lJg/relationships/tracks?countryCode=US&page%5Bcursor%5D=trk-next&include=tracks.albums.coverArt,tracks.artists"
             )
         );
         assert_eq!(
@@ -481,9 +497,19 @@ mod tests {
         );
         assert_eq!(tracks.items[0].album_id(), Some(20115556));
         assert_eq!(tracks.items[0].album_title(), "Random Access Memories");
+        assert_eq!(
+            tracks.items[0].cover(),
+            Some("https://resources.tidal.com/images/search-ram/320x320.jpg"),
+            "search tracks resolve album covers from nested albums.coverArt"
+        );
         assert_eq!(tracks.items[0].quality_badge(), Some("HI-FI"));
         assert_eq!(tracks.items[0].track_number, Some(8));
         assert_eq!(tracks.items[1].title, "One More Time");
+        assert_eq!(tracks.items[1].album_title(), "Discovery");
+        assert_eq!(
+            tracks.items[1].cover(),
+            Some("https://resources.tidal.com/images/search-55/320x320.jpg")
+        );
         assert_eq!(tracks.items[1].duration, 320);
         assert_eq!(tracks.items[1].album_id(), Some(55));
         assert_eq!(tracks.items[1].album_title(), "Discovery");
@@ -622,7 +648,7 @@ mod tests {
         assert_eq!(
             includes,
             [
-                "tracks.artists",
+                "tracks.albums.coverArt,tracks.artists",
                 "albums.artists",
                 "artists.profileArt",
                 "playlists"

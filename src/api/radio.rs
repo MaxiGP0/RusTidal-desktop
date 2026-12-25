@@ -70,6 +70,7 @@ fn parse_radio_response(resp: &Value) -> Vec<Track> {
     let track_map = build_included_map(resp, "tracks");
     let artist_map = build_artist_map(resp);
     let album_map = build_included_map(resp, "albums");
+    let artwork_map = build_included_map(resp, "artworks");
     let mut tracks = Vec::new();
     for item_ref in refs {
         if !is_resource_type(item_ref, "tracks") {
@@ -84,15 +85,7 @@ fn parse_radio_response(resp: &Value) -> Vec<Track> {
         let Some(mut track) = build_track(id, track_obj, &artist_map) else {
             continue;
         };
-        if let Some(album) = track.album.as_mut()
-            && album.title.is_empty()
-            && let Some(album_obj) = album_map.get(&album.id.to_string())
-            && let Some(title) = album_obj
-                .pointer("/attributes/title")
-                .and_then(Value::as_str)
-        {
-            album.title = title.to_owned();
-        }
+        fill_track_album_metadata(&mut track, &album_map, &artwork_map);
         tracks.push(track);
     }
     tracks
@@ -107,7 +100,7 @@ impl ApiClient {
                     ("locale", "en-US".to_owned()),
                     (
                         "include",
-                        "radio.items.albums,radio.items.artists".to_owned(),
+                        "radio.items.albums.coverArt,radio.items.artists".to_owned(),
                     ),
                 ],
             )
@@ -198,7 +191,7 @@ mod tests {
             .and(query_param("locale", "en-US"))
             .and(query_param(
                 "include",
-                "radio.items.albums,radio.items.artists",
+                "radio.items.albums.coverArt,radio.items.artists",
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(TRACK_RADIO)))
             .expect(1)
@@ -210,7 +203,7 @@ mod tests {
             .and(query_param("locale", "en-US"))
             .and(query_param(
                 "include",
-                "radio.items.albums,radio.items.artists",
+                "radio.items.albums.coverArt,radio.items.artists",
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(ARTIST_RADIO)))
             .expect(1)
@@ -261,7 +254,7 @@ mod tests {
                 ("locale".to_owned(), "en-US".to_owned()),
                 (
                     "include".to_owned(),
-                    "radio.items.albums,radio.items.artists".to_owned()
+                    "radio.items.albums.coverArt,radio.items.artists".to_owned()
                 ),
             ]
         );
@@ -274,7 +267,7 @@ mod tests {
                 ("locale".to_owned(), "en-US".to_owned()),
                 (
                     "include".to_owned(),
-                    "radio.items.albums,radio.items.artists".to_owned()
+                    "radio.items.albums.coverArt,radio.items.artists".to_owned()
                 ),
             ]
         );
@@ -332,5 +325,31 @@ mod tests {
         let direct_tracks = parse_radio_response(&direct);
         assert_eq!(direct_tracks.len(), 1);
         assert_eq!(direct_tracks[0].title, "Direct Station Track");
+    }
+
+    #[test]
+    fn radio_tracks_resolve_album_covers_from_included_albums_and_artworks() {
+        let resp = serde_json::json!({
+            "data": {"id": "station", "type": "playlists",
+                "relationships": {"items": {"data": [{"id": "1", "type": "tracks"}]}}},
+            "included": [
+                {"id": "1", "type": "tracks", "attributes": {"title": "Radio Track", "duration": "PT2M"},
+                 "relationships": {
+                     "artists": {"data": [{"id": "7", "type": "artists"}]},
+                     "albums": {"data": [{"id": "55", "type": "albums"}]}
+                 }},
+                {"id": "7", "type": "artists", "attributes": {"name": "Band"}},
+                {"id": "55", "type": "albums", "attributes": {"title": "Album"},
+                 "relationships": {"coverArt": {"data": [{"id": "art", "type": "artworks"}]}}},
+                {"id": "art", "type": "artworks", "attributes": {"mediaType": "IMAGE", "files": [
+                    {"href": "https://resources.tidal.com/images/radio-55/320x320.jpg", "meta": {"width": 320, "height": 320}}
+                ]}}
+            ]
+        });
+        let tracks = parse_radio_response(&resp);
+        assert_eq!(
+            tracks[0].cover(),
+            Some("https://resources.tidal.com/images/radio-55/320x320.jpg")
+        );
     }
 }

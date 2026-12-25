@@ -1,24 +1,10 @@
 //! User playlists, their tracks and ownership detection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde_json::Value;
 
 use super::*;
-
-fn fill_album_from_map(track: &mut Track, album_map: &HashMap<String, Value>) {
-    let Some(album) = track.album.as_mut() else {
-        return;
-    };
-    if album.title.is_empty()
-        && let Some(album_obj) = album_map.get(&album.id.to_string())
-        && let Some(title) = album_obj
-            .pointer("/attributes/title")
-            .and_then(Value::as_str)
-    {
-        album.title = title.to_owned();
-    }
-}
 
 /// Parses a relationship items page (`/…/relationships/items`, `data` is an
 /// array of refs carrying `meta.itemId`) into tracks. Used for playlist cursor
@@ -37,6 +23,7 @@ pub(super) fn parse_track_relationship_items(resp: &Value) -> Vec<Track> {
     let track_map = build_included_map(resp, "tracks");
     let artist_map = build_artist_map(resp);
     let album_map = build_included_map(resp, "albums");
+    let artwork_map = build_included_map(resp, "artworks");
     let mut tracks = Vec::new();
     for item_ref in refs {
         if !is_resource_type(item_ref, "tracks") {
@@ -59,7 +46,7 @@ pub(super) fn parse_track_relationship_items(resp: &Value) -> Vec<Track> {
             .pointer("/meta/addedAt")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        fill_album_from_map(&mut track, &album_map);
+        fill_track_album_metadata(&mut track, &album_map, &artwork_map);
         tracks.push(track);
     }
     tracks
@@ -114,6 +101,7 @@ pub(super) fn parse_playlist_page(resp: &Value, uuid_hint: Option<&str>) -> Play
     let track_map = build_included_map(resp, "tracks");
     let artist_map = build_artist_map(resp);
     let album_map = build_included_map(resp, "albums");
+    let artwork_map = build_included_map(resp, "artworks");
     let mut tracks = Vec::new();
     for item_ref in refs {
         if !is_resource_type(item_ref, "tracks") {
@@ -136,7 +124,7 @@ pub(super) fn parse_playlist_page(resp: &Value, uuid_hint: Option<&str>) -> Play
             .pointer("/meta/addedAt")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        fill_album_from_map(&mut track, &album_map);
+        fill_track_album_metadata(&mut track, &album_map, &artwork_map);
         tracks.push(track);
     }
     let total = data_obj
@@ -421,14 +409,17 @@ impl ApiClient {
         next: Option<&str>,
     ) -> Result<PlaylistPage, ApiError> {
         let resp: Value = match next {
-            Some(next) => self.get_openapi_link(next, Some("items.artists")).await?,
+            Some(next) => {
+                self.get_openapi_link(next, Some("items.artists,items.albums.coverArt"))
+                    .await?
+            }
             None => {
                 self.get_openapi(
                     &format!("/playlists/{uuid}"),
-                    &[
-                        ("include", "items.artists".to_owned()),
-                        ("include", "coverArt".to_owned()),
-                    ],
+                    &[(
+                        "include",
+                        "items.artists,items.albums.coverArt,coverArt".to_owned(),
+                    )],
                 )
                 .await?
             }
@@ -986,8 +977,10 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/playlists/uuid-2"))
             .and(query_param("countryCode", "US"))
-            .and(query_param("include", "items.artists"))
-            .and(query_param("include", "coverArt"))
+            .and(query_param(
+                "include",
+                "items.artists,items.albums.coverArt,coverArt",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(PLAYLIST_TRACKS_PAGE_1)))
             .expect(1)
             .mount(&server)
@@ -995,7 +988,10 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/playlists/uuid-2/relationships/items"))
             .and(query_param("countryCode", "US"))
-            .and(query_param("include", "items.artists"))
+            .and(query_param(
+                "include",
+                "items.artists,items.albums.coverArt",
+            ))
             .and(query_param("page[cursor]", "next-1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(PLAYLIST_TRACKS_PAGE_2)))
             .expect(1)
@@ -1080,8 +1076,10 @@ mod tests {
             query_pairs(&first[0]),
             vec![
                 ("countryCode".to_owned(), "US".to_owned()),
-                ("include".to_owned(), "items.artists".to_owned()),
-                ("include".to_owned(), "coverArt".to_owned()),
+                (
+                    "include".to_owned(),
+                    "items.artists,items.albums.coverArt,coverArt".to_owned()
+                ),
             ]
         );
 
@@ -1092,7 +1090,10 @@ mod tests {
             vec![
                 ("page[cursor]".to_owned(), "next-1".to_owned()),
                 ("countryCode".to_owned(), "US".to_owned()),
-                ("include".to_owned(), "items.artists".to_owned()),
+                (
+                    "include".to_owned(),
+                    "items.artists,items.albums.coverArt".to_owned()
+                ),
             ],
             "next page keeps the link's query and appends the missing include"
         );
@@ -1288,8 +1289,10 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/playlists/uuid-3"))
             .and(query_param("countryCode", "US"))
-            .and(query_param("include", "items.artists"))
-            .and(query_param("include", "coverArt"))
+            .and(query_param(
+                "include",
+                "items.artists,items.albums.coverArt,coverArt",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(FIRST)))
             .expect(1)
             .mount(&server)
@@ -1297,7 +1300,10 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/playlists/uuid-3/relationships/items"))
             .and(query_param("countryCode", "US"))
-            .and(query_param("include", "items.artists"))
+            .and(query_param(
+                "include",
+                "items.artists,items.albums.coverArt",
+            ))
             .and(query_param("page[cursor]", "rel-1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(NEXT)))
             .expect(1)
@@ -1306,8 +1312,10 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/playlists/uuid-4"))
             .and(query_param("countryCode", "US"))
-            .and(query_param("include", "items.artists"))
-            .and(query_param("include", "coverArt"))
+            .and(query_param(
+                "include",
+                "items.artists,items.albums.coverArt,coverArt",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(FIRST_CURSOR_ONLY)))
             .expect(1)
             .mount(&server)
@@ -1315,7 +1323,10 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/playlists/uuid-4/relationships/items"))
             .and(query_param("countryCode", "US"))
-            .and(query_param("include", "items.artists"))
+            .and(query_param(
+                "include",
+                "items.artists,items.albums.coverArt",
+            ))
             .and(query_param("page[cursor]", "cur/1+="))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(CURSOR_ONLY_NEXT)))
             .expect(1)
@@ -1370,7 +1381,10 @@ mod tests {
             query_pairs(&cursor_requests[0]),
             vec![
                 ("page[cursor]".to_owned(), "cur/1+=".to_owned()),
-                ("include".to_owned(), "items.artists".to_owned()),
+                (
+                    "include".to_owned(),
+                    "items.artists,items.albums.coverArt".to_owned()
+                ),
                 ("countryCode".to_owned(), "US".to_owned()),
             ]
         );
@@ -1434,7 +1448,10 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/legacy-cursor"))
             .and(query_param("countryCode", "US"))
-            .and(query_param("include", "items.artists"))
+            .and(query_param(
+                "include",
+                "items.artists,items.albums.coverArt",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
             .expect(1)
             .mount(&server)
@@ -3189,6 +3206,47 @@ mod tests {
                 .set_playlist_saved("uuid-save", false)
                 .await
                 .expect_err("connect refused unsave"),
+        );
+    }
+
+    #[test]
+    fn playlist_tracks_resolve_album_covers_from_included_albums_and_artworks() {
+        let included = json!([
+            {"id": "1", "type": "tracks", "attributes": {"title": "Track", "duration": "PT1M"},
+             "relationships": {"albums": {"data": [{"id": "55", "type": "albums"}]}}},
+            {"id": "55", "type": "albums",
+             "attributes": {"title": "Discovery", "releaseDate": "2001-03-12", "numberOfTracks": 14},
+             "relationships": {"coverArt": {"data": [{"id": "art-55", "type": "artworks"}]}}},
+            {"id": "art-55", "type": "artworks", "attributes": {"mediaType": "IMAGE", "files": [
+                {"href": "https://resources.tidal.com/images/55/160x160.jpg", "meta": {"width": 160, "height": 160}},
+                {"href": "https://resources.tidal.com/images/55/320x320.jpg", "meta": {"width": 320, "height": 320}}
+            ]}}
+        ]);
+        let page = parse_playlist_page(
+            &json!({
+                "data": {"id": "p", "type": "playlists", "attributes": {"numberOfItems": 1},
+                    "relationships": {"items": {"data": [
+                        {"id": "1", "type": "tracks", "meta": {"itemId": "i1"}}
+                    ]}}},
+                "included": included.clone()
+            }),
+            Some("p"),
+        );
+        assert_eq!(
+            page.tracks[0].cover(),
+            Some("https://resources.tidal.com/images/55/320x320.jpg")
+        );
+        let album = page.tracks[0].album.as_ref().expect("album metadata");
+        assert_eq!(album.release_date.as_deref(), Some("2001-03-12"));
+        assert_eq!(album.number_of_tracks, Some(14));
+
+        let relationship = parse_track_relationship_items(&json!({
+            "data": [{"id": "1", "type": "tracks", "meta": {"itemId": "i1"}}],
+            "included": included
+        }));
+        assert_eq!(
+            relationship[0].cover(),
+            Some("https://resources.tidal.com/images/55/320x320.jpg")
         );
     }
 }

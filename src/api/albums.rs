@@ -78,6 +78,7 @@ fn parse_album_tracks_page(resp: &Value, album_id: u64) -> (Vec<Track>, Option<N
     let track_map = build_included_map(resp, "tracks");
     let artist_map = build_artist_map(resp);
     let album_map = build_included_map(resp, "albums");
+    let artwork_map = build_included_map(resp, "artworks");
     let mut tracks = Vec::new();
     if let Some(refs) = resp.get("data").and_then(Value::as_array) {
         for item_ref in refs {
@@ -123,6 +124,7 @@ fn parse_album_tracks_page(resp: &Value, album_id: u64) -> (Vec<Track>, Option<N
                 artist: track.artists.first().cloned(),
                 ..Album::default()
             });
+            fill_track_album_metadata(&mut track, &album_map, &artwork_map);
             tracks.push(track);
         }
     }
@@ -176,12 +178,12 @@ impl ApiClient {
     pub async fn get_album_tracks(&self, album_id: u64) -> Result<Vec<Track>, ApiError> {
         let params = [
             ("locale", "en-US".to_owned()),
-            ("include", "items.albums,items.artists".to_owned()),
+            ("include", "items.albums.coverArt,items.artists".to_owned()),
         ];
         self.fetch_openapi_all(
             &format!("/albums/{album_id}/relationships/items"),
             &params,
-            Some("items.albums,items.artists"),
+            Some("items.albums.coverArt,items.artists"),
             |resp| parse_album_tracks_page(resp, album_id),
         )
         .await
@@ -483,7 +485,10 @@ mod tests {
             .and(path("/v2/albums/55/relationships/items"))
             .and(query_param("countryCode", "US"))
             .and(query_param("locale", "en-US"))
-            .and(query_param("include", "items.albums,items.artists"))
+            .and(query_param(
+                "include",
+                "items.albums.coverArt,items.artists",
+            ))
             .and(query_param_is_missing("page[cursor]"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(ALBUM_TRACKS)))
             .expect(1)
@@ -614,7 +619,7 @@ mod tests {
                 ("locale".to_owned(), "en-US".to_owned()),
                 (
                     "include".to_owned(),
-                    "items.albums,items.artists".to_owned()
+                    "items.albums.coverArt,items.artists".to_owned()
                 ),
             ]
         );
@@ -625,7 +630,7 @@ mod tests {
         let server = MockServer::start().await;
         const PAGE_1: &str = r#"{
           "data": [ { "id": "1", "type": "tracks" } ],
-          "links": { "next": "/albums/55/relationships/items?page%5Bcursor%5D=t2&include=items.albums,items.artists&countryCode=US" },
+          "links": { "next": "/albums/55/relationships/items?page%5Bcursor%5D=t2&include=items.albums.coverArt,items.artists&countryCode=US" },
           "included": [
             { "id": "1", "type": "tracks", "attributes": { "title": "First", "duration": "PT1M" } }
           ]
@@ -646,7 +651,10 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/albums/55/relationships/items"))
             .and(query_param("page[cursor]", "t2"))
-            .and(query_param("include", "items.albums,items.artists"))
+            .and(query_param(
+                "include",
+                "items.albums.coverArt,items.artists",
+            ))
             .and(query_param("countryCode", "US"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(PAGE_2)))
             .expect(1)
@@ -670,7 +678,7 @@ mod tests {
                 &requests_to(&server, "/v2/albums/55/relationships/items").await[1],
                 "include"
             ),
-            ["items.albums,items.artists"],
+            ["items.albums.coverArt,items.artists"],
             "include is not duplicated when the next link already carries it"
         );
     }
@@ -709,5 +717,29 @@ mod tests {
         let (parsed, _) = super::parse_favorite_albums_page(&serde_json::json!({}));
         assert!(parsed.albums.is_empty());
         assert!(parsed.member_ids.is_empty());
+    }
+
+    #[test]
+    fn album_track_rows_resolve_album_cover_from_nested_include() {
+        let resp = serde_json::json!({
+            "data": [{"id": "1", "type": "tracks", "meta": {"trackNumber": 1}}],
+            "included": [
+                {"id": "1", "type": "tracks", "attributes": {"title": "First", "duration": "PT1M"},
+                 "relationships": {"artists": {"data": [{"id": "7", "type": "artists"}]}}},
+                {"id": "7", "type": "artists", "attributes": {"name": "Band"}},
+                {"id": "55", "type": "albums", "attributes": {"title": "Album"},
+                 "relationships": {"coverArt": {"data": [{"id": "art", "type": "artworks"}]}}},
+                {"id": "art", "type": "artworks", "attributes": {"mediaType": "IMAGE", "files": [
+                    {"href": "https://resources.tidal.com/images/album-55/320x320.jpg", "meta": {"width": 320, "height": 320}}
+                ]}}
+            ]
+        });
+        let (tracks, _) = super::parse_album_tracks_page(&resp, 55);
+        assert_eq!(tracks[0].album_id(), Some(55));
+        assert_eq!(tracks[0].album_title(), "Album");
+        assert_eq!(
+            tracks[0].cover(),
+            Some("https://resources.tidal.com/images/album-55/320x320.jpg")
+        );
     }
 }

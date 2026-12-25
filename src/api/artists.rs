@@ -105,7 +105,42 @@ fn parse_artist_albums_page(resp: &Value) -> (Vec<Album>, Option<NextPage>) {
     (albums, parse_next_page(resp, None))
 }
 
-/// Extracts `attributes.text` from the biography object in `included`.
+/// Removes TIDAL/Wimp inline markup from a biography while keeping the visible
+/// text: `[wimpLink artistId="123"]Name[/wimpLink]` becomes `Name`; other wimp
+/// tags are dropped; common HTML entities are decoded and whitespace collapsed.
+fn clean_artist_bio(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('[') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let Some(end) = after.find(']') else {
+            out.push('[');
+            rest = &after[1..];
+            continue;
+        };
+        let tag = after[1..end].trim().to_ascii_lowercase();
+        if tag.starts_with("wimplink") || tag.starts_with("/wimplink") || tag.starts_with("/wimp") {
+            rest = &after[end + 1..];
+            continue;
+        }
+        out.push('[');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Extracts `attributes.text` from the biography object in `included` and
+/// strips TIDAL's inline `[wimpLink ...]...[/wimpLink]` markup.
 fn parse_artist_bio(resp: &Value) -> String {
     let Some(included) = resp.get("included").and_then(Value::as_array) else {
         return String::new();
@@ -113,7 +148,7 @@ fn parse_artist_bio(resp: &Value) -> String {
     let text_of = |item: &Value| {
         item.pointer("/attributes/text")
             .and_then(Value::as_str)
-            .map(str::to_owned)
+            .map(clean_artist_bio)
     };
     for item in included {
         if matches!(
@@ -176,13 +211,16 @@ impl ApiClient {
     pub async fn get_artist_top_tracks(&self, artist_id: u64) -> Result<Vec<Track>, ApiError> {
         let params = [
             ("locale", "en-US".to_owned()),
-            ("include", "tracks.albums,tracks.artists".to_owned()),
+            (
+                "include",
+                "tracks.albums.coverArt,tracks.artists".to_owned(),
+            ),
             ("collapseBy", "FINGERPRINT".to_owned()),
         ];
         self.fetch_openapi_all(
             &format!("/artists/{artist_id}/relationships/tracks"),
             &params,
-            Some("tracks.albums,tracks.artists"),
+            Some("tracks.albums.coverArt,tracks.artists"),
             |resp| {
                 (
                     super::playlists::parse_track_relationship_items(resp),
@@ -607,7 +645,10 @@ mod tests {
             .and(path("/v2/artists/77/relationships/tracks"))
             .and(query_param("countryCode", "US"))
             .and(query_param("locale", "en-US"))
-            .and(query_param("include", "tracks.albums,tracks.artists"))
+            .and(query_param(
+                "include",
+                "tracks.albums.coverArt,tracks.artists",
+            ))
             .and(query_param("collapseBy", "FINGERPRINT"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(ARTIST_TOP_TRACKS)))
             .expect(1)
@@ -640,7 +681,7 @@ mod tests {
                 ("locale".to_owned(), "en-US".to_owned()),
                 (
                     "include".to_owned(),
-                    "tracks.albums,tracks.artists".to_owned()
+                    "tracks.albums.coverArt,tracks.artists".to_owned()
                 ),
                 ("collapseBy".to_owned(), "FINGERPRINT".to_owned()),
             ]
@@ -694,6 +735,20 @@ mod tests {
                 ("countryCode".to_owned(), "US".to_owned()),
                 ("include".to_owned(), "biography".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn artist_bio_strips_wimp_links_entities_and_extra_whitespace() {
+        let resp = serde_json::json!({
+            "included": [{
+                "id": "bio", "type": "biographies",
+                "attributes": { "text": "[wimpLink artistId=\"29966904\"]Milo J[/wimpLink] is the alias of &quot;Milo&quot;.\n\n  Second   line &amp; more.[/wimpLink]" }
+            }]
+        });
+        assert_eq!(
+            parse_artist_bio(&resp),
+            "Milo J is the alias of \"Milo\". Second line & more."
         );
     }
 

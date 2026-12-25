@@ -159,12 +159,15 @@ impl ApiClient {
     pub async fn get_favorite_tracks_collection(&self) -> Result<FavoriteTracks, ApiError> {
         let params = [
             ("locale", "en-US".to_owned()),
-            ("include", "items,items.artists".to_owned()),
+            (
+                "include",
+                "items,items.artists,items.albums.coverArt".to_owned(),
+            ),
         ];
         self.fetch_openapi_pages(
             "/userCollectionTracks/me",
             &params,
-            Some("items,items.artists"),
+            Some("items,items.artists,items.albums.coverArt"),
             FavoriteTracks::default(),
             |resp, acc| {
                 let (mut page, next) = parse_favorite_tracks_page(resp);
@@ -263,7 +266,7 @@ mod tests {
     };
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// Trimmed capture of `GET /userCollectionTracks/me?include=items,items.artists`.
+    /// Trimmed capture of `GET /userCollectionTracks/me?include=items,items.artists,items.albums.coverArt`.
     const FAVORITE_TRACKS: &str = r#"{
       "data": {
         "id": "Hn4cnTxVVZDk",
@@ -381,7 +384,10 @@ mod tests {
             .and(bearer_token("test-token"))
             .and(query_param("countryCode", "US"))
             .and(query_param("locale", "en-US"))
-            .and(query_param("include", "items,items.artists"))
+            .and(query_param(
+                "include",
+                "items,items.artists,items.albums.coverArt",
+            ))
             .and(query_param_is_missing("page[cursor]"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(FAVORITE_TRACKS)))
             .expect(1)
@@ -438,7 +444,10 @@ mod tests {
             vec![
                 ("countryCode".to_owned(), "US".to_owned()),
                 ("locale".to_owned(), "en-US".to_owned()),
-                ("include".to_owned(), "items,items.artists".to_owned()),
+                (
+                    "include".to_owned(),
+                    "items,items.artists,items.albums.coverArt".to_owned()
+                ),
             ]
         );
     }
@@ -450,7 +459,10 @@ mod tests {
             .and(path("/v2/userCollectionTracks/me"))
             .and(query_param("countryCode", "US"))
             .and(query_param("locale", "en-US"))
-            .and(query_param("include", "items,items.artists"))
+            .and(query_param(
+                "include",
+                "items,items.artists,items.albums.coverArt",
+            ))
             .and(query_param_is_missing("page[cursor]"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(FAVORITE_TRACKS_PAGE_1)))
             .expect(1)
@@ -460,7 +472,10 @@ mod tests {
             .and(path("/v2/userCollectionTracks/me"))
             .and(query_param("countryCode", "US"))
             .and(query_param("locale", "en-US"))
-            .and(query_param("include", "items,items.artists"))
+            .and(query_param(
+                "include",
+                "items,items.artists,items.albums.coverArt",
+            ))
             .and(query_param("page[cursor]", "cursor-2"))
             .respond_with(ResponseTemplate::new(200).set_body_json(fixture(FAVORITE_TRACKS_PAGE_2)))
             .expect(1)
@@ -1454,6 +1469,30 @@ mod tests {
             favorites.member_ids,
             std::collections::HashSet::from([101, 102, 201, 202]),
             "membership accumulates missing-included relationship ids across pages"
+        );
+    }
+
+    #[test]
+    fn favorite_tracks_resolve_album_covers_from_included_albums_and_artworks() {
+        let (favorites, _) = parse_favorite_tracks_page(&serde_json::json!({
+            "data": [{"id": "1", "type": "tracks", "meta": {"addedAt": "2026-01-01T00:00:00Z"}}],
+            "included": [
+                {"id": "1", "type": "tracks", "attributes": {"title": "Liked", "duration": "PT1M"},
+                 "relationships": {
+                     "artists": {"data": [{"id": "7", "type": "artists"}]},
+                     "albums": {"data": [{"id": "55", "type": "albums"}]}
+                 }},
+                {"id": "7", "type": "artists", "attributes": {"name": "Band"}},
+                {"id": "55", "type": "albums", "attributes": {"title": "Album"},
+                 "relationships": {"coverArt": {"data": [{"id": "art", "type": "artworks"}]}}},
+                {"id": "art", "type": "artworks", "attributes": {"mediaType": "IMAGE", "files": [
+                    {"href": "https://resources.tidal.com/images/liked-55/320x320.jpg", "meta": {"width": 320, "height": 320}}
+                ]}}
+            ]
+        }));
+        assert_eq!(
+            favorites.tracks[0].cover(),
+            Some("https://resources.tidal.com/images/liked-55/320x320.jpg")
         );
     }
 }

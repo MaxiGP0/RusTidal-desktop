@@ -267,144 +267,166 @@ fn detail_header(
     let palette = app.palette_for_cover(state.cover.as_deref(), CoverSize::Large);
     widgets::hero_frame_with_palette(palette.as_ref()).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 20.0;
+        let compact = ui.available_width() < 560.0;
+        let cover_px = if compact { 132.0 } else { DETAIL_COVER_PX };
+        let title_size = if compact { 24.0 } else { 30.0 };
+        let info = |ui: &mut egui::Ui, app: &mut App| {
+            egui::Frame::new()
+                .fill(theme::ACCENT_SOFT)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(7, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(kind_label(kind, s))
+                            .font(theme::semibold(10.5))
+                            .color(theme::ACCENT),
+                    );
+                });
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .font(theme::semibold(title_size))
+                        .color(theme::TEXT),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let count = state.total.max(state.tracks.len() as u32);
+                ui.label(
+                    RichText::new(s.library_track_count.replace("{count}", &count.to_string()))
+                        .font(theme::regular(12.5))
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+            if let Some(description) = state
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|description| !description.is_empty())
+            {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(description)
+                            .font(theme::regular(13.0))
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(12.0);
+            let has_tracks = !state.tracks.is_empty();
+            let incomplete = state.pagination_incomplete;
+            let stale = !incomplete && app.playlist_tracks_is_stale(uuid);
+            let fresh = !incomplete && !stale;
+            let draining = app.playlist_drain_in_progress(uuid);
+            let can_act = has_tracks && fresh && !draining;
+            let auto_hint = (can_act && state.next.is_some()).then_some(s.playlist_load_rest_hint);
+            let blocked_hint = (has_tracks && !fresh).then_some(if incomplete {
+                s.playlist_pagination_incomplete_hint
+            } else {
+                s.playlist_playback_incomplete_hint
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let play = primary_button_response(ui, s.play, can_act);
+                let play = match auto_hint {
+                    Some(hint) => play.on_hover_text(hint),
+                    None => match blocked_hint {
+                        Some(hint) => play.on_disabled_hover_text(hint),
+                        None => play,
+                    },
+                };
+                if play.clicked() {
+                    app.request_playlist_play(0, false);
+                }
+                let shuffle = secondary_button_response(ui, s.shuffle, can_act);
+                let shuffle = match auto_hint {
+                    Some(hint) => shuffle.on_hover_text(hint),
+                    None => match blocked_hint {
+                        Some(hint) => shuffle.on_disabled_hover_text(hint),
+                        None => shuffle,
+                    },
+                };
+                if shuffle.clicked() {
+                    app.request_playlist_play(0, true);
+                }
+                // Downloading loads any remaining pages first too, so a
+                // partial snapshot can never download the wrong collection.
+                let download_hint = (has_tracks && !fresh).then_some(if incomplete {
+                    s.playlist_pagination_incomplete_hint
+                } else {
+                    s.download_playlist_incomplete_hint
+                });
+                let download = secondary_button_response(ui, s.download, can_act);
+                let download = match auto_hint {
+                    Some(hint) => download.on_hover_text(hint),
+                    None => match download_hint {
+                        Some(hint) => download.on_disabled_hover_text(hint),
+                        None => download,
+                    },
+                };
+                if download.clicked() {
+                    app.request_playlist_download();
+                }
+                if draining {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(s.playlist_loading_remaining)
+                            .font(theme::regular(12.0))
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                }
+                let owned = state.owned || kind == PlaylistKind::Yours;
+                if kind != PlaylistKind::Mix && !owned {
+                    let known = app.playlist_saved_known(uuid);
+                    let label = if state.saved { s.unsave } else { s.save };
+                    if secondary_button(ui, label, known) {
+                        app.set_playlist_saved(uuid.to_owned(), !state.saved);
+                    }
+                }
+                let response =
+                    controls::icon_glyph_button(ui, "⋯", 30.0, true).on_hover_text(s.more_actions);
+                egui::Popup::menu(&response).show(|ui| {
+                    detail_overflow_menu(ui, app, uuid, kind, state, s);
+                });
+            });
+        };
+        if compact {
             widgets::show_cover(
                 ui,
                 app,
                 state.cover.as_deref(),
                 CoverSize::Large,
-                DETAIL_COVER_PX,
+                cover_px,
                 f32::from(theme::RADIUS_LG),
             );
+            ui.add_space(12.0);
             ui.vertical(|ui| {
                 ui.set_max_width(ui.available_width());
-                egui::Frame::new()
-                    .fill(theme::ACCENT_SOFT)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(7, 2))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(kind_label(kind, s))
-                                .font(theme::semibold(10.5))
-                                .color(theme::ACCENT),
-                        );
-                    });
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(title)
-                            .font(theme::semibold(30.0))
-                            .color(theme::TEXT),
-                    )
-                    .wrap(),
+                info(ui, app);
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 20.0;
+                widgets::show_cover(
+                    ui,
+                    app,
+                    state.cover.as_deref(),
+                    CoverSize::Large,
+                    cover_px,
+                    f32::from(theme::RADIUS_LG),
                 );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let count = state.total.max(state.tracks.len() as u32);
-                    ui.label(
-                        RichText::new(s.library_track_count.replace("{count}", &count.to_string()))
-                            .font(theme::regular(12.5))
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                });
-                if let Some(description) = state
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|description| !description.is_empty())
-                {
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(description)
-                                .font(theme::regular(13.0))
-                                .color(theme::TEXT_SECONDARY),
-                        )
-                        .wrap(),
-                    );
-                }
-                ui.add_space(12.0);
-                let has_tracks = !state.tracks.is_empty();
-                let incomplete = state.pagination_incomplete;
-                let stale = !incomplete && app.playlist_tracks_is_stale(uuid);
-                let fresh = !incomplete && !stale;
-                let draining = app.playlist_drain_in_progress(uuid);
-                let can_act = has_tracks && fresh && !draining;
-                let auto_hint =
-                    (can_act && state.next.is_some()).then_some(s.playlist_load_rest_hint);
-                let blocked_hint = (has_tracks && !fresh).then_some(if incomplete {
-                    s.playlist_pagination_incomplete_hint
-                } else {
-                    s.playlist_playback_incomplete_hint
-                });
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let play = primary_button_response(ui, s.play, can_act);
-                    let play = match auto_hint {
-                        Some(hint) => play.on_hover_text(hint),
-                        None => match blocked_hint {
-                            Some(hint) => play.on_disabled_hover_text(hint),
-                            None => play,
-                        },
-                    };
-                    if play.clicked() {
-                        app.request_playlist_play(0, false);
-                    }
-                    let shuffle = secondary_button_response(ui, s.shuffle, can_act);
-                    let shuffle = match auto_hint {
-                        Some(hint) => shuffle.on_hover_text(hint),
-                        None => match blocked_hint {
-                            Some(hint) => shuffle.on_disabled_hover_text(hint),
-                            None => shuffle,
-                        },
-                    };
-                    if shuffle.clicked() {
-                        app.request_playlist_play(0, true);
-                    }
-                    // Downloading loads any remaining pages first too, so a
-                    // partial snapshot can never download the wrong collection.
-                    let download_hint = (has_tracks && !fresh).then_some(if incomplete {
-                        s.playlist_pagination_incomplete_hint
-                    } else {
-                        s.download_playlist_incomplete_hint
-                    });
-                    let download = secondary_button_response(ui, s.download, can_act);
-                    let download = match auto_hint {
-                        Some(hint) => download.on_hover_text(hint),
-                        None => match download_hint {
-                            Some(hint) => download.on_disabled_hover_text(hint),
-                            None => download,
-                        },
-                    };
-                    if download.clicked() {
-                        app.request_playlist_download();
-                    }
-                    if draining {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(s.playlist_loading_remaining)
-                                .font(theme::regular(12.0))
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    }
-                    let owned = state.owned || kind == PlaylistKind::Yours;
-                    if kind != PlaylistKind::Mix && !owned {
-                        let known = app.playlist_saved_known(uuid);
-                        let label = if state.saved { s.unsave } else { s.save };
-                        if secondary_button(ui, label, known) {
-                            app.set_playlist_saved(uuid.to_owned(), !state.saved);
-                        }
-                    }
-                    let response = controls::icon_glyph_button(ui, "⋯", 30.0, true)
-                        .on_hover_text(s.more_actions);
-                    egui::Popup::menu(&response).show(|ui| {
-                        detail_overflow_menu(ui, app, uuid, kind, state, s);
-                    });
+                ui.vertical(|ui| {
+                    ui.set_max_width(ui.available_width());
+                    info(ui, app);
                 });
             });
-        });
+        }
     });
 }
 

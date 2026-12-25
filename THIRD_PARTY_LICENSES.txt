@@ -1,7 +1,7 @@
 THIRD-PARTY LICENSES AND NOTICES
 ================================
 
-RusTidal / Tidal Desktop (tidal-desktop 0.4.0)
+RusTidal / Tidal Desktop (tidal-desktop 0.4.1)
 
 This file contains the copyright, attribution and license notices of the
 third-party Rust crates used to build tidal-desktop.exe: direct and transitive

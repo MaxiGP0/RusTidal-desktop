@@ -81,6 +81,12 @@ pub fn is_trusted_cover_url(url: &str) -> bool {
     host == TRUSTED_COVER_HOST || host.ends_with(&format!(".{TRUSTED_COVER_HOST}"))
 }
 
+/// Shared destination policy for cover downloads: HTTPS on TIDAL hosts, plus
+/// (only for tests) plain HTTP on IPv4 loopback with no userinfo.
+pub(crate) fn cover_destination_allowed(url: &str, allow_loopback_http: bool) -> bool {
+    is_trusted_cover_url(url) || (allow_loopback_http && is_loopback_http_url(url))
+}
+
 /// Test-only destination: plain HTTP on the IPv4 loopback with no userinfo
 /// (mock servers in unit tests). Never accepted by production
 /// [`CoverCache::new`], whose config keeps loopback disabled.
@@ -118,7 +124,7 @@ impl Default for CacheConfig {
 
 impl CacheConfig {
     fn destination_allowed(&self, url: &str) -> bool {
-        is_trusted_cover_url(url) || (self.allow_loopback_http && is_loopback_http_url(url))
+        cover_destination_allowed(url, self.allow_loopback_http)
     }
 }
 
