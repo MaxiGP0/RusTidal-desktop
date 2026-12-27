@@ -25,7 +25,12 @@ pub(crate) fn search_input_id() -> egui::Id {
 /// panel is open or the window is narrow.
 const SEARCH_FIELD_MAX_WIDTH: f32 = 520.0;
 const SEARCH_FIELD_MIN_WIDTH: f32 = 120.0;
-const SEARCH_CLEAR_WIDTH: f32 = 36.0;
+const SEARCH_CLEAR_WIDTH: f32 = 30.0; // 8 px item gap + 22 px clear button
+/// Slim row height: the bar ends up only slightly taller than the 18 px search
+/// icon instead of inheriting the theme's 34 px interactive control floor.
+const SEARCH_ROW_HEIGHT: f32 = 22.0;
+const SEARCH_ICON_PX: f32 = 18.0;
+const SEARCH_FRAME_PADDING_Y: i8 = 2;
 
 fn search_field_width(available_width: f32, clear_w: f32) -> f32 {
     (available_width.min(SEARCH_FIELD_MAX_WIDTH) - clear_w).max(SEARCH_FIELD_MIN_WIDTH)
@@ -71,11 +76,16 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let mut clear_and_unfocus = false;
     let focused_last_frame = ui.memory(|memory| memory.has_focus(input_id));
     widgets::input_frame(focused_last_frame)
-        .inner_margin(Margin::symmetric(12, 5))
+        .inner_margin(Margin::symmetric(12, SEARCH_FRAME_PADDING_Y))
         .show(ui, |ui| {
+            // TextEdit's min height follows spacing.interact_size.y (34 px in
+            // the app theme); lower it only inside the search bar so the field
+            // is as slim as its content.
+            ui.spacing_mut().interact_size.y = SEARCH_ROW_HEIGHT;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(SEARCH_ICON_PX), Sense::hover());
                 paint_search_icon(ui.painter(), icon_rect, theme::TEXT_MUTED);
                 let has_query = !app.search.query.is_empty();
                 let clear_w = if has_query { SEARCH_CLEAR_WIDTH } else { 0.0 };
@@ -86,7 +96,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                     .desired_width(field_width)
                     .font(theme::regular(14.5))
                     .frame(egui::Frame::NONE)
-                    .margin(Margin::symmetric(0, 2));
+                    .margin(Margin::ZERO);
                 let response = ui.add(field);
                 if response.changed() {
                     let now = Instant::now();
@@ -104,7 +114,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                     clear_and_unfocus = true;
                 }
                 if has_query
-                    && crate::ui::controls::icon_glyph_button(ui, "✕", 28.0, true)
+                    && crate::ui::controls::icon_glyph_button(ui, "✕", SEARCH_ROW_HEIGHT, true)
                         .on_hover_text(s.search_clear)
                         .clicked()
                 {
@@ -591,16 +601,18 @@ mod tests {
     }
 
     /// Widest framed input surface (`theme::SURFACE` rounded rect of search-bar
-    /// height) painted in the frame.
-    fn search_frame_width(output: &egui::FullOutput) -> f32 {
-        fn walk(shape: &Shape, best: &mut f32) {
+    /// height) painted in the frame: `(width, height)`.
+    fn search_frame_size(output: &egui::FullOutput) -> (f32, f32) {
+        fn walk(shape: &Shape, best: &mut Option<Rect>) {
             match shape {
                 Shape::Rect(rect)
                     if rect.fill == theme::SURFACE
                         && rect.rect.width() > 100.0
-                        && (25.0..=70.0).contains(&rect.rect.height()) =>
+                        && (20.0..=70.0).contains(&rect.rect.height()) =>
                 {
-                    *best = best.max(rect.rect.width());
+                    if best.is_none_or(|current| rect.rect.width() > current.width()) {
+                        *best = Some(rect.rect);
+                    }
                 }
                 Shape::Vec(shapes) => {
                     for shape in shapes {
@@ -610,11 +622,11 @@ mod tests {
                 _ => {}
             }
         }
-        let mut best = 0.0;
+        let mut best = None;
         for clipped in &output.shapes {
             walk(&clipped.shape, &mut best);
         }
-        best
+        best.map_or((0.0, 0.0), |rect| (rect.width(), rect.height()))
     }
 
     fn run_frame_in(app: &mut App, width: f32) -> egui::FullOutput {
@@ -640,7 +652,7 @@ mod tests {
         );
         // Narrow page / side panel open: it follows the available width.
         assert_eq!(search_field_width(320.0, 0.0), 320.0);
-        assert_eq!(search_field_width(320.0, SEARCH_CLEAR_WIDTH), 284.0);
+        assert_eq!(search_field_width(320.0, SEARCH_CLEAR_WIDTH), 290.0);
         // Extreme narrow widths keep a usable minimum.
         assert_eq!(search_field_width(80.0, 0.0), SEARCH_FIELD_MIN_WIDTH);
     }
@@ -652,27 +664,36 @@ mod tests {
         app.view = View::Search;
 
         let mut wide = run_frame_in(&mut app, 1600.0);
-        let wide_width = search_frame_width(&wide);
+        let (wide_width, wide_height) = search_frame_size(&wide);
         wide.drop_without_applying_deltas();
         assert!(
             (540.0..=600.0).contains(&wide_width),
             "wide search bar must stay compact, got {wide_width}"
         );
+        assert!(
+            (SEARCH_ICON_PX + 4.0..=SEARCH_ICON_PX + 14.0).contains(&wide_height),
+            "search bar must stay slim near the icon height (icon {SEARCH_ICON_PX}), got {wide_height}"
+        );
 
-        // Adding the clear button shrinks the field inside the same capped bar.
+        // Adding the clear button shrinks the field inside the same capped bar
+        // and must not make it taller.
         app.search.query = "daft".to_owned();
         let mut wide_query = run_frame_in(&mut app, 1600.0);
-        let wide_query_width = search_frame_width(&wide_query);
+        let (wide_query_width, wide_query_height) = search_frame_size(&wide_query);
         wide_query.drop_without_applying_deltas();
         assert!(
             (wide_query_width - wide_width).abs() <= 2.0,
             "clear button must not grow the capped bar: {wide_query_width} vs {wide_width}"
         );
+        assert!(
+            wide_query_height <= wide_height + 1.0,
+            "clear button must not make the bar taller: {wide_query_height} vs {wide_height}"
+        );
 
         // A narrow page gets a proportionally smaller bar that still fits.
         app.search.query.clear();
         let mut narrow = run_frame_in(&mut app, 440.0);
-        let narrow_width = search_frame_width(&narrow);
+        let (narrow_width, narrow_height) = search_frame_size(&narrow);
         narrow.drop_without_applying_deltas();
         assert!(
             narrow_width < wide_width,
@@ -681,6 +702,10 @@ mod tests {
         assert!(
             narrow_width > 200.0 && narrow_width <= 440.0,
             "narrow search bar must fit the page, got {narrow_width}"
+        );
+        assert!(
+            (narrow_height - wide_height).abs() <= 1.0,
+            "height must stay slim on narrow pages: {narrow_height} vs {wide_height}"
         );
     }
 
