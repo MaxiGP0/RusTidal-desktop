@@ -57,10 +57,115 @@ pub struct IslandRect {
     pub h: f32,
 }
 
+/// Which corner of a rectangle is being dragged while resizing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
 impl IslandRect {
     pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { x, y, w, h }
     }
+
+    /// Returns whether `point` lies inside the rectangle (edges inclusive).
+    pub fn contains(&self, point: [f32; 2]) -> bool {
+        point[0] >= self.x
+            && point[0] <= self.x + self.w
+            && point[1] >= self.y
+            && point[1] <= self.y + self.h
+    }
+
+    /// Translates the rectangle by `delta`, clamping its size to `min` and the
+    /// canvas and its position so the whole rectangle stays inside `canvas`.
+    pub fn moved(self, delta: [f32; 2], canvas: [f32; 2], min: [f32; 2]) -> Self {
+        let mut rect = Self::new(
+            self.x + finite_or(delta[0], 0.0),
+            self.y + finite_or(delta[1], 0.0),
+            self.w,
+            self.h,
+        );
+        sanitize_rect(&mut rect, canvas, min);
+        rect
+    }
+
+    /// Resizes the rectangle by dragging `corner` by `delta`, keeping the
+    /// opposite corner anchored when possible, never going below `min` or
+    /// outside `canvas`.
+    pub fn resized(
+        self,
+        corner: ResizeCorner,
+        delta: [f32; 2],
+        canvas: [f32; 2],
+        min: [f32; 2],
+    ) -> Self {
+        let dx = finite_or(delta[0], 0.0);
+        let dy = finite_or(delta[1], 0.0);
+        let min_w = min[0].min(canvas[0]);
+        let min_h = min[1].min(canvas[1]);
+        let mut left = self.x;
+        let mut right = self.x + self.w;
+        let mut top = self.y;
+        let mut bottom = self.y + self.h;
+
+        match corner {
+            ResizeCorner::TopLeft | ResizeCorner::BottomLeft => {
+                let lower = (right - canvas[0]).max(0.0);
+                let upper = (right - min_w).max(lower);
+                left = (left + dx).clamp(lower, upper);
+            }
+            ResizeCorner::TopRight | ResizeCorner::BottomRight => {
+                let lower = (left + min_w).min(canvas[0]);
+                right = (right + dx).clamp(lower, canvas[0]);
+            }
+        }
+        match corner {
+            ResizeCorner::TopLeft | ResizeCorner::TopRight => {
+                let lower = (bottom - canvas[1]).max(0.0);
+                let upper = (bottom - min_h).max(lower);
+                top = (top + dy).clamp(lower, upper);
+            }
+            ResizeCorner::BottomLeft | ResizeCorner::BottomRight => {
+                let lower = (top + min_h).min(canvas[1]);
+                bottom = (bottom + dy).clamp(lower, canvas[1]);
+            }
+        }
+
+        let mut rect = Self::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0));
+        sanitize_rect(&mut rect, canvas, min);
+        rect
+    }
+}
+
+/// Returns the four square resize handles of `size` centered on the corners of
+/// `rect`, in the order TopLeft, TopRight, BottomLeft, BottomRight.
+pub fn corner_handles(rect: IslandRect, size: f32) -> [(ResizeCorner, IslandRect); 4] {
+    let half = size / 2.0;
+    let left = rect.x - half;
+    let right = rect.x + rect.w - half;
+    let top = rect.y - half;
+    let bottom = rect.y + rect.h - half;
+    [
+        (
+            ResizeCorner::TopLeft,
+            IslandRect::new(left, top, size, size),
+        ),
+        (
+            ResizeCorner::TopRight,
+            IslandRect::new(right, top, size, size),
+        ),
+        (
+            ResizeCorner::BottomLeft,
+            IslandRect::new(left, bottom, size, size),
+        ),
+        (
+            ResizeCorner::BottomRight,
+            IslandRect::new(right, bottom, size, size),
+        ),
+    ]
 }
 
 /// Island background surface: RGBA fill, corner radius and optional border.
@@ -337,20 +442,20 @@ impl IslandElementKind {
         IslandElementKind::Controls,
         IslandElementKind::Quality,
     ];
-}
 
-/// Minimum size per element kind, enforced by sanitization and editing.
-fn element_min_size(kind: IslandElementKind) -> [f32; 2] {
-    match kind {
-        IslandElementKind::Cover => [24.0, 24.0],
-        IslandElementKind::Title
-        | IslandElementKind::Artist
-        | IslandElementKind::Album
-        | IslandElementKind::Time => [40.0, 14.0],
-        IslandElementKind::Progress => [40.0, 4.0],
-        IslandElementKind::Lyrics => [60.0, 16.0],
-        IslandElementKind::Controls => [72.0, 20.0],
-        IslandElementKind::Quality => [28.0, 14.0],
+    /// Minimum size per element kind, enforced by sanitization and editing.
+    pub fn min_size(self) -> [f32; 2] {
+        match self {
+            IslandElementKind::Cover => [24.0, 24.0],
+            IslandElementKind::Title
+            | IslandElementKind::Artist
+            | IslandElementKind::Album
+            | IslandElementKind::Time => [40.0, 14.0],
+            IslandElementKind::Progress => [40.0, 4.0],
+            IslandElementKind::Lyrics => [60.0, 16.0],
+            IslandElementKind::Controls => [72.0, 20.0],
+            IslandElementKind::Quality => [28.0, 14.0],
+        }
     }
 }
 
@@ -581,9 +686,38 @@ impl IslandElements {
         }
     }
 
+    /// Returns the topmost element under `point` using inverse paint order:
+    /// Controls, Lyrics, Quality, Time, Album, Artist, Title, Progress, Cover.
+    /// Visible elements take priority; hidden ones are only considered when
+    /// `include_hidden` is true and no visible element contains `point`.
+    pub fn hit_test(&self, point: [f32; 2], include_hidden: bool) -> Option<IslandElementKind> {
+        const ORDER: [IslandElementKind; 9] = [
+            IslandElementKind::Controls,
+            IslandElementKind::Lyrics,
+            IslandElementKind::Quality,
+            IslandElementKind::Time,
+            IslandElementKind::Album,
+            IslandElementKind::Artist,
+            IslandElementKind::Title,
+            IslandElementKind::Progress,
+            IslandElementKind::Cover,
+        ];
+        let visible_hit = ORDER
+            .iter()
+            .copied()
+            .find(|&kind| self.visible(kind) && self.rect(kind).contains(point));
+        if visible_hit.is_some() || !include_hidden {
+            return visible_hit;
+        }
+        ORDER
+            .iter()
+            .copied()
+            .find(|&kind| !self.visible(kind) && self.rect(kind).contains(point))
+    }
+
     fn sanitize(&mut self, canvas: [f32; 2]) {
         for kind in IslandElementKind::ALL {
-            sanitize_rect(self.rect_mut(kind), canvas, element_min_size(kind));
+            sanitize_rect(self.rect_mut(kind), canvas, kind.min_size());
         }
         self.cover.corner_radius = clamp_radius(
             self.cover.corner_radius,
@@ -666,6 +800,15 @@ impl Default for IslandPreset {
     }
 }
 
+/// Error returned when saving a user preset fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetError {
+    /// The trimmed preset name is empty.
+    EmptyName,
+    /// [`ISLAND_MAX_PRESETS`] presets are already stored.
+    LimitReached,
+}
+
 /// Complete persisted preferences for the dynamic island overlay.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -706,6 +849,54 @@ impl IslandPrefs {
         self.canvas = template.canvas();
         self.background = IslandBackground::default();
         self.elements = IslandElements::template(template);
+    }
+
+    /// Saves the current canvas, background and elements as a preset named
+    /// `name` (trimmed). An existing preset with the exact same trimmed name
+    /// is replaced; otherwise a new preset is appended while fewer than
+    /// [`ISLAND_MAX_PRESETS`] are stored.
+    pub fn save_preset(&mut self, name: &str) -> Result<(), PresetError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(PresetError::EmptyName);
+        }
+        let preset = IslandPreset {
+            name: name.to_owned(),
+            canvas: self.canvas,
+            background: self.background.clone(),
+            elements: self.elements.clone(),
+        };
+        if let Some(existing) = self.presets.iter_mut().find(|item| item.name == name) {
+            *existing = preset;
+            return Ok(());
+        }
+        if self.presets.len() >= ISLAND_MAX_PRESETS {
+            return Err(PresetError::LimitReached);
+        }
+        self.presets.push(preset);
+        Ok(())
+    }
+
+    /// Loads preset `index`, replacing canvas, background and elements while
+    /// preserving `enabled`, `click_through`, `position` and `presets`.
+    /// Returns `false` when `index` is out of range.
+    pub fn load_preset(&mut self, index: usize) -> bool {
+        let Some(preset) = self.presets.get(index).cloned() else {
+            return false;
+        };
+        self.canvas = preset.canvas;
+        self.background = preset.background;
+        self.elements = preset.elements;
+        true
+    }
+
+    /// Deletes preset `index`; returns `false` when `index` is out of range.
+    pub fn delete_preset(&mut self, index: usize) -> bool {
+        if index >= self.presets.len() {
+            return false;
+        }
+        self.presets.remove(index);
+        true
     }
 
     /// Clamps every value to the supported ranges and keeps element/preset
@@ -842,7 +1033,15 @@ mod tests {
             for kind in IslandElementKind::ALL {
                 let rect = prefs.elements.rect(kind);
                 let visible = prefs.elements.visible(kind);
-                assert!(visible || !visible);
+                let expected_visible = match kind {
+                    IslandElementKind::Album | IslandElementKind::Quality => false,
+                    IslandElementKind::Lyrics => template != IslandTemplate::Horizontal,
+                    _ => true,
+                };
+                assert_eq!(
+                    visible, expected_visible,
+                    "{template:?} {kind:?} visibilidad inesperada"
+                );
                 assert!(rect.x >= 0.0, "{template:?} {kind:?} x fuera: {rect:?}");
                 assert!(rect.y >= 0.0, "{template:?} {kind:?} y fuera: {rect:?}");
                 assert!(
@@ -953,5 +1152,349 @@ mod tests {
         let snapshot = prefs.clone();
         prefs.sanitize();
         assert_eq!(prefs, snapshot, "sanitize debe ser idempotente");
+    }
+
+    #[test]
+    fn presets_save_overwrite_load_delete_and_limit() {
+        let mut prefs = IslandPrefs {
+            enabled: true,
+            click_through: true,
+            position: Some([12, 34]),
+            ..IslandPrefs::default()
+        };
+
+        assert_eq!(prefs.save_preset(""), Err(PresetError::EmptyName));
+        assert_eq!(prefs.save_preset("   "), Err(PresetError::EmptyName));
+        assert!(prefs.presets.is_empty());
+
+        prefs.canvas = [500.0, 120.0];
+        prefs.background.color = [1, 2, 3, 4];
+        prefs.elements.title.font_size = 22.0;
+        prefs.elements.title.rect = IslandRect::new(100.0, 12.0, 180.0, 26.0);
+
+        assert_eq!(prefs.save_preset("  Noche  "), Ok(()));
+        assert_eq!(prefs.presets.len(), 1);
+        assert_eq!(prefs.presets[0].name, "Noche");
+        assert_eq!(prefs.presets[0].canvas, [500.0, 120.0]);
+        assert_eq!(prefs.presets[0].background.color, [1, 2, 3, 4]);
+        assert_eq!(
+            prefs.presets[0].elements.title.rect,
+            IslandRect::new(100.0, 12.0, 180.0, 26.0)
+        );
+        assert_eq!(prefs.presets[0].elements.title.font_size, 22.0);
+
+        // Modificar las prefs y recargar el preset restaura sólo el snapshot.
+        let saved_presets = prefs.presets.clone();
+        prefs.canvas = [300.0, 300.0];
+        prefs.background = IslandBackground::default();
+        prefs.background.color = [9, 9, 9, 9];
+        prefs.elements = IslandElements::template(IslandTemplate::Vertical);
+        prefs.enabled = false;
+        prefs.click_through = false;
+        prefs.position = Some([99, 100]);
+
+        assert!(prefs.load_preset(0));
+        assert_eq!(prefs.canvas, [500.0, 120.0]);
+        assert_eq!(prefs.background.color, [1, 2, 3, 4]);
+        assert_eq!(prefs.elements.title.font_size, 22.0);
+        assert_eq!(
+            prefs.elements.title.rect,
+            IslandRect::new(100.0, 12.0, 180.0, 26.0)
+        );
+        // Flags de runtime y lista de presets no se tocan al cargar.
+        assert!(!prefs.enabled);
+        assert!(!prefs.click_through);
+        assert_eq!(prefs.position, Some([99, 100]));
+        assert_eq!(prefs.presets, saved_presets);
+        assert!(!prefs.load_preset(1));
+
+        // Guardar el mismo nombre (aun con espacios) reemplaza sin duplicar.
+        prefs.canvas = [280.0, 400.0];
+        prefs.background.color = [5, 6, 7, 8];
+        prefs.elements.title.font_size = 30.0;
+        assert_eq!(prefs.save_preset("Noche"), Ok(()));
+        assert_eq!(prefs.presets.len(), 1);
+        assert_eq!(prefs.presets[0].name, "Noche");
+        assert_eq!(prefs.presets[0].canvas, [280.0, 400.0]);
+        assert_eq!(prefs.presets[0].background.color, [5, 6, 7, 8]);
+        assert_eq!(prefs.presets[0].elements.title.font_size, 30.0);
+
+        // Hasta ISLAND_MAX_PRESETS; el siguiente nombre distinto falla.
+        for i in 1..ISLAND_MAX_PRESETS {
+            assert_eq!(prefs.save_preset(&format!("Preset {i}")), Ok(()));
+        }
+        assert_eq!(prefs.presets.len(), ISLAND_MAX_PRESETS);
+        assert_eq!(prefs.save_preset("Extra"), Err(PresetError::LimitReached));
+        assert_eq!(prefs.presets.len(), ISLAND_MAX_PRESETS);
+        // Reemplazar un nombre existente sigue permitido con el límite lleno.
+        assert_eq!(prefs.save_preset("Noche"), Ok(()));
+        assert_eq!(prefs.presets.len(), ISLAND_MAX_PRESETS);
+
+        // Borrar fuera de rango devuelve false y no modifica la lista.
+        assert!(!prefs.delete_preset(ISLAND_MAX_PRESETS));
+        assert!(!prefs.delete_preset(usize::MAX));
+        assert_eq!(prefs.presets.len(), ISLAND_MAX_PRESETS);
+        // Borrar en rango devuelve true y libera un lugar.
+        assert!(prefs.delete_preset(1));
+        assert_eq!(prefs.presets.len(), ISLAND_MAX_PRESETS - 1);
+        assert_eq!(prefs.save_preset("Extra"), Ok(()));
+        assert_eq!(prefs.presets.len(), ISLAND_MAX_PRESETS);
+    }
+
+    #[test]
+    fn moving_rect_clamps_inside_canvas() {
+        let rect = IslandRect::new(10.0, 10.0, 100.0, 40.0);
+        let canvas = [300.0, 200.0];
+        let min = [40.0, 20.0];
+
+        assert_eq!(
+            rect.moved([-50.0, -50.0], canvas, min),
+            IslandRect::new(0.0, 0.0, 100.0, 40.0)
+        );
+        assert_eq!(
+            rect.moved([20.0, 15.0], canvas, min),
+            IslandRect::new(30.0, 25.0, 100.0, 40.0)
+        );
+
+        let far = rect.moved([500.0, 500.0], canvas, min);
+        assert_eq!(far, IslandRect::new(200.0, 160.0, 100.0, 40.0));
+        assert_eq!(far.x + far.w, 300.0);
+        assert_eq!(far.y + far.h, 200.0);
+    }
+
+    #[test]
+    fn resizing_each_corner_respects_min_and_canvas() {
+        assert_eq!(IslandElementKind::Cover.min_size(), [24.0, 24.0]);
+        assert_eq!(IslandElementKind::Title.min_size(), [40.0, 14.0]);
+        assert_eq!(IslandElementKind::Artist.min_size(), [40.0, 14.0]);
+        assert_eq!(IslandElementKind::Album.min_size(), [40.0, 14.0]);
+        assert_eq!(IslandElementKind::Time.min_size(), [40.0, 14.0]);
+        assert_eq!(IslandElementKind::Progress.min_size(), [40.0, 4.0]);
+        assert_eq!(IslandElementKind::Lyrics.min_size(), [60.0, 16.0]);
+        assert_eq!(IslandElementKind::Controls.min_size(), [72.0, 20.0]);
+        assert_eq!(IslandElementKind::Quality.min_size(), [28.0, 14.0]);
+
+        let canvas = [300.0, 200.0];
+        let min = [40.0, 20.0];
+        let start = IslandRect::new(40.0, 30.0, 100.0, 60.0);
+
+        // Agrandar dentro del canvas conservando el ancla opuesta.
+        assert_eq!(
+            start.resized(ResizeCorner::BottomRight, [50.0, 30.0], canvas, min),
+            IslandRect::new(40.0, 30.0, 150.0, 90.0)
+        );
+        assert_eq!(
+            start.resized(ResizeCorner::TopLeft, [-30.0, -20.0], canvas, min),
+            IslandRect::new(10.0, 10.0, 130.0, 80.0)
+        );
+        assert_eq!(
+            start.resized(ResizeCorner::TopRight, [50.0, -20.0], canvas, min),
+            IslandRect::new(40.0, 10.0, 150.0, 80.0)
+        );
+        assert_eq!(
+            start.resized(ResizeCorner::BottomLeft, [-30.0, 30.0], canvas, min),
+            IslandRect::new(10.0, 30.0, 130.0, 90.0)
+        );
+
+        // Achicar más allá del mínimo por cada esquina.
+        assert_eq!(
+            start.resized(ResizeCorner::BottomRight, [-1000.0, -1000.0], canvas, min),
+            IslandRect::new(40.0, 30.0, 40.0, 20.0)
+        );
+        assert_eq!(
+            start.resized(ResizeCorner::TopLeft, [1000.0, 1000.0], canvas, min),
+            IslandRect::new(100.0, 70.0, 40.0, 20.0)
+        );
+        assert_eq!(
+            start.resized(ResizeCorner::TopRight, [-1000.0, 1000.0], canvas, min),
+            IslandRect::new(40.0, 70.0, 40.0, 20.0)
+        );
+        assert_eq!(
+            start.resized(ResizeCorner::BottomLeft, [1000.0, -1000.0], canvas, min),
+            IslandRect::new(100.0, 30.0, 40.0, 20.0)
+        );
+
+        // Agrandar más allá del canvas por cada esquina.
+        assert_eq!(
+            start.resized(ResizeCorner::BottomRight, [1000.0, 1000.0], canvas, min),
+            IslandRect::new(40.0, 30.0, 260.0, 170.0)
+        );
+        assert_eq!(
+            start.resized(ResizeCorner::TopLeft, [-1000.0, -1000.0], canvas, min),
+            IslandRect::new(0.0, 0.0, 140.0, 90.0)
+        );
+        assert_eq!(
+            start.resized(ResizeCorner::TopRight, [1000.0, -1000.0], canvas, min),
+            IslandRect::new(40.0, 0.0, 260.0, 90.0)
+        );
+        assert_eq!(
+            start.resized(ResizeCorner::BottomLeft, [-1000.0, 1000.0], canvas, min),
+            IslandRect::new(0.0, 30.0, 140.0, 170.0)
+        );
+
+        // Invariantes para cualquier combinación de esquina y delta.
+        let corners = [
+            ResizeCorner::TopLeft,
+            ResizeCorner::TopRight,
+            ResizeCorner::BottomLeft,
+            ResizeCorner::BottomRight,
+        ];
+        let deltas = [
+            [0.0, 0.0],
+            [15.0, -10.0],
+            [-15.0, 10.0],
+            [1000.0, 1000.0],
+            [-1000.0, -1000.0],
+            [1000.0, -1000.0],
+            [-1000.0, 1000.0],
+            [37.5, 22.25],
+        ];
+        for corner in corners {
+            for delta in deltas {
+                let resized = start.resized(corner, delta, canvas, min);
+                assert!(
+                    resized.x >= 0.0 && resized.y >= 0.0,
+                    "{corner:?} {delta:?} fuera: {resized:?}"
+                );
+                assert!(
+                    resized.x + resized.w <= canvas[0] + f32::EPSILON
+                        && resized.y + resized.h <= canvas[1] + f32::EPSILON,
+                    "{corner:?} {delta:?} se sale: {resized:?}"
+                );
+                assert!(
+                    resized.w >= min[0] - f32::EPSILON && resized.h >= min[1] - f32::EPSILON,
+                    "{corner:?} {delta:?} debajo del mínimo: {resized:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hit_test_prefers_topmost_visible_and_falls_back_to_hidden() {
+        let mut elements = IslandElements::default();
+        for kind in IslandElementKind::ALL {
+            *elements.visible_mut(kind) = false;
+        }
+        elements.title.visible = true;
+        elements.title.rect = IslandRect::new(100.0, 20.0, 120.0, 20.0);
+        elements.controls.visible = true;
+        elements.controls.rect = IslandRect::new(110.0, 30.0, 80.0, 30.0);
+        elements.album.visible = false;
+        elements.album.rect = IslandRect::new(10.0, 80.0, 60.0, 20.0);
+
+        // Solapados: gana Controls (más arriba en el orden de pintado).
+        assert_eq!(
+            elements.hit_test([130.0, 35.0], false),
+            Some(IslandElementKind::Controls)
+        );
+        // Ocultar Controls deja ver Title debajo.
+        elements.controls.visible = false;
+        assert_eq!(
+            elements.hit_test([130.0, 35.0], false),
+            Some(IslandElementKind::Title)
+        );
+        // Punto sólo dentro de Controls oculto: no se devuelve con include_hidden=false.
+        assert_eq!(elements.hit_test([130.0, 50.0], false), None);
+        assert_eq!(
+            elements.hit_test([130.0, 50.0], true),
+            Some(IslandElementKind::Controls)
+        );
+        // Elemento oculto libre: sólo aparece con include_hidden=true.
+        assert_eq!(elements.hit_test([20.0, 90.0], false), None);
+        assert_eq!(
+            elements.hit_test([20.0, 90.0], true),
+            Some(IslandElementKind::Album)
+        );
+        // Fuera de todo.
+        assert_eq!(elements.hit_test([299.0, 199.0], true), None);
+
+        // Orden completo de prioridad, de arriba hacia abajo.
+        let order = [
+            IslandElementKind::Controls,
+            IslandElementKind::Lyrics,
+            IslandElementKind::Quality,
+            IslandElementKind::Time,
+            IslandElementKind::Album,
+            IslandElementKind::Artist,
+            IslandElementKind::Title,
+            IslandElementKind::Progress,
+            IslandElementKind::Cover,
+        ];
+        let shared = IslandRect::new(50.0, 50.0, 100.0, 40.0);
+        let point = [80.0, 70.0];
+        for i in 0..order.len() {
+            let mut elements = IslandElements::default();
+            for kind in IslandElementKind::ALL {
+                *elements.rect_mut(kind) = shared;
+                *elements.visible_mut(kind) = true;
+            }
+            for &kind in &order[..i] {
+                *elements.visible_mut(kind) = false;
+            }
+            assert_eq!(
+                elements.hit_test(point, false),
+                Some(order[i]),
+                "orden visible en posición {i}"
+            );
+        }
+        // Mismo orden para ocultos cuando no hay coincidencias visibles.
+        for i in 0..order.len() {
+            let mut elements = IslandElements::default();
+            for kind in IslandElementKind::ALL {
+                *elements.rect_mut(kind) = shared;
+                *elements.visible_mut(kind) = false;
+            }
+            for &kind in &order[..i] {
+                *elements.rect_mut(kind) = IslandRect::new(500.0, 500.0, 10.0, 10.0);
+            }
+            assert_eq!(elements.hit_test(point, false), None);
+            assert_eq!(
+                elements.hit_test(point, true),
+                Some(order[i]),
+                "orden oculto en posición {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn corner_handles_are_centered_on_four_corners() {
+        let rect = IslandRect::new(40.0, 30.0, 100.0, 60.0);
+        let size = 8.0;
+        let handles = corner_handles(rect, size);
+        assert_eq!(
+            handles,
+            [
+                (ResizeCorner::TopLeft, IslandRect::new(36.0, 26.0, 8.0, 8.0)),
+                (
+                    ResizeCorner::TopRight,
+                    IslandRect::new(136.0, 26.0, 8.0, 8.0)
+                ),
+                (
+                    ResizeCorner::BottomLeft,
+                    IslandRect::new(36.0, 86.0, 8.0, 8.0)
+                ),
+                (
+                    ResizeCorner::BottomRight,
+                    IslandRect::new(136.0, 86.0, 8.0, 8.0)
+                ),
+            ]
+        );
+
+        let expected_corners = [
+            (ResizeCorner::TopLeft, [40.0, 30.0]),
+            (ResizeCorner::TopRight, [140.0, 30.0]),
+            (ResizeCorner::BottomLeft, [40.0, 90.0]),
+            (ResizeCorner::BottomRight, [140.0, 90.0]),
+        ];
+        for ((corner, handle), (expected_corner, expected_center)) in
+            handles.into_iter().zip(expected_corners)
+        {
+            assert_eq!(corner, expected_corner);
+            assert_eq!(handle.w, size);
+            assert_eq!(handle.h, size);
+            assert_eq!(handle.x + handle.w / 2.0, expected_center[0]);
+            assert_eq!(handle.y + handle.h / 2.0, expected_center[1]);
+            assert!(handle.contains(expected_center));
+        }
     }
 }
