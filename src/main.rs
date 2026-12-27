@@ -12,6 +12,7 @@ mod covers;
 mod downloads;
 mod i18n;
 mod island;
+mod island_native;
 mod library;
 mod lyrics;
 mod media_controls;
