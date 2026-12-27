@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::lyrics::{ParsedLyrics, active_line};
+
 /// Window title of the island viewport (used to locate its HWND on Windows).
 pub const ISLAND_VIEWPORT_TITLE: &str = "RusTidal Island";
 /// Minimum logical canvas size: width must be at least 140, height at least 56.
@@ -968,6 +970,186 @@ fn sanitize_rect(rect: &mut IslandRect, canvas: [f32; 2], min: [f32; 2]) {
     *rect = IslandRect::new(x, y, w, h);
 }
 
+/// A single line rendered by the island lyrics element.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LyricDisplayLine {
+    pub text: String,
+    pub active: bool,
+}
+
+/// Formats `secs` as `m:ss` (or `h:mm:ss` from one hour on), rounding seconds
+/// down. Negative, NaN or infinite values render as `0:00`.
+pub fn format_time(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "0:00".to_owned();
+    }
+    let total = secs.floor() as u64;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// Formats elapsed/remaining time according to [`TimeFormat`].
+pub fn format_time_value(elapsed: f64, duration: f64, format: TimeFormat) -> String {
+    match format {
+        TimeFormat::Elapsed => format_time(elapsed),
+        TimeFormat::Remaining => {
+            if !duration.is_finite() || duration <= 0.0 || !elapsed.is_finite() {
+                return "0:00".to_owned();
+            }
+            let remaining = (duration - elapsed.max(0.0)).max(0.0);
+            if remaining <= 0.0 {
+                return "0:00".to_owned();
+            }
+            format!("-{}", format_time(remaining))
+        }
+        TimeFormat::ElapsedTotal => {
+            format!("{} / {}", format_time(elapsed), format_time(duration))
+        }
+    }
+}
+
+/// Fraction of the track played, clamped to `0.0..=1.0`. Invalid or
+/// non-positive durations yield `0.0`.
+pub fn progress_fraction(elapsed: f64, duration: f64) -> f32 {
+    if !duration.is_finite() || duration <= 0.0 || !elapsed.is_finite() {
+        return 0.0;
+    }
+    (elapsed / duration).clamp(0.0, 1.0) as f32
+}
+
+/// Converts a progress fraction clamped to `0.0..=1.0` into a seek position in
+/// seconds. Invalid or non-positive durations yield `0.0`.
+pub fn seek_target(fraction: f32, duration: f64) -> f64 {
+    if !duration.is_finite() || duration <= 0.0 || fraction.is_nan() {
+        return 0.0;
+    }
+    fraction.clamp(0.0, 1.0) as f64 * duration
+}
+
+/// Returns the lines the island lyrics element should show: from the active
+/// timed line onwards, or the first non-empty plain lines as a fallback.
+pub fn lyric_display_lines(
+    lyrics: &ParsedLyrics,
+    position_secs: f64,
+    max_lines: u8,
+) -> Vec<LyricDisplayLine> {
+    let max_lines = max_lines.clamp(MIN_LYRICS_LINES, MAX_LYRICS_LINES) as usize;
+    if !lyrics.synced.is_empty() {
+        let active = active_line(&lyrics.synced, position_secs);
+        let start = active.unwrap_or(0);
+        return lyrics
+            .synced
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(max_lines)
+            .map(|(index, line)| LyricDisplayLine {
+                text: line.text.clone(),
+                active: active == Some(index),
+            })
+            .collect();
+    }
+    if let Some(plain) = &lyrics.plain {
+        return plain
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take(max_lines)
+            .map(|line| LyricDisplayLine {
+                text: line.to_owned(),
+                active: false,
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+/// Splits a controls rect into three equal-width button rects separated by
+/// `spacing`.
+pub fn control_button_rects(rect: IslandRect, spacing: f32) -> [IslandRect; 3] {
+    let spacing = if spacing.is_finite() {
+        spacing.max(0.0)
+    } else {
+        0.0
+    };
+    let width = ((rect.w - spacing * 2.0) / 3.0).max(0.0);
+    let step = width + spacing;
+    [
+        IslandRect::new(rect.x, rect.y, width, rect.h),
+        IslandRect::new(rect.x + step, rect.y, width, rect.h),
+        IslandRect::new(rect.x + step * 2.0, rect.y, width, rect.h),
+    ]
+}
+
+fn clamp_i32(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// Computes the new window position while dragging from a global anchor.
+pub fn dragged_window_position(
+    anchor_window: [i32; 2],
+    anchor_cursor: [i32; 2],
+    cursor: [i32; 2],
+) -> [i32; 2] {
+    let axis = |index: usize| {
+        let delta = i64::from(cursor[index]) - i64::from(anchor_cursor[index]);
+        clamp_i32(i64::from(anchor_window[index]) + delta)
+    };
+    [axis(0), axis(1)]
+}
+
+/// Returns whether a `[x, y, w, h]` rectangle strictly intersects any monitor
+/// rectangle in `monitors`.
+pub fn rect_intersects_any_monitor(rect: [i32; 4], monitors: &[[i32; 4]]) -> bool {
+    let [ax, ay, aw, ah] = rect.map(i64::from);
+    if aw <= 0 || ah <= 0 {
+        return false;
+    }
+    monitors.iter().any(|monitor| {
+        let [bx, by, bw, bh] = monitor.map(i64::from);
+        bw > 0 && bh > 0 && ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
+    })
+}
+
+/// Top-center placement of a window of `size_px` inside `primary_work`, with a
+/// 24 px top margin.
+pub fn default_window_position(primary_work: [i32; 4], size_px: [i32; 2]) -> [i32; 2] {
+    let x = i64::from(primary_work[0])
+        + (i64::from(primary_work[2]) - i64::from(size_px[0])) / 2;
+    let y = i64::from(primary_work[1]) + 24;
+    [clamp_i32(x), clamp_i32(y)]
+}
+
+/// Keeps `saved` when the window still intersects a monitor, otherwise moves
+/// it to [`default_window_position`] on the primary work area.
+pub fn recover_window_position(
+    saved: [i32; 2],
+    size_px: [i32; 2],
+    monitors: &[[i32; 4]],
+    primary_work: [i32; 4],
+) -> [i32; 2] {
+    let rect = [saved[0], saved[1], size_px[0], size_px[1]];
+    if rect_intersects_any_monitor(rect, monitors) {
+        saved
+    } else {
+        default_window_position(primary_work, size_px)
+    }
+}
+
+/// Clamps a logical canvas size to the supported spec limits, replacing
+/// non-finite axes with the default canvas size.
+pub fn clamp_canvas_size(size: [f32; 2]) -> [f32; 2] {
+    let mut canvas = size;
+    sanitize_canvas(&mut canvas);
+    canvas
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1496,5 +1678,183 @@ mod tests {
             assert_eq!(handle.y + handle.h / 2.0, expected_center[1]);
             assert!(handle.contains(expected_center));
         }
+    }
+
+    fn timed_line(secs: f64, text: &str) -> crate::lyrics::LyricLine {
+        crate::lyrics::LyricLine {
+            time_secs: Some(secs),
+            text: text.to_owned(),
+        }
+    }
+
+    fn display_line(text: &str, active: bool) -> LyricDisplayLine {
+        LyricDisplayLine {
+            text: text.to_owned(),
+            active,
+        }
+    }
+
+    #[test]
+    fn time_formatting_handles_minutes_hours_and_invalid_values() {
+        assert_eq!(format_time(0.0), "0:00");
+        assert_eq!(format_time(65.9), "1:05");
+        assert_eq!(format_time(3661.0), "1:01:01");
+        assert_eq!(format_time(-5.0), "0:00");
+        assert_eq!(format_time(f64::NAN), "0:00");
+        assert_eq!(format_time(f64::INFINITY), "0:00");
+        assert_eq!(format_time(f64::NEG_INFINITY), "0:00");
+
+        assert_eq!(
+            format_time_value(65.0, 180.0, TimeFormat::Remaining),
+            "-1:55"
+        );
+        assert_eq!(format_time_value(65.0, 0.0, TimeFormat::Remaining), "0:00");
+        assert_eq!(
+            format_time_value(65.0, 180.0, TimeFormat::ElapsedTotal),
+            "1:05 / 3:00"
+        );
+        assert_eq!(format_time_value(65.0, 180.0, TimeFormat::Elapsed), "1:05");
+    }
+
+    #[test]
+    fn progress_and_seek_clamp_and_ignore_invalid_duration() {
+        assert_eq!(progress_fraction(50.0, 200.0), 0.25);
+        assert_eq!(progress_fraction(300.0, 200.0), 1.0);
+        assert_eq!(progress_fraction(-1.0, 200.0), 0.0);
+        assert_eq!(progress_fraction(50.0, 0.0), 0.0);
+        assert_eq!(progress_fraction(50.0, f64::NAN), 0.0);
+
+        assert_eq!(seek_target(0.5, 200.0), 100.0);
+        assert_eq!(seek_target(-1.0, 200.0), 0.0);
+        assert_eq!(seek_target(2.0, 200.0), 200.0);
+        assert_eq!(seek_target(0.5, f64::NAN), 0.0);
+        assert_eq!(seek_target(0.5, 0.0), 0.0);
+    }
+
+    #[test]
+    fn lyrics_lines_pick_active_and_following_or_plain_fallback() {
+        let synced = ParsedLyrics {
+            synced: vec![
+                timed_line(1.0, "A"),
+                timed_line(5.0, "B"),
+                timed_line(10.0, "C"),
+                timed_line(15.0, "D"),
+            ],
+            plain: None,
+        };
+
+        assert_eq!(
+            lyric_display_lines(&synced, 6.0, 2),
+            vec![display_line("B", true), display_line("C", false)]
+        );
+        assert_eq!(
+            lyric_display_lines(&synced, 0.0, 2),
+            vec![display_line("A", false), display_line("B", false)]
+        );
+        // max_lines 0 se limita a 1 y 9 se limita a 3.
+        assert_eq!(
+            lyric_display_lines(&synced, 6.0, 0),
+            vec![display_line("B", true)]
+        );
+        assert_eq!(
+            lyric_display_lines(&synced, 6.0, 9),
+            vec![
+                display_line("B", true),
+                display_line("C", false),
+                display_line("D", false),
+            ]
+        );
+        // Cerca del final sólo quedan las líneas disponibles.
+        assert_eq!(
+            lyric_display_lines(&synced, 16.0, 3),
+            vec![display_line("D", true)]
+        );
+
+        let plain_only = ParsedLyrics {
+            synced: Vec::new(),
+            plain: Some("linea1\n\nlinea2\nlinea3".to_owned()),
+        };
+        assert_eq!(
+            lyric_display_lines(&plain_only, 6.0, 3),
+            vec![
+                display_line("linea1", false),
+                display_line("linea2", false),
+                display_line("linea3", false),
+            ]
+        );
+
+        assert!(lyric_display_lines(&ParsedLyrics::default(), 0.0, 2).is_empty());
+    }
+
+    #[test]
+    fn control_buttons_split_rect_evenly_with_spacing() {
+        let rect = IslandRect::new(0.0, 0.0, 120.0, 40.0);
+        let buttons = control_button_rects(rect, 6.0);
+        assert_eq!(
+            buttons,
+            [
+                IslandRect::new(0.0, 0.0, 36.0, 40.0),
+                IslandRect::new(42.0, 0.0, 36.0, 40.0),
+                IslandRect::new(84.0, 0.0, 36.0, 40.0),
+            ]
+        );
+        for button in buttons {
+            assert_eq!(button.y, rect.y);
+            assert_eq!(button.h, rect.h);
+        }
+    }
+
+    #[test]
+    fn window_drag_uses_global_anchor_delta() {
+        assert_eq!(
+            dragged_window_position([100, 200], [500, 500], [530, 480]),
+            [130, 180]
+        );
+    }
+
+    #[test]
+    fn window_recovery_keeps_visible_and_recenters_offscreen() {
+        let monitors = [[0, 0, 1920, 1080], [-1280, 0, 1280, 1024]];
+        let primary_work = [0, 0, 1920, 1080];
+        let size = [440, 88];
+
+        // Dentro del monitor primario se conserva.
+        assert_eq!(
+            recover_window_position([100, 100], size, &monitors, primary_work),
+            [100, 100]
+        );
+        // Un monitor con coordenadas negativas también cuenta como visible.
+        assert_eq!(
+            recover_window_position([-500, 100], size, &monitors, primary_work),
+            [-500, 100]
+        );
+        // Fuera de todos los monitores: top-center del primario con margen 24.
+        assert_eq!(
+            recover_window_position([3000, 3000], size, &monitors, primary_work),
+            [740, 24]
+        );
+        // Intersección estricta: tocar el borde no alcanza.
+        assert_eq!(
+            recover_window_position([1920, 0], size, &monitors, primary_work),
+            [740, 24]
+        );
+
+        assert_eq!(
+            default_window_position([0, 0, 1920, 1080], size),
+            [740, 24]
+        );
+        assert_eq!(
+            default_window_position([100, 50, 1000, 800], [200, 100]),
+            [500, 74]
+        );
+    }
+
+    #[test]
+    fn canvas_size_clamps_to_spec_limits() {
+        assert_eq!(clamp_canvas_size([1.0, 1.0]), [140.0, 56.0]);
+        assert_eq!(clamp_canvas_size([9999.0, 9999.0]), [1600.0, 1200.0]);
+        assert_eq!(clamp_canvas_size([440.0, 88.0]), [440.0, 88.0]);
+        assert_eq!(clamp_canvas_size([500.0, 300.0]), [500.0, 300.0]);
+        assert_eq!(clamp_canvas_size([f32::NAN, 300.0]), [440.0, 300.0]);
     }
 }
