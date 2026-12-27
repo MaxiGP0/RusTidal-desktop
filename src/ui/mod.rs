@@ -7,6 +7,8 @@ pub mod controls;
 pub mod detail;
 pub mod downloads;
 pub mod home;
+pub mod island;
+pub mod island_settings;
 pub mod library;
 pub mod login;
 pub mod lyrics_panel;

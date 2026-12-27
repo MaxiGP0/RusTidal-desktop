@@ -25,6 +25,7 @@ use crate::downloads::worker::{
     spawn_download_worker,
 };
 use crate::i18n::{self, Language, LanguagePref};
+use crate::island::IslandTemplate;
 use crate::lyrics::{self, ParsedLyrics};
 use crate::media_controls::{self, MediaCmd, MediaControlEvent, MediaPlaybackState};
 use crate::player::{self, PlaySource, PlayerCmd, PlayerEvent, PlayerHandle};
@@ -32,6 +33,7 @@ use crate::queue::{NextAction, PeekNext, Queue, QueueTrack, RemoveResult};
 use crate::search::{SEARCH_MIN_CHARS, SearchState, TabState};
 use crate::session::{self, SessionFile};
 use crate::ui;
+use crate::ui::island::IslandUiState;
 use crate::ui::toast::{ToastLevel, ToastState};
 use crate::updater::{self, UpdaterEvent, UpdaterHandle};
 
@@ -1179,6 +1181,8 @@ pub struct App {
     pub downloads: DownloadsUiState,
     /// Ajustes (Settings) view UI state (sign-out confirmation modal).
     pub settings: SettingsUiState,
+    /// Runtime UI state of the floating dynamic island (never persisted).
+    pub(crate) island_ui: IslandUiState,
     /// Installer auto-updater worker state and cached status.
     pub updater: UpdaterUiState,
     /// Home view mixes (daily, discovery, new releases).
@@ -1594,6 +1598,7 @@ impl App {
                 ..DownloadsUiState::default()
             },
             settings: SettingsUiState::default(),
+            island_ui: IslandUiState::default(),
             updater: UpdaterUiState {
                 handle: Some(updater_handle),
                 rx: Some(updater_rx),
@@ -1753,6 +1758,7 @@ impl App {
             toasts: ToastState::default(),
             downloads: DownloadsUiState::default(),
             settings: SettingsUiState::default(),
+            island_ui: IslandUiState::default(),
             updater: UpdaterUiState::default(),
             home: HomeState::default(),
             home_active: [None; 3],
@@ -7051,6 +7057,66 @@ impl App {
         self.persist_prefs();
     }
 
+    /// Shows or hides the dynamic island. Turning it off ends live editing and
+    /// clears the current selection; preference writes are debounced.
+    pub fn set_island_enabled(&mut self, enabled: bool) {
+        self.config.prefs.island.enabled = enabled;
+        if !enabled {
+            self.island_ui.editing = false;
+            self.island_ui.selected = None;
+        }
+        self.config.prefs.island.sanitize();
+        self.mark_island_prefs_dirty();
+    }
+
+    /// Sets whether the island lets pointer clicks pass through to windows
+    /// behind it (display-only mode); persistence is debounced.
+    pub fn set_island_click_through(&mut self, enabled: bool) {
+        self.config.prefs.island.click_through = enabled;
+        self.config.prefs.island.sanitize();
+        self.mark_island_prefs_dirty();
+    }
+
+    /// Enters or leaves live island editing (runtime-only, never persisted).
+    /// Editing cannot be entered while the island itself is hidden.
+    pub fn set_island_editing(&mut self, editing: bool) {
+        self.island_ui.editing = editing && self.config.prefs.island.enabled;
+    }
+
+    /// Applies a built-in layout template to the island and schedules a
+    /// debounced preference write.
+    pub fn apply_island_template(&mut self, template: IslandTemplate) {
+        self.config.prefs.island.apply_template(template);
+        self.config.prefs.island.sanitize();
+        self.mark_island_prefs_dirty();
+    }
+
+    /// Marks island preferences dirty for a debounced write. Keeps the first
+    /// dirty timestamp so continuous drags still flush within 400 ms.
+    pub fn mark_island_prefs_dirty(&mut self) {
+        if self.island_ui.prefs_dirty_since.is_none() {
+            self.island_ui.prefs_dirty_since = Some(Instant::now());
+        }
+    }
+
+    /// Persists island prefs once they have been dirty for at least 400 ms.
+    pub fn flush_island_prefs_if_due(&mut self, now: Instant) {
+        let Some(since) = self.island_ui.prefs_dirty_since else {
+            return;
+        };
+        if now.saturating_duration_since(since) >= Duration::from_millis(400) {
+            self.persist_island_prefs_now();
+        }
+    }
+
+    /// Immediately flushes dirty island preferences through `persist_prefs`
+    /// and clears the debounce timer. Used on shutdown and explicit saves.
+    pub fn persist_island_prefs_now(&mut self) {
+        if self.island_ui.prefs_dirty_since.take().is_some() {
+            self.persist_prefs();
+        }
+    }
+
     /// Extracts (or reads from the bounded cache) the palette of a cached cover
     /// when adaptive artwork backgrounds are enabled. Missing covers yield
     /// `None`, so callers naturally keep the static Midnight Deck fallback.
@@ -10778,6 +10844,9 @@ impl App {
         }
         self.shutdown_done = true;
         self.shutting_down = true;
+        // Flush pending debounced island preference edits through the ordered
+        // writer before its shutdown barrier runs below.
+        self.persist_island_prefs_now();
         // Freeze the exit position BEFORE stopping the player and tie it to the
         // track it was captured for: `shutdown_blocking` (and the later
         // download/API/config waits) must not count as playback time, and a
@@ -11002,6 +11071,12 @@ impl eframe::App for App {
         // them immediately so SMTC never lags a frame behind.
         self.sync_media_controls();
         self.remember_text_focus(ui.ctx());
+        self.flush_island_prefs_if_due(Instant::now());
+        if let Some(since) = self.island_ui.prefs_dirty_since {
+            let remaining = Duration::from_millis(400).saturating_sub(since.elapsed());
+            ui.ctx()
+                .request_repaint_after(remaining.max(Duration::from_millis(1)));
+        }
     }
 
     /// eframe calls `on_exit` once when the event loop shuts down (window
@@ -11108,6 +11183,7 @@ mod tests {
             toasts: ToastState::default(),
             downloads: DownloadsUiState::default(),
             settings: SettingsUiState::default(),
+            island_ui: IslandUiState::default(),
             updater: UpdaterUiState::default(),
             home: HomeState::default(),
             home_active: [None; 3],
@@ -32763,6 +32839,54 @@ mod tests {
         app.updater.handle = Some(UpdaterHandle { cmds: cmd_tx });
         app.updater.rx = Some(ev_rx);
         (cmd_rx, ev_tx)
+    }
+
+    #[test]
+    fn island_prefs_are_debounced_then_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app_parts(&dir, Config::default());
+        config::save_config(&app.paths, &app.config).unwrap();
+        assert!(!app.config.prefs.island.enabled);
+
+        // Direct pref edit + dirty mark: not written before 400 ms debounce.
+        app.config.prefs.island.enabled = true;
+        app.mark_island_prefs_dirty();
+        let since = app.island_ui.prefs_dirty_since.unwrap();
+
+        app.flush_island_prefs_if_due(since + Duration::from_millis(100));
+        assert!(app.island_ui.prefs_dirty_since.is_some());
+        app.flush_config().unwrap();
+        assert!(
+            !config::load_config(&app.paths).prefs.island.enabled,
+            "debounced island prefs must not hit disk before 400 ms"
+        );
+
+        // At >= 400 ms elapsed the dirty flag is flushed via persist_prefs.
+        app.flush_island_prefs_if_due(since + Duration::from_millis(500));
+        assert_eq!(app.island_ui.prefs_dirty_since, None);
+        app.flush_config().unwrap();
+        assert!(config::load_config(&app.paths).prefs.island.enabled);
+
+        // Explicit immediate flush persists without waiting 400 ms, and
+        // set_island_enabled / click_through / template setters sanitize and
+        // mark island prefs dirty rather than writing every frame.
+        app.set_island_click_through(true);
+        assert!(app.config.prefs.island.click_through);
+        assert!(app.island_ui.prefs_dirty_since.is_some());
+        app.persist_island_prefs_now();
+        assert!(app.island_ui.prefs_dirty_since.is_none());
+        app.flush_config().unwrap();
+        assert!(config::load_config(&app.paths).prefs.island.click_through);
+
+        app.apply_island_template(crate::island::IslandTemplate::Square);
+        assert_eq!(app.config.prefs.island.canvas, [320.0, 320.0]);
+        assert!(app.island_ui.prefs_dirty_since.is_some());
+        app.persist_island_prefs_now();
+        app.flush_config().unwrap();
+        assert_eq!(
+            config::load_config(&app.paths).prefs.island.canvas,
+            [320.0, 320.0]
+        );
     }
 
     #[test]

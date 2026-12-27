@@ -308,6 +308,50 @@ pub struct Strings {
     pub updater_error_unavailable: &'static str,
     pub updater_error_generic: &'static str,
     pub updater_open_failed: &'static str,
+    pub settings_island: &'static str,
+    pub island_enabled: &'static str,
+    pub island_enabled_note: &'static str,
+    pub island_edit: &'static str,
+    pub island_edit_stop: &'static str,
+    pub island_edit_needs_enabled: &'static str,
+    pub island_click_through: &'static str,
+    pub island_click_through_note: &'static str,
+    pub island_templates: &'static str,
+    pub island_template_horizontal: &'static str,
+    pub island_template_vertical: &'static str,
+    pub island_template_square: &'static str,
+    pub island_presets: &'static str,
+    pub island_preset_name: &'static str,
+    pub island_preset_save: &'static str,
+    pub island_preset_load: &'static str,
+    pub island_preset_delete: &'static str,
+    pub island_preset_empty: &'static str,
+    pub island_preset_limit: &'static str,
+    pub island_canvas: &'static str,
+    pub island_width: &'static str,
+    pub island_height: &'static str,
+    pub island_background: &'static str,
+    pub island_bg_color: &'static str,
+    pub island_radius: &'static str,
+    pub island_border_color: &'static str,
+    pub island_border_width: &'static str,
+    pub island_elements: &'static str,
+    pub island_element_cover: &'static str,
+    pub island_element_title: &'static str,
+    pub island_element_artist: &'static str,
+    pub island_element_album: &'static str,
+    pub island_element_time: &'static str,
+    pub island_element_progress: &'static str,
+    pub island_element_lyrics: &'static str,
+    pub island_element_controls: &'static str,
+    pub island_element_quality: &'static str,
+    pub island_show_element: &'static str,
+    pub island_idle: &'static str,
+    pub island_placeholder_quality: &'static str,
+    pub island_prev: &'static str,
+    pub island_play: &'static str,
+    pub island_pause: &'static str,
+    pub island_next: &'static str,
 }
 
 /// Resolves the UI language: an explicit preference always wins; `System`
@@ -633,6 +677,50 @@ pub static STRINGS_ES: Strings = Strings {
     updater_error_unavailable: "El servicio de actualizaciones no está disponible.",
     updater_error_generic: "No se pudo comprobar si hay actualizaciones.",
     updater_open_failed: "No se pudo abrir la página de versiones.",
+    settings_island: "Isla dinámica",
+    island_enabled: "Mostrar isla",
+    island_enabled_note: "Muestra la isla flotante por encima de otras ventanas.",
+    island_edit: "Editar isla",
+    island_edit_stop: "Terminar edición",
+    island_edit_needs_enabled: "Activá Mostrar isla para editar.",
+    island_click_through: "Permitir clics a través (solo visualizar)",
+    island_click_through_note: "Para volver a interactuar con la isla, restaurá la ventana principal (Alt+Tab) y desactivá esta opción en Ajustes.",
+    island_templates: "Plantillas",
+    island_template_horizontal: "Horizontal",
+    island_template_vertical: "Vertical",
+    island_template_square: "Cuadrado",
+    island_presets: "Preajustes",
+    island_preset_name: "Nombre del preset",
+    island_preset_save: "Guardar",
+    island_preset_load: "Cargar",
+    island_preset_delete: "Eliminar",
+    island_preset_empty: "El nombre del preset no puede estar vacío.",
+    island_preset_limit: "Ya alcanzaste el máximo de 20 presets guardados.",
+    island_canvas: "Tamaño del lienzo",
+    island_width: "Ancho",
+    island_height: "Alto",
+    island_background: "Fondo",
+    island_bg_color: "Color de fondo",
+    island_radius: "Radio de esquinas",
+    island_border_color: "Color del borde",
+    island_border_width: "Grosor del borde",
+    island_elements: "Elementos",
+    island_element_cover: "Portada",
+    island_element_title: "Título",
+    island_element_artist: "Artista",
+    island_element_album: "Álbum",
+    island_element_time: "Tiempo",
+    island_element_progress: "Progreso",
+    island_element_lyrics: "Letra",
+    island_element_controls: "Controles",
+    island_element_quality: "Calidad",
+    island_show_element: "Mostrar u ocultar este elemento en la isla",
+    island_idle: "Sin reproducción",
+    island_placeholder_quality: "FLAC",
+    island_prev: "Anterior",
+    island_play: "Reproducir",
+    island_pause: "Pausar",
+    island_next: "Siguiente",
 };
 
 pub static STRINGS_EN: Strings = Strings {
@@ -921,6 +1009,50 @@ pub static STRINGS_EN: Strings = Strings {
     updater_error_unavailable: "The update service is unavailable.",
     updater_error_generic: "Could not check for updates.",
     updater_open_failed: "Could not open the releases page.",
+    settings_island: "Dynamic Island",
+    island_enabled: "Show island",
+    island_enabled_note: "Shows the floating island on top of other windows.",
+    island_edit: "Edit island",
+    island_edit_stop: "Finish editing",
+    island_edit_needs_enabled: "Turn on Show island to edit.",
+    island_click_through: "Click-through (display only)",
+    island_click_through_note: "To interact with the island again, restore the main window (Alt+Tab) and turn this off in Settings.",
+    island_templates: "Templates",
+    island_template_horizontal: "Horizontal",
+    island_template_vertical: "Vertical",
+    island_template_square: "Square",
+    island_presets: "Presets",
+    island_preset_name: "Preset name",
+    island_preset_save: "Save",
+    island_preset_load: "Load",
+    island_preset_delete: "Delete",
+    island_preset_empty: "Preset name cannot be empty.",
+    island_preset_limit: "You have reached the maximum of 20 saved presets.",
+    island_canvas: "Canvas size",
+    island_width: "Width",
+    island_height: "Height",
+    island_background: "Background",
+    island_bg_color: "Background color",
+    island_radius: "Corner radius",
+    island_border_color: "Border color",
+    island_border_width: "Border width",
+    island_elements: "Elements",
+    island_element_cover: "Cover",
+    island_element_title: "Title",
+    island_element_artist: "Artist",
+    island_element_album: "Album",
+    island_element_time: "Time",
+    island_element_progress: "Progress",
+    island_element_lyrics: "Lyrics",
+    island_element_controls: "Controls",
+    island_element_quality: "Quality",
+    island_show_element: "Show or hide this element on the island",
+    island_idle: "Nothing playing",
+    island_placeholder_quality: "FLAC",
+    island_prev: "Previous",
+    island_play: "Play",
+    island_pause: "Pause",
+    island_next: "Next",
 };
 
 #[cfg(test)]
@@ -1242,6 +1374,50 @@ mod tests {
             updater_error_unavailable,
             updater_error_generic,
             updater_open_failed,
+            settings_island,
+            island_enabled,
+            island_enabled_note,
+            island_edit,
+            island_edit_stop,
+            island_edit_needs_enabled,
+            island_click_through,
+            island_click_through_note,
+            island_templates,
+            island_template_horizontal,
+            island_template_vertical,
+            island_template_square,
+            island_presets,
+            island_preset_name,
+            island_preset_save,
+            island_preset_load,
+            island_preset_delete,
+            island_preset_empty,
+            island_preset_limit,
+            island_canvas,
+            island_width,
+            island_height,
+            island_background,
+            island_bg_color,
+            island_radius,
+            island_border_color,
+            island_border_width,
+            island_elements,
+            island_element_cover,
+            island_element_title,
+            island_element_artist,
+            island_element_album,
+            island_element_time,
+            island_element_progress,
+            island_element_lyrics,
+            island_element_controls,
+            island_element_quality,
+            island_show_element,
+            island_idle,
+            island_placeholder_quality,
+            island_prev,
+            island_play,
+            island_pause,
+            island_next,
         } = *s;
         BTreeMap::from([
             ("app_name", app_name),
@@ -1547,6 +1723,50 @@ mod tests {
             ("updater_error_unavailable", updater_error_unavailable),
             ("updater_error_generic", updater_error_generic),
             ("updater_open_failed", updater_open_failed),
+            ("settings_island", settings_island),
+            ("island_enabled", island_enabled),
+            ("island_enabled_note", island_enabled_note),
+            ("island_edit", island_edit),
+            ("island_edit_stop", island_edit_stop),
+            ("island_edit_needs_enabled", island_edit_needs_enabled),
+            ("island_click_through", island_click_through),
+            ("island_click_through_note", island_click_through_note),
+            ("island_templates", island_templates),
+            ("island_template_horizontal", island_template_horizontal),
+            ("island_template_vertical", island_template_vertical),
+            ("island_template_square", island_template_square),
+            ("island_presets", island_presets),
+            ("island_preset_name", island_preset_name),
+            ("island_preset_save", island_preset_save),
+            ("island_preset_load", island_preset_load),
+            ("island_preset_delete", island_preset_delete),
+            ("island_preset_empty", island_preset_empty),
+            ("island_preset_limit", island_preset_limit),
+            ("island_canvas", island_canvas),
+            ("island_width", island_width),
+            ("island_height", island_height),
+            ("island_background", island_background),
+            ("island_bg_color", island_bg_color),
+            ("island_radius", island_radius),
+            ("island_border_color", island_border_color),
+            ("island_border_width", island_border_width),
+            ("island_elements", island_elements),
+            ("island_element_cover", island_element_cover),
+            ("island_element_title", island_element_title),
+            ("island_element_artist", island_element_artist),
+            ("island_element_album", island_element_album),
+            ("island_element_time", island_element_time),
+            ("island_element_progress", island_element_progress),
+            ("island_element_lyrics", island_element_lyrics),
+            ("island_element_controls", island_element_controls),
+            ("island_element_quality", island_element_quality),
+            ("island_show_element", island_show_element),
+            ("island_idle", island_idle),
+            ("island_placeholder_quality", island_placeholder_quality),
+            ("island_prev", island_prev),
+            ("island_play", island_play),
+            ("island_pause", island_pause),
+            ("island_next", island_next),
         ])
     }
 
@@ -1554,7 +1774,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 285, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 329, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
@@ -1583,6 +1803,9 @@ mod tests {
             "artist_eps",
             "mix",
             "downloads_codec_flac",
+            "island_template_horizontal",
+            "island_template_vertical",
+            "island_placeholder_quality",
         ];
         for (field, es_value) in &es {
             if shared.contains(field) {
@@ -1611,6 +1834,34 @@ mod tests {
             es["login_reconnect_failed"].contains("conexión")
                 && en["login_reconnect_failed"].contains("connection")
         );
+    }
+
+    #[test]
+    fn island_strings_match_spec_copy() {
+        let es = strings(Language::Es);
+        let en = strings(Language::En);
+        assert_eq!(es.settings_island, "Isla dinámica");
+        assert_eq!(en.settings_island, "Dynamic Island");
+        assert_eq!(es.island_enabled, "Mostrar isla");
+        assert_eq!(en.island_enabled, "Show island");
+        assert_eq!(es.island_edit, "Editar isla");
+        assert_eq!(en.island_edit, "Edit island");
+        assert_eq!(es.island_edit_stop, "Terminar edición");
+        assert_eq!(en.island_edit_stop, "Finish editing");
+        assert_eq!(
+            es.island_click_through,
+            "Permitir clics a través (solo visualizar)"
+        );
+        assert_eq!(en.island_click_through, "Click-through (display only)");
+        assert_eq!(
+            es.island_edit_needs_enabled,
+            "Activá Mostrar isla para editar."
+        );
+        assert_eq!(en.island_edit_needs_enabled, "Turn on Show island to edit.");
+        assert!(es.island_click_through_note.contains("Alt+Tab"));
+        assert!(en.island_click_through_note.contains("Alt+Tab"));
+        assert_eq!(es.island_idle, "Sin reproducción");
+        assert_eq!(en.island_idle, "Nothing playing");
     }
 
     #[test]
