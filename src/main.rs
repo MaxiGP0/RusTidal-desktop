@@ -11,6 +11,7 @@ mod config;
 mod covers;
 mod downloads;
 mod i18n;
+mod island;
 mod library;
 mod lyrics;
 mod media_controls;
