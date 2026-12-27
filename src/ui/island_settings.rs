@@ -175,13 +175,8 @@ fn weight_radios(ui: &mut egui::Ui, s: &Strings, value: &mut TextWeight) -> bool
         let mut changed =
             controls::radio_value(ui, value, TextWeight::Regular, s.island_weight_regular)
                 .changed();
-        changed |= controls::radio_value(
-            ui,
-            value,
-            TextWeight::Semibold,
-            s.island_weight_semibold,
-        )
-        .changed();
+        changed |= controls::radio_value(ui, value, TextWeight::Semibold, s.island_weight_semibold)
+            .changed();
         changed
     })
     .inner
@@ -191,8 +186,8 @@ fn align_radios(ui: &mut egui::Ui, s: &Strings, value: &mut TextAlign) -> bool {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         label(ui, s.island_align);
-        let mut changed = controls::radio_value(ui, value, TextAlign::Left, s.island_align_left)
-            .changed();
+        let mut changed =
+            controls::radio_value(ui, value, TextAlign::Left, s.island_align_left).changed();
         changed |=
             controls::radio_value(ui, value, TextAlign::Center, s.island_align_center).changed();
         changed |=
@@ -203,7 +198,13 @@ fn align_radios(ui: &mut egui::Ui, s: &Strings, value: &mut TextAlign) -> bool {
 }
 
 fn text_element_fields(ui: &mut egui::Ui, s: &Strings, el: &mut TextElement) -> bool {
-    let mut changed = float_drag_row(ui, s.island_font_size, &mut el.font_size, FONT_SIZE_RANGE, 0.5);
+    let mut changed = float_drag_row(
+        ui,
+        s.island_font_size,
+        &mut el.font_size,
+        FONT_SIZE_RANGE,
+        0.5,
+    );
     changed |= color_edit_rgba(ui, s.island_text_color, &mut el.color);
     changed |= weight_radios(ui, s, &mut el.weight);
     changed |= align_radios(ui, s, &mut el.align);
@@ -250,8 +251,13 @@ fn element_inspector(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
         }
         IslandElementKind::Time => {
             let time = &mut prefs.elements.time;
-            style_changed |=
-                float_drag_row(ui, s.island_font_size, &mut time.font_size, FONT_SIZE_RANGE, 0.5);
+            style_changed |= float_drag_row(
+                ui,
+                s.island_font_size,
+                &mut time.font_size,
+                FONT_SIZE_RANGE,
+                0.5,
+            );
             style_changed |= color_edit_rgba(ui, s.island_color, &mut time.color);
             style_changed |= align_radios(ui, s, &mut time.align);
             ui.horizontal_wrapped(|ui| {
@@ -306,7 +312,11 @@ fn element_inspector(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 label(ui, s.island_max_lines);
                 style_changed |= ui
-                    .add(egui::DragValue::new(&mut lyrics.max_lines).range(1..=3).speed(1.0))
+                    .add(
+                        egui::DragValue::new(&mut lyrics.max_lines)
+                            .range(1..=3)
+                            .speed(1.0),
+                    )
                     .changed();
             });
             style_changed |= weight_radios(ui, s, &mut lyrics.weight_active);
@@ -321,7 +331,8 @@ fn element_inspector(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
                 0.5,
             );
             style_changed |= color_edit_rgba(ui, s.island_icon_color, &mut controls_el.icon_color);
-            style_changed |= color_edit_rgba(ui, s.island_accent_color, &mut controls_el.accent_color);
+            style_changed |=
+                color_edit_rgba(ui, s.island_accent_color, &mut controls_el.accent_color);
             style_changed |= color_edit_rgba(ui, s.island_button_bg, &mut controls_el.button_bg);
             style_changed |= float_drag_row(
                 ui,
@@ -340,11 +351,17 @@ fn element_inspector(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
         }
         IslandElementKind::Quality => {
             let badge = &mut prefs.elements.quality;
-            style_changed |=
-                float_drag_row(ui, s.island_font_size, &mut badge.font_size, FONT_SIZE_RANGE, 0.5);
+            style_changed |= float_drag_row(
+                ui,
+                s.island_font_size,
+                &mut badge.font_size,
+                FONT_SIZE_RANGE,
+                0.5,
+            );
             style_changed |= color_edit_rgba(ui, s.island_badge_text_color, &mut badge.text_color);
             style_changed |= color_edit_rgba(ui, s.island_badge_bg, &mut badge.bg_color);
-            style_changed |= float_drag_row(ui, s.island_radius, &mut badge.radius, RADIUS_RANGE, 0.5);
+            style_changed |=
+                float_drag_row(ui, s.island_radius, &mut badge.radius, RADIUS_RANGE, 0.5);
         }
     }
 
@@ -556,9 +573,7 @@ pub fn show_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let selected = app.island_ui.selected == Some(kind);
-                if controls::tab_button(ui, element_label(kind, s), selected)
-                    .clicked()
-                {
+                if controls::tab_button(ui, element_label(kind, s), selected).clicked() {
                     app.island_ui.selected = Some(kind);
                 }
                 let mut visible = app.config.prefs.island.elements.visible(kind);
@@ -914,7 +929,9 @@ mod tests {
         let checkbox_pos = text_positions(&output, checkbox_label)
             .into_iter()
             .find(|p| (p.y - label_pos.y).abs() < 8.0)
-            .unwrap_or_else(|| panic!("checkbox {checkbox_label:?} on row {row_label:?} not found"));
+            .unwrap_or_else(|| {
+                panic!("checkbox {checkbox_label:?} on row {row_label:?} not found")
+            });
         output.drop_without_applying_deltas();
         click_at(ctx, app, checkbox_pos);
     }
@@ -1091,10 +1108,21 @@ mod tests {
             IslandRect::new(-80.0, 5000.0, 4000.0, 1.0),
         );
         let canvas = app.config.prefs.island.canvas;
-        let rect = app.config.prefs.island.elements.rect(IslandElementKind::Title);
+        let rect = app
+            .config
+            .prefs
+            .island
+            .elements
+            .rect(IslandElementKind::Title);
         assert!(rect.x >= 0.0 && rect.y >= 0.0, "clamped pos {rect:?}");
-        assert!(rect.x + rect.w <= canvas[0] + 0.01, "rect exceeds width: {rect:?}");
-        assert!(rect.y + rect.h <= canvas[1] + 0.01, "rect exceeds height: {rect:?}");
+        assert!(
+            rect.x + rect.w <= canvas[0] + 0.01,
+            "rect exceeds width: {rect:?}"
+        );
+        assert!(
+            rect.y + rect.h <= canvas[1] + 0.01,
+            "rect exceeds height: {rect:?}"
+        );
         assert!(rect.w >= IslandElementKind::Title.min_size()[0]);
         assert!(rect.h >= IslandElementKind::Title.min_size()[1]);
 
@@ -1103,7 +1131,12 @@ mod tests {
             IslandElementKind::Title,
             IslandRect::new(canvas[0] + 50.0, -200.0, 2.0, 9000.0),
         );
-        let rect = app.config.prefs.island.elements.rect(IslandElementKind::Title);
+        let rect = app
+            .config
+            .prefs
+            .island
+            .elements
+            .rect(IslandElementKind::Title);
         assert!(rect.x >= 0.0 && rect.y >= 0.0);
         assert!(rect.x + rect.w <= canvas[0] + 0.01);
         assert!(rect.y + rect.h <= canvas[1] + 0.01);
@@ -1133,7 +1166,9 @@ mod tests {
         run_section(&ctx, &mut app, press).drop_without_applying_deltas();
         for step in 1..=4 {
             let move_input = RawInput {
-                events: vec![Event::PointerMoved(pos + egui::vec2(20.0 * step as f32, 0.0))],
+                events: vec![Event::PointerMoved(
+                    pos + egui::vec2(20.0 * step as f32, 0.0),
+                )],
                 ..screen_input(1000.0, 2400.0)
             };
             run_section(&ctx, &mut app, move_input).drop_without_applying_deltas();
@@ -1148,8 +1183,16 @@ mod tests {
             ..screen_input(1000.0, 2400.0)
         };
         run_section(&ctx, &mut app, release).drop_without_applying_deltas();
-        let dragged = app.config.prefs.island.elements.rect(IslandElementKind::Title);
-        assert_ne!(dragged.w, 200.0, "dragging W DragValue must edit rect width");
+        let dragged = app
+            .config
+            .prefs
+            .island
+            .elements
+            .rect(IslandElementKind::Title);
+        assert_ne!(
+            dragged.w, 200.0,
+            "dragging W DragValue must edit rect width"
+        );
         assert!(dragged.x + dragged.w <= canvas[0] + 0.01);
         assert!(dragged.y + dragged.h <= canvas[1] + 0.01);
         assert!(app.island_ui.prefs_dirty_since.is_some());
@@ -1246,10 +1289,7 @@ mod tests {
         let output = click_text(&ctx, &mut app, s.island_element_controls);
         let texts = rendered_texts(&output);
         output.drop_without_applying_deltas();
-        assert_eq!(
-            app.island_ui.selected,
-            Some(IslandElementKind::Controls)
-        );
+        assert_eq!(app.island_ui.selected, Some(IslandElementKind::Controls));
         assert!(texts.iter().any(|text| text == s.island_icon_size));
         assert!(!texts.iter().any(|text| text == s.island_select_element));
     }

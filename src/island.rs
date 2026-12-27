@@ -1120,8 +1120,7 @@ pub fn rect_intersects_any_monitor(rect: [i32; 4], monitors: &[[i32; 4]]) -> boo
 /// Top-center placement of a window of `size_px` inside `primary_work`, with a
 /// 24 px top margin.
 pub fn default_window_position(primary_work: [i32; 4], size_px: [i32; 2]) -> [i32; 2] {
-    let x = i64::from(primary_work[0])
-        + (i64::from(primary_work[2]) - i64::from(size_px[0])) / 2;
+    let x = i64::from(primary_work[0]) + (i64::from(primary_work[2]) - i64::from(size_px[0])) / 2;
     let y = i64::from(primary_work[1]) + 24;
     [clamp_i32(x), clamp_i32(y)]
 }
@@ -1839,10 +1838,7 @@ mod tests {
             [740, 24]
         );
 
-        assert_eq!(
-            default_window_position([0, 0, 1920, 1080], size),
-            [740, 24]
-        );
+        assert_eq!(default_window_position([0, 0, 1920, 1080], size), [740, 24]);
         assert_eq!(
             default_window_position([100, 50, 1000, 800], [200, 100]),
             [500, 74]

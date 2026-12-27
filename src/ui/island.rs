@@ -1354,8 +1354,8 @@ mod tests {
     use crate::config::{APP_DIR, Config, ConfigWriter, Paths, RepeatMode};
     use crate::i18n::{Language, strings};
     use crate::island::{
-        IslandRect, IslandTemplate, ResizeCorner, TimeFormat, control_button_rects,
-        corner_handles, format_time_value,
+        IslandRect, IslandTemplate, ResizeCorner, TimeFormat, control_button_rects, corner_handles,
+        format_time_value,
     };
     use crate::lyrics::{LyricLine, ParsedLyrics};
     use crate::player::{PlaySource, PlayerCmd};
@@ -2185,7 +2185,10 @@ mod tests {
         let cmds = super::sync_viewport_commands(&prefs, false, &mut state);
         assert_eq!(
             cmds,
-            vec![Cmd::InnerSize(egui::vec2(400.0, 80.0)), Cmd::MousePassthrough(true)]
+            vec![
+                Cmd::InnerSize(egui::vec2(400.0, 80.0)),
+                Cmd::MousePassthrough(true)
+            ]
         );
 
         // Unchanged next frame: no duplicate commands.
@@ -2429,7 +2432,10 @@ mod tests {
         // Not open yet: enabling editing on a disabled island must not open it
         // or emit any size/passthrough commands.
         let cmds = super::sync_viewport_commands(&prefs, true, &mut state);
-        assert!(cmds.is_empty(), "expected no opening commands, got {cmds:?}");
+        assert!(
+            cmds.is_empty(),
+            "expected no opening commands, got {cmds:?}"
+        );
         assert!(!state.viewport_open);
         assert_eq!(state.last_mouse_passthrough, None);
 

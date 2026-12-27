@@ -52,7 +52,7 @@ cargo build --release
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 # 5) Opcional: armar el instalador por usuario desde dist\tidal-desktop (requiere Inno Setup 6.3+).
-powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 0.4.3
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 0.5.0
 ```
 
 `scripts\build-installer.ps1 -Version X.Y.Z` necesita el `dist\tidal-desktop` de 12 archivos del paso 4 e Inno Setup 6.3+; genera `dist\RusTidal-Setup-X.Y.Z.exe`.
@@ -91,10 +91,10 @@ target/release/tidal-desktop
 GitHub Releases también publica `RusTidal-<versión>-linux-x86_64.tar.gz` con un checksum `.sha256` (compilado en `ubuntu-latest`). El archivo contiene `tidal-desktop`, `README.md`, `README.es.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` y un `THIRD_PARTY_LICENSES.txt` generado para `x86_64-unknown-linux-gnu` al empaquetar. `mpv` 0.41+ **no** se empaqueta en Linux: instalalo con el gestor de paquetes (ver Requisitos arriba), luego extraé y ejecutá:
 
 ```bash
-# Usá la versión que descargaste (0.4.3 para esta release):
-sha256sum -c RusTidal-0.4.3-linux-x86_64.tar.gz.sha256
-tar -xzf RusTidal-0.4.3-linux-x86_64.tar.gz
-./RusTidal-0.4.3-linux-x86_64/tidal-desktop
+# Usá la versión que descargaste (0.5.0 para esta release):
+sha256sum -c RusTidal-0.5.0-linux-x86_64.tar.gz.sha256
+tar -xzf RusTidal-0.5.0-linux-x86_64.tar.gz
+./RusTidal-0.5.0-linux-x86_64/tidal-desktop
 ```
 
 Las builds de Linux consultan el manifiesto firmado de actualizaciones pero no se autoinstalan: cuando hay una versión nueva ofrecen **Abrir página de versiones**.
@@ -170,6 +170,7 @@ La aplicación **nunca pide la contraseña de TIDAL**: sólo se escribe en el na
 - **Ajustes:** cuenta (ID, país, cerrar sesión con confirmación), reproducción (calidad preferida y estado de gapless: siempre activo, no configurable), descargas (carpeta y concurrencia 1–4), apariencia (idioma, tema oscuro e interruptor de fondo adaptativo según la portada, que tiñe sutilmente el fondo central, los encabezados de detalle y la barra Now Playing con la paleta de la portada, con respaldo estático), almacenamiento (tamaño de la caché de portadas y borrarla), actualizaciones (interruptor de búsqueda automática al iniciar, búsqueda manual, estado/progreso, acciones de instalar o abrir releases) y acerca de (versión, licencia, atribución y avisos).
 - **Actualizaciones (build instalada de Windows):** verifica el manifiesto firmado de la release y el SHA-256 del instalador, descarga al iniciar si la búsqueda automática está activada e instala silenciosamente al reiniciar; la búsqueda manual ofrece **Reiniciar e instalar**; las builds portables y las que no son Windows ofrecen la página de versiones. Ver [Instalador de Windows y releases](#instalador-de-windows-y-releases).
 - **Integración con el sistema (controles multimedia):** controles multimedia SMTC de Windows (overlay de "Ahora suena" con título, artista, álbum y portada desde caché local) y teclas multimedia (play/pausa, siguiente, anterior, detener), en un hilo dedicado con ventana oculta y bucle de mensajes Win32 para recibir también los botones de auriculares aunque la ventana esté en segundo plano; MPRIS en Linux sobre el bus de sesión D-Bus (zbus en Rust puro mediante la feature `use_zbus` de souvlaki); controles multimedia en macOS mediante el backend de plataforma de souvlaki; avance/retroceso de 10 s cuando el sistema envía *seek*.
+- **Isla dinámica:** overlay flotante opcional (`Ajustes → Isla dinámica`, desactivada por defecto) que queda siempre encima de otras ventanas —incluso de juegos en pantalla completa en ventana (*borderless*)— con un lienzo transparente y sin bordes. Edición libre total: arrastrá y redimensioná cada elemento (portada, título, artista, álbum, tiempo, barra de progreso con clic para saltar, controles, letra y calidad), ajustá colores, borde, radio, opacidad, tamaño/peso/alineación de fuente y formatos de tiempo/letra, o partí de las plantillas integradas **Horizontal**, **Vertical** y **Cuadrado**; guardá, cargá y eliminá tus propios presets. En modo normal, arrastrar desde cualquier zona no interactiva mueve la isla, anterior/play-pausa/siguiente controlan la reproducción, la letra sigue la línea sincronizada (o el texto plano) y el **click-through** opcional deja pasar los clics a la app de atrás (se desactiva automáticamente al editar). La posición y el tamaño del lienzo se recuerdan entre reinicios y se recuperan si quedan fuera de pantalla. No está garantizado sobre apps en pantalla completa exclusiva ni avisos de UAC/escritorio seguro (no compite con ellos); minimizar la ventana principal mantiene la isla visible, mientras que cerrarla termina la app y cierra la isla.
 - **Persistencia y cierre:** se guardan prefs, sesión, cola y posición, índice de descargas y tamaño de ventana; al cerrar se detiene mpv y los workers y se vuelcan los cambios pendientes en forma acotada, sin dejar un proceso `mpv` huérfano (`mpv.exe` en Windows).
 
 ### Atajos de teclado
