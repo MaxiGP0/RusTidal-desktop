@@ -11063,6 +11063,8 @@ impl eframe::App for App {
             ui.ctx().request_repaint_after(delay);
         }
         ui::show(ui, self);
+        let ctx = ui.ctx().clone();
+        crate::ui::island::show_window(&ctx, self);
         // Automatic update close is emitted only after UI actions (such as
         // disabling automatic updates in Settings) have been processed.
         self.flush_pending_auto_close(ui.ctx());
@@ -11077,6 +11079,13 @@ impl eframe::App for App {
             ui.ctx()
                 .request_repaint_after(remaining.max(Duration::from_millis(1)));
         }
+    }
+
+    /// Transparent clear color so the island child viewport has alpha 0.
+    /// The main window stays visually opaque because `ui::shell` paints
+    /// opaque `CentralPanel` and side-panel fills over the whole root rect.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
     }
 
     /// eframe calls `on_exit` once when the event loop shuts down (window

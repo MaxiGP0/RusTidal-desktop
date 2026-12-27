@@ -62,8 +62,6 @@ fn horizontal_align(align: TextAlign) -> Align {
 /// artist, album, time, quality badge, lyrics and playback controls).
 ///
 /// Does not create or manage viewports; callers provide a transparent surface.
-// Wired into the island viewport by Task 7.
-#[allow(dead_code)]
 pub(crate) fn show_ui(ui: &mut egui::Ui, app: &mut App) {
     let prefs = app.config.prefs.island.clone();
     let s = i18n::strings(app.lang);
@@ -612,6 +610,122 @@ pub struct IslandUiState {
     pub prefs_dirty_since: Option<Instant>,
     pub preset_name: String,
     pub preset_error: Option<PresetError>,
+}
+
+/// Stable viewport id for the floating island window.
+pub(crate) fn island_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("rustidal_island")
+}
+
+/// Builds the borderless, transparent, always-on-top, taskbar-hidden viewport
+/// configuration for the island overlay.
+pub(crate) fn viewport_builder(
+    prefs: &IslandPrefs,
+    editing: bool,
+    position: Option<Pos2>,
+) -> egui::ViewportBuilder {
+    let mut builder = egui::ViewportBuilder::default()
+        .with_title(crate::island::ISLAND_VIEWPORT_TITLE)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_taskbar(false)
+        .with_window_level(egui::WindowLevel::AlwaysOnTop)
+        .with_resizable(false)
+        .with_has_shadow(false)
+        .with_inner_size(egui::vec2(prefs.canvas[0], prefs.canvas[1]))
+        .with_mouse_passthrough(prefs.click_through && !editing);
+    if let Some(position) = position {
+        builder = builder.with_position(position);
+    }
+    builder
+}
+
+/// Computes the minimal `ViewportCommand` list needed to reconcile the native
+/// island window with `prefs` and `editing`, updating the cached values in
+/// `state` so unchanged frames emit no commands.
+pub(crate) fn sync_viewport_commands(
+    prefs: &IslandPrefs,
+    editing: bool,
+    state: &mut IslandUiState,
+) -> Vec<egui::ViewportCommand> {
+    let mut commands = Vec::new();
+    if !prefs.enabled {
+        state.last_inner_size = None;
+        state.last_mouse_passthrough = None;
+        if state.viewport_open {
+            commands.push(egui::ViewportCommand::Close);
+            state.viewport_open = false;
+        }
+        return commands;
+    }
+
+    let effective_editing = editing && prefs.enabled;
+    let inner_size = [prefs.canvas[0], prefs.canvas[1]];
+    if state.last_inner_size != Some(inner_size) {
+        commands.push(egui::ViewportCommand::InnerSize(egui::vec2(
+            inner_size[0],
+            inner_size[1],
+        )));
+        state.last_inner_size = Some(inner_size);
+    }
+
+    let mouse_passthrough = prefs.click_through && !effective_editing;
+    if state.last_mouse_passthrough != Some(mouse_passthrough) {
+        commands.push(egui::ViewportCommand::MousePassthrough(mouse_passthrough));
+        state.last_mouse_passthrough = Some(mouse_passthrough);
+    }
+
+    state.viewport_open = true;
+    commands
+}
+
+/// Shows the immediate-mode island viewport (or closes it when disabled).
+///
+/// Must be called from `App::ui` on the root viewport's context so child
+/// viewports stay parented to the main window and close with it.
+pub(crate) fn show_window(ctx: &egui::Context, app: &mut App) {
+    let prefs = app.config.prefs.island.clone();
+    let id = island_viewport_id();
+    if !prefs.enabled {
+        for cmd in sync_viewport_commands(&prefs, app.island_ui.editing, &mut app.island_ui) {
+            ctx.send_viewport_cmd_to(id, cmd);
+        }
+        return;
+    }
+
+    let editing = app.island_ui.editing && prefs.enabled;
+    #[cfg(target_os = "windows")]
+    let position = {
+        // Task 11 native shim positions the window on Windows.
+        None
+    };
+    #[cfg(not(target_os = "windows"))]
+    let position = {
+        if let Some([x, y]) = prefs.position {
+            let ppp = ctx.pixels_per_point();
+            let scale = if ppp.is_finite() && ppp > 0.0 {
+                ppp
+            } else {
+                1.0
+            };
+            Some(Pos2::new(x as f32 / scale, y as f32 / scale))
+        } else {
+            let monitor_size = ctx.input(|input| input.viewport().monitor_size);
+            monitor_size.map(|size| Pos2::new(((size.x - prefs.canvas[0]) * 0.5).max(0.0), 0.0))
+        }
+    };
+
+    let builder = viewport_builder(&prefs, editing, position);
+    ctx.show_viewport_immediate(id, builder, |ui, _class| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
+            .show(ui, |ui| show_ui(ui, app));
+    });
+
+    for cmd in sync_viewport_commands(&prefs, editing, &mut app.island_ui) {
+        ctx.send_viewport_cmd_to(id, cmd);
+    }
+    app.island_ui.viewport_open = true;
 }
 
 #[cfg(test)]
@@ -1396,5 +1510,136 @@ mod tests {
         run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
         assert!(drain_lyrics_requests(&mut cmd_rx).is_empty());
         assert!(matches!(app.lyrics, LyricsState::Empty));
+    }
+
+    #[test]
+    fn island_viewport_id_is_stable_hash() {
+        assert_eq!(
+            super::island_viewport_id(),
+            egui::ViewportId::from_hash_of("rustidal_island")
+        );
+        assert_ne!(super::island_viewport_id(), egui::ViewportId::ROOT);
+    }
+
+    #[test]
+    fn viewport_builder_is_borderless_transparent_topmost_and_hidden_from_taskbar() {
+        use egui::WindowLevel;
+
+        let mut prefs = crate::island::IslandPrefs::default();
+        prefs.canvas = [480.0, 96.0];
+        prefs.click_through = true;
+        let pos = Pos2::new(120.0, 40.0);
+
+        let builder = super::viewport_builder(&prefs, false, Some(pos));
+        assert_eq!(builder.decorations, Some(false));
+        assert_eq!(builder.transparent, Some(true));
+        assert_eq!(builder.taskbar, Some(false));
+        assert_eq!(builder.window_level, Some(WindowLevel::AlwaysOnTop));
+        assert_eq!(builder.resizable, Some(false));
+        assert_eq!(builder.has_shadow, Some(false));
+        assert_eq!(builder.inner_size, Some(egui::vec2(480.0, 96.0)));
+        assert_eq!(builder.mouse_passthrough, Some(true));
+        assert_eq!(builder.position, Some(pos));
+        assert_eq!(
+            builder.title.as_deref(),
+            Some(crate::island::ISLAND_VIEWPORT_TITLE)
+        );
+
+        // Editing forces mouse passthrough off even when click_through is on.
+        let editing_builder = super::viewport_builder(&prefs, true, None);
+        assert_eq!(editing_builder.mouse_passthrough, Some(false));
+        assert_eq!(editing_builder.position, None);
+
+        prefs.click_through = false;
+        let non_passthrough = super::viewport_builder(&prefs, false, None);
+        assert_eq!(non_passthrough.mouse_passthrough, Some(false));
+    }
+
+    #[test]
+    fn sync_viewport_commands_emit_size_and_passthrough_on_changes_and_never_duplicate() {
+        use egui::ViewportCommand as Cmd;
+
+        let mut prefs = crate::island::IslandPrefs::default();
+        prefs.enabled = true;
+        prefs.canvas = [400.0, 80.0];
+        prefs.click_through = true;
+        let mut state = super::IslandUiState::default();
+
+        // First enable: size then passthrough, in that order.
+        let cmds = super::sync_viewport_commands(&prefs, false, &mut state);
+        assert_eq!(
+            cmds,
+            vec![Cmd::InnerSize(egui::vec2(400.0, 80.0)), Cmd::MousePassthrough(true)]
+        );
+
+        // Unchanged next frame: no duplicate commands.
+        assert!(super::sync_viewport_commands(&prefs, false, &mut state).is_empty());
+
+        // Canvas change emits only InnerSize.
+        prefs.canvas = [520.0, 100.0];
+        assert_eq!(
+            super::sync_viewport_commands(&prefs, false, &mut state),
+            vec![Cmd::InnerSize(egui::vec2(520.0, 100.0))]
+        );
+        assert!(super::sync_viewport_commands(&prefs, false, &mut state).is_empty());
+
+        // click_through toggle emits only MousePassthrough.
+        prefs.click_through = false;
+        assert_eq!(
+            super::sync_viewport_commands(&prefs, false, &mut state),
+            vec![Cmd::MousePassthrough(false)]
+        );
+        prefs.click_through = true;
+        assert_eq!(
+            super::sync_viewport_commands(&prefs, false, &mut state),
+            vec![Cmd::MousePassthrough(true)]
+        );
+
+        // Entering editing with click_through=true turns passthrough off; leaving turns it back on.
+        assert_eq!(
+            super::sync_viewport_commands(&prefs, true, &mut state),
+            vec![Cmd::MousePassthrough(false)]
+        );
+        assert_eq!(
+            super::sync_viewport_commands(&prefs, false, &mut state),
+            vec![Cmd::MousePassthrough(true)]
+        );
+
+        // Disabling with an open viewport emits Close once and resets tracking.
+        prefs.enabled = false;
+        state.viewport_open = true;
+        assert_eq!(
+            super::sync_viewport_commands(&prefs, false, &mut state),
+            vec![Cmd::Close]
+        );
+        assert!(!state.viewport_open);
+        assert_eq!(state.last_inner_size, None);
+        assert_eq!(state.last_mouse_passthrough, None);
+        assert!(super::sync_viewport_commands(&prefs, false, &mut state).is_empty());
+    }
+
+    #[test]
+    fn editing_is_ignored_when_island_disabled() {
+        use egui::ViewportCommand as Cmd;
+
+        let mut prefs = crate::island::IslandPrefs::default();
+        prefs.enabled = false;
+        prefs.click_through = true;
+        let mut state = super::IslandUiState::default();
+
+        // Not open yet: enabling editing on a disabled island must not open it
+        // or emit any size/passthrough commands.
+        let cmds = super::sync_viewport_commands(&prefs, true, &mut state);
+        assert!(cmds.is_empty(), "expected no opening commands, got {cmds:?}");
+        assert!(!state.viewport_open);
+        assert_eq!(state.last_mouse_passthrough, None);
+
+        // Already open: disabling wins over editing and closes once.
+        state.viewport_open = true;
+        assert_eq!(
+            super::sync_viewport_commands(&prefs, true, &mut state),
+            vec![Cmd::Close]
+        );
+        assert!(!state.viewport_open);
     }
 }
