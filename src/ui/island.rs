@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Align2, Color32, Label, Layout, Pos2, RichText, Stroke};
 
-use crate::app::{App, PlaybackStatus};
+use crate::app::{App, LyricsState, PlaybackStatus};
 use crate::covers::CoverSize;
 use crate::i18n::{self, Strings};
 use crate::island::{
     BadgeElement, CoverElement, IslandElementKind, IslandPrefs, IslandRect, PresetError, TextAlign,
-    TextElement, TextWeight, TimeElement, format_time_value,
+    TextElement, TextWeight, TimeElement, control_button_rects, format_time_value,
+    lyric_display_lines, progress_fraction, seek_target,
 };
 use crate::queue::QueueTrack;
 use crate::ui::{theme, widgets};
@@ -57,8 +58,8 @@ fn horizontal_align(align: TextAlign) -> Align {
     }
 }
 
-/// Renders the static dynamic-island canvas (background, cover, title, artist,
-/// album, time and quality badge) plus the reserved Task 6 element hooks.
+/// Renders the dynamic-island canvas (background, cover, progress, title,
+/// artist, album, time, quality badge, lyrics and playback controls).
 ///
 /// Does not create or manage viewports; callers provide a transparent surface.
 // Wired into the island viewport by Task 7.
@@ -101,7 +102,7 @@ pub(crate) fn show_ui(ui: &mut egui::Ui, app: &mut App) {
         show_cover(ui, app, &prefs.elements.cover, track.as_ref());
     }
 
-    // 3. Progress (reserved for Task 6).
+    // 3. Progress.
     show_progress(ui, app, &prefs, track.as_ref());
 
     // 4. Static text fields: title, artist, album.
@@ -157,7 +158,7 @@ pub(crate) fn show_ui(ui: &mut egui::Ui, app: &mut App) {
     // 6. Quality badge.
     show_quality(ui, &elements.quality, track.as_ref(), editing, s);
 
-    // 7–8. Lyrics and playback controls (reserved for Task 6).
+    // 7–8. Lyrics and playback controls.
     show_lyrics(ui, app, &prefs, track.as_ref());
     show_controls(ui, app, &prefs);
 
@@ -318,24 +319,287 @@ fn show_quality(
     });
 }
 
-// Reserved hooks implemented in Task 6; called in the fixed paint order.
+/// Interactive element controls only respond outside edit mode and when the
+/// island does not pass clicks through to the window underneath.
+fn interactive(prefs: &IslandPrefs, editing: bool) -> bool {
+    !editing && !prefs.click_through
+}
+
 fn show_progress(
-    _ui: &mut egui::Ui,
-    _app: &mut App,
-    _prefs: &IslandPrefs,
+    ui: &mut egui::Ui,
+    app: &mut App,
+    prefs: &IslandPrefs,
     _track: Option<&QueueTrack>,
 ) {
+    let el = &prefs.elements.progress;
+    if !el.visible {
+        return;
+    }
+    let rect = egui_rect(el.rect);
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+
+    let duration = app.playback.duration;
+    let fraction = progress_fraction(app.current_position(), duration);
+    let radius = el.radius.clamp(0.0, rect.height() * 0.5);
+    ui.painter()
+        .rect_filled(rect, radius, color32(el.track_color));
+    if fraction > 0.0 {
+        let fill = egui::Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.left() + rect.width() * fraction, rect.bottom()),
+        );
+        ui.painter()
+            .rect_filled(fill, radius.min(fill.width() * 0.5), color32(el.fill_color));
+    }
+
+    if interactive(prefs, app.island_ui.editing) && el.seek_on_click {
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with("island_progress"),
+            egui::Sense::click_and_drag(),
+        );
+        if (response.clicked() || response.dragged())
+            && duration.is_finite()
+            && duration > 0.0
+            && let Some(pos) = response
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|i| i.pointer.interact_pos()))
+        {
+            let local = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            app.seek_to(seek_target(local, duration));
+        }
+    }
 }
 
-fn show_lyrics(
-    _ui: &mut egui::Ui,
-    _app: &mut App,
-    _prefs: &IslandPrefs,
-    _track: Option<&QueueTrack>,
+fn show_lyrics(ui: &mut egui::Ui, app: &mut App, prefs: &IslandPrefs, track: Option<&QueueTrack>) {
+    let el = &prefs.elements.lyrics;
+    let editing = app.island_ui.editing;
+
+    // Request before borrowing `app.lyrics` for rendering; the request moves
+    // the state to `Loading` (and `request_lyrics_for_current` also dedups by
+    // track id), so subsequent frames never re-send the same request.
+    if el.visible && track.is_some() && matches!(app.lyrics, LyricsState::Empty) {
+        app.request_lyrics_for_current();
+    }
+
+    let position = app.current_position();
+    let lines = if el.visible {
+        match &app.lyrics {
+            LyricsState::Loaded { lyrics, .. } => {
+                lyric_display_lines(lyrics, position, el.max_lines)
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    if el.visible && !lines.is_empty() {
+        with_element_rect(ui, el.rect, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.with_layout(Layout::top_down(horizontal_align(el.align)), |ui| {
+                for line in &lines {
+                    let font = if line.active {
+                        match el.weight_active {
+                            TextWeight::Semibold => theme::semibold(el.font_size),
+                            TextWeight::Regular => theme::regular(el.font_size),
+                        }
+                    } else {
+                        theme::regular(el.font_size)
+                    };
+                    let color = if line.active {
+                        color32(el.active_color)
+                    } else {
+                        color32(el.inactive_color)
+                    };
+                    ui.add(
+                        Label::new(RichText::new(&line.text).font(font).color(color))
+                            .halign(horizontal_align(el.align))
+                            .wrap()
+                            .selectable(false),
+                    );
+                }
+            });
+        });
+        return;
+    }
+
+    if editing {
+        let s = i18n::strings(app.lang);
+        with_element_rect(ui, el.rect, |ui| {
+            ui.with_layout(Layout::top_down(horizontal_align(el.align)), |ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(s.island_element_lyrics)
+                            .font(theme::regular(el.font_size))
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .halign(horizontal_align(el.align))
+                    .wrap()
+                    .selectable(false),
+                );
+            });
+        });
+    }
+}
+
+fn show_controls(ui: &mut egui::Ui, app: &mut App, prefs: &IslandPrefs) {
+    let el = &prefs.elements.controls;
+    if !el.visible {
+        return;
+    }
+    let s = i18n::strings(app.lang);
+    let can_interact = interactive(prefs, app.island_ui.editing);
+    let enabled = !(app.queue.is_empty() && app.playback.track.is_none());
+    let playing = app.playback.status == PlaybackStatus::Playing;
+    let tips = [
+        s.island_prev,
+        if playing {
+            s.island_pause
+        } else {
+            s.island_play
+        },
+        s.island_next,
+    ];
+    let buttons = control_button_rects(el.rect, el.spacing);
+    let mut clicked = [false; 3];
+
+    for (index, button) in buttons.into_iter().enumerate() {
+        let rect = egui_rect(button);
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            continue;
+        }
+        let mut hovered = false;
+        let mut pressed = false;
+        if can_interact {
+            let sense = if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            };
+            let response = ui.interact(rect, ui.scope_id().with(("island_control", index)), sense);
+            hovered = enabled && response.hovered();
+            pressed = enabled && response.is_pointer_button_down_on();
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if enabled && response.clicked() {
+                clicked[index] = true;
+            }
+            let _ = response.on_hover_text(tips[index]);
+        }
+
+        let mut bg = color32(el.button_bg);
+        if !enabled {
+            bg = bg.gamma_multiply(0.55);
+        } else if pressed {
+            bg = bg.gamma_multiply(2.0);
+        } else if hovered {
+            bg = bg.gamma_multiply(1.5);
+        }
+        let base_icon = if index == 1 {
+            color32(el.accent_color)
+        } else {
+            color32(el.icon_color)
+        };
+        let icon_color = if enabled {
+            base_icon
+        } else {
+            base_icon.gamma_multiply(0.5)
+        };
+        let radius = el
+            .button_radius
+            .clamp(0.0, rect.width().min(rect.height()) * 0.5);
+        ui.painter().rect_filled(rect, radius, bg);
+        paint_control_icon(ui, index, playing, rect, el.icon_size.max(4.0), icon_color);
+    }
+
+    if clicked[0] {
+        app.previous_manual();
+    }
+    if clicked[1] {
+        app.toggle_play_pause();
+    }
+    if clicked[2] {
+        app.next_manual();
+    }
+}
+
+/// Vector transport icons (previous/next = bar + triangle, play = triangle,
+/// pause = two bars) scaled to `icon_size`, matching the main player dock.
+fn paint_control_icon(
+    ui: &egui::Ui,
+    index: usize,
+    playing: bool,
+    rect: egui::Rect,
+    icon_size: f32,
+    color: Color32,
 ) {
+    let painter = ui.painter();
+    let c = rect.center();
+    let s = icon_size;
+    let bar_w = (s * 0.13).max(1.0);
+    let triangle = |points: [Pos2; 3]| {
+        painter.add(egui::Shape::convex_polygon(
+            points.to_vec(),
+            color,
+            Stroke::NONE,
+        ));
+    };
+    match index {
+        0 => {
+            painter.rect_filled(
+                egui::Rect::from_center_size(
+                    Pos2::new(c.x - s * 0.32, c.y),
+                    egui::vec2(bar_w, s * 0.72),
+                ),
+                1.0,
+                color,
+            );
+            triangle([
+                Pos2::new(c.x + s * 0.32, c.y - s * 0.36),
+                Pos2::new(c.x - s * 0.20, c.y),
+                Pos2::new(c.x + s * 0.32, c.y + s * 0.36),
+            ]);
+        }
+        1 if playing => {
+            for offset in [-s * 0.16, s * 0.16] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(
+                        Pos2::new(c.x + offset, c.y),
+                        egui::vec2(bar_w, s * 0.68),
+                    ),
+                    1.0,
+                    color,
+                );
+            }
+        }
+        1 => {
+            triangle([
+                Pos2::new(c.x - s * 0.24, c.y - s * 0.35),
+                Pos2::new(c.x + s * 0.34, c.y),
+                Pos2::new(c.x - s * 0.24, c.y + s * 0.35),
+            ]);
+        }
+        _ => {
+            triangle([
+                Pos2::new(c.x - s * 0.32, c.y - s * 0.36),
+                Pos2::new(c.x + s * 0.20, c.y),
+                Pos2::new(c.x - s * 0.32, c.y + s * 0.36),
+            ]);
+            painter.rect_filled(
+                egui::Rect::from_center_size(
+                    Pos2::new(c.x + s * 0.32, c.y),
+                    egui::vec2(bar_w, s * 0.72),
+                ),
+                1.0,
+                color,
+            );
+        }
+    }
 }
-
-fn show_controls(_ui: &mut egui::Ui, _app: &mut App, _prefs: &IslandPrefs) {}
 
 /// Runtime UI state of the dynamic island (not serialized).
 #[derive(Default)]
@@ -353,23 +617,30 @@ pub struct IslandUiState {
 #[cfg(test)]
 mod tests {
     use super::{IslandElementKind, show_ui};
-    use eframe::egui::{self, Color32, Pos2, Rect, Shape};
+    use eframe::egui::{self, Color32, Event, Modifiers, PointerButton, Pos2, Rect, Shape};
+    use tokio::sync::mpsc::UnboundedReceiver;
 
-    use crate::app::{App, LoginUiState};
+    use crate::api::ApiRequest;
+    use crate::api::worker::WorkerCmd;
+    use crate::app::{App, LoginUiState, LyricsState, PlaybackStatus};
     use crate::config::{APP_DIR, Config, ConfigWriter, Paths, RepeatMode};
     use crate::i18n::{Language, strings};
-    use crate::island::{IslandRect, IslandTemplate, TimeFormat, format_time_value};
+    use crate::island::{
+        IslandRect, IslandTemplate, TimeFormat, control_button_rects, format_time_value,
+    };
+    use crate::lyrics::{LyricLine, ParsedLyrics};
+    use crate::player::{PlaySource, PlayerCmd};
     use crate::queue::{Queue, QueueTrack};
 
-    fn test_app(dir: &tempfile::TempDir) -> App {
+    fn test_app_with_rx(dir: &tempfile::TempDir) -> (App, UnboundedReceiver<WorkerCmd>) {
         let paths = Paths::at(
             dir.path().join("roaming").join(APP_DIR),
             dir.path().join("local").join(APP_DIR),
         );
-        let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmds, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_event_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let writer = ConfigWriter::spawn(paths.clone());
-        App::new_for_tests(
+        let app = App::new_for_tests(
             paths,
             Config::default(),
             Language::En,
@@ -377,7 +648,12 @@ mod tests {
             api_rx,
             writer,
             LoginUiState::Idle,
-        )
+        );
+        (app, cmd_rx)
+    }
+
+    fn test_app(dir: &tempfile::TempDir) -> App {
+        test_app_with_rx(dir).0
     }
 
     fn seed_track(
@@ -695,5 +971,430 @@ mod tests {
                 .any(|t| t == s.island_placeholder_quality)
         );
         ghost_out.drop_without_applying_deltas();
+    }
+
+    fn run_island_frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        size: [f32; 2],
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(size[0], size[1]),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
+                .show(ui, |ui| show_ui(ui, app));
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn click_at(ctx: &egui::Context, app: &mut App, size: [f32; 2], pos: Pos2) {
+        let press = run_island_frame(
+            ctx,
+            app,
+            size,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::default(),
+                },
+            ],
+        );
+        press.drop_without_applying_deltas();
+        let release = run_island_frame(
+            ctx,
+            app,
+            size,
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::default(),
+            }],
+        );
+        release.drop_without_applying_deltas();
+    }
+
+    fn rect_center(rect: IslandRect) -> Pos2 {
+        super::egui_rect(rect).center()
+    }
+
+    fn drain_player_cmds(rx: &mut UnboundedReceiver<PlayerCmd>) -> Vec<PlayerCmd> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            out.push(cmd);
+        }
+        out
+    }
+
+    fn drain_lyrics_requests(rx: &mut UnboundedReceiver<WorkerCmd>) -> Vec<u64> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let WorkerCmd::Request {
+                req: ApiRequest::Lyrics { track_id },
+                ..
+            } = cmd
+            {
+                out.push(track_id);
+            }
+        }
+        out
+    }
+
+    fn text_color(output: &egui::FullOutput, needle: &str) -> Option<Color32> {
+        fn color_of(text: &egui::epaint::TextShape) -> Color32 {
+            if let Some(color) = text.override_text_color {
+                return color;
+            }
+            text.galley
+                .job
+                .sections
+                .iter()
+                .map(|section| section.format.color)
+                .find(|color| *color != Color32::PLACEHOLDER)
+                .unwrap_or(text.fallback_color)
+        }
+        fn walk(shape: &Shape, needle: &str, out: &mut Option<Color32>) {
+            match shape {
+                Shape::Text(text) => {
+                    if out.is_none() && text.galley.text() == needle {
+                        *out = Some(color_of(text));
+                    }
+                }
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = None;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, needle, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn island_progress_click_seeks_only_when_interactive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.config.prefs.island.enabled = true;
+        app.config.prefs.island.elements.progress.visible = true;
+        seed_track(&mut app, "Track", "Artist", "Album", 200, None);
+        app.playback.status = PlaybackStatus::Paused;
+        app.playback.current_source = Some(PlaySource::Local(std::path::PathBuf::from(
+            "seek-test.flac",
+        )));
+        let (mut player_rx, _player_tx) = app.install_test_player();
+        let size = app.config.prefs.island.canvas;
+        let center = rect_center(app.config.prefs.island.elements.progress.rect);
+        let ctx = egui::Context::default();
+        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
+
+        // Normal interactive mode: click at bar center seeks to half of 200 s.
+        click_at(&ctx, &mut app, size, center);
+        assert!(
+            (app.playback.position_base - 100.0).abs() <= 1.0,
+            "position_base after center click: {}",
+            app.playback.position_base
+        );
+        assert!((app.current_position() - 100.0).abs() <= 1.0);
+        let cmds = drain_player_cmds(&mut player_rx);
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Seek(v) if (*v - 100.0).abs() <= 1.0)),
+            "expected Seek command, got {cmds:?}"
+        );
+
+        // click_through disables seeking.
+        app.playback.position_base = 0.0;
+        app.playback.position_at = None;
+        app.config.prefs.island.click_through = true;
+        drain_player_cmds(&mut player_rx);
+        click_at(&ctx, &mut app, size, center);
+        assert_eq!(app.playback.position_base, 0.0);
+        assert!(
+            !drain_player_cmds(&mut player_rx)
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Seek(_)))
+        );
+
+        // Edit mode disables seeking even without click_through.
+        app.config.prefs.island.click_through = false;
+        app.island_ui.editing = true;
+        click_at(&ctx, &mut app, size, center);
+        assert_eq!(app.playback.position_base, 0.0);
+        assert!(
+            !drain_player_cmds(&mut player_rx)
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Seek(_)))
+        );
+
+        // seek_on_click = false also keeps the bar passive.
+        app.island_ui.editing = false;
+        app.config.prefs.island.elements.progress.seek_on_click = false;
+        click_at(&ctx, &mut app, size, center);
+        assert_eq!(app.playback.position_base, 0.0);
+    }
+
+    #[test]
+    fn island_progress_click_ignores_zero_or_unknown_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.config.prefs.island.elements.progress.visible = true;
+        seed_track(&mut app, "Track", "Artist", "Album", 200, None);
+        app.playback.status = PlaybackStatus::Paused;
+        app.playback.position_base = 25.0;
+        app.playback.position_at = None;
+        app.playback.current_source =
+            Some(PlaySource::Local(std::path::PathBuf::from("zero-dur.flac")));
+        let (mut player_rx, _player_tx) = app.install_test_player();
+        let size = app.config.prefs.island.canvas;
+        let center = rect_center(app.config.prefs.island.elements.progress.rect);
+        let ctx = egui::Context::default();
+        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
+
+        for duration in [0.0, f64::NAN] {
+            app.playback.duration = duration;
+            app.playback.position_base = 25.0;
+            click_at(&ctx, &mut app, size, center);
+            assert_eq!(
+                app.playback.position_base, 25.0,
+                "seek must not run for duration {duration}"
+            );
+            assert!(app.playback.resume_at.is_none());
+            assert!(
+                !drain_player_cmds(&mut player_rx)
+                    .iter()
+                    .any(|cmd| matches!(cmd, PlayerCmd::Seek(_)))
+            );
+        }
+    }
+
+    #[test]
+    fn island_controls_trigger_previous_toggle_and_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let tracks: Vec<QueueTrack> = (1..=3)
+            .map(|id| QueueTrack {
+                id: 100 + id,
+                title: format!("Track {id}"),
+                duration: 180,
+                ..QueueTrack::default()
+            })
+            .collect();
+        app.queue = Queue::new(false, RepeatMode::Off);
+        app.queue.play_now(&tracks, 1);
+        app.playback.track = app.queue.current().cloned();
+        app.playback.status = PlaybackStatus::Playing;
+        app.playback.duration = 180.0;
+        app.playback.position_base = 0.0;
+        app.playback.position_at = None;
+        app.playback.current_source =
+            Some(PlaySource::Local(std::path::PathBuf::from("controls.flac")));
+        let (mut player_rx, _player_tx) = app.install_test_player();
+
+        let size = app.config.prefs.island.canvas;
+        let controls = app.config.prefs.island.elements.controls.clone();
+        assert!(controls.visible);
+        let buttons = control_button_rects(controls.rect, controls.spacing);
+        let centers = [
+            rect_center(buttons[0]),
+            rect_center(buttons[1]),
+            rect_center(buttons[2]),
+        ];
+        let ctx = egui::Context::default();
+        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
+
+        // Play/pause click dispatches TogglePause on the active player.
+        click_at(&ctx, &mut app, size, centers[1]);
+        assert!(
+            drain_player_cmds(&mut player_rx)
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::TogglePause)),
+            "expected TogglePause after play button click"
+        );
+
+        // Next advances the queue cursor from index 1 to 2 (track id 103).
+        click_at(&ctx, &mut app, size, centers[2]);
+        assert_eq!(app.queue.current().map(|t| t.id), Some(103));
+
+        // Previous before 3 s moves back one entry (to index 1, track id 102).
+        app.playback.position_base = 0.0;
+        app.playback.position_at = None;
+        click_at(&ctx, &mut app, size, centers[0]);
+        assert_eq!(app.queue.current().map(|t| t.id), Some(102));
+
+        // click_through disables every transport button.
+        app.config.prefs.island.click_through = true;
+        drain_player_cmds(&mut player_rx);
+        for center in centers {
+            click_at(&ctx, &mut app, size, center);
+        }
+        assert_eq!(app.queue.current().map(|t| t.id), Some(102));
+        assert!(drain_player_cmds(&mut player_rx).is_empty());
+
+        // Edit mode disables every transport button too.
+        app.config.prefs.island.click_through = false;
+        app.island_ui.editing = true;
+        for center in centers {
+            click_at(&ctx, &mut app, size, center);
+        }
+        assert_eq!(app.queue.current().map(|t| t.id), Some(102));
+        assert!(drain_player_cmds(&mut player_rx).is_empty());
+
+        // Empty queue and no playback.track: buttons are disabled and inert.
+        app.island_ui.editing = false;
+        app.queue = Queue::new(false, RepeatMode::Off);
+        app.playback.track = None;
+        app.playback.status = PlaybackStatus::Stopped;
+        app.playback.position_base = 0.0;
+        for center in centers {
+            click_at(&ctx, &mut app, size, center);
+        }
+        assert!(app.queue.is_empty());
+        assert!(app.playback.track.is_none());
+        assert_eq!(app.playback.status, PlaybackStatus::Stopped);
+        assert!(drain_player_cmds(&mut player_rx).is_empty());
+    }
+
+    #[test]
+    fn island_lyrics_render_active_and_following_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.config
+            .prefs
+            .island
+            .apply_template(IslandTemplate::Vertical);
+        let track = seed_track(&mut app, "Song", "Artist", "Album", 180, None);
+        let el = &mut app.config.prefs.island.elements.lyrics;
+        el.visible = true;
+        el.max_lines = 2;
+        el.active_color = [220, 50, 70, 255];
+        el.inactive_color = [50, 190, 110, 255];
+        let expected_active = super::color32(el.active_color);
+        let expected_inactive = super::color32(el.inactive_color);
+        let lyrics_rect = el.rect;
+        let rect = super::egui_rect(lyrics_rect);
+        assert!(rect.bottom() <= app.config.prefs.island.canvas[1]);
+
+        app.lyrics = LyricsState::Loaded {
+            track_id: track.id,
+            lyrics: ParsedLyrics {
+                synced: vec![
+                    LyricLine {
+                        time_secs: Some(0.0),
+                        text: "Intro line".to_owned(),
+                    },
+                    LyricLine {
+                        time_secs: Some(5.0),
+                        text: "Active line".to_owned(),
+                    },
+                    LyricLine {
+                        time_secs: Some(10.0),
+                        text: "Next line".to_owned(),
+                    },
+                    LyricLine {
+                        time_secs: Some(15.0),
+                        text: "Later line".to_owned(),
+                    },
+                ],
+                plain: None,
+            },
+        };
+        app.playback.status = PlaybackStatus::Paused;
+        app.playback.position_base = 6.0;
+        app.playback.position_at = None;
+
+        let size = app.config.prefs.island.canvas;
+        let (texts, output) = render_island(&mut app, size);
+        assert!(
+            texts.iter().any(|t| t == "Active line"),
+            "active line missing: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Next line"),
+            "following line missing: {texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Intro line"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Later line"), "{texts:?}");
+        assert_eq!(text_color(&output, "Active line"), Some(expected_active));
+        assert_eq!(text_color(&output, "Next line"), Some(expected_inactive));
+        output.drop_without_applying_deltas();
+
+        // Without lyrics: no placeholder in normal mode, localized ghost in edit mode.
+        let s = strings(app.lang);
+        app.lyrics = LyricsState::NotFound { track_id: track.id };
+        let (normal_texts, normal_out) = render_island(&mut app, size);
+        assert!(
+            !normal_texts.iter().any(|t| t == s.island_element_lyrics),
+            "lyrics placeholder must not appear in normal mode: {normal_texts:?}"
+        );
+        normal_out.drop_without_applying_deltas();
+
+        app.island_ui.editing = true;
+        let (edit_texts, edit_out) = render_island(&mut app, size);
+        assert!(
+            edit_texts.iter().any(|t| t == s.island_element_lyrics),
+            "lyrics ghost missing in edit mode: {edit_texts:?}"
+        );
+        edit_out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn island_lyrics_plain_fallback_and_no_lyrics_request_when_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_rx(&dir);
+        app.config
+            .prefs
+            .island
+            .apply_template(IslandTemplate::Vertical);
+        let track = seed_track(&mut app, "Song", "Artist", "Album", 180, None);
+        assert!(cmd_rx.try_recv().is_err(), "seeding must not hit the API");
+
+        // Plain-only lyrics render the first max_lines non-empty lines.
+        app.lyrics = LyricsState::Loaded {
+            track_id: track.id,
+            lyrics: ParsedLyrics {
+                synced: Vec::new(),
+                plain: Some("Plain one\n\nPlain two\nPlain three".to_owned()),
+            },
+        };
+        app.config.prefs.island.elements.lyrics.max_lines = 2;
+        let size = app.config.prefs.island.canvas;
+        let (texts, output) = render_island(&mut app, size);
+        assert!(texts.iter().any(|t| t == "Plain one"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Plain two"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Plain three"), "{texts:?}");
+        output.drop_without_applying_deltas();
+
+        // Empty lyrics + current track + visible lyrics element: one Lyrics request,
+        // and no duplicate request on the following frame.
+        let ctx = egui::Context::default();
+        app.lyrics = LyricsState::Empty;
+        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
+        assert_eq!(drain_lyrics_requests(&mut cmd_rx), vec![track.id]);
+        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
+        assert!(drain_lyrics_requests(&mut cmd_rx).is_empty());
+
+        // Hidden lyrics element with Empty state must not request lyrics.
+        app.lyrics = LyricsState::Empty;
+        app.config.prefs.island.elements.lyrics.visible = false;
+        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
+        assert!(drain_lyrics_requests(&mut cmd_rx).is_empty());
+        assert!(matches!(app.lyrics, LyricsState::Empty));
     }
 }
