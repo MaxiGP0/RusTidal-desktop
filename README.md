@@ -52,7 +52,7 @@ cargo build --release
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 # 5) Optional: build the per-user installer from dist\tidal-desktop (requires Inno Setup 6.3+).
-powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 0.4.3
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 0.5.0
 ```
 
 `scripts\build-installer.ps1 -Version X.Y.Z` needs the 12-file `dist\tidal-desktop` from step 4 and Inno Setup 6.3+; it writes `dist\RusTidal-Setup-X.Y.Z.exe`.
@@ -91,10 +91,10 @@ target/release/tidal-desktop
 GitHub Releases also publish `RusTidal-<version>-linux-x86_64.tar.gz` with a `.sha256` checksum (built on `ubuntu-latest`). The archive contains `tidal-desktop`, `README.md`, `README.es.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` and a `THIRD_PARTY_LICENSES.txt` generated for `x86_64-unknown-linux-gnu` at packaging time. `mpv` 0.41+ is **not** bundled on Linux: install it with your package manager (see Requirements above), then extract and run:
 
 ```bash
-# Use the version you downloaded (0.4.3 for this release):
-sha256sum -c RusTidal-0.4.3-linux-x86_64.tar.gz.sha256
-tar -xzf RusTidal-0.4.3-linux-x86_64.tar.gz
-./RusTidal-0.4.3-linux-x86_64/tidal-desktop
+# Use the version you downloaded (0.5.0 for this release):
+sha256sum -c RusTidal-0.5.0-linux-x86_64.tar.gz.sha256
+tar -xzf RusTidal-0.5.0-linux-x86_64.tar.gz
+./RusTidal-0.5.0-linux-x86_64/tidal-desktop
 ```
 
 Linux builds check the signed update manifest but do not self-install: when a newer version is available they offer **Open releases page**.
@@ -167,9 +167,10 @@ The app **never asks for your TIDAL password**: it is only entered in the browse
 - **Queue and lyrics (right panel):** **Queue** and **Lyrics** tabs. The queue shows "Now playing" and "Up next", with move up/down, remove, clear upcoming and click to jump. Synced lyrics (LRC) highlight the active line and allow clicking to seek to that position; if there are only plain lyrics, they are shown selectable.
 - **Now Playing bar:** shows the current cover, with a clickable title that opens the **Song** view (artists, album, duration, quality, release date and track/disc number, plus play, queue, download, favorite, add-to-playlist, radio and copy-link actions); the artist opens its page and the album opens the album. Includes play/pause, previous/next, shuffle, repeat (off / queue / track), volume with mute, progress bar with seek and quality badge (`FLAC 16-bit · 44.1 kHz` or `AAC 320`). *Gapless* is always on.
 - **Downloads:** download tracks, albums and playlists from the menus; states (queued, resolving, downloading, tagging, failed, cancelled), progress and cancellation; filter by title, artist or album; **In progress** and **Downloaded** sections; play, delete with confirmation, open or change the folder. See [Offline downloads and playback](#offline-downloads-and-playback).
-- **Settings:** account (ID, country, sign out with confirmation), playback (preferred quality and gapless status: always on, not configurable), downloads (folder and concurrency 1–4), appearance (language, dark theme and adaptive artwork background toggle that subtly tints the central background, detail headers and Now Playing bar from the cover palette, with a static fallback), storage (cover cache size and clearing it), updates (automatic startup checks toggle, manual check, status/progress, install or releases-page actions) and about (version, license, attribution and notices).
+- **Settings:** account (ID, country, sign out with confirmation), playback (preferred quality and gapless status: always on, not configurable), downloads (folder and concurrency 1–4), appearance (language, dark theme and adaptive artwork background toggle that subtly tints the central background, detail headers and Now Playing bar from the cover palette, with a static fallback), storage (cover cache size and clearing it), updates (automatic startup checks toggle, manual check, status/progress, install or releases-page actions), dynamic island (show toggle, edit mode, templates/presets, click-through) and about (version, license, attribution and notices).
 - **Updates (Windows installed build):** verifies the signed release manifest and installer SHA-256, downloads at startup when automatic checks are enabled and installs silently on restart; manual checks offer **Restart and install**; portable and non-Windows builds offer the releases page. See [Windows installer and releases](#windows-installer-and-releases).
 - **OS integration (media controls):** Windows SMTC media controls ("Now playing" overlay with title, artist, album and cover art from local cache) and media keys (play/pause, next, previous, stop), running on a dedicated thread with its own hidden window and Win32 message loop so headphone buttons also work while the window is in the background; Linux MPRIS over the session D-Bus (pure-Rust `zbus` via souvlaki's `use_zbus` feature); macOS media controls via souvlaki's platform backend; 10 s seek forward/backward when the system sends a *seek*.
+- **Dynamic Island:** optional floating overlay (`Settings → Dynamic Island`, disabled by default) that stays on top of other windows — including borderless windowed games — on a borderless transparent canvas. Fully freeform editing: drag and resize each element (cover, title, artist, album, time, progress bar with click-to-seek, controls, lyrics and quality), adjust colors, border, corner radius, opacity, font size/weight/alignment and time formats, or start from the built-in **Horizontal**, **Vertical** and **Square** templates; save, load and delete your own presets. In normal mode, dragging anywhere non-interactive moves the island, previous/play-pause/next control playback, lyrics follow the synced line (or plain text), and optional **click-through** lets clicks reach the app behind it (automatically disabled while editing). Position and canvas size are remembered across restarts and recovered if they end up off-screen. Not guaranteed over exclusive-fullscreen apps or UAC/secure-desktop prompts (it does not compete with them); minimizing the main window keeps the island visible, while closing the app exits and closes the island.
 - **Persistence and shutdown:** preferences, session, queue and position, download index and window size are saved; on shutdown mpv and the workers are stopped and pending changes are flushed in a bounded way, without leaving an orphan `mpv` process (`mpv.exe` on Windows).
 
 ### Keyboard shortcuts

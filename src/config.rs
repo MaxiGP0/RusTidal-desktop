@@ -60,6 +60,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::LanguagePref;
+use crate::island::IslandPrefs;
 
 pub const APP_DIR: &str = "tidal-desktop";
 
@@ -219,6 +220,8 @@ pub struct Prefs {
     /// Tint the background, headers and now-playing dock with the current
     /// artwork's palette (default true).
     pub adaptive_art_background: bool,
+    /// Floating dynamic island overlay preferences (disabled by default).
+    pub island: IslandPrefs,
 }
 
 impl Prefs {
@@ -246,6 +249,7 @@ impl Default for Prefs {
             sorts: SortsPrefs::default(),
             auto_update: true,
             adaptive_art_background: true,
+            island: IslandPrefs::default(),
         }
     }
 }
@@ -440,6 +444,7 @@ pub fn load_config(paths: &Paths) -> Config {
             );
         }
     }
+    config.prefs.island.sanitize();
     config
 }
 
@@ -1144,6 +1149,7 @@ mod tests {
                 window_size: Some([1024.0, 680.0]),
                 auto_update: false,
                 adaptive_art_background: false,
+                island: IslandPrefs::default(),
                 sorts: SortsPrefs {
                     tracks: SortKey::Date,
                     albums: SortKey::Artist,
@@ -1892,5 +1898,45 @@ mod tests {
         set_updates_opt_out_marker(&paths, false).unwrap();
         assert!(!updates_disabled_by_marker(&paths));
         assert!(load_config(&paths).prefs.auto_update);
+    }
+
+    #[test]
+    fn legacy_config_without_island_loads_default_island() {
+        use crate::island::{ISLAND_MAX_CANVAS, ISLAND_MIN_CANVAS, IslandRect};
+
+        let legacy: Config =
+            serde_json::from_str(r#"{"prefs":{"volume":42},"country_code":"AR"}"#).unwrap();
+        assert_eq!(legacy.prefs.island, Prefs::default().island);
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            r#"{"prefs":{"volume":42,"language":"es"},"country_code":"AR"}"#,
+        )
+        .unwrap();
+        let loaded = load_config(&paths);
+        assert_eq!(loaded.prefs.island, Prefs::default().island);
+        assert_eq!(loaded.prefs.volume, 42);
+
+        // Values stored outside the supported ranges are sanitized on load.
+        let mut dirty = Config::default();
+        dirty.prefs.island.enabled = true;
+        dirty.prefs.island.canvas = [1.0, 99999.0];
+        dirty.prefs.island.elements.title.font_size = 999.0;
+        dirty.prefs.island.elements.title.rect = IslandRect::new(9000.0, 9000.0, 100.0, 40.0);
+        dirty.prefs.island.elements.lyrics.max_lines = 99;
+        std::fs::write(paths.config_file(), serde_json::to_vec(&dirty).unwrap()).unwrap();
+
+        let loaded = load_config(&paths);
+        let island = loaded.prefs.island;
+        assert!(island.enabled);
+        assert_eq!(island.canvas, [ISLAND_MIN_CANVAS[0], ISLAND_MAX_CANVAS[1]]);
+        assert_eq!(island.elements.title.font_size, 72.0);
+        assert_eq!(island.elements.lyrics.max_lines, 3);
+        let rect = island.elements.title.rect;
+        assert!(rect.x >= 0.0 && rect.x + rect.w <= island.canvas[0]);
+        assert!(rect.y >= 0.0 && rect.y + rect.h <= island.canvas[1]);
     }
 }

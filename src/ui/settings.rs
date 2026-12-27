@@ -12,7 +12,7 @@ use crate::config::QualityPref;
 use crate::i18n::{self, LanguagePref, Strings};
 use crate::ui::controls::{self, ButtonVariant};
 use crate::ui::downloads::format_bytes;
-use crate::ui::{theme, widgets};
+use crate::ui::{island_settings, theme, widgets};
 
 /// Localized label of a preferred-quality option.
 pub fn quality_label(pref: QualityPref, s: &Strings) -> &'static str {
@@ -51,13 +51,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             playback_section(ui, app, s);
             downloads_section(ui, app, s);
             appearance_section(ui, app, s);
+            island_settings::show_section(ui, app, s);
             storage_section(ui, app, s);
             updates_section(ui, app, s);
             about_section(ui, s);
         });
 }
 
-fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     let width = ui.available_width();
     widgets::card_frame()
         .inner_margin(Margin::same(18))
@@ -624,7 +625,7 @@ mod tests {
         app.open_view(View::Settings);
         let en = strings(Language::En);
         let ctx = egui::Context::default();
-        let output = render(&ctx, &mut app, 1280.0, 1900.0);
+        let output = render(&ctx, &mut app, 1280.0, 2600.0);
         let texts = rendered_texts(&output);
         for expected in [
             "Settings",
@@ -657,6 +658,8 @@ mod tests {
             "English",
             "Theme",
             "Dark",
+            "Dynamic Island",
+            en.island_enabled,
             "Storage",
             "Cover cache: 2.0 KB",
             "Clear cache",
@@ -691,7 +694,7 @@ mod tests {
         let dir2 = tempfile::tempdir().unwrap();
         let (mut app2, _cmds2, _tx2) = test_app(&dir2, false, Language::En);
         let ctx2 = egui::Context::default();
-        let output = render(&ctx2, &mut app2, 1280.0, 1700.0);
+        let output = render(&ctx2, &mut app2, 1280.0, 2300.0);
         let texts = rendered_texts(&output);
         for expected in [
             "Settings",
@@ -700,6 +703,7 @@ mod tests {
             "Playback",
             "Downloads",
             "Appearance",
+            "Dynamic Island",
             "Storage",
             "Updates",
             "About",
@@ -715,6 +719,20 @@ mod tests {
                 "signed-out settings must not render {absent:?}: {texts:?}"
             );
         }
+
+        // Spanish locale renders the section title «Isla dinámica».
+        let dir3 = tempfile::tempdir().unwrap();
+        let (mut app3, _cmds3, _tx3) = test_app(&dir3, false, Language::Es);
+        let ctx3 = egui::Context::default();
+        let output = render(&ctx3, &mut app3, 1280.0, 2600.0);
+        let texts = rendered_texts(&output);
+        for expected in ["Isla dinámica", "Mostrar isla", "Editar isla"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in Spanish settings: {texts:?}"
+            );
+        }
+        output.drop_without_applying_deltas();
     }
 
     #[test]
@@ -726,7 +744,7 @@ mod tests {
         assert_eq!(app.lang, Language::En);
         let ctx = egui::Context::default();
 
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, "Spanish");
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, "Spanish");
         assert_eq!(app.lang, Language::Es);
         assert_eq!(app.config.prefs.language, LanguagePref::Es);
         let texts = rendered_texts(&output);
@@ -784,7 +802,7 @@ mod tests {
         app.back();
         assert_eq!(app.view, View::Settings);
         app.settings.cover_cache_bytes = 1536;
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, "Inglés");
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, "Inglés");
         assert_eq!(app.lang, Language::En);
         assert_eq!(app.config.prefs.language, LanguagePref::En);
         let texts = rendered_texts(&output);
@@ -816,7 +834,7 @@ mod tests {
         let (mut dl_cmds, _dl_events) = install_fake_download_worker(&mut app);
         let ctx = egui::Context::default();
 
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, "High efficiency (AAC 320)");
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, "High efficiency (AAC 320)");
         output.drop_without_applying_deltas();
         assert_eq!(app.config.prefs.quality_pref, QualityPref::High);
         app.flush_config().unwrap();
@@ -824,7 +842,7 @@ mod tests {
         assert_eq!(disk.prefs.quality_pref, QualityPref::High);
         assert_eq!(disk.access_token.as_deref(), Some("old-access"));
 
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, "Lossless preferred (FLAC)");
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, "Lossless preferred (FLAC)");
         output.drop_without_applying_deltas();
         assert_eq!(
             app.config.prefs.quality_pref,
@@ -832,7 +850,7 @@ mod tests {
         );
 
         // Concurrency stepper buttons 1..=4 call set_concurrency (clamped).
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, "4");
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, "4");
         output.drop_without_applying_deltas();
         assert_eq!(app.config.prefs.concurrent_downloads, 4);
         assert!(matches!(
@@ -840,7 +858,7 @@ mod tests {
             Ok(DownloadCmd::SetConcurrency(4))
         ));
 
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, "1");
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, "1");
         output.drop_without_applying_deltas();
         assert_eq!(app.config.prefs.concurrent_downloads, 1);
         assert!(matches!(
@@ -867,12 +885,12 @@ mod tests {
         app.open_view(View::Settings);
         let ctx = egui::Context::default();
 
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         let texts = rendered_texts(&output);
         assert!(texts.iter().any(|text| text == "Cover cache: 2.0 KB"));
         let clear_pos = text_positions(&output, "Clear cache")[0];
         output.drop_without_applying_deltas();
-        click_at(&ctx, &mut app, clear_pos, 1280.0, 1700.0);
+        click_at(&ctx, &mut app, clear_pos, 1280.0, 2300.0);
         assert_eq!(app.covers.cache_size_bytes(), 0);
         assert_eq!(app.settings.cover_cache_bytes, 0);
         assert_eq!(
@@ -882,7 +900,7 @@ mod tests {
                 strings(Language::En).cache_cleared
             ))
         );
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         assert!(
             rendered_texts(&output)
                 .iter()
@@ -891,7 +909,7 @@ mod tests {
         output.drop_without_applying_deltas();
 
         // Sign out asks for confirmation first; Cancel keeps the session.
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, "Sign out");
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, "Sign out");
         assert!(app.settings.confirm_sign_out);
         assert!(app.signed_in());
         let texts = rendered_texts(&output);
@@ -906,7 +924,7 @@ mod tests {
             );
         }
         output.drop_without_applying_deltas();
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, "Cancel");
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, "Cancel");
         assert!(!app.settings.confirm_sign_out);
         assert!(app.signed_in());
         assert!(
@@ -917,11 +935,11 @@ mod tests {
         output.drop_without_applying_deltas();
 
         // Confirm signs out, keeps downloads, and returns to Home (Login shell).
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, "Sign out");
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, "Sign out");
         assert!(app.settings.confirm_sign_out);
         let yes_pos = text_positions(&output, "Yes, sign out")[0];
         output.drop_without_applying_deltas();
-        click_at(&ctx, &mut app, yes_pos, 1280.0, 1700.0);
+        click_at(&ctx, &mut app, yes_pos, 1280.0, 2300.0);
         assert!(!app.settings.confirm_sign_out);
         assert!(!app.signed_in());
         assert!(app.config.access_token.is_none());
@@ -953,7 +971,7 @@ mod tests {
         let cover = owned_cover(&covers_dir, "cached-cover");
         std::fs::write(&cover, vec![1u8; 2048]).unwrap();
         // Rendering only reads the cached value; it must not re-walk the disk.
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         let texts = rendered_texts(&output);
         assert!(
             texts.iter().any(|text| text == "Cover cache: 0 B"),
@@ -965,7 +983,7 @@ mod tests {
         // Re-entering Settings computes the new size once.
         app.open_view(View::Settings);
         assert_eq!(app.settings.cover_cache_bytes, 2048);
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         assert!(
             rendered_texts(&output)
                 .iter()
@@ -978,7 +996,7 @@ mod tests {
         std::fs::remove_file(&cover).unwrap();
         assert_eq!(app.covers.cache_size_bytes(), 0);
         for _ in 0..3 {
-            let output = render(&ctx, &mut app, 1280.0, 1700.0);
+            let output = render(&ctx, &mut app, 1280.0, 2300.0);
             let texts = rendered_texts(&output);
             assert!(
                 texts.iter().any(|text| text == "Cover cache: 2.0 KB"),
@@ -990,7 +1008,7 @@ mod tests {
 
         // Sentinel: display is driven purely by the cached state.
         app.settings.cover_cache_bytes = 4096;
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         assert!(
             rendered_texts(&output)
                 .iter()
@@ -1003,17 +1021,17 @@ mod tests {
         app.open_view(View::Downloads);
         app.open_view(View::Settings);
         assert_eq!(app.settings.cover_cache_bytes, 3072);
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         let texts = rendered_texts(&output);
         assert!(texts.iter().any(|text| text == "Cover cache: 3.0 KB"));
         let clear_pos = text_positions(&output, "Clear cache")[0];
         output.drop_without_applying_deltas();
 
         // Clearing updates the cached size to the actual (0) value in the UI.
-        click_at(&ctx, &mut app, clear_pos, 1280.0, 1700.0);
+        click_at(&ctx, &mut app, clear_pos, 1280.0, 2300.0);
         assert_eq!(app.settings.cover_cache_bytes, 0);
         assert_eq!(app.covers.cache_size_bytes(), 0);
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         assert!(
             rendered_texts(&output)
                 .iter()
@@ -1065,7 +1083,7 @@ mod tests {
         let ctx = egui::Context::default();
         let en = strings(Language::En);
 
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         let texts = rendered_texts(&output);
         for expected in [
             "Updates",
@@ -1083,21 +1101,21 @@ mod tests {
         assert!(app.config.prefs.auto_update);
 
         // Toggle off through the checkbox and persist.
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, en.settings_auto_update);
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, en.settings_auto_update);
         assert!(!app.config.prefs.auto_update);
         app.flush_config().unwrap();
         assert!(!config::load_config(&app.paths).prefs.auto_update);
         output.drop_without_applying_deltas();
 
         // Toggle back on.
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, en.settings_auto_update);
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, en.settings_auto_update);
         assert!(app.config.prefs.auto_update);
         app.flush_config().unwrap();
         assert!(config::load_config(&app.paths).prefs.auto_update);
         output.drop_without_applying_deltas();
 
         // Manual Check sends a non-auto command and disables the button.
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, en.updater_check);
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, en.updater_check);
         assert!(app.updater.manual_check_pending);
         assert_eq!(app.updater.status, UpdaterStatus::Checking);
         assert!(matches!(
@@ -1112,7 +1130,7 @@ mod tests {
         output.drop_without_applying_deltas();
 
         // The disabled Check button ignores clicks while a check is in flight.
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, en.updater_check);
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, en.updater_check);
         output.drop_without_applying_deltas();
         assert!(up_cmds.try_recv().is_err());
 
@@ -1125,7 +1143,7 @@ mod tests {
             app.toasts.items.last().map(|t| t.text.as_str()),
             Some(en.updater_status_up_to_date)
         );
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         assert!(
             rendered_texts(&output)
                 .iter()
@@ -1151,7 +1169,7 @@ mod tests {
             })
             .unwrap();
         app.poll_updater_events(&ctx);
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         let texts = rendered_texts(&output);
         for expected in [
             "Update 0.2.0 available.",
@@ -1177,7 +1195,7 @@ mod tests {
             })
             .unwrap();
         app.poll_updater_events(&ctx);
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         assert!(
             rendered_texts(&output)
                 .iter()
@@ -1185,7 +1203,7 @@ mod tests {
         );
         output.drop_without_applying_deltas();
         assert!(app.updater.is_busy());
-        let output = click_text(&ctx, &mut app, 1280.0, 1700.0, en.updater_check);
+        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, en.updater_check);
         output.drop_without_applying_deltas();
         assert!(!app.updater.manual_check_pending);
         assert_eq!(
@@ -1213,7 +1231,7 @@ mod tests {
             app.toasts.items.last().map(|t| t.text.as_str()),
             Some("Update 0.2.0 ready to install.")
         );
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         let texts = rendered_texts(&output);
         for expected in ["Update 0.2.0 ready to install.", "Restart and install"] {
             assert!(
@@ -1223,7 +1241,7 @@ mod tests {
         }
         let restart_pos = text_positions(&output, "Restart and install")[0];
         output.drop_without_applying_deltas();
-        click_at(&ctx, &mut app, restart_pos, 1280.0, 1700.0);
+        click_at(&ctx, &mut app, restart_pos, 1280.0, 2300.0);
         assert!(app.updater.launch_on_exit);
         assert_eq!(app.updater.take_installer_for_exit(), Some(installer));
         assert_eq!(app.updater.take_installer_for_exit(), None);
@@ -1238,7 +1256,7 @@ mod tests {
         let es = strings(Language::Es);
         let installer = dir.path().join("updates").join("RusTidal-Setup-0.3.0.exe");
 
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         let texts = rendered_texts(&output);
         for expected in [
             "Actualizaciones",
@@ -1270,7 +1288,7 @@ mod tests {
         assert!(app.updater.auto_close_issued);
         assert!(app.updater.launch_on_exit);
         assert!(app.updater.pending_auto_close);
-        let output = ctx.run_ui(screen_input(1280.0, 1700.0), |ui| {
+        let output = ctx.run_ui(screen_input(1280.0, 2300.0), |ui| {
             crate::ui::show(ui, &mut app);
             app.flush_pending_auto_close(ui.ctx());
         });
@@ -1323,7 +1341,7 @@ mod tests {
             app2.toasts.items.last().map(|t| t.text.as_str()),
             Some(es.updater_error_signature)
         );
-        let output = render(&ctx2, &mut app2, 1280.0, 1700.0);
+        let output = render(&ctx2, &mut app2, 1280.0, 2300.0);
         assert!(
             rendered_texts(&output)
                 .iter()
@@ -1340,7 +1358,7 @@ mod tests {
         let ctx = egui::Context::default();
         let en = strings(Language::En);
 
-        let output = render(&ctx, &mut app, 1280.0, 1700.0);
+        let output = render(&ctx, &mut app, 1280.0, 2300.0);
         let texts = rendered_texts(&output);
         for expected in [
             en.settings_adaptive_background,
@@ -1358,7 +1376,7 @@ mod tests {
             &ctx,
             &mut app,
             1280.0,
-            1700.0,
+            2300.0,
             en.settings_adaptive_background,
         );
         output.drop_without_applying_deltas();
@@ -1374,7 +1392,7 @@ mod tests {
             &ctx,
             &mut app,
             1280.0,
-            1700.0,
+            2300.0,
             en.settings_adaptive_background,
         );
         output.drop_without_applying_deltas();
