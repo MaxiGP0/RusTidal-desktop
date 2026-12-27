@@ -5,8 +5,6 @@
 //! areas and mouse capture). Other platforms get no-op stubs so callers stay
 //! platform-agnostic.
 
-#![allow(dead_code)] // Consumed by the island viewport UI in Task 11.
-
 /// `WS_EX_NOACTIVATE` (numeric so the pure helper stays cross-platform).
 pub(crate) const WS_EX_NOACTIVATE_BITS: u32 = 0x0800_0000;
 /// `WS_EX_TOOLWINDOW`.
@@ -269,7 +267,6 @@ mod imp {
     }
 }
 
-#[allow(unused_imports)] // Re-exported for the island UI in Task 11.
 pub(crate) use imp::*;
 
 #[cfg(test)]

@@ -14,9 +14,13 @@ use crate::covers::CoverSize;
 use crate::i18n::{self, Strings};
 use crate::island::{
     BadgeElement, CoverElement, IslandElementKind, IslandPrefs, IslandRect, PresetError,
-    ResizeCorner, TextAlign, TextElement, TextWeight, TimeElement, control_button_rects,
-    corner_handles, format_time_value, lyric_display_lines, progress_fraction, seek_target,
+    ResizeCorner, TextAlign, TextElement, TextWeight, TimeElement, clamp_canvas_size,
+    control_button_rects, corner_handles, default_window_position, dragged_window_position,
+    format_time_value, lyric_display_lines, progress_fraction, recover_window_position,
+    seek_target,
 };
+#[cfg(target_os = "windows")]
+use crate::island_native;
 use crate::queue::QueueTrack;
 use crate::ui::island_settings::element_label;
 use crate::ui::{theme, widgets};
@@ -164,9 +168,15 @@ pub(crate) fn show_ui(ui: &mut egui::Ui, app: &mut App) {
     // 9. Freeform live edit overlay (outlines, ghosts, selection, handles).
     if editing {
         show_edit_overlay(ui, app, s);
-    } else if app.island_ui.drag.is_some() {
+    } else {
         app.island_ui.drag = None;
+        if app.island_ui.canvas_resize.take().is_some() {
+            end_canvas_resize_capture();
+        }
     }
+
+    // 10. Whole-window dragging from non-interactive areas.
+    update_window_drag(ui, app, &prefs, editing);
 
     // Live position updates while playing and any time-driven element is visible.
     let playing = app.playback.status == PlaybackStatus::Playing;
@@ -611,8 +621,8 @@ fn paint_control_icon(
 /// corner-resize drags, dashed canvas/ghost outlines and resize handles.
 ///
 /// Playback controls and progress seeking already gate on `interactive(prefs,
-/// editing)` and stay passive here. Background presses only clear selection;
-/// native window dragging is added separately (Task 11).
+/// editing)` and stay passive here. Background presses clear selection and may
+/// start a whole-window drag; the bottom-right canvas handle resizes the canvas.
 fn show_edit_overlay(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
     let (pressed, released, down, pointer) = ui.input(|i| {
         (
@@ -623,7 +633,9 @@ fn show_edit_overlay(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
         )
     });
 
-    // Start a new move/resize drag (or clear selection) on primary press.
+    let canvas_handle_rect = canvas_resize_handle_rect(app.config.prefs.island.canvas);
+
+    // Start a new canvas/element resize or move drag (or clear selection) on press.
     if pressed && let Some(pos) = pointer {
         let p = [pos.x, pos.y];
         let handle_hit = app.island_ui.selected.and_then(|kind| {
@@ -633,7 +645,10 @@ fn show_edit_overlay(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
                 .find(|(_, handle)| handle.contains(p))
                 .map(|(corner, _)| (kind, rect, corner))
         });
-        if let Some((kind, start_rect, corner)) = handle_hit {
+        if canvas_handle_rect.contains(p) {
+            app.island_ui.drag = None;
+            start_canvas_resize(app, p);
+        } else if let Some((kind, start_rect, corner)) = handle_hit {
             app.island_ui.drag = Some(ElementDrag {
                 kind,
                 corner: Some(corner),
@@ -661,7 +676,7 @@ fn show_edit_overlay(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
         }
     }
 
-    // Apply active drag from the immutable drag anchor, then clear on release.
+    // Apply active element drag from its immutable anchor, then clear on release.
     if let Some(drag) = app.island_ui.drag {
         if let Some(pos) = pointer.filter(|_| down || released) {
             let delta = [pos.x - drag.start_pointer[0], pos.y - drag.start_pointer[1]];
@@ -683,6 +698,27 @@ fn show_edit_overlay(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
         }
     }
 
+    // Apply active canvas resize from its immutable anchor, then persist on release.
+    if let Some(resize) = app.island_ui.canvas_resize {
+        #[cfg(target_os = "windows")]
+        let global_cursor = island_native::cursor_position();
+        #[cfg(not(target_os = "windows"))]
+        let global_cursor = None;
+        let pointer_arr = pointer.map(|pos| [pos.x, pos.y]);
+        if let Some(next) =
+            resize.next_canvas(global_cursor, pointer_arr, ui.ctx().pixels_per_point())
+        {
+            apply_canvas_resize(ui.ctx(), app, next);
+        }
+        if !down || released {
+            end_canvas_resize_capture();
+            app.island_ui.canvas_resize = None;
+            app.persist_island_prefs_now();
+        } else {
+            ui.ctx().request_repaint();
+        }
+    }
+
     // Resize / move cursor feedback while hovering handles or elements.
     if let Some(pos) = pointer {
         let p = [pos.x, pos.y];
@@ -699,16 +735,20 @@ fn show_edit_overlay(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
             .as_ref()
             .and_then(|d| d.corner)
             .or(hover_corner);
-        let icon = match active_corner {
-            Some(ResizeCorner::TopLeft | ResizeCorner::BottomRight) => {
-                Some(egui::CursorIcon::ResizeNwSe)
+        let icon = if app.island_ui.canvas_resize.is_some() || canvas_handle_rect.contains(p) {
+            Some(egui::CursorIcon::ResizeNwSe)
+        } else {
+            match active_corner {
+                Some(ResizeCorner::TopLeft | ResizeCorner::BottomRight) => {
+                    Some(egui::CursorIcon::ResizeNwSe)
+                }
+                Some(ResizeCorner::TopRight | ResizeCorner::BottomLeft) => {
+                    Some(egui::CursorIcon::ResizeNeSw)
+                }
+                None if app.island_ui.drag.is_some() => Some(egui::CursorIcon::Grabbing),
+                None if island.elements.hit_test(p, true).is_some() => Some(egui::CursorIcon::Grab),
+                None => None,
             }
-            Some(ResizeCorner::TopRight | ResizeCorner::BottomLeft) => {
-                Some(egui::CursorIcon::ResizeNeSw)
-            }
-            None if app.island_ui.drag.is_some() => Some(egui::CursorIcon::Grabbing),
-            None if island.elements.hit_test(p, true).is_some() => Some(egui::CursorIcon::Grab),
-            None => None,
         };
         if let Some(icon) = icon {
             ui.ctx().set_cursor_icon(icon);
@@ -793,6 +833,16 @@ fn show_edit_overlay(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
             );
         }
     }
+
+    // Canvas resize handle on top of every element outline.
+    let canvas_handle = egui_rect(canvas_resize_handle_rect(island.canvas));
+    ui.painter().rect_filled(canvas_handle, 1.5, theme::ACCENT);
+    ui.painter().rect_stroke(
+        canvas_handle,
+        1.5,
+        Stroke::new(1.0, theme::BG),
+        egui::StrokeKind::Outside,
+    );
 }
 
 fn dashed_rect(ui: &egui::Ui, rect: egui::Rect, stroke: Stroke, dash: f32, gap: f32) {
@@ -825,6 +875,172 @@ fn dashed_line(ui: &egui::Ui, from: Pos2, to: Pos2, stroke: Stroke, dash: f32, g
 }
 
 const EDIT_HANDLE_SIZE: f32 = 8.0;
+const CANVAS_RESIZE_HANDLE_SIZE: f32 = 10.0;
+
+fn canvas_resize_handle_rect(canvas: [f32; 2]) -> IslandRect {
+    corner_handles(
+        IslandRect::new(0.0, 0.0, canvas[0].max(0.0), canvas[1].max(0.0)),
+        CANVAS_RESIZE_HANDLE_SIZE,
+    )[3]
+    .1
+}
+
+fn start_canvas_resize(app: &mut App, pointer_pos: [f32; 2]) {
+    let start_canvas = app.config.prefs.island.canvas;
+    app.island_ui.selected = None;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = pointer_pos;
+        let anchor_cursor = island_native::cursor_position();
+        if let Some(hwnd) = app
+            .island_ui
+            .native_hwnd
+            .filter(|&h| island_native::window_exists(h))
+        {
+            island_native::begin_mouse_capture(hwnd);
+        }
+        app.island_ui.canvas_resize = Some(CanvasResizeState {
+            start_canvas,
+            anchor_cursor,
+            start_pointer: None,
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        app.island_ui.canvas_resize = Some(CanvasResizeState {
+            start_canvas,
+            anchor_cursor: None,
+            start_pointer: Some(pointer_pos),
+        });
+    }
+}
+
+fn end_canvas_resize_capture() {
+    #[cfg(target_os = "windows")]
+    island_native::end_mouse_capture();
+}
+
+/// Applies a clamped canvas size to prefs, keeps elements inside it, emits the
+/// inner-size command for the island viewport and marks prefs dirty.
+pub(crate) fn apply_canvas_resize(ctx: &egui::Context, app: &mut App, new_canvas: [f32; 2]) {
+    if app.config.prefs.island.canvas != new_canvas {
+        app.config.prefs.island.canvas = new_canvas;
+        app.config.prefs.island.sanitize();
+        app.mark_island_prefs_dirty();
+    }
+    app.island_ui.last_inner_size = Some(new_canvas);
+    ctx.send_viewport_cmd_to(
+        island_viewport_id(),
+        egui::ViewportCommand::InnerSize(egui::vec2(new_canvas[0], new_canvas[1])),
+    );
+}
+
+/// Whether a normal-mode background press must not start a window drag because
+/// it landed on interactive playback controls or the seek bar.
+pub(crate) fn normal_drag_blocked(prefs: &IslandPrefs, point: [f32; 2]) -> bool {
+    let controls = &prefs.elements.controls;
+    if controls.visible && controls.rect.contains(point) {
+        return true;
+    }
+    let progress = &prefs.elements.progress;
+    progress.visible && progress.rect.contains(point)
+}
+
+/// Computes the initial native outer position from saved prefs or the default
+/// top-center placement, recovering offscreen positions into `primary`.
+pub fn initial_native_position(
+    prefs: &IslandPrefs,
+    outer_size: [i32; 2],
+    monitors: &[[i32; 4]],
+    primary: [i32; 4],
+) -> [i32; 2] {
+    match prefs.position {
+        Some(saved) => recover_window_position(saved, outer_size, monitors, primary),
+        None => default_window_position(primary, outer_size),
+    }
+}
+
+fn update_window_drag(ui: &mut egui::Ui, app: &mut App, prefs: &IslandPrefs, editing: bool) {
+    let (pressed, down, pointer_pos) = ui.input(|i| {
+        (
+            i.pointer.button_pressed(egui::PointerButton::Primary),
+            i.pointer.primary_down(),
+            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+        )
+    });
+
+    if let Some(drag) = app.island_ui.window_drag {
+        #[cfg(target_os = "windows")]
+        {
+            let exists = island_native::window_exists(drag.hwnd);
+            if exists && let Some(cursor) = island_native::cursor_position() {
+                let next = drag.position_for_cursor(cursor);
+                island_native::set_window_position(drag.hwnd, next);
+                app.config.prefs.island.position = Some(next);
+                app.mark_island_prefs_dirty();
+            }
+            if !down || !exists {
+                island_native::end_mouse_capture();
+                app.island_ui.window_drag = None;
+                app.persist_island_prefs_now();
+            } else {
+                ui.ctx().request_repaint();
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            app.island_ui.window_drag = None;
+        }
+        return;
+    }
+
+    if !pressed {
+        return;
+    }
+
+    if editing {
+        // `show_edit_overlay` already cleared selection on a background press
+        // without starting an element or canvas-handle drag.
+        if app.island_ui.drag.is_none() && app.island_ui.canvas_resize.is_none() {
+            start_window_drag(ui.ctx(), app);
+        }
+    } else if !prefs.click_through
+        && let Some(pos) = pointer_pos
+        && !normal_drag_blocked(prefs, [pos.x, pos.y])
+    {
+        start_window_drag(ui.ctx(), app);
+    }
+}
+
+fn start_window_drag(ctx: &egui::Context, app: &mut App) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = ctx;
+        if let Some(hwnd) = app
+            .island_ui
+            .native_hwnd
+            .filter(|&h| island_native::window_exists(h))
+        {
+            if let (Some(anchor_window), Some(anchor_cursor)) = (
+                island_native::window_position(hwnd),
+                island_native::cursor_position(),
+            ) {
+                island_native::begin_mouse_capture(hwnd);
+                app.island_ui.window_drag = Some(WindowDragState {
+                    hwnd,
+                    anchor_window,
+                    anchor_cursor,
+                });
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        app.island_ui.window_drag = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+}
 
 /// Active pointer drag of an island element during live edit mode.
 ///
@@ -839,6 +1055,63 @@ pub struct ElementDrag {
     pub start_pointer: [f32; 2],
 }
 
+/// Active whole-window drag anchored to global physical cursor coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowDragState {
+    pub hwnd: isize,
+    pub anchor_window: [i32; 2],
+    pub anchor_cursor: [i32; 2],
+}
+
+impl WindowDragState {
+    /// Window top-left position for a new global cursor position.
+    pub fn position_for_cursor(&self, cursor: [i32; 2]) -> [i32; 2] {
+        dragged_window_position(self.anchor_window, self.anchor_cursor, cursor)
+    }
+}
+
+/// Active canvas resize from the bottom-right handle in edit mode.
+///
+/// Windows uses `anchor_cursor` (global physical pixels); other platforms use
+/// `start_pointer` (logical canvas points).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasResizeState {
+    pub start_canvas: [f32; 2],
+    pub anchor_cursor: Option<[i32; 2]>,
+    pub start_pointer: Option<[f32; 2]>,
+}
+
+impl CanvasResizeState {
+    /// Computes the next canvas size clamped to spec limits from the global
+    /// physical cursor (divided by `pixels_per_point`) or pointer delta.
+    pub(crate) fn next_canvas(
+        &self,
+        cursor: Option<[i32; 2]>,
+        pointer: Option<[f32; 2]>,
+        pixels_per_point: f32,
+    ) -> Option<[f32; 2]> {
+        let delta = if let (Some(anchor), Some(current)) = (self.anchor_cursor, cursor) {
+            let scale = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+                pixels_per_point
+            } else {
+                1.0
+            };
+            [
+                (i64::from(current[0]) - i64::from(anchor[0])) as f32 / scale,
+                (i64::from(current[1]) - i64::from(anchor[1])) as f32 / scale,
+            ]
+        } else if let (Some(start), Some(current)) = (self.start_pointer, pointer) {
+            [current[0] - start[0], current[1] - start[1]]
+        } else {
+            return None;
+        };
+        Some(clamp_canvas_size([
+            self.start_canvas[0] + delta[0],
+            self.start_canvas[1] + delta[1],
+        ]))
+    }
+}
+
 /// Runtime UI state of the dynamic island (not serialized).
 #[derive(Default)]
 pub struct IslandUiState {
@@ -851,6 +1124,10 @@ pub struct IslandUiState {
     pub prefs_dirty_since: Option<Instant>,
     pub preset_name: String,
     pub preset_error: Option<PresetError>,
+    pub native_hwnd: Option<isize>,
+    pub topmost_assert_at: Option<Instant>,
+    pub window_drag: Option<WindowDragState>,
+    pub canvas_resize: Option<CanvasResizeState>,
 }
 
 /// Stable viewport id for the floating island window.
@@ -875,11 +1152,17 @@ pub(crate) fn viewport_builder(
         .with_has_shadow(false)
         .with_active(false)
         .with_inner_size(egui::vec2(prefs.canvas[0], prefs.canvas[1]))
-        .with_mouse_passthrough(prefs.click_through && !editing);
+        .with_mouse_passthrough(edited_click_through(prefs, editing));
     if let Some(position) = position {
         builder = builder.with_position(position);
     }
     builder
+}
+
+/// Click-through only applies outside live edit mode (and sync skips disabled
+/// islands entirely).
+pub(crate) fn edited_click_through(prefs: &IslandPrefs, editing: bool) -> bool {
+    prefs.click_through && !editing
 }
 
 /// Computes the minimal `ViewportCommand` list needed to reconcile the native
@@ -894,6 +1177,11 @@ pub(crate) fn sync_viewport_commands(
     if !prefs.enabled {
         state.last_inner_size = None;
         state.last_mouse_passthrough = None;
+        state.native_hwnd = None;
+        state.topmost_assert_at = None;
+        state.window_drag = None;
+        state.canvas_resize = None;
+        state.drag = None;
         if state.viewport_open {
             commands.push(egui::ViewportCommand::Close);
             state.viewport_open = false;
@@ -911,7 +1199,7 @@ pub(crate) fn sync_viewport_commands(
         state.last_inner_size = Some(inner_size);
     }
 
-    let mouse_passthrough = prefs.click_through && !effective_editing;
+    let mouse_passthrough = edited_click_through(prefs, effective_editing);
     if state.last_mouse_passthrough != Some(mouse_passthrough) {
         commands.push(egui::ViewportCommand::MousePassthrough(mouse_passthrough));
         state.last_mouse_passthrough = Some(mouse_passthrough);
@@ -929,6 +1217,10 @@ pub(crate) fn show_window(ctx: &egui::Context, app: &mut App) {
     let prefs = app.config.prefs.island.clone();
     let id = island_viewport_id();
     if !prefs.enabled {
+        #[cfg(target_os = "windows")]
+        if app.island_ui.window_drag.is_some() || app.island_ui.canvas_resize.is_some() {
+            island_native::end_mouse_capture();
+        }
         for cmd in sync_viewport_commands(&prefs, app.island_ui.editing, &mut app.island_ui) {
             ctx.send_viewport_cmd_to(id, cmd);
         }
@@ -938,7 +1230,7 @@ pub(crate) fn show_window(ctx: &egui::Context, app: &mut App) {
     let editing = app.island_ui.editing && prefs.enabled;
     #[cfg(target_os = "windows")]
     let position = {
-        // Task 11 native shim positions the window on Windows.
+        // Native shim positions the window directly in physical pixels below.
         None
     };
     #[cfg(not(target_os = "windows"))]
@@ -964,10 +1256,90 @@ pub(crate) fn show_window(ctx: &egui::Context, app: &mut App) {
             .show(ui, |ui| show_ui(ui, app));
     });
 
-    for cmd in sync_viewport_commands(&prefs, editing, &mut app.island_ui) {
+    // Re-read prefs after `show_ui` so in-canvas edits (canvas resize, etc.) are
+    // not overwritten by the pre-frame snapshot.
+    let current_prefs = app.config.prefs.island.clone();
+    let current_editing = app.island_ui.editing && current_prefs.enabled;
+    #[cfg(target_os = "windows")]
+    sync_native_window(ctx, app);
+    for cmd in sync_viewport_commands(&current_prefs, current_editing, &mut app.island_ui) {
         ctx.send_viewport_cmd_to(id, cmd);
     }
     app.island_ui.viewport_open = true;
+}
+
+/// Resolves/caches the island HWND, applies Win32 overlay styles on first find,
+/// places/recovers the window in physical pixels and reasserts topmost at <=1 Hz.
+#[cfg(target_os = "windows")]
+fn sync_native_window(ctx: &egui::Context, app: &mut App) {
+    let now = Instant::now();
+    let cached_valid = app
+        .island_ui
+        .native_hwnd
+        .filter(|&hwnd| island_native::window_exists(hwnd));
+    if cached_valid != app.island_ui.native_hwnd {
+        if app.island_ui.window_drag.is_some() || app.island_ui.canvas_resize.is_some() {
+            island_native::end_mouse_capture();
+        }
+        app.island_ui.window_drag = None;
+        app.island_ui.canvas_resize = None;
+        app.island_ui.native_hwnd = None;
+        app.island_ui.topmost_assert_at = None;
+    }
+
+    if let Some(hwnd) = app.island_ui.native_hwnd {
+        let due = app
+            .island_ui
+            .topmost_assert_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1));
+        if due {
+            island_native::assert_topmost(hwnd);
+            app.island_ui.topmost_assert_at = Some(now);
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        return;
+    }
+
+    if let Some(hwnd) =
+        island_native::find_island_window().filter(|&h| island_native::window_exists(h))
+    {
+        island_native::apply_island_styles(hwnd);
+        island_native::assert_topmost(hwnd);
+
+        let ppp = ctx.pixels_per_point();
+        let scale = if ppp.is_finite() && ppp > 0.0 {
+            ppp
+        } else {
+            1.0
+        };
+        let fallback_outer = [
+            (app.config.prefs.island.canvas[0] * scale).round() as i32,
+            (app.config.prefs.island.canvas[1] * scale).round() as i32,
+        ];
+        let outer_size = island_native::window_rect(hwnd)
+            .map(|r| [r[2], r[3]])
+            .filter(|size| size[0] > 0 && size[1] > 0)
+            .unwrap_or(fallback_outer);
+        let monitors = island_native::work_areas();
+        let primary = island_native::primary_work_area().or_else(|| monitors.first().copied());
+        if let Some(primary) = primary {
+            let target =
+                initial_native_position(&app.config.prefs.island, outer_size, &monitors, primary);
+            if island_native::window_position(hwnd) != Some(target) {
+                island_native::set_window_position(hwnd, target);
+            }
+            let actual = island_native::window_position(hwnd).unwrap_or(target);
+            if app.config.prefs.island.position != Some(actual) {
+                app.config.prefs.island.position = Some(actual);
+                app.mark_island_prefs_dirty();
+            }
+        }
+        app.island_ui.native_hwnd = Some(hwnd);
+        app.island_ui.topmost_assert_at = Some(now);
+    }
+
+    // Poll briefly while the native child window finishes being created.
+    ctx.request_repaint_after(Duration::from_millis(100));
 }
 
 #[cfg(test)]
@@ -1850,6 +2222,18 @@ mod tests {
         );
 
         // Disabling with an open viewport emits Close once and resets tracking.
+        state.native_hwnd = Some(4242);
+        state.topmost_assert_at = Some(std::time::Instant::now());
+        state.window_drag = Some(super::WindowDragState {
+            hwnd: 4242,
+            anchor_window: [10, 20],
+            anchor_cursor: [30, 40],
+        });
+        state.canvas_resize = Some(super::CanvasResizeState {
+            start_canvas: [400.0, 80.0],
+            anchor_cursor: Some([100, 100]),
+            start_pointer: None,
+        });
         prefs.enabled = false;
         state.viewport_open = true;
         assert_eq!(
@@ -1859,7 +2243,178 @@ mod tests {
         assert!(!state.viewport_open);
         assert_eq!(state.last_inner_size, None);
         assert_eq!(state.last_mouse_passthrough, None);
+        assert_eq!(state.native_hwnd, None);
+        assert_eq!(state.topmost_assert_at, None);
+        assert_eq!(state.window_drag, None);
+        assert_eq!(state.canvas_resize, None);
+
+        // Re-enabling outside edit mode keeps click-through passthrough intact.
+        prefs.enabled = true;
+        assert_eq!(
+            super::sync_viewport_commands(&prefs, false, &mut state),
+            vec![
+                Cmd::InnerSize(egui::vec2(520.0, 100.0)),
+                Cmd::MousePassthrough(true),
+            ]
+        );
         assert!(super::sync_viewport_commands(&prefs, false, &mut state).is_empty());
+    }
+
+    #[test]
+    fn initial_native_position_uses_saved_recovered_or_default() {
+        let monitors = [[0, 0, 1920, 1080], [-1920, 0, 1920, 1080]];
+        let primary = [0, 0, 1920, 1080];
+        let outer_size = [400, 100];
+
+        let mut prefs = crate::island::IslandPrefs::default();
+        prefs.position = None;
+        assert_eq!(
+            super::initial_native_position(&prefs, outer_size, &monitors, primary),
+            [760, 24],
+            "None position must default to primary top-center with 24px margin"
+        );
+
+        for saved in [[1200, 300], [-1500, 40], [1880, 50]] {
+            prefs.position = Some(saved);
+            assert_eq!(
+                super::initial_native_position(&prefs, outer_size, &monitors, primary),
+                saved,
+                "visible saved position {saved:?} must be kept"
+            );
+        }
+
+        for offscreen in [[5000, 5000], [-2500, 0], [0, -4000]] {
+            prefs.position = Some(offscreen);
+            assert_eq!(
+                super::initial_native_position(&prefs, outer_size, &monitors, primary),
+                [760, 24],
+                "offscreen position {offscreen:?} must be relocated"
+            );
+        }
+    }
+
+    #[test]
+    fn normal_window_drag_skips_controls_and_progress_only() {
+        let mut prefs = crate::island::IslandPrefs::default();
+        prefs.canvas = [440.0, 88.0];
+        assert!(super::normal_drag_blocked(&prefs, [370.0, 44.0]));
+        assert!(super::normal_drag_blocked(&prefs, [150.0, 70.0]));
+        assert!(!super::normal_drag_blocked(&prefs, [150.0, 20.0]));
+        assert!(!super::normal_drag_blocked(&prefs, [4.0, 4.0]));
+
+        prefs.elements.controls.visible = false;
+        prefs.elements.progress.visible = false;
+        assert!(!super::normal_drag_blocked(&prefs, [370.0, 44.0]));
+        assert!(!super::normal_drag_blocked(&prefs, [150.0, 70.0]));
+    }
+
+    #[test]
+    fn window_drag_state_updates_position_from_global_cursor() {
+        use crate::island::dragged_window_position;
+
+        let drag = super::WindowDragState {
+            hwnd: 77,
+            anchor_window: [100, 200],
+            anchor_cursor: [500, 500],
+        };
+        assert_eq!(drag.hwnd, 77);
+        for (cursor, expected) in [
+            ([530, 480], [130, 180]),
+            ([600, 550], [200, 250]),
+            ([-100, 50], [-500, -250]),
+            ([500, 500], [100, 200]),
+        ] {
+            assert_eq!(drag.position_for_cursor(cursor), expected);
+            assert_eq!(
+                drag.position_for_cursor(cursor),
+                dragged_window_position(drag.anchor_window, drag.anchor_cursor, cursor)
+            );
+        }
+    }
+
+    #[test]
+    fn canvas_resize_from_pointer_delta_clamps_spec_and_marks_dirty() {
+        use crate::island::{ISLAND_MAX_CANVAS, ISLAND_MIN_CANVAS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.config.prefs.island.enabled = true;
+        app.config.prefs.island.canvas = [400.0, 100.0];
+        app.island_ui.editing = true;
+
+        // Pointer-delta path (no global cursor anchor).
+        let resize = super::CanvasResizeState {
+            start_canvas: [400.0, 100.0],
+            anchor_cursor: None,
+            start_pointer: Some([395.0, 95.0]),
+        };
+        let grown = resize
+            .next_canvas(Some([9999, 9999]), Some([445.0, 125.0]), 2.0)
+            .expect("pointer delta available");
+        assert_eq!(grown, [450.0, 130.0]);
+
+        let ctx = egui::Context::default();
+        super::apply_canvas_resize(&ctx, &mut app, grown);
+        assert_eq!(app.config.prefs.island.canvas, [450.0, 130.0]);
+        assert!(app.island_ui.prefs_dirty_since.is_some());
+        assert_eq!(app.island_ui.last_inner_size, Some([450.0, 130.0]));
+
+        // Physical cursor path converts physical delta to logical via ppp.
+        let native_resize = super::CanvasResizeState {
+            start_canvas: [450.0, 130.0],
+            anchor_cursor: Some([1000, 500]),
+            start_pointer: None,
+        };
+        assert_eq!(
+            native_resize.next_canvas(Some([1080, 540]), Some([0.0, 0.0]), 2.0),
+            Some([490.0, 150.0])
+        );
+
+        // Min and max spec limits are enforced and elements stay inside canvas.
+        let shrunk = resize
+            .next_canvas(None, Some([-5000.0, -5000.0]), 1.0)
+            .unwrap();
+        assert_eq!(shrunk, ISLAND_MIN_CANVAS);
+        app.island_ui.prefs_dirty_since = None;
+        super::apply_canvas_resize(&ctx, &mut app, shrunk);
+        assert_eq!(app.config.prefs.island.canvas, ISLAND_MIN_CANVAS);
+        assert!(app.island_ui.prefs_dirty_since.is_some());
+        for kind in IslandElementKind::ALL {
+            let r = app.config.prefs.island.elements.rect(kind);
+            assert!(r.x >= 0.0 && r.y >= 0.0);
+            assert!(r.x + r.w <= ISLAND_MIN_CANVAS[0] + f32::EPSILON);
+            assert!(r.y + r.h <= ISLAND_MIN_CANVAS[1] + f32::EPSILON);
+        }
+
+        let maxed = resize
+            .next_canvas(None, Some([5000.0, 5000.0]), 1.0)
+            .unwrap();
+        assert_eq!(maxed, ISLAND_MAX_CANVAS);
+
+        // Edit mode draws the 10x10 accent canvas resize handle at bottom-right.
+        app.island_ui.prefs_dirty_since = None;
+        let canvas = app.config.prefs.island.canvas;
+        let (_texts, out) = render_island(&mut app, canvas);
+        let expected_handle = Pos2::new((canvas[0] - 5.0).max(0.0), (canvas[1] - 5.0).max(0.0));
+        fn is_handle(s: &Shape, min: Pos2) -> bool {
+            match s {
+                Shape::Rect(r) => {
+                    r.fill == crate::ui::theme::ACCENT
+                        && (r.rect.width() - 10.0).abs() < 0.5
+                        && (r.rect.height() - 10.0).abs() < 0.5
+                        && (r.rect.min - min).length() < 0.6
+                }
+                Shape::Vec(items) => items.iter().any(|s| is_handle(s, min)),
+                _ => false,
+            }
+        }
+        assert!(
+            out.shapes
+                .iter()
+                .any(|c| is_handle(&c.shape, expected_handle)),
+            "expected 10x10 accent handle near {expected_handle:?}"
+        );
+        out.drop_without_applying_deltas();
     }
 
     #[test]
