@@ -632,6 +632,7 @@ pub(crate) fn viewport_builder(
         .with_window_level(egui::WindowLevel::AlwaysOnTop)
         .with_resizable(false)
         .with_has_shadow(false)
+        .with_active(false)
         .with_inner_size(egui::vec2(prefs.canvas[0], prefs.canvas[1]))
         .with_mouse_passthrough(prefs.click_through && !editing);
     if let Some(position) = position {
@@ -1539,6 +1540,7 @@ mod tests {
         assert_eq!(builder.has_shadow, Some(false));
         assert_eq!(builder.inner_size, Some(egui::vec2(480.0, 96.0)));
         assert_eq!(builder.mouse_passthrough, Some(true));
+        assert_eq!(builder.active, Some(false));
         assert_eq!(builder.position, Some(pos));
         assert_eq!(
             builder.title.as_deref(),
