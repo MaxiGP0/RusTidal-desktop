@@ -5,6 +5,8 @@
 //! areas and mouse capture). Other platforms get no-op stubs so callers stay
 //! platform-agnostic.
 
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+
 /// `WS_EX_NOACTIVATE` (numeric so the pure helper stays cross-platform).
 pub(crate) const WS_EX_NOACTIVATE_BITS: u32 = 0x0800_0000;
 /// `WS_EX_TOOLWINDOW`.

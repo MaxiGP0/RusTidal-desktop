@@ -16,7 +16,8 @@ use crate::island::{
     TextAlign, TextElement, TextWeight, TimeFormat,
 };
 use crate::ui::controls::{self, ButtonVariant};
-use crate::ui::{settings, theme};
+use crate::ui::island::PresetConfirm;
+use crate::ui::{settings, theme, widgets};
 
 /// Context temp-data key holding the language active when the section renders,
 /// so helpers with fixed `(ui, prefs, kind)` signatures can resolve `Strings`.
@@ -372,6 +373,83 @@ fn element_inspector(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
     }
 }
 
+/// Renders the pending overwrite/delete preset confirmation modal, if any.
+/// Confirm performs the destructive action; Cancel, Escape and outside clicks
+/// dismiss it leaving presets untouched.
+fn show_preset_confirm(ctx: &egui::Context, app: &mut App, s: &Strings) {
+    let Some(pending) = app.island_ui.preset_confirm.clone() else {
+        return;
+    };
+    let mut confirm = false;
+    let mut cancel = false;
+    let modal = egui::Modal::new(egui::Id::unique("island_preset_confirm_modal"))
+        .frame(widgets::modal_frame())
+        .backdrop_color(theme::SCRIM)
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            let (message, confirm_label, variant) = match &pending {
+                PresetConfirm::Overwrite { .. } => (
+                    s.island_preset_overwrite_confirm.to_owned(),
+                    s.island_preset_replace,
+                    ButtonVariant::Primary,
+                ),
+                PresetConfirm::Delete { name, .. } => (
+                    s.island_preset_delete_confirm.replace("{name}", name),
+                    s.island_preset_delete_confirm_yes,
+                    ButtonVariant::Danger,
+                ),
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(message)
+                        .font(theme::regular(13.5))
+                        .color(theme::TEXT),
+                )
+                .wrap(),
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if controls::button(ui, confirm_label, variant, true).clicked() {
+                    confirm = true;
+                }
+                if controls::button(ui, s.common_cancel, ButtonVariant::Secondary, true).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if confirm {
+        app.island_ui.preset_confirm = None;
+        match pending {
+            PresetConfirm::Overwrite { name } => match app.config.prefs.island.save_preset(&name) {
+                Ok(()) => {
+                    app.island_ui.preset_name.clear();
+                    app.island_ui.preset_error = None;
+                    app.config.prefs.island.sanitize();
+                    app.mark_island_prefs_dirty();
+                }
+                Err(err) => app.island_ui.preset_error = Some(err),
+            },
+            PresetConfirm::Delete { index, name } => {
+                let matches = app
+                    .config
+                    .prefs
+                    .island
+                    .presets
+                    .get(index)
+                    .is_some_and(|preset| preset.name == name);
+                if matches && app.config.prefs.island.delete_preset(index) {
+                    app.config.prefs.island.sanitize();
+                    app.island_ui.preset_error = None;
+                    app.mark_island_prefs_dirty();
+                }
+            }
+        }
+    } else if cancel || modal.should_close() {
+        app.island_ui.preset_confirm = None;
+    }
+}
+
 /// Renders the «Isla dinámica» section inside Ajustes.
 pub fn show_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     ui.ctx().data_mut(|d| d.insert_temp(lang_id(), app.lang));
@@ -450,15 +528,29 @@ pub fn show_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
             }
         });
         if save_clicked {
-            let name = app.island_ui.preset_name.clone();
-            match app.config.prefs.island.save_preset(&name) {
-                Ok(()) => {
-                    app.island_ui.preset_name.clear();
-                    app.island_ui.preset_error = None;
-                    app.config.prefs.island.sanitize();
-                    app.mark_island_prefs_dirty();
+            let name = app.island_ui.preset_name.trim().to_owned();
+            app.island_ui.preset_confirm = None;
+            let duplicates = !name.is_empty()
+                && app
+                    .config
+                    .prefs
+                    .island
+                    .presets
+                    .iter()
+                    .any(|preset| preset.name == name);
+            if duplicates {
+                app.island_ui.preset_confirm = Some(PresetConfirm::Overwrite { name });
+                app.island_ui.preset_error = None;
+            } else {
+                match app.config.prefs.island.save_preset(&name) {
+                    Ok(()) => {
+                        app.island_ui.preset_name.clear();
+                        app.island_ui.preset_error = None;
+                        app.config.prefs.island.sanitize();
+                        app.mark_island_prefs_dirty();
+                    }
+                    Err(err) => app.island_ui.preset_error = Some(err),
                 }
-                Err(err) => app.island_ui.preset_error = Some(err),
             }
         }
         if let Some(error) = app.island_ui.preset_error {
@@ -492,17 +584,20 @@ pub fn show_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                     delete = true;
                 }
             });
-            if load && app.config.prefs.island.load_preset(index) {
-                app.config.prefs.island.sanitize();
-                app.island_ui.preset_error = None;
-                app.mark_island_prefs_dirty();
+            if load {
+                app.island_ui.preset_confirm = None;
+                if app.config.prefs.island.load_preset(index) {
+                    app.config.prefs.island.sanitize();
+                    app.island_ui.preset_error = None;
+                    app.mark_island_prefs_dirty();
+                }
             }
-            if delete && app.config.prefs.island.delete_preset(index) {
-                app.config.prefs.island.sanitize();
+            if delete {
+                app.island_ui.preset_confirm = Some(PresetConfirm::Delete { index, name });
                 app.island_ui.preset_error = None;
-                app.mark_island_prefs_dirty();
             }
         }
+        show_preset_confirm(ui.ctx(), app, s);
         ui.add_space(8.0);
 
         let mut canvas = app.config.prefs.island.canvas;
@@ -594,7 +689,7 @@ pub fn show_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
 
 #[cfg(test)]
 mod tests {
-    use super::show_section;
+    use super::{PresetConfirm, show_section};
     use crate::api::ApiHandle;
     use crate::app::{App, LoginUiState};
     use crate::config::{self, APP_DIR, Config, ConfigWriter, Paths};
@@ -718,6 +813,20 @@ mod tests {
         output.drop_without_applying_deltas();
         click_at(ctx, app, pos);
         render(ctx, app)
+    }
+
+    fn press_escape(ctx: &egui::Context, app: &mut App) {
+        let input = RawInput {
+            events: vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::default(),
+            }],
+            ..screen_input(1000.0, 2400.0)
+        };
+        run_section(ctx, app, input).drop_without_applying_deltas();
     }
 
     #[test]
@@ -895,11 +1004,14 @@ mod tests {
         output.drop_without_applying_deltas();
         assert_eq!(app.config.prefs.island.canvas, [280.0, 400.0]);
 
-        // Delete removes the saved preset.
+        // Delete asks for confirmation, then removes the saved preset.
         let output = click_text(&ctx, &mut app, s.island_preset_delete);
         output.drop_without_applying_deltas();
+        assert_eq!(app.config.prefs.island.presets.len(), 1);
+        let output = click_text(&ctx, &mut app, s.island_preset_delete_confirm_yes);
+        output.drop_without_applying_deltas();
         assert!(app.config.prefs.island.presets.is_empty());
-        assert!(rendered_texts(&render(&ctx, &mut app)).len() > 0);
+        assert!(!rendered_texts(&render(&ctx, &mut app)).is_empty());
 
         // Canvas size edits are sanitized/clamped through prefs sanitize.
         app.config.prefs.island.canvas = [10.0, 99999.0];
@@ -1292,5 +1404,187 @@ mod tests {
         assert_eq!(app.island_ui.selected, Some(IslandElementKind::Controls));
         assert!(texts.iter().any(|text| text == s.island_icon_size));
         assert!(!texts.iter().any(|text| text == s.island_select_element));
+    }
+
+    #[test]
+    fn duplicate_preset_save_requires_confirmation_before_overwriting() {
+        for lang in [Language::Es, Language::En] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = test_app(&dir, lang);
+            let s = strings(lang);
+            let ctx = egui::Context::default();
+
+            // Save "Noche" from the Vertical template.
+            let output = click_text(&ctx, &mut app, s.island_template_vertical);
+            output.drop_without_applying_deltas();
+            app.island_ui.preset_name = "Noche".to_owned();
+            let output = click_text(&ctx, &mut app, s.island_preset_save);
+            output.drop_without_applying_deltas();
+            assert_eq!(app.config.prefs.island.presets.len(), 1);
+            let original = app.config.prefs.island.presets[0].clone();
+            assert_eq!(original.canvas, [280.0, 400.0]);
+
+            // Saving with an existing name (trimmed match) asks first and does not overwrite.
+            let output = click_text(&ctx, &mut app, s.island_template_square);
+            output.drop_without_applying_deltas();
+            app.island_ui.preset_name = "  Noche  ".to_owned();
+            app.island_ui.prefs_dirty_since = None;
+            let output = click_text(&ctx, &mut app, s.island_preset_save);
+            let texts = rendered_texts(&output);
+            output.drop_without_applying_deltas();
+            assert_eq!(
+                app.island_ui.preset_confirm,
+                Some(PresetConfirm::Overwrite {
+                    name: "Noche".to_owned()
+                }),
+                "{lang:?}"
+            );
+            assert_eq!(app.config.prefs.island.presets.len(), 1);
+            assert_eq!(app.config.prefs.island.presets[0], original);
+            assert!(texts.iter().any(|t| t == s.island_preset_overwrite_confirm));
+            assert!(texts.iter().any(|t| t == s.island_preset_replace));
+            assert!(texts.iter().any(|t| t == s.common_cancel));
+            assert_eq!(app.island_ui.preset_error, None);
+            assert!(app.island_ui.prefs_dirty_since.is_none());
+
+            // Cancel leaves the original preset untouched and clears the confirmation.
+            let output = click_text(&ctx, &mut app, s.common_cancel);
+            output.drop_without_applying_deltas();
+            assert_eq!(app.island_ui.preset_confirm, None);
+            assert_eq!(app.config.prefs.island.presets.len(), 1);
+            assert_eq!(app.config.prefs.island.presets[0], original);
+            assert_eq!(app.island_ui.preset_name, "  Noche  ");
+            let texts = rendered_texts(&render(&ctx, &mut app));
+            assert!(!texts.iter().any(|t| t == s.island_preset_overwrite_confirm));
+
+            // Escape dismisses the confirmation without touching the preset.
+            let output = click_text(&ctx, &mut app, s.island_preset_save);
+            output.drop_without_applying_deltas();
+            assert!(app.island_ui.preset_confirm.is_some());
+            press_escape(&ctx, &mut app);
+            assert_eq!(app.island_ui.preset_confirm, None);
+            assert_eq!(app.config.prefs.island.presets.len(), 1);
+            assert_eq!(app.config.prefs.island.presets[0], original);
+
+            // Saving under a new name works directly after cancelling.
+            app.island_ui.preset_name = "Día".to_owned();
+            let output = click_text(&ctx, &mut app, s.island_preset_save);
+            output.drop_without_applying_deltas();
+            assert_eq!(app.island_ui.preset_confirm, None);
+            assert_eq!(app.config.prefs.island.presets.len(), 2);
+            assert_eq!(app.config.prefs.island.presets[1].name, "Día");
+            assert!(app.island_ui.preset_name.is_empty());
+
+            // Confirming replaces the existing preset in place and keeps the list length.
+            app.config.prefs.island.canvas = [300.0, 300.0];
+            app.island_ui.preset_name = "Noche".to_owned();
+            app.island_ui.prefs_dirty_since = None;
+            let output = click_text(&ctx, &mut app, s.island_preset_save);
+            output.drop_without_applying_deltas();
+            assert!(app.island_ui.preset_confirm.is_some());
+            let output = click_text(&ctx, &mut app, s.island_preset_replace);
+            output.drop_without_applying_deltas();
+            assert_eq!(app.island_ui.preset_confirm, None);
+            assert_eq!(app.config.prefs.island.presets.len(), 2);
+            assert_eq!(app.config.prefs.island.presets[0].name, "Noche");
+            assert_eq!(app.config.prefs.island.presets[0].canvas, [300.0, 300.0]);
+            assert_ne!(app.config.prefs.island.presets[0], original);
+            assert!(app.island_ui.preset_name.is_empty());
+            assert_eq!(app.island_ui.preset_error, None);
+            assert!(app.island_ui.prefs_dirty_since.is_some());
+            let texts = rendered_texts(&render(&ctx, &mut app));
+            assert!(!texts.iter().any(|t| t == s.island_preset_overwrite_confirm));
+        }
+    }
+
+    #[test]
+    fn deleting_preset_requires_confirmation_and_guards_stale_index() {
+        for lang in [Language::Es, Language::En] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = test_app(&dir, lang);
+            let s = strings(lang);
+            let ctx = egui::Context::default();
+
+            for name in ["Uno", "Dos"] {
+                app.island_ui.preset_name = name.to_owned();
+                let output = click_text(&ctx, &mut app, s.island_preset_save);
+                output.drop_without_applying_deltas();
+            }
+            assert_eq!(app.config.prefs.island.presets.len(), 2);
+
+            // Clicking Delete only requests confirmation; the preset is still there.
+            app.island_ui.prefs_dirty_since = None;
+            let output = click_text(&ctx, &mut app, s.island_preset_delete);
+            let texts = rendered_texts(&output);
+            output.drop_without_applying_deltas();
+            assert_eq!(
+                app.island_ui.preset_confirm,
+                Some(PresetConfirm::Delete {
+                    index: 0,
+                    name: "Uno".to_owned()
+                }),
+                "{lang:?}"
+            );
+            assert_eq!(app.config.prefs.island.presets.len(), 2);
+            assert_eq!(app.config.prefs.island.presets[0].name, "Uno");
+            let message = s.island_preset_delete_confirm.replace("{name}", "Uno");
+            assert!(texts.iter().any(|t| t == &message));
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == s.island_preset_delete_confirm_yes)
+            );
+            assert!(texts.iter().any(|t| t == s.common_cancel));
+            assert!(app.island_ui.prefs_dirty_since.is_none());
+
+            // Cancel keeps the preset.
+            let output = click_text(&ctx, &mut app, s.common_cancel);
+            output.drop_without_applying_deltas();
+            assert_eq!(app.island_ui.preset_confirm, None);
+            assert_eq!(app.config.prefs.island.presets.len(), 2);
+            let texts = rendered_texts(&render(&ctx, &mut app));
+            assert!(
+                !texts
+                    .iter()
+                    .any(|t| t == s.island_preset_delete_confirm_yes)
+            );
+
+            // Escape dismisses the confirmation without deleting.
+            let output = click_text(&ctx, &mut app, s.island_preset_delete);
+            output.drop_without_applying_deltas();
+            assert!(app.island_ui.preset_confirm.is_some());
+            press_escape(&ctx, &mut app);
+            assert_eq!(app.island_ui.preset_confirm, None);
+            assert_eq!(app.config.prefs.island.presets.len(), 2);
+
+            // A stale pending index/name does nothing if the list changed meanwhile.
+            let output = click_text(&ctx, &mut app, s.island_preset_delete);
+            output.drop_without_applying_deltas();
+            assert_eq!(
+                app.island_ui.preset_confirm,
+                Some(PresetConfirm::Delete {
+                    index: 0,
+                    name: "Uno".to_owned()
+                })
+            );
+            assert!(app.config.prefs.island.delete_preset(0));
+            app.island_ui.prefs_dirty_since = None;
+            let output = click_text(&ctx, &mut app, s.island_preset_delete_confirm_yes);
+            output.drop_without_applying_deltas();
+            assert_eq!(app.island_ui.preset_confirm, None);
+            assert_eq!(app.config.prefs.island.presets.len(), 1);
+            assert_eq!(app.config.prefs.island.presets[0].name, "Dos");
+            assert!(app.island_ui.prefs_dirty_since.is_none());
+
+            // Confirming deletes the preset and marks island prefs dirty.
+            let output = click_text(&ctx, &mut app, s.island_preset_delete);
+            output.drop_without_applying_deltas();
+            assert!(app.island_ui.preset_confirm.is_some());
+            let output = click_text(&ctx, &mut app, s.island_preset_delete_confirm_yes);
+            output.drop_without_applying_deltas();
+            assert_eq!(app.island_ui.preset_confirm, None);
+            assert!(app.config.prefs.island.presets.is_empty());
+            assert!(app.island_ui.prefs_dirty_since.is_some());
+        }
     }
 }

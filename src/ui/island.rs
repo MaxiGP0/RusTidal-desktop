@@ -948,6 +948,7 @@ pub(crate) fn normal_drag_blocked(prefs: &IslandPrefs, point: [f32; 2]) -> bool 
 
 /// Computes the initial native outer position from saved prefs or the default
 /// top-center placement, recovering offscreen positions into `primary`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn initial_native_position(
     prefs: &IslandPrefs,
     outer_size: [i32; 2],
@@ -1021,18 +1022,17 @@ fn start_window_drag(ctx: &egui::Context, app: &mut App) {
             .island_ui
             .native_hwnd
             .filter(|&h| island_native::window_exists(h))
-        {
-            if let (Some(anchor_window), Some(anchor_cursor)) = (
+            && let (Some(anchor_window), Some(anchor_cursor)) = (
                 island_native::window_position(hwnd),
                 island_native::cursor_position(),
-            ) {
-                island_native::begin_mouse_capture(hwnd);
-                app.island_ui.window_drag = Some(WindowDragState {
-                    hwnd,
-                    anchor_window,
-                    anchor_cursor,
-                });
-            }
+            )
+        {
+            island_native::begin_mouse_capture(hwnd);
+            app.island_ui.window_drag = Some(WindowDragState {
+                hwnd,
+                anchor_window,
+                anchor_cursor,
+            });
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -1056,6 +1056,7 @@ pub struct ElementDrag {
 }
 
 /// Active whole-window drag anchored to global physical cursor coordinates.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowDragState {
     pub hwnd: isize,
@@ -1063,6 +1064,7 @@ pub struct WindowDragState {
     pub anchor_cursor: [i32; 2],
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 impl WindowDragState {
     /// Window top-left position for a new global cursor position.
     pub fn position_for_cursor(&self, cursor: [i32; 2]) -> [i32; 2] {
@@ -1112,6 +1114,15 @@ impl CanvasResizeState {
     }
 }
 
+/// Pending confirmation for a destructive preset action in Settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresetConfirm {
+    /// Saving with `name` would overwrite an existing preset.
+    Overwrite { name: String },
+    /// Deleting the preset currently at `index` named `name`.
+    Delete { index: usize, name: String },
+}
+
 /// Runtime UI state of the dynamic island (not serialized).
 #[derive(Default)]
 pub struct IslandUiState {
@@ -1124,7 +1135,10 @@ pub struct IslandUiState {
     pub prefs_dirty_since: Option<Instant>,
     pub preset_name: String,
     pub preset_error: Option<PresetError>,
+    pub preset_confirm: Option<PresetConfirm>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub native_hwnd: Option<isize>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub topmost_assert_at: Option<Instant>,
     pub window_drag: Option<WindowDragState>,
     pub canvas_resize: Option<CanvasResizeState>,
@@ -2140,9 +2154,11 @@ mod tests {
     fn viewport_builder_is_borderless_transparent_topmost_and_hidden_from_taskbar() {
         use egui::WindowLevel;
 
-        let mut prefs = crate::island::IslandPrefs::default();
-        prefs.canvas = [480.0, 96.0];
-        prefs.click_through = true;
+        let mut prefs = crate::island::IslandPrefs {
+            canvas: [480.0, 96.0],
+            click_through: true,
+            ..Default::default()
+        };
         let pos = Pos2::new(120.0, 40.0);
 
         let builder = super::viewport_builder(&prefs, false, Some(pos));
@@ -2175,10 +2191,12 @@ mod tests {
     fn sync_viewport_commands_emit_size_and_passthrough_on_changes_and_never_duplicate() {
         use egui::ViewportCommand as Cmd;
 
-        let mut prefs = crate::island::IslandPrefs::default();
-        prefs.enabled = true;
-        prefs.canvas = [400.0, 80.0];
-        prefs.click_through = true;
+        let mut prefs = crate::island::IslandPrefs {
+            enabled: true,
+            canvas: [400.0, 80.0],
+            click_through: true,
+            ..Default::default()
+        };
         let mut state = super::IslandUiState::default();
 
         // First enable: size then passthrough, in that order.
@@ -2270,7 +2288,6 @@ mod tests {
         let outer_size = [400, 100];
 
         let mut prefs = crate::island::IslandPrefs::default();
-        prefs.position = None;
         assert_eq!(
             super::initial_native_position(&prefs, outer_size, &monitors, primary),
             [760, 24],
@@ -2298,8 +2315,10 @@ mod tests {
 
     #[test]
     fn normal_window_drag_skips_controls_and_progress_only() {
-        let mut prefs = crate::island::IslandPrefs::default();
-        prefs.canvas = [440.0, 88.0];
+        let mut prefs = crate::island::IslandPrefs {
+            canvas: [440.0, 88.0],
+            ..Default::default()
+        };
         assert!(super::normal_drag_blocked(&prefs, [370.0, 44.0]));
         assert!(super::normal_drag_blocked(&prefs, [150.0, 70.0]));
         assert!(!super::normal_drag_blocked(&prefs, [150.0, 20.0]));
@@ -2424,9 +2443,10 @@ mod tests {
     fn editing_is_ignored_when_island_disabled() {
         use egui::ViewportCommand as Cmd;
 
-        let mut prefs = crate::island::IslandPrefs::default();
-        prefs.enabled = false;
-        prefs.click_through = true;
+        let prefs = crate::island::IslandPrefs {
+            click_through: true,
+            ..Default::default()
+        };
         let mut state = super::IslandUiState::default();
 
         // Not open yet: enabling editing on a disabled island must not open it

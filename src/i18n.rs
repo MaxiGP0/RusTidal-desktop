@@ -327,6 +327,10 @@ pub struct Strings {
     pub island_preset_delete: &'static str,
     pub island_preset_empty: &'static str,
     pub island_preset_limit: &'static str,
+    pub island_preset_overwrite_confirm: &'static str,
+    pub island_preset_replace: &'static str,
+    pub island_preset_delete_confirm: &'static str,
+    pub island_preset_delete_confirm_yes: &'static str,
     pub island_canvas: &'static str,
     pub island_width: &'static str,
     pub island_height: &'static str,
@@ -731,6 +735,10 @@ pub static STRINGS_ES: Strings = Strings {
     island_preset_delete: "Eliminar",
     island_preset_empty: "El nombre del preset no puede estar vacío.",
     island_preset_limit: "Ya alcanzaste el máximo de 20 presets guardados.",
+    island_preset_overwrite_confirm: "Ya existe un preset con ese nombre. ¿Reemplazarlo?",
+    island_preset_replace: "Reemplazar",
+    island_preset_delete_confirm: "¿Eliminar el preset «{name}»? No se puede deshacer.",
+    island_preset_delete_confirm_yes: "Sí, eliminar",
     island_canvas: "Tamaño del lienzo",
     island_width: "Ancho",
     island_height: "Alto",
@@ -1098,6 +1106,10 @@ pub static STRINGS_EN: Strings = Strings {
     island_preset_delete: "Delete",
     island_preset_empty: "Preset name cannot be empty.",
     island_preset_limit: "You have reached the maximum of 20 saved presets.",
+    island_preset_overwrite_confirm: "A preset with that name already exists. Replace it?",
+    island_preset_replace: "Replace",
+    island_preset_delete_confirm: "Delete preset “{name}”? This can’t be undone.",
+    island_preset_delete_confirm_yes: "Yes, delete",
     island_canvas: "Canvas size",
     island_width: "Width",
     island_height: "Height",
@@ -1498,6 +1510,10 @@ mod tests {
             island_preset_delete,
             island_preset_empty,
             island_preset_limit,
+            island_preset_overwrite_confirm,
+            island_preset_replace,
+            island_preset_delete_confirm,
+            island_preset_delete_confirm_yes,
             island_canvas,
             island_width,
             island_height,
@@ -1882,6 +1898,16 @@ mod tests {
             ("island_preset_delete", island_preset_delete),
             ("island_preset_empty", island_preset_empty),
             ("island_preset_limit", island_preset_limit),
+            (
+                "island_preset_overwrite_confirm",
+                island_preset_overwrite_confirm,
+            ),
+            ("island_preset_replace", island_preset_replace),
+            ("island_preset_delete_confirm", island_preset_delete_confirm),
+            (
+                "island_preset_delete_confirm_yes",
+                island_preset_delete_confirm_yes,
+            ),
             ("island_canvas", island_canvas),
             ("island_width", island_width),
             ("island_height", island_height),
@@ -1949,7 +1975,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 364, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 368, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

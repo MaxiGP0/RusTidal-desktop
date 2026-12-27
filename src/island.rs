@@ -766,6 +766,7 @@ pub enum IslandTemplate {
 
 impl IslandTemplate {
     /// All built-in templates.
+    #[cfg(test)]
     pub const ALL: [IslandTemplate; 3] = [
         IslandTemplate::Horizontal,
         IslandTemplate::Vertical,
@@ -1003,7 +1004,7 @@ pub fn format_time_value(elapsed: f64, duration: f64, format: TimeFormat) -> Str
                 return "0:00".to_owned();
             }
             let remaining = (duration - elapsed.max(0.0)).max(0.0);
-            if remaining <= 0.0 {
+            if remaining < 1.0 {
                 return "0:00".to_owned();
             }
             format!("-{}", format_time(remaining))
@@ -1713,6 +1714,46 @@ mod tests {
             "1:05 / 3:00"
         );
         assert_eq!(format_time_value(65.0, 180.0, TimeFormat::Elapsed), "1:05");
+    }
+
+    #[test]
+    fn remaining_time_never_renders_negative_zero() {
+        // Last partial second shows a plain zero without a minus sign.
+        assert_eq!(
+            format_time_value(99.6, 100.0, TimeFormat::Remaining),
+            "0:00"
+        );
+        assert_eq!(
+            format_time_value(99.5, 100.0, TimeFormat::Remaining),
+            "0:00"
+        );
+        assert_eq!(
+            format_time_value(100.0, 100.0, TimeFormat::Remaining),
+            "0:00"
+        );
+        assert_eq!(
+            format_time_value(101.0, 100.0, TimeFormat::Remaining),
+            "0:00"
+        );
+        // From one full second on the negative prefix is kept.
+        assert_eq!(
+            format_time_value(99.0, 100.0, TimeFormat::Remaining),
+            "-0:01"
+        );
+        assert_eq!(
+            format_time_value(98.8, 100.0, TimeFormat::Remaining),
+            "-0:01"
+        );
+        assert_eq!(
+            format_time_value(65.0, 180.0, TimeFormat::Remaining),
+            "-1:55"
+        );
+        // Elapsed and elapsed/total keep their existing formatting.
+        assert_eq!(format_time_value(99.6, 100.0, TimeFormat::Elapsed), "1:39");
+        assert_eq!(
+            format_time_value(99.6, 100.0, TimeFormat::ElapsedTotal),
+            "1:39 / 1:40"
+        );
     }
 
     #[test]
