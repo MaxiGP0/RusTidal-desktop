@@ -1,16 +1,31 @@
-//! Settings section for the dynamic island overlay (Task 4 basic controls).
+//! Settings section for the dynamic island overlay: global controls, presets,
+//! element list with visibility toggles and per-type style inspector.
 //!
 //! Every visible label, button, tooltip, placeholder and message comes from
 //! [`crate::i18n::Strings`]. Edits sanitize `Prefs.island` and schedule a
 //! debounced write through [`App::mark_island_prefs_dirty`].
 
+use std::ops::RangeInclusive;
+
 use eframe::egui::{self, RichText};
 
 use crate::app::App;
-use crate::i18n::Strings;
-use crate::island::{ISLAND_MAX_CANVAS, ISLAND_MIN_CANVAS, IslandElementKind, PresetError};
+use crate::i18n::{Language, Strings, strings};
+use crate::island::{
+    ISLAND_MAX_CANVAS, ISLAND_MIN_CANVAS, IslandElementKind, IslandPrefs, IslandRect, PresetError,
+    TextAlign, TextElement, TextWeight, TimeFormat,
+};
 use crate::ui::controls::{self, ButtonVariant};
 use crate::ui::{settings, theme};
+
+/// Context temp-data key holding the language active when the section renders,
+/// so helpers with fixed `(ui, prefs, kind)` signatures can resolve `Strings`.
+fn lang_id() -> egui::Id {
+    egui::Id::unique("island_settings_lang")
+}
+
+const FONT_SIZE_RANGE: RangeInclusive<f32> = 8.0..=72.0;
+const RADIUS_RANGE: RangeInclusive<f32> = 0.0..=200.0;
 
 /// Localized display name of an island element kind.
 pub(crate) fn element_label(kind: IslandElementKind, s: &Strings) -> &'static str {
@@ -67,8 +82,282 @@ pub(crate) fn color_edit_rgba(ui: &mut egui::Ui, label_text: &str, rgba: &mut [u
     .inner
 }
 
+/// Writes `rect` into `prefs.elements` for `kind` and sanitizes so the whole
+/// rectangle stays inside the canvas with the per-kind minimum size.
+pub(crate) fn set_element_rect(prefs: &mut IslandPrefs, kind: IslandElementKind, rect: IslandRect) {
+    *prefs.elements.rect_mut(kind) = rect;
+    prefs.sanitize();
+}
+
+/// Position and size fields (X, Y, W, H) for `kind`, clamped to the canvas and
+/// minimum size. Returns `true` when the rect was edited and sanitized.
+pub(crate) fn element_rect_fields(
+    ui: &mut egui::Ui,
+    prefs: &mut IslandPrefs,
+    kind: IslandElementKind,
+) -> bool {
+    let lang = ui
+        .ctx()
+        .data(|d| d.get_temp::<Language>(lang_id()))
+        .unwrap_or(Language::Es);
+    let s = strings(lang);
+    let canvas = prefs.canvas;
+    let min = kind.min_size();
+    let mut rect = prefs.elements.rect(kind);
+    let mut changed = false;
+
+    label(ui, s.island_position);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        label(ui, s.island_x);
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut rect.x)
+                    .range(0.0..=(canvas[0] - min[0]).max(0.0))
+                    .speed(1.0),
+            )
+            .changed();
+        label(ui, s.island_y);
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut rect.y)
+                    .range(0.0..=(canvas[1] - min[1]).max(0.0))
+                    .speed(1.0),
+            )
+            .changed();
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        label(ui, s.island_width);
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut rect.w)
+                    .range(min[0].min(canvas[0])..=canvas[0])
+                    .speed(1.0),
+            )
+            .changed();
+        label(ui, s.island_height);
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut rect.h)
+                    .range(min[1].min(canvas[1])..=canvas[1])
+                    .speed(1.0),
+            )
+            .changed();
+    });
+
+    if changed {
+        set_element_rect(prefs, kind, rect);
+    }
+    changed
+}
+
+fn float_drag_row(
+    ui: &mut egui::Ui,
+    label_text: &str,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    speed: f32,
+) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        label(ui, label_text);
+        ui.add(egui::DragValue::new(value).range(range).speed(speed))
+            .changed()
+    })
+    .inner
+}
+
+fn weight_radios(ui: &mut egui::Ui, s: &Strings, value: &mut TextWeight) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        label(ui, s.island_weight);
+        let mut changed =
+            controls::radio_value(ui, value, TextWeight::Regular, s.island_weight_regular)
+                .changed();
+        changed |= controls::radio_value(
+            ui,
+            value,
+            TextWeight::Semibold,
+            s.island_weight_semibold,
+        )
+        .changed();
+        changed
+    })
+    .inner
+}
+
+fn align_radios(ui: &mut egui::Ui, s: &Strings, value: &mut TextAlign) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        label(ui, s.island_align);
+        let mut changed = controls::radio_value(ui, value, TextAlign::Left, s.island_align_left)
+            .changed();
+        changed |=
+            controls::radio_value(ui, value, TextAlign::Center, s.island_align_center).changed();
+        changed |=
+            controls::radio_value(ui, value, TextAlign::Right, s.island_align_right).changed();
+        changed
+    })
+    .inner
+}
+
+fn text_element_fields(ui: &mut egui::Ui, s: &Strings, el: &mut TextElement) -> bool {
+    let mut changed = float_drag_row(ui, s.island_font_size, &mut el.font_size, FONT_SIZE_RANGE, 0.5);
+    changed |= color_edit_rgba(ui, s.island_text_color, &mut el.color);
+    changed |= weight_radios(ui, s, &mut el.weight);
+    changed |= align_radios(ui, s, &mut el.align);
+    changed |= controls::checkbox(ui, &mut el.wrap, s.island_wrap).changed();
+    changed
+}
+
+/// Per-element style inspector below the element list. Only the selected
+/// element's fields are rendered; edits sanitize and mark island prefs dirty.
+fn element_inspector(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
+    let Some(kind) = app.island_ui.selected else {
+        note(ui, s.island_select_element);
+        return;
+    };
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new(element_label(kind, s))
+            .font(theme::semibold(14.0))
+            .color(theme::ACCENT),
+    );
+    ui.add_space(4.0);
+
+    let prefs = &mut app.config.prefs.island;
+    let mut changed = element_rect_fields(ui, prefs, kind);
+    let mut style_changed = false;
+    match kind {
+        IslandElementKind::Cover => {
+            style_changed |= float_drag_row(
+                ui,
+                s.island_radius,
+                &mut prefs.elements.cover.corner_radius,
+                RADIUS_RANGE,
+                0.5,
+            );
+        }
+        IslandElementKind::Title => {
+            style_changed |= text_element_fields(ui, s, &mut prefs.elements.title);
+        }
+        IslandElementKind::Artist => {
+            style_changed |= text_element_fields(ui, s, &mut prefs.elements.artist);
+        }
+        IslandElementKind::Album => {
+            style_changed |= text_element_fields(ui, s, &mut prefs.elements.album);
+        }
+        IslandElementKind::Time => {
+            let time = &mut prefs.elements.time;
+            style_changed |=
+                float_drag_row(ui, s.island_font_size, &mut time.font_size, FONT_SIZE_RANGE, 0.5);
+            style_changed |= color_edit_rgba(ui, s.island_color, &mut time.color);
+            style_changed |= align_radios(ui, s, &mut time.align);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                label(ui, s.island_format);
+                style_changed |= controls::radio_value(
+                    ui,
+                    &mut time.format,
+                    TimeFormat::Elapsed,
+                    s.island_time_elapsed,
+                )
+                .changed();
+                style_changed |= controls::radio_value(
+                    ui,
+                    &mut time.format,
+                    TimeFormat::Remaining,
+                    s.island_time_remaining,
+                )
+                .changed();
+                style_changed |= controls::radio_value(
+                    ui,
+                    &mut time.format,
+                    TimeFormat::ElapsedTotal,
+                    s.island_time_total,
+                )
+                .changed();
+            });
+        }
+        IslandElementKind::Progress => {
+            let progress = &mut prefs.elements.progress;
+            style_changed |= color_edit_rgba(ui, s.island_track_color, &mut progress.track_color);
+            style_changed |= color_edit_rgba(ui, s.island_fill_color, &mut progress.fill_color);
+            style_changed |=
+                float_drag_row(ui, s.island_radius, &mut progress.radius, RADIUS_RANGE, 0.5);
+            style_changed |=
+                controls::checkbox(ui, &mut progress.seek_on_click, s.island_seek_click).changed();
+        }
+        IslandElementKind::Lyrics => {
+            let lyrics = &mut prefs.elements.lyrics;
+            style_changed |= float_drag_row(
+                ui,
+                s.island_font_size,
+                &mut lyrics.font_size,
+                FONT_SIZE_RANGE,
+                0.5,
+            );
+            style_changed |= color_edit_rgba(ui, s.island_active_color, &mut lyrics.active_color);
+            style_changed |=
+                color_edit_rgba(ui, s.island_inactive_color, &mut lyrics.inactive_color);
+            style_changed |= align_radios(ui, s, &mut lyrics.align);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                label(ui, s.island_max_lines);
+                style_changed |= ui
+                    .add(egui::DragValue::new(&mut lyrics.max_lines).range(1..=3).speed(1.0))
+                    .changed();
+            });
+            style_changed |= weight_radios(ui, s, &mut lyrics.weight_active);
+        }
+        IslandElementKind::Controls => {
+            let controls_el = &mut prefs.elements.controls;
+            style_changed |= float_drag_row(
+                ui,
+                s.island_icon_size,
+                &mut controls_el.icon_size,
+                8.0..=48.0,
+                0.5,
+            );
+            style_changed |= color_edit_rgba(ui, s.island_icon_color, &mut controls_el.icon_color);
+            style_changed |= color_edit_rgba(ui, s.island_accent_color, &mut controls_el.accent_color);
+            style_changed |= color_edit_rgba(ui, s.island_button_bg, &mut controls_el.button_bg);
+            style_changed |= float_drag_row(
+                ui,
+                s.island_button_radius,
+                &mut controls_el.button_radius,
+                RADIUS_RANGE,
+                0.5,
+            );
+            style_changed |= float_drag_row(
+                ui,
+                s.island_spacing,
+                &mut controls_el.spacing,
+                0.0..=40.0,
+                0.5,
+            );
+        }
+        IslandElementKind::Quality => {
+            let badge = &mut prefs.elements.quality;
+            style_changed |=
+                float_drag_row(ui, s.island_font_size, &mut badge.font_size, FONT_SIZE_RANGE, 0.5);
+            style_changed |= color_edit_rgba(ui, s.island_badge_text_color, &mut badge.text_color);
+            style_changed |= color_edit_rgba(ui, s.island_badge_bg, &mut badge.bg_color);
+            style_changed |= float_drag_row(ui, s.island_radius, &mut badge.radius, RADIUS_RANGE, 0.5);
+        }
+    }
+
+    changed |= style_changed;
+    if changed {
+        app.config.prefs.island.sanitize();
+        app.mark_island_prefs_dirty();
+    }
+}
+
 /// Renders the «Isla dinámica» section inside Ajustes.
 pub fn show_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    ui.ctx().data_mut(|d| d.insert_temp(lang_id(), app.lang));
     settings::section(ui, s.settings_island, |ui| {
         let mut enabled = app.config.prefs.island.enabled;
         if controls::checkbox(ui, &mut enabled, s.island_enabled).changed() {
@@ -126,6 +415,9 @@ pub fn show_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         ui.add_space(8.0);
 
         label(ui, s.island_presets);
+        if app.config.prefs.island.presets.is_empty() {
+            note(ui, s.island_preset_empty_list);
+        }
         let mut save_clicked = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -260,11 +552,17 @@ pub fn show_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
         ui.add_space(8.0);
 
         label(ui, s.island_elements);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            for kind in IslandElementKind::ALL {
+        for kind in IslandElementKind::ALL {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let selected = app.island_ui.selected == Some(kind);
+                if controls::tab_button(ui, element_label(kind, s), selected)
+                    .clicked()
+                {
+                    app.island_ui.selected = Some(kind);
+                }
                 let mut visible = app.config.prefs.island.elements.visible(kind);
-                if controls::checkbox(ui, &mut visible, element_label(kind, s))
+                if controls::checkbox(ui, &mut visible, s.island_show)
                     .on_hover_text(s.island_show_element)
                     .changed()
                 {
@@ -272,8 +570,10 @@ pub fn show_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                     app.config.prefs.island.sanitize();
                     app.mark_island_prefs_dirty();
                 }
-            }
-        });
+            });
+        }
+        ui.add_space(8.0);
+        element_inspector(ui, app, s);
     });
 }
 
@@ -284,7 +584,7 @@ mod tests {
     use crate::app::{App, LoginUiState};
     use crate::config::{self, APP_DIR, Config, ConfigWriter, Paths};
     use crate::i18n::{Language, strings};
-    use crate::island::{IslandElementKind, PresetError};
+    use crate::island::{IslandElementKind, IslandRect, PresetError, TimeFormat};
     use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
     use tokio::sync::mpsc::unbounded_channel;
 
@@ -322,8 +622,8 @@ mod tests {
     }
 
     fn render(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
-        run_section(ctx, app, screen_input(900.0, 1600.0)).drop_without_applying_deltas();
-        run_section(ctx, app, screen_input(900.0, 1600.0))
+        run_section(ctx, app, screen_input(1000.0, 2400.0)).drop_without_applying_deltas();
+        run_section(ctx, app, screen_input(1000.0, 2400.0))
     }
 
     fn rendered_texts(output: &egui::FullOutput) -> Vec<String> {
@@ -379,7 +679,7 @@ mod tests {
                     modifiers: Modifiers::default(),
                 },
             ],
-            ..screen_input(900.0, 1600.0)
+            ..screen_input(1000.0, 2400.0)
         };
         run_section(ctx, app, press).drop_without_applying_deltas();
         let release = RawInput {
@@ -389,7 +689,7 @@ mod tests {
                 pressed: false,
                 modifiers: Modifiers::default(),
             }],
-            ..screen_input(900.0, 1600.0)
+            ..screen_input(1000.0, 2400.0)
         };
         run_section(ctx, app, release).drop_without_applying_deltas();
     }
@@ -601,5 +901,356 @@ mod tests {
         // Flush config writer cleanly before drop.
         config::save_config(&app.paths, &app.config).unwrap();
         app.flush_config().unwrap();
+    }
+
+    fn click_row_visibility_checkbox(
+        ctx: &egui::Context,
+        app: &mut App,
+        row_label: &str,
+        checkbox_label: &str,
+    ) {
+        let output = render(ctx, app);
+        let label_pos = text_positions(&output, row_label)[0];
+        let checkbox_pos = text_positions(&output, checkbox_label)
+            .into_iter()
+            .find(|p| (p.y - label_pos.y).abs() < 8.0)
+            .unwrap_or_else(|| panic!("checkbox {checkbox_label:?} on row {row_label:?} not found"));
+        output.drop_without_applying_deltas();
+        click_at(ctx, app, checkbox_pos);
+    }
+
+    #[test]
+    fn element_list_lists_all_nine_elements_with_visibility_toggles() {
+        for lang in [Language::Es, Language::En] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = test_app(&dir, lang);
+            let s = strings(lang);
+            app.set_island_enabled(true);
+            app.island_ui.prefs_dirty_since = None;
+            let ctx = egui::Context::default();
+
+            let output = render(&ctx, &mut app);
+            let texts = rendered_texts(&output);
+            for kind in IslandElementKind::ALL {
+                let name = super::element_label(kind, s);
+                assert!(
+                    texts.iter().any(|text| text == name),
+                    "{lang:?} missing element name {name:?}"
+                );
+            }
+            assert!(
+                texts.iter().any(|text| text == s.island_select_element),
+                "{lang:?} missing select-element hint"
+            );
+            output.drop_without_applying_deltas();
+            assert_eq!(app.island_ui.selected, None);
+
+            // Toggling Album visibility flips its flag and marks island prefs dirty.
+            let album_name = super::element_label(IslandElementKind::Album, s);
+            assert!(!app.config.prefs.island.elements.album.visible);
+            click_row_visibility_checkbox(&ctx, &mut app, album_name, s.island_show);
+            assert!(app.config.prefs.island.elements.album.visible);
+            assert!(app.island_ui.prefs_dirty_since.is_some());
+
+            app.island_ui.prefs_dirty_since = None;
+            click_row_visibility_checkbox(&ctx, &mut app, album_name, s.island_show);
+            assert!(!app.config.prefs.island.elements.album.visible);
+            assert!(app.island_ui.prefs_dirty_since.is_some());
+
+            // Clicking the element's row button selects it and shows its inspector.
+            let output = click_text(&ctx, &mut app, album_name);
+            assert_eq!(
+                app.island_ui.selected,
+                Some(IslandElementKind::Album),
+                "{lang:?} row click should select Album"
+            );
+            let texts = rendered_texts(&output);
+            assert!(!texts.iter().any(|text| text == s.island_select_element));
+            assert!(texts.iter().any(|text| text == s.island_font_size));
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn selecting_each_element_shows_its_specific_inspector() {
+        for lang in [Language::Es, Language::En] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = test_app(&dir, lang);
+            let s = strings(lang);
+            app.set_island_enabled(true);
+            let ctx = egui::Context::default();
+
+            for kind in IslandElementKind::ALL {
+                app.island_ui.selected = Some(kind);
+                let output = render(&ctx, &mut app);
+                let texts = rendered_texts(&output);
+                output.drop_without_applying_deltas();
+
+                for common in [
+                    s.island_position,
+                    s.island_x,
+                    s.island_y,
+                    s.island_width,
+                    s.island_height,
+                ] {
+                    assert!(
+                        texts.iter().any(|text| text == common),
+                        "{lang:?} {kind:?} missing rect label {common:?}"
+                    );
+                }
+                assert!(
+                    !texts.iter().any(|text| text == s.island_select_element),
+                    "{lang:?} {kind:?} should hide select-element hint"
+                );
+
+                let specific: &[&str] = match kind {
+                    IslandElementKind::Cover => &[s.island_radius],
+                    IslandElementKind::Title
+                    | IslandElementKind::Artist
+                    | IslandElementKind::Album => &[
+                        s.island_font_size,
+                        s.island_weight,
+                        s.island_weight_regular,
+                        s.island_weight_semibold,
+                        s.island_align,
+                        s.island_align_left,
+                        s.island_align_center,
+                        s.island_align_right,
+                        s.island_wrap,
+                        s.island_text_color,
+                    ],
+                    IslandElementKind::Time => &[
+                        s.island_format,
+                        s.island_time_elapsed,
+                        s.island_time_remaining,
+                        s.island_time_total,
+                        s.island_font_size,
+                    ],
+                    IslandElementKind::Progress => &[
+                        s.island_track_color,
+                        s.island_fill_color,
+                        s.island_radius,
+                        s.island_seek_click,
+                    ],
+                    IslandElementKind::Lyrics => &[
+                        s.island_active_color,
+                        s.island_inactive_color,
+                        s.island_max_lines,
+                        s.island_font_size,
+                    ],
+                    IslandElementKind::Controls => &[
+                        s.island_icon_size,
+                        s.island_icon_color,
+                        s.island_accent_color,
+                        s.island_button_bg,
+                        s.island_button_radius,
+                        s.island_spacing,
+                    ],
+                    IslandElementKind::Quality => &[
+                        s.island_badge_text_color,
+                        s.island_badge_bg,
+                        s.island_radius,
+                    ],
+                };
+                for label in specific {
+                    assert!(
+                        texts.iter().any(|text| text == label),
+                        "{lang:?} {kind:?} missing inspector label {label:?} in {texts:?}"
+                    );
+                }
+
+                if kind == IslandElementKind::Cover {
+                    assert!(
+                        !texts.iter().any(|text| text == s.island_font_size),
+                        "{lang:?} Cover inspector must not show font size"
+                    );
+                }
+                if kind == IslandElementKind::Progress {
+                    assert!(
+                        !texts.iter().any(|text| text == s.island_weight),
+                        "{lang:?} Progress inspector must not show text weight"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inspector_numeric_fields_update_rect_and_sanitize() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir, Language::En);
+        let s = strings(Language::En);
+        app.set_island_enabled(true);
+        app.island_ui.selected = Some(IslandElementKind::Title);
+        let ctx = egui::Context::default();
+
+        // Direct rect update helper clamps position and size inside the canvas.
+        super::set_element_rect(
+            &mut app.config.prefs.island,
+            IslandElementKind::Title,
+            IslandRect::new(-80.0, 5000.0, 4000.0, 1.0),
+        );
+        let canvas = app.config.prefs.island.canvas;
+        let rect = app.config.prefs.island.elements.rect(IslandElementKind::Title);
+        assert!(rect.x >= 0.0 && rect.y >= 0.0, "clamped pos {rect:?}");
+        assert!(rect.x + rect.w <= canvas[0] + 0.01, "rect exceeds width: {rect:?}");
+        assert!(rect.y + rect.h <= canvas[1] + 0.01, "rect exceeds height: {rect:?}");
+        assert!(rect.w >= IslandElementKind::Title.min_size()[0]);
+        assert!(rect.h >= IslandElementKind::Title.min_size()[1]);
+
+        super::set_element_rect(
+            &mut app.config.prefs.island,
+            IslandElementKind::Title,
+            IslandRect::new(canvas[0] + 50.0, -200.0, 2.0, 9000.0),
+        );
+        let rect = app.config.prefs.island.elements.rect(IslandElementKind::Title);
+        assert!(rect.x >= 0.0 && rect.y >= 0.0);
+        assert!(rect.x + rect.w <= canvas[0] + 0.01);
+        assert!(rect.y + rect.h <= canvas[1] + 0.01);
+        assert!(rect.w >= IslandElementKind::Title.min_size()[0]);
+        assert!(rect.h >= IslandElementKind::Title.min_size()[1]);
+
+        // Dragging the W DragValue in the rendered inspector updates prefs and marks dirty.
+        app.config.prefs.island.elements.title.rect = IslandRect::new(20.0, 12.0, 200.0, 26.0);
+        app.config.prefs.island.sanitize();
+        app.island_ui.prefs_dirty_since = None;
+        let output = render(&ctx, &mut app);
+        let w_label = text_positions(&output, s.island_width);
+        let pos = w_label[w_label.len() - 1] + egui::vec2(45.0, 0.0);
+        output.drop_without_applying_deltas();
+        let press = RawInput {
+            events: vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::default(),
+                },
+            ],
+            ..screen_input(1000.0, 2400.0)
+        };
+        run_section(&ctx, &mut app, press).drop_without_applying_deltas();
+        for step in 1..=4 {
+            let move_input = RawInput {
+                events: vec![Event::PointerMoved(pos + egui::vec2(20.0 * step as f32, 0.0))],
+                ..screen_input(1000.0, 2400.0)
+            };
+            run_section(&ctx, &mut app, move_input).drop_without_applying_deltas();
+        }
+        let release = RawInput {
+            events: vec![Event::PointerButton {
+                pos: pos + egui::vec2(80.0, 0.0),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::default(),
+            }],
+            ..screen_input(1000.0, 2400.0)
+        };
+        run_section(&ctx, &mut app, release).drop_without_applying_deltas();
+        let dragged = app.config.prefs.island.elements.rect(IslandElementKind::Title);
+        assert_ne!(dragged.w, 200.0, "dragging W DragValue must edit rect width");
+        assert!(dragged.x + dragged.w <= canvas[0] + 0.01);
+        assert!(dragged.y + dragged.h <= canvas[1] + 0.01);
+        assert!(app.island_ui.prefs_dirty_since.is_some());
+
+        // Also exercise element_rect_fields directly without input events.
+        let mut standalone_prefs = app.config.prefs.island.clone();
+        ctx.run_ui(screen_input(1000.0, 2400.0), |ui| {
+            assert!(!super::element_rect_fields(
+                ui,
+                &mut standalone_prefs,
+                IslandElementKind::Cover,
+            ));
+        })
+        .drop_without_applying_deltas();
+
+        // Changing time format to Remaining via radio updates prefs and marks dirty.
+        app.island_ui.selected = Some(IslandElementKind::Time);
+        app.config.prefs.island.elements.time.format = TimeFormat::ElapsedTotal;
+        app.island_ui.prefs_dirty_since = None;
+        let output = click_text(&ctx, &mut app, s.island_time_remaining);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.config.prefs.island.elements.time.format,
+            TimeFormat::Remaining
+        );
+        assert!(app.island_ui.prefs_dirty_since.is_some());
+    }
+
+    #[test]
+    fn preset_empty_list_note_and_preset_load_switches_all_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir, Language::Es);
+        let s = strings(Language::Es);
+        app.set_island_enabled(true);
+        let ctx = egui::Context::default();
+
+        assert!(app.config.prefs.island.presets.is_empty());
+        let output = render(&ctx, &mut app);
+        assert!(
+            rendered_texts(&output)
+                .iter()
+                .any(|text| text == s.island_preset_empty_list)
+        );
+        output.drop_without_applying_deltas();
+
+        // Build a Vertical preset with custom background and title font size.
+        let output = click_text(&ctx, &mut app, s.island_template_vertical);
+        output.drop_without_applying_deltas();
+        app.config.prefs.island.background.corner_radius = 33.0;
+        app.config.prefs.island.background.color = [10, 20, 30, 200];
+        app.config.prefs.island.elements.title.font_size = 21.0;
+        app.config.prefs.island.sanitize();
+        let saved_canvas = app.config.prefs.island.canvas;
+        let saved_background = app.config.prefs.island.background.clone();
+        let saved_elements = app.config.prefs.island.elements.clone();
+
+        app.island_ui.preset_name = "Vertical mío".to_owned();
+        let output = click_text(&ctx, &mut app, s.island_preset_save);
+        output.drop_without_applying_deltas();
+        assert_eq!(app.config.prefs.island.presets.len(), 1);
+        let output = render(&ctx, &mut app);
+        assert!(
+            !rendered_texts(&output)
+                .iter()
+                .any(|text| text == s.island_preset_empty_list),
+            "empty-list note must disappear once a preset exists"
+        );
+        output.drop_without_applying_deltas();
+
+        // Switch to Horizontal and alter background so restoration is observable.
+        let output = click_text(&ctx, &mut app, s.island_template_horizontal);
+        output.drop_without_applying_deltas();
+        assert_eq!(app.config.prefs.island.canvas, [440.0, 88.0]);
+        app.config.prefs.island.background.color = [255, 0, 0, 255];
+        assert_ne!(app.config.prefs.island.background, saved_background);
+
+        // Select Title from the list, then load the saved preset.
+        let output = click_text(&ctx, &mut app, s.island_element_title);
+        output.drop_without_applying_deltas();
+        assert_eq!(app.island_ui.selected, Some(IslandElementKind::Title));
+
+        app.island_ui.prefs_dirty_since = None;
+        let output = click_text(&ctx, &mut app, s.island_preset_load);
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert_eq!(app.config.prefs.island.canvas, saved_canvas);
+        assert_eq!(app.config.prefs.island.background, saved_background);
+        assert_eq!(app.config.prefs.island.elements, saved_elements);
+        assert!(app.island_ui.prefs_dirty_since.is_some());
+        assert_eq!(app.island_ui.selected, Some(IslandElementKind::Title));
+        assert!(texts.iter().any(|text| text == s.island_font_size));
+
+        // Selecting another element from the list keeps inspector coherent.
+        let output = click_text(&ctx, &mut app, s.island_element_controls);
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            app.island_ui.selected,
+            Some(IslandElementKind::Controls)
+        );
+        assert!(texts.iter().any(|text| text == s.island_icon_size));
+        assert!(!texts.iter().any(|text| text == s.island_select_element));
     }
 }
