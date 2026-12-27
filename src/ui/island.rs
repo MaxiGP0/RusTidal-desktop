@@ -13,11 +13,12 @@ use crate::app::{App, LyricsState, PlaybackStatus};
 use crate::covers::CoverSize;
 use crate::i18n::{self, Strings};
 use crate::island::{
-    BadgeElement, CoverElement, IslandElementKind, IslandPrefs, IslandRect, PresetError, TextAlign,
-    TextElement, TextWeight, TimeElement, control_button_rects, format_time_value,
-    lyric_display_lines, progress_fraction, seek_target,
+    BadgeElement, CoverElement, IslandElementKind, IslandPrefs, IslandRect, PresetError,
+    ResizeCorner, TextAlign, TextElement, TextWeight, TimeElement, control_button_rects,
+    corner_handles, format_time_value, lyric_display_lines, progress_fraction, seek_target,
 };
 use crate::queue::QueueTrack;
+use crate::ui::island_settings::element_label;
 use crate::ui::{theme, widgets};
 
 /// Converts unmultiplied sRGBA bytes from `IslandPrefs` into an egui `Color32`.
@@ -159,6 +160,13 @@ pub(crate) fn show_ui(ui: &mut egui::Ui, app: &mut App) {
     // 7–8. Lyrics and playback controls.
     show_lyrics(ui, app, &prefs, track.as_ref());
     show_controls(ui, app, &prefs);
+
+    // 9. Freeform live edit overlay (outlines, ghosts, selection, handles).
+    if editing {
+        show_edit_overlay(ui, app, s);
+    } else if app.island_ui.drag.is_some() {
+        app.island_ui.drag = None;
+    }
 
     // Live position updates while playing and any time-driven element is visible.
     let playing = app.playback.status == PlaybackStatus::Playing;
@@ -599,11 +607,244 @@ fn paint_control_icon(
     }
 }
 
+/// Handles live freeform editing inside the island canvas: selection, move and
+/// corner-resize drags, dashed canvas/ghost outlines and resize handles.
+///
+/// Playback controls and progress seeking already gate on `interactive(prefs,
+/// editing)` and stay passive here. Background presses only clear selection;
+/// native window dragging is added separately (Task 11).
+fn show_edit_overlay(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
+    let (pressed, released, down, pointer) = ui.input(|i| {
+        (
+            i.pointer.button_pressed(egui::PointerButton::Primary),
+            i.pointer.button_released(egui::PointerButton::Primary),
+            i.pointer.button_down(egui::PointerButton::Primary),
+            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+        )
+    });
+
+    // Start a new move/resize drag (or clear selection) on primary press.
+    if pressed && let Some(pos) = pointer {
+        let p = [pos.x, pos.y];
+        let handle_hit = app.island_ui.selected.and_then(|kind| {
+            let rect = app.config.prefs.island.elements.rect(kind);
+            corner_handles(rect, EDIT_HANDLE_SIZE)
+                .into_iter()
+                .find(|(_, handle)| handle.contains(p))
+                .map(|(corner, _)| (kind, rect, corner))
+        });
+        if let Some((kind, start_rect, corner)) = handle_hit {
+            app.island_ui.drag = Some(ElementDrag {
+                kind,
+                corner: Some(corner),
+                start_rect,
+                start_pointer: p,
+            });
+        } else {
+            let hit = app.config.prefs.island.elements.hit_test(p, true);
+            match hit {
+                Some(kind) => {
+                    let start_rect = app.config.prefs.island.elements.rect(kind);
+                    app.island_ui.selected = Some(kind);
+                    app.island_ui.drag = Some(ElementDrag {
+                        kind,
+                        corner: None,
+                        start_rect,
+                        start_pointer: p,
+                    });
+                }
+                None => {
+                    app.island_ui.selected = None;
+                    app.island_ui.drag = None;
+                }
+            }
+        }
+    }
+
+    // Apply active drag from the immutable drag anchor, then clear on release.
+    if let Some(drag) = app.island_ui.drag {
+        if let Some(pos) = pointer.filter(|_| down || released) {
+            let delta = [pos.x - drag.start_pointer[0], pos.y - drag.start_pointer[1]];
+            let canvas = app.config.prefs.island.canvas;
+            let min = drag.kind.min_size();
+            let next = match drag.corner {
+                Some(corner) => drag.start_rect.resized(corner, delta, canvas, min),
+                None => drag.start_rect.moved(delta, canvas, min),
+            };
+            if next != app.config.prefs.island.elements.rect(drag.kind) {
+                *app.config.prefs.island.elements.rect_mut(drag.kind) = next;
+                app.mark_island_prefs_dirty();
+            }
+        }
+        if !down || released {
+            app.island_ui.drag = None;
+        } else {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    // Resize / move cursor feedback while hovering handles or elements.
+    if let Some(pos) = pointer {
+        let p = [pos.x, pos.y];
+        let island = &app.config.prefs.island;
+        let hover_corner = app.island_ui.selected.and_then(|kind| {
+            corner_handles(island.elements.rect(kind), EDIT_HANDLE_SIZE)
+                .into_iter()
+                .find(|(_, handle)| handle.contains(p))
+                .map(|(corner, _)| corner)
+        });
+        let active_corner = app
+            .island_ui
+            .drag
+            .as_ref()
+            .and_then(|d| d.corner)
+            .or(hover_corner);
+        let icon = match active_corner {
+            Some(ResizeCorner::TopLeft | ResizeCorner::BottomRight) => {
+                Some(egui::CursorIcon::ResizeNwSe)
+            }
+            Some(ResizeCorner::TopRight | ResizeCorner::BottomLeft) => {
+                Some(egui::CursorIcon::ResizeNeSw)
+            }
+            None if app.island_ui.drag.is_some() => Some(egui::CursorIcon::Grabbing),
+            None if island.elements.hit_test(p, true).is_some() => Some(egui::CursorIcon::Grab),
+            None => None,
+        };
+        if let Some(icon) = icon {
+            ui.ctx().set_cursor_icon(icon);
+        }
+    }
+
+    // Paint canvas dashed border and per-element outlines/ghosts from current prefs.
+    let island = &app.config.prefs.island;
+    let canvas_border = egui::Rect::from_min_size(
+        Pos2::ZERO,
+        egui::vec2(island.canvas[0].max(0.0), island.canvas[1].max(0.0)),
+    )
+    .shrink(0.5);
+    dashed_rect(
+        ui,
+        canvas_border,
+        Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)),
+        6.0,
+        4.0,
+    );
+
+    for kind in IslandElementKind::ALL {
+        let rect = egui_rect(island.elements.rect(kind));
+        if island.elements.visible(kind) {
+            if app.island_ui.selected != Some(kind) {
+                ui.painter().rect_stroke(
+                    rect,
+                    2.0,
+                    Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.3)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        } else {
+            dashed_rect(
+                ui,
+                rect,
+                Stroke::new(1.0, theme::TEXT_MUTED.gamma_multiply(0.8)),
+                4.0,
+                3.0,
+            );
+            // Text/time/quality/lyrics already paint their localized ghost label
+            // in edit mode; only draw the missing labels for non-text elements
+            // (cover, progress, controls) so labels never overlap duplicates.
+            let already_labeled = matches!(
+                kind,
+                IslandElementKind::Title
+                    | IslandElementKind::Artist
+                    | IslandElementKind::Album
+                    | IslandElementKind::Time
+                    | IslandElementKind::Quality
+                    | IslandElementKind::Lyrics
+            );
+            if !already_labeled {
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    element_label(kind, s),
+                    theme::regular(11.0),
+                    theme::TEXT_MUTED,
+                );
+            }
+        }
+    }
+
+    // Selected element highlight and its four corner handles on top.
+    if let Some(kind) = app.island_ui.selected {
+        let selected = island.elements.rect(kind);
+        ui.painter().rect_stroke(
+            egui_rect(selected),
+            2.0,
+            Stroke::new(1.5, theme::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+        for (_, handle) in corner_handles(selected, EDIT_HANDLE_SIZE) {
+            let hrect = egui_rect(handle);
+            ui.painter().rect_filled(hrect, 1.5, theme::ACCENT);
+            ui.painter().rect_stroke(
+                hrect,
+                1.5,
+                Stroke::new(1.0, theme::BG),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+}
+
+fn dashed_rect(ui: &egui::Ui, rect: egui::Rect, stroke: Stroke, dash: f32, gap: f32) {
+    let tl = Pos2::new(rect.left(), rect.top());
+    let tr = Pos2::new(rect.right(), rect.top());
+    let br = Pos2::new(rect.right(), rect.bottom());
+    let bl = Pos2::new(rect.left(), rect.bottom());
+    dashed_line(ui, tl, tr, stroke, dash, gap);
+    dashed_line(ui, tr, br, stroke, dash, gap);
+    dashed_line(ui, br, bl, stroke, dash, gap);
+    dashed_line(ui, bl, tl, stroke, dash, gap);
+}
+
+fn dashed_line(ui: &egui::Ui, from: Pos2, to: Pos2, stroke: Stroke, dash: f32, gap: f32) {
+    let delta = to - from;
+    let length = delta.length();
+    if !length.is_finite() || length <= 0.01 {
+        return;
+    }
+    let dir = delta / length;
+    let step = (dash + gap).max(1.0);
+    let dash_len = dash.clamp(0.5, step);
+    let mut offset = 0.0;
+    while offset < length {
+        let end = (offset + dash_len).min(length);
+        ui.painter()
+            .line_segment([from + dir * offset, from + dir * end], stroke);
+        offset += step;
+    }
+}
+
+const EDIT_HANDLE_SIZE: f32 = 8.0;
+
+/// Active pointer drag of an island element during live edit mode.
+///
+/// Position and size are always derived from `start_rect` and `start_pointer`
+/// (plus the current pointer position), never from incremental per-frame
+/// deltas, so intermediate frames cannot accumulate rounding drift.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElementDrag {
+    pub kind: IslandElementKind,
+    pub corner: Option<ResizeCorner>,
+    pub start_rect: IslandRect,
+    pub start_pointer: [f32; 2],
+}
+
 /// Runtime UI state of the dynamic island (not serialized).
 #[derive(Default)]
 pub struct IslandUiState {
     pub editing: bool,
     pub selected: Option<IslandElementKind>,
+    pub drag: Option<ElementDrag>,
     pub viewport_open: bool,
     pub last_inner_size: Option<[f32; 2]>,
     pub last_mouse_passthrough: Option<bool>,
@@ -741,7 +982,8 @@ mod tests {
     use crate::config::{APP_DIR, Config, ConfigWriter, Paths, RepeatMode};
     use crate::i18n::{Language, strings};
     use crate::island::{
-        IslandRect, IslandTemplate, TimeFormat, control_button_rects, format_time_value,
+        IslandRect, IslandTemplate, ResizeCorner, TimeFormat, control_button_rects,
+        corner_handles, format_time_value,
     };
     use crate::lyrics::{LyricLine, ParsedLyrics};
     use crate::player::{PlaySource, PlayerCmd};
@@ -1643,5 +1885,431 @@ mod tests {
             vec![Cmd::Close]
         );
         assert!(!state.viewport_open);
+    }
+
+    fn count_line_segments(shapes: &[egui::epaint::ClippedShape]) -> usize {
+        fn walk(shape: &Shape) -> usize {
+            match shape {
+                Shape::LineSegment { .. } => 1,
+                Shape::Vec(shapes) => shapes.iter().map(walk).sum(),
+                _ => 0,
+            }
+        }
+        shapes.iter().map(|c| walk(&c.shape)).sum()
+    }
+
+    fn count_stroked_rects(shapes: &[egui::epaint::ClippedShape]) -> usize {
+        fn walk(shape: &Shape) -> usize {
+            match shape {
+                Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color.a() > 0 => 1,
+                Shape::Vec(shapes) => shapes.iter().map(walk).sum(),
+                _ => 0,
+            }
+        }
+        shapes.iter().map(|c| walk(&c.shape)).sum()
+    }
+
+    fn pointer_press(ctx: &egui::Context, app: &mut App, size: [f32; 2], pos: Pos2) {
+        run_island_frame(
+            ctx,
+            app,
+            size,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::default(),
+                },
+            ],
+        )
+        .drop_without_applying_deltas();
+    }
+
+    fn pointer_move(ctx: &egui::Context, app: &mut App, size: [f32; 2], pos: Pos2) {
+        run_island_frame(ctx, app, size, vec![Event::PointerMoved(pos)])
+            .drop_without_applying_deltas();
+    }
+
+    fn pointer_release(ctx: &egui::Context, app: &mut App, size: [f32; 2], pos: Pos2) {
+        run_island_frame(
+            ctx,
+            app,
+            size,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::default(),
+                },
+            ],
+        )
+        .drop_without_applying_deltas();
+    }
+
+    fn drag_pointer(
+        ctx: &egui::Context,
+        app: &mut App,
+        size: [f32; 2],
+        from: Pos2,
+        to: Pos2,
+    ) -> egui::FullOutput {
+        pointer_press(ctx, app, size, from);
+        let mid = from + (to - from) * 0.5;
+        pointer_move(ctx, app, size, mid);
+        pointer_move(ctx, app, size, to);
+        pointer_release(ctx, app, size, to);
+        // One extra idle frame with button up to observe steady post-drag state.
+        run_island_frame(ctx, app, size, Vec::new())
+    }
+
+    fn handle_center(rect: IslandRect, corner: ResizeCorner) -> Pos2 {
+        let handles = corner_handles(rect, 8.0);
+        let (_, handle) = handles
+            .into_iter()
+            .find(|(c, _)| *c == corner)
+            .expect("corner present");
+        rect_center(handle)
+    }
+
+    fn assert_close(actual: f32, expected: f32, label: &str) {
+        assert!(
+            (actual - expected).abs() <= 0.5,
+            "{label}: expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn edit_mode_draws_outlines_and_ghost_for_hidden_elements() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.config.prefs.island.enabled = true;
+        app.config.prefs.island.elements.album.visible = false;
+        assert!(app.playback.track.is_none() && app.queue.is_empty());
+        let s = strings(app.lang);
+        let canvas = app.config.prefs.island.canvas;
+
+        let (normal_texts, normal_out) = render_island(&mut app, canvas);
+        assert!(!normal_texts.iter().any(|t| t == s.island_element_album));
+        assert_eq!(count_line_segments(&normal_out.shapes), 0);
+        let normal_strokes = count_stroked_rects(&normal_out.shapes);
+        normal_out.drop_without_applying_deltas();
+
+        app.island_ui.editing = true;
+        let (edit_texts, edit_out) = render_island(&mut app, canvas);
+        assert!(
+            edit_texts.iter().any(|t| t == s.island_element_album),
+            "missing album ghost label in {edit_texts:?}"
+        );
+        assert_eq!(
+            edit_texts
+                .iter()
+                .filter(|t| *t == s.island_element_album)
+                .count(),
+            1,
+            "album ghost label must not be drawn twice: {edit_texts:?}"
+        );
+        assert!(
+            count_line_segments(&edit_out.shapes) > 0,
+            "expected dashed canvas/ghost outline line segments"
+        );
+        assert!(
+            count_stroked_rects(&edit_out.shapes) > normal_strokes,
+            "expected additional element outline strokes in edit mode"
+        );
+        edit_out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn edit_drag_moves_selected_element_and_clamps_to_canvas() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.config.prefs.island.enabled = true;
+        app.config
+            .prefs
+            .island
+            .apply_template(IslandTemplate::Square);
+        app.config.prefs.island.elements.title.rect = IslandRect::new(10.0, 10.0, 120.0, 30.0);
+        app.island_ui.editing = true;
+        let size = app.config.prefs.island.canvas;
+        let ctx = egui::Context::default();
+        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
+
+        // Plain click inside title selects it without moving it.
+        let inside = Pos2::new(40.0, 20.0);
+        pointer_press(&ctx, &mut app, size, inside);
+        assert_eq!(
+            app.island_ui.selected,
+            Some(IslandElementKind::Title),
+            "click inside title should select it"
+        );
+        pointer_release(&ctx, &mut app, size, inside);
+        assert_close(
+            app.config.prefs.island.elements.title.rect.x,
+            10.0,
+            "click x",
+        );
+        assert_close(
+            app.config.prefs.island.elements.title.rect.y,
+            10.0,
+            "click y",
+        );
+
+        // Drag +40, +25 moves the title by exactly that delta.
+        drag_pointer(
+            &ctx,
+            &mut app,
+            size,
+            Pos2::new(40.0, 20.0),
+            Pos2::new(80.0, 45.0),
+        )
+        .drop_without_applying_deltas();
+        let moved = app.config.prefs.island.elements.title.rect;
+        assert_close(moved.x, 50.0, "moved x");
+        assert_close(moved.y, 35.0, "moved y");
+        assert_close(moved.w, 120.0, "moved w");
+        assert_close(moved.h, 30.0, "moved h");
+        assert_eq!(app.island_ui.selected, Some(IslandElementKind::Title));
+        assert!(app.island_ui.prefs_dirty_since.is_some());
+
+        // Huge negative drag clamps the title to the top-left canvas corner.
+        let grab = rect_center(moved);
+        let target = Pos2::new(grab.x - 500.0, grab.y - 500.0);
+        drag_pointer(&ctx, &mut app, size, grab, target).drop_without_applying_deltas();
+        let clamped = app.config.prefs.island.elements.title.rect;
+        assert_close(clamped.x, 0.0, "clamped x");
+        assert_close(clamped.y, 0.0, "clamped y");
+        assert_close(clamped.w, 120.0, "clamped w");
+        assert_eq!(app.island_ui.selected, Some(IslandElementKind::Title));
+    }
+
+    #[test]
+    fn edit_handle_resizes_element_with_min_size_and_canvas_clamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.config.prefs.island.enabled = true;
+        app.config
+            .prefs
+            .island
+            .apply_template(IslandTemplate::Square);
+        app.island_ui.editing = true;
+        let size = app.config.prefs.island.canvas;
+        let ctx = egui::Context::default();
+        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
+
+        // Click cover to select it.
+        let cover_rect = app.config.prefs.island.elements.cover.rect;
+        click_at(&ctx, &mut app, size, rect_center(cover_rect));
+        assert_eq!(app.island_ui.selected, Some(IslandElementKind::Cover));
+
+        // BottomRight +50,+30 grows width/height.
+        let br = handle_center(cover_rect, ResizeCorner::BottomRight);
+        drag_pointer(
+            &ctx,
+            &mut app,
+            size,
+            br,
+            Pos2::new(br.x + 50.0, br.y + 30.0),
+        )
+        .drop_without_applying_deltas();
+        let grown = app.config.prefs.island.elements.cover.rect;
+        assert_close(grown.x, cover_rect.x, "BR keeps x");
+        assert_close(grown.y, cover_rect.y, "BR keeps y");
+        assert_close(grown.w, cover_rect.w + 50.0, "BR grows w");
+        assert_close(grown.h, cover_rect.h + 30.0, "BR grows h");
+
+        // BottomRight huge negative delta clamps to Cover min_size (24x24).
+        let br2 = handle_center(grown, ResizeCorner::BottomRight);
+        drag_pointer(
+            &ctx,
+            &mut app,
+            size,
+            br2,
+            Pos2::new(br2.x - 1000.0, br2.y - 1000.0),
+        )
+        .drop_without_applying_deltas();
+        let shrunk = app.config.prefs.island.elements.cover.rect;
+        assert_close(shrunk.w, 24.0, "min w");
+        assert_close(shrunk.h, 24.0, "min h");
+        assert!(shrunk.x >= 0.0 && shrunk.y >= 0.0);
+        assert!(shrunk.x + shrunk.w <= size[0] + 0.5);
+        assert!(shrunk.y + shrunk.h <= size[1] + 0.5);
+
+        // TopLeft drag outward (-10, -12) moves x/y/w/h and anchors bottom-right.
+        let tl = handle_center(shrunk, ResizeCorner::TopLeft);
+        let br_before = (shrunk.x + shrunk.w, shrunk.y + shrunk.h);
+        drag_pointer(
+            &ctx,
+            &mut app,
+            size,
+            tl,
+            Pos2::new(tl.x - 10.0, tl.y - 12.0),
+        )
+        .drop_without_applying_deltas();
+        let tl_moved = app.config.prefs.island.elements.cover.rect;
+        assert_close(tl_moved.x, shrunk.x - 10.0, "TL x");
+        assert_close(tl_moved.y, shrunk.y - 12.0, "TL y");
+        assert_close(tl_moved.w, shrunk.w + 10.0, "TL w");
+        assert_close(tl_moved.h, shrunk.h + 12.0, "TL h");
+        assert_close(tl_moved.x + tl_moved.w, br_before.0, "TL anchors right");
+        assert_close(tl_moved.y + tl_moved.h, br_before.1, "TL anchors bottom");
+    }
+
+    #[test]
+    fn edit_mode_blocks_playback_controls_progress_and_canvas_drag() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.config.prefs.island.enabled = true;
+        app.config
+            .prefs
+            .island
+            .apply_template(IslandTemplate::Square);
+        app.config.prefs.island.elements.progress.visible = true;
+        app.config.prefs.island.elements.progress.seek_on_click = true;
+        seed_track(&mut app, "Track", "Artist", "Album", 200, None);
+        app.playback.status = PlaybackStatus::Paused;
+        app.playback.position_base = 40.0;
+        app.playback.position_at = None;
+        app.playback.current_source = Some(PlaySource::Local(std::path::PathBuf::from(
+            "edit-block.flac",
+        )));
+        let (mut player_rx, _player_tx) = app.install_test_player();
+        app.island_ui.editing = true;
+
+        let size = app.config.prefs.island.canvas;
+        let ctx = egui::Context::default();
+        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
+        drain_player_cmds(&mut player_rx);
+
+        // Clicking progress in edit mode does not seek.
+        let progress_center = rect_center(app.config.prefs.island.elements.progress.rect);
+        click_at(&ctx, &mut app, size, progress_center);
+        assert!((app.playback.position_base - 40.0).abs() <= 0.5);
+        assert!(
+            !drain_player_cmds(&mut player_rx)
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Seek(_)))
+        );
+
+        // Clicking transport buttons in edit mode does not trigger actions.
+        let controls = app.config.prefs.island.elements.controls.clone();
+        let buttons = control_button_rects(controls.rect, controls.spacing);
+        for button in buttons {
+            click_at(&ctx, &mut app, size, rect_center(button));
+        }
+        assert_eq!(app.queue.current().map(|t| t.id), Some(9001));
+        assert_eq!(app.playback.status, PlaybackStatus::Paused);
+        assert!(drain_player_cmds(&mut player_rx).is_empty());
+
+        // Dragging empty canvas background deselects without moving window or elements.
+        let island = &app.config.prefs.island;
+        let bg_point = (0..40)
+            .flat_map(|ix| (0..40).map(move |iy| [ix as f32 * 8.0 + 4.0, iy as f32 * 8.0 + 4.0]))
+            .find(|&p| {
+                island.elements.hit_test(p, true).is_none()
+                    && corner_handles(island.elements.title.rect, 8.0)
+                        .iter()
+                        .all(|(_, h)| !h.contains(p))
+            })
+            .expect("free background point exists");
+        app.island_ui.selected = Some(IslandElementKind::Title);
+        app.config.prefs.island.position = Some([120, 340]);
+        let before_elements = app.config.prefs.island.elements.clone();
+        let bg_pos = Pos2::new(bg_point[0], bg_point[1]);
+        pointer_press(&ctx, &mut app, size, bg_pos);
+        assert_eq!(app.island_ui.selected, None);
+        let out = drag_pointer(
+            &ctx,
+            &mut app,
+            size,
+            bg_pos,
+            Pos2::new(bg_pos.x + 25.0, bg_pos.y + 15.0),
+        );
+        assert_eq!(app.island_ui.selected, None);
+        assert_eq!(app.config.prefs.island.elements, before_elements);
+        assert_eq!(app.config.prefs.island.position, Some([120, 340]));
+        assert!(app.island_ui.prefs_dirty_since.is_none());
+        for viewport_out in out.viewport_output.values() {
+            assert!(
+                !viewport_out
+                    .commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, egui::ViewportCommand::OuterPosition(_))),
+                "background drag must not move native window in edit mode"
+            );
+        }
+        out.drop_without_applying_deltas();
+
+        // Leaving edit mode restores playback control interaction.
+        app.set_island_editing(false);
+        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
+        click_at(&ctx, &mut app, size, rect_center(buttons[1]));
+        assert!(
+            drain_player_cmds(&mut player_rx)
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::TogglePause)),
+            "play/pause click should work again after leaving edit mode"
+        );
+    }
+
+    #[test]
+    fn edit_drag_of_hidden_element_via_ghost_works_if_no_visible_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.config.prefs.island.enabled = true;
+        app.config
+            .prefs
+            .island
+            .apply_template(IslandTemplate::Square);
+        app.config.prefs.island.elements.album.visible = false;
+        // Free area not covered by any visible element in the Square layout.
+        app.config.prefs.island.elements.album.rect = IslandRect::new(8.0, 140.0, 130.0, 24.0);
+        app.island_ui.editing = true;
+
+        let size = app.config.prefs.island.canvas;
+        let ctx = egui::Context::default();
+        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
+
+        let ghost_rect = app.config.prefs.island.elements.album.rect;
+        let ghost_center = rect_center(ghost_rect);
+        assert!(
+            app.config
+                .prefs
+                .island
+                .elements
+                .hit_test([ghost_center.x, ghost_center.y], false)
+                .is_none(),
+            "test setup: ghost center must have no visible element underneath"
+        );
+
+        pointer_press(&ctx, &mut app, size, ghost_center);
+        assert_eq!(
+            app.island_ui.selected,
+            Some(IslandElementKind::Album),
+            "clicking hidden album ghost selects it"
+        );
+        let target = Pos2::new(ghost_center.x + 15.0, ghost_center.y + 20.0);
+        pointer_move(&ctx, &mut app, size, target);
+        pointer_release(&ctx, &mut app, size, target);
+
+        let moved = app.config.prefs.island.elements.album.rect;
+        assert_close(moved.x, ghost_rect.x + 15.0, "ghost drag x");
+        assert_close(moved.y, ghost_rect.y + 20.0, "ghost drag y");
+        assert_eq!(app.island_ui.selected, Some(IslandElementKind::Album));
+
+        // When a visible element overlaps the hidden ghost, the visible wins.
+        let time_rect = app.config.prefs.island.elements.time.rect;
+        app.config.prefs.island.elements.album.rect = time_rect;
+        let overlap_center = rect_center(time_rect);
+        pointer_press(&ctx, &mut app, size, overlap_center);
+        assert_eq!(
+            app.island_ui.selected,
+            Some(IslandElementKind::Time),
+            "visible element must win hit test over hidden ghost"
+        );
+        pointer_release(&ctx, &mut app, size, overlap_center);
     }
 }
