@@ -57,7 +57,11 @@ fn notify_save_lock_wait() {
 }
 
 #[cfg(test)]
-type SaveOwnerCheckedHook = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+type SaveOwnerCheckedHook = (
+    std::path::PathBuf,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
 
 #[cfg(test)]
 static SAVE_OWNER_CHECKED_HOOK: std::sync::Mutex<Option<SaveOwnerCheckedHook>> =
@@ -65,25 +69,38 @@ static SAVE_OWNER_CHECKED_HOOK: std::sync::Mutex<Option<SaveOwnerCheckedHook>> =
 
 /// Test-only hook fired after the owner check passes and before the session
 /// file commit, pausing the saver so tests can probe which locks it holds.
+/// Scoped to one profile config directory so concurrent tests saving other
+/// temporary profiles cannot consume the hook.
 #[cfg(test)]
-pub(crate) fn set_save_owner_checked_hook(
-    hook: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
-) {
+pub(crate) fn set_save_owner_checked_hook(hook: Option<SaveOwnerCheckedHook>) {
     *SAVE_OWNER_CHECKED_HOOK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
 }
 
-fn notify_save_owner_checked() {
+fn notify_save_owner_checked(paths: &Paths) {
     #[cfg(test)]
-    if let Some((checked_tx, release_rx)) = SAVE_OWNER_CHECKED_HOOK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
     {
-        let _ = checked_tx.send(());
-        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        let hook = {
+            let mut guard = SAVE_OWNER_CHECKED_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|(config_dir, _, _)| *config_dir == paths.config_dir)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, checked_tx, release_rx)) = hook {
+            let _ = checked_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        }
     }
+    #[cfg(not(test))]
+    let _ = paths;
 }
 
 /// Exclusive OS lock on `<config_dir>/session.lock` held for the whole
@@ -298,7 +315,7 @@ fn save_session_locked(paths: &Paths, s: &SessionFile) -> anyhow::Result<SaveOut
         );
         return Ok(SaveOutcome::SkippedForeignSnapshot);
     }
-    notify_save_owner_checked();
+    notify_save_owner_checked(paths);
     let mut bytes = serde_json::to_vec_pretty(s)?;
     bytes.push(b'\n');
     write_session_atomic(&paths.session_file(), &bytes)?;
@@ -740,7 +757,7 @@ mod tests {
         let session = session_with_one_track(Some(1), 22.0);
         let (checked_tx, checked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        set_save_owner_checked_hook(Some((checked_tx, release_rx)));
+        set_save_owner_checked_hook(Some((paths.config_dir.clone(), checked_tx, release_rx)));
         let save_paths = paths.clone();
         let saver = std::thread::spawn(move || save_session(&save_paths, &session));
 
