@@ -11008,13 +11008,13 @@ fn merge_token_update_into(cfg: &mut Config, update: TokenUpdate) {
     }
 }
 
-impl eframe::App for App {
-    // eframe 0.38 replaced the old `App::update(ctx, frame)` hook with
-    // `App::ui(ui, frame)`; the shell is painted into the root `ui`.
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Window size tracking first: a pending restored size is applied once,
-        // then real inner-size changes are persisted to `prefs.window_size`.
-        self.capture_window_size(ui.ctx());
+impl App {
+    /// Non-UI background work: drains worker events, drives auto-advance and
+    /// watchdogs, and schedules the timers that keep background playback alive.
+    /// Eframe calls this via [`eframe::App::logic`] before every UI frame and
+    /// also while the root window is hidden (minimized/occluded), where
+    /// [`eframe::App::ui`] does not run.
+    fn background_tick(&mut self, ctx: &egui::Context) {
         // Player events first: a stale Started/EOF queued before a new Play
         // response is then rejected as superseded before the response can
         // dispatch the next attempt in the same frame.
@@ -11022,7 +11022,7 @@ impl eframe::App for App {
         self.drain_api_events();
         self.poll_download_events();
         self.poll_media_events();
-        self.poll_updater_events(ui.ctx());
+        self.poll_updater_events(ctx);
         self.poll_persistence();
         self.poll_login_persistence();
         self.poll_playback_watchdog();
@@ -11030,21 +11030,16 @@ impl eframe::App for App {
         self.autosave_session_if_due();
         let expiry_repaint = self.poll_session_expiry();
         if self.session_write.is_some() || self.pending_login_save.is_some() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(50));
         } else if let Some(remaining) = expiry_repaint {
-            ui.ctx()
-                .request_repaint_after(remaining.max(std::time::Duration::from_millis(1)));
+            ctx.request_repaint_after(remaining.max(Duration::from_millis(1)));
         }
         // Wake up for the next session autosave even while idle/paused.
         if let Some(delay) = self.session_autosave_delay(self.last_session_save.elapsed()) {
-            ui.ctx().request_repaint_after(delay);
+            ctx.request_repaint_after(delay);
         }
-        // Mirror any state change from the events above to the OS media
-        // controls, then handle global shortcuts (Ctrl+Left/Right/F/Q, and
-        // Space/Escape only while no text input is focused).
+        // Mirror state changes from the events above to the OS media controls.
         self.sync_media_controls();
-        self.handle_shortcuts(ui.ctx());
         // Pending-start watchdog wakeup (also covers the exhausted-retry
         // timeout that transitions to the terminal manual-retryable Error).
         if self.playback.awaiting_start
@@ -11052,16 +11047,37 @@ impl eframe::App for App {
         {
             let delay = AWAITING_START_WATCHDOG
                 .saturating_sub(since.elapsed())
-                .max(std::time::Duration::from_millis(1));
-            ui.ctx().request_repaint_after(delay);
+                .max(Duration::from_millis(1));
+            ctx.request_repaint_after(delay);
         }
         // Busy session-load retry wakeup.
         if let Some(retry_at) = self.session_restore_retry_at {
             let delay = retry_at
                 .saturating_duration_since(Instant::now())
-                .max(std::time::Duration::from_millis(1));
-            ui.ctx().request_repaint_after(delay);
+                .max(Duration::from_millis(1));
+            ctx.request_repaint_after(delay);
         }
+    }
+}
+
+impl eframe::App for App {
+    /// Eframe 0.38 calls `logic` before every `ui` pass and, crucially, also
+    /// keeps calling it when the root window is minimized or occluded while
+    /// skipping `ui` entirely. Background playback (EOF auto-advance, stream
+    /// resolution, watchdog timers, media keys) must therefore live here.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.background_tick(ctx);
+    }
+
+    // eframe 0.38 replaced the old `App::update(ctx, frame)` hook with
+    // `App::ui(ui, frame)`; the shell is painted into the root `ui`.
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Window size tracking first: a pending restored size is applied once,
+        // then real inner-size changes are persisted to `prefs.window_size`.
+        self.capture_window_size(ui.ctx());
+        // Handle global shortcuts (Ctrl+Left/Right/F/Q, and Space/Escape only
+        // while no text input is focused).
+        self.handle_shortcuts(ui.ctx());
         ui::show(ui, self);
         let ctx = ui.ctx().clone();
         crate::ui::island::show_window(&ctx, self);
@@ -14058,6 +14074,78 @@ mod tests {
             matches!(cmds.as_slice(), [PlayerCmd::Stop, PlayerCmd::ClearNext]),
             "{cmds:?}"
         );
+    }
+
+    #[test]
+    fn background_tick_advances_after_track_ended_without_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_playing(&mut env, &tracks, 0);
+        // Started requested the prefetch for track 2; fail it so mpv has no
+        // gapless next entry queued when track 1 ends.
+        let (prefetch_req, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 2, .. }
+        ));
+        env.api_tx
+            .send(ApiEvent::Response {
+                id: prefetch_req,
+                session_generation: 1,
+                result: Err(ApiError::Api {
+                    status: 500,
+                    message: "prefetch failed".to_owned(),
+                }),
+            })
+            .unwrap();
+        let ctx = egui::Context::default();
+        env.app.background_tick(&ctx);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert_eq!(env.app.playback.prefetched, None);
+
+        // EOF arrives from the player worker while the root window is hidden
+        // (eframe skips App::ui and only runs App::logic).
+        env.player_tx.send(PlayerEvent::TrackEnded).unwrap();
+        env.app.background_tick(&ctx);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        let (req2, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 2, .. }
+        ));
+
+        // The stream response and Started event also arrive through channels
+        // and are processed without any egui UI pass.
+        env.api_tx
+            .send(ApiEvent::Response {
+                id: req2,
+                session_generation: 1,
+                result: Ok(ApiPayload::Stream(sample_stream(StreamCodec::Aac))),
+            })
+            .unwrap();
+        env.app.background_tick(&ctx);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [PlayerCmd::Play {
+                    track_id: 2,
+                    source: PlaySource::Stream(_),
+                    ..
+                }]
+            ),
+            "{cmds:?}"
+        );
+        env.player_tx
+            .send(PlayerEvent::Started {
+                token: env.app.playback.attempt,
+            })
+            .unwrap();
+        env.app.background_tick(&ctx);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
     }
 
     #[test]
