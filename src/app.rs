@@ -8013,6 +8013,12 @@ impl App {
     fn withdraw_playback_for_session_end(&mut self) {
         self.radio_intent = None;
         self.radio_confirm_attempt = None;
+        // Session withdrawal cancels "stop at end of track" (playback authority
+        // is revoked); a countdown stays armed until its deadline or explicit
+        // cancel, like any other manual/terminal stop.
+        if self.sleep_timer == SleepTimer::EndOfTrack {
+            self.sleep_timer = SleepTimer::Off;
+        }
         self.covers.cancel_pending();
         // Retire every non-terminal download job so no surviving job can be
         // resolved with a successor login; completed index/files are kept.
@@ -8748,9 +8754,10 @@ impl App {
 
     /// Expires a due countdown by applying the media-controls `Pause` semantics
     /// (absolute pause for a live mpv session, `pause_pending` while loading,
-    /// a no-op when there is nothing to pause) and clears the timer. Called from
-    /// `background_tick`, so it also runs while the window is minimized or
-    /// occluded. Returns true when it expired.
+    /// a no-op when there is nothing to pause) and clears the timer. An already
+    /// `Paused` playback is a true no-op: no redundant `SetPaused(true)` is
+    /// sent. Called from `background_tick`, so it also runs while the window is
+    /// minimized or occluded. Returns true when it expired.
     pub fn poll_sleep_timer_at(&mut self, now: Instant) -> bool {
         let SleepTimer::Countdown { deadline, .. } = self.sleep_timer else {
             return false;
@@ -8759,7 +8766,12 @@ impl App {
             return false;
         }
         self.set_sleep_timer(SleepTimer::Off);
-        self.handle_media_event(MediaControlEvent::Pause);
+        // Already paused: the countdown expired and is cleared, but there is
+        // nothing to pause. Skip `Pause` so a live paused session does not
+        // receive an unnecessary absolute `SetPaused(true)`.
+        if self.playback.status != PlaybackStatus::Paused {
+            self.handle_media_event(MediaControlEvent::Pause);
+        }
         true
     }
 
@@ -9111,6 +9123,11 @@ impl App {
     fn fail_awaiting_start_watchdog(&mut self) {
         tracing::warn!("watchdog de Started agotado; se requiere reintento manual");
         self.radio_confirm_attempt = None;
+        // A terminal error cancels "stop at end of track" (it must not suppress
+        // prefetch on a later manual retry); a countdown stays armed.
+        if self.sleep_timer == SleepTimer::EndOfTrack {
+            self.sleep_timer = SleepTimer::Off;
+        }
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
@@ -14685,6 +14702,92 @@ mod tests {
             assert!(!lower.contains("sleep"), "{serialized}");
             assert!(!lower.contains("timer"), "{serialized}");
         }
+    }
+
+    #[test]
+    fn sleep_timer_end_of_track_cleared_on_terminal_watchdog_error_and_session_withdraw() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_live_playback(&mut env, &tracks, 0);
+
+        // Terminal watchdog error: "stop at end of track" must not survive it.
+        env.app.set_sleep_timer(SleepTimer::EndOfTrack);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.fail_awaiting_start_watchdog();
+        assert!(matches!(env.app.playback.status, PlaybackStatus::Error(_)));
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+
+        // The same terminal error leaves an armed countdown untouched.
+        let deadline = Instant::now() + Duration::from_secs(600);
+        env.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline,
+            minutes: 10,
+        });
+        env.app.fail_awaiting_start_watchdog();
+        assert_eq!(
+            env.app.sleep_timer,
+            SleepTimer::Countdown {
+                deadline,
+                minutes: 10
+            }
+        );
+
+        // Session withdrawal (sign-out/expiry) drops EndOfTrack too, even though
+        // the playback reset does not touch the App-level timer field.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        start_live_playback(&mut env2, &tracks, 0);
+        env2.app.set_sleep_timer(SleepTimer::EndOfTrack);
+        assert_eq!(env2.app.sleep_timer, SleepTimer::EndOfTrack);
+        env2.app.withdraw_playback_for_session_end();
+        assert_eq!(env2.app.sleep_timer, SleepTimer::Off);
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Stopped);
+        assert!(env2.app.queue.is_empty());
+
+        // A countdown survives session withdrawal until its deadline/cancel.
+        let deadline2 = Instant::now() + Duration::from_secs(600);
+        env2.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline: deadline2,
+            minutes: 10,
+        });
+        env2.app.withdraw_playback_for_session_end();
+        assert_eq!(
+            env2.app.sleep_timer,
+            SleepTimer::Countdown {
+                deadline: deadline2,
+                minutes: 10
+            }
+        );
+    }
+
+    #[test]
+    fn sleep_timer_countdown_expiry_is_noop_when_already_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_live_playback(&mut env, &tracks, 0);
+        // Confirmed live mpv session that is already paused.
+        env.app.handle_player_event(PlayerEvent::Paused(true));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        assert!(env.app.playback.current_source.is_some());
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        env.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline,
+            minutes: 1,
+        });
+        assert!(
+            env.app.poll_sleep_timer_at(deadline),
+            "the timer still expires and is cleared"
+        );
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "expiry on an already paused session must not send SetPaused/toggle commands"
+        );
     }
 
     #[test]
