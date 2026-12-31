@@ -4584,6 +4584,12 @@ mod tests {
         let lock = test_downloads_lock(&index_path);
         let (target, part) = lock.reserve_target_path(&root, &rel, 81).unwrap();
         write_minimal_flac(&part);
+        // Allocate the foreign replacement while both the original part and
+        // the tag temp (created below) coexist with it, so its OS identity
+        // (dev+inode on Unix) is guaranteed distinct from every journal-proven
+        // identity and cannot be reused by the filesystem after they are freed.
+        let foreign = base.join("foreign-replacement.tmp");
+        write_file(&foreign, b"foreign replacement bytes");
         lock.write_tags_reserved_with_hook(&part, &sample_track(), None, &mut |seen| {
             seen != TagReplacePhase::Renamed
         })
@@ -4591,12 +4597,6 @@ mod tests {
         drop(lock);
         let journal_before = read_test_journal(&journal_path);
         drop(journal_before);
-        // Create the foreign file while the original part still exists so its
-        // OS identity (dev+inode on Unix) is guaranteed different from the
-        // reserved part's identity even if the filesystem would reuse the
-        // inode of a removed file at the same path.
-        let foreign = base.join("foreign-replacement.tmp");
-        write_file(&foreign, b"foreign replacement bytes");
         std::fs::remove_file(&part).unwrap();
         std::fs::rename(&foreign, &part).unwrap();
         assert!(all_files_under(&root).len() == 1);
