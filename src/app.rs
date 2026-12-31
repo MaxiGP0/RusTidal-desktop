@@ -910,6 +910,22 @@ impl Default for PlaybackUi {
     }
 }
 
+/// Runtime-only playback sleep timer (Settings → Playback). Deliberately not
+/// persisted in [`Prefs`](crate::config::Prefs): a shutdown timer that survives
+/// closing the app adds no value and complicates the deadline semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SleepTimer {
+    /// No timer armed.
+    #[default]
+    Off,
+    /// Pauses playback once `deadline` is reached. `minutes` remembers the
+    /// chosen preset (15/30/60) so the Settings UI can keep that button active
+    /// while the remaining time no longer matches it.
+    Countdown { deadline: Instant, minutes: u16 },
+    /// Stops playback at the end of the current track instead of advancing.
+    EndOfTrack,
+}
+
 /// Keyboard shortcuts handled by the app before any UI is painted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortcutAction {
@@ -1188,6 +1204,9 @@ pub struct App {
     lyrics_request: Option<(RequestId, u64)>,
     player: PlayerHandle,
     player_rx: tokio::sync::mpsc::UnboundedReceiver<PlayerEvent>,
+    /// Runtime-only sleep timer (countdown pause or stop at end of track).
+    /// Never persisted: it is dropped with the app.
+    pub sleep_timer: SleepTimer,
     /// True when queue/playback changed since the last session autosave.
     session_dirty: bool,
     /// Set by a deliberate removal that empties the playback queue: an empty
@@ -1610,6 +1629,7 @@ impl App {
             lyrics_request: None,
             player,
             player_rx,
+            sleep_timer: SleepTimer::Off,
             session_dirty: false,
             session_empty_save_pending: false,
             last_session_save: Instant::now(),
@@ -1774,6 +1794,7 @@ impl App {
             lyrics_request: None,
             player,
             player_rx,
+            sleep_timer: SleepTimer::Off,
             session_dirty: false,
             session_empty_save_pending: false,
             last_session_save: Instant::now(),
@@ -8610,6 +8631,15 @@ impl App {
     /// `SetNext` and resolves the new next track, and ReplayCurrent/Stop clear
     /// the queued next entry.
     pub fn update_prefetch(&mut self) {
+        // "Stop at end of track": mpv must never hold (or resolve) a queued
+        // next entry, otherwise it would gaplessly start it instead of stopping.
+        if self.sleep_timer == SleepTimer::EndOfTrack {
+            if self.playback.prefetched.is_some() || self.playback.prefetch_request.is_some() {
+                self.send_player(PlayerCmd::ClearNext);
+                self.clear_prefetch();
+            }
+            return;
+        }
         if matches!(
             self.playback.status,
             PlaybackStatus::Stopped | PlaybackStatus::Error(_)
@@ -8681,6 +8711,56 @@ impl App {
                 self.clear_prefetch();
             }
         }
+    }
+
+    /// Arms, replaces or cancels the runtime sleep timer. Entering `EndOfTrack`
+    /// drops the prefetched/in-flight next entry and mpv's queued next append so
+    /// it cannot gaplessly start; leaving it restores the normal prefetch.
+    pub fn set_sleep_timer(&mut self, timer: SleepTimer) {
+        let was_end = self.sleep_timer == SleepTimer::EndOfTrack;
+        let is_end = timer == SleepTimer::EndOfTrack;
+        if self.sleep_timer == timer {
+            return;
+        }
+        self.sleep_timer = timer;
+        if is_end && !was_end {
+            self.clear_prefetch();
+            self.send_player(PlayerCmd::ClearNext);
+        } else if was_end && !is_end {
+            self.update_prefetch();
+        }
+    }
+
+    /// Arms a countdown that pauses playback once `minutes` elapse.
+    #[allow(dead_code)] // Wired by the Task 5 Settings UI.
+    pub fn arm_sleep_countdown(&mut self, minutes: u16) {
+        self.set_sleep_timer(SleepTimer::Countdown {
+            deadline: Instant::now() + Duration::from_secs(u64::from(minutes) * 60),
+            minutes,
+        });
+    }
+
+    /// Cancels any armed sleep timer (countdown or end of track).
+    #[allow(dead_code)] // Wired by the Task 5 Settings UI.
+    pub fn cancel_sleep_timer(&mut self) {
+        self.set_sleep_timer(SleepTimer::Off);
+    }
+
+    /// Expires a due countdown by applying the media-controls `Pause` semantics
+    /// (absolute pause for a live mpv session, `pause_pending` while loading,
+    /// a no-op when there is nothing to pause) and clears the timer. Called from
+    /// `background_tick`, so it also runs while the window is minimized or
+    /// occluded. Returns true when it expired.
+    pub fn poll_sleep_timer_at(&mut self, now: Instant) -> bool {
+        let SleepTimer::Countdown { deadline, .. } = self.sleep_timer else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        self.set_sleep_timer(SleepTimer::Off);
+        self.handle_media_event(MediaControlEvent::Pause);
+        true
     }
 
     /// Updates volume (0-100) in prefs and mpv, remembering the last non-zero
@@ -9291,6 +9371,13 @@ impl App {
         if self.playback.status != PlaybackStatus::Playing || self.playback.awaiting_start {
             return;
         }
+        if self.sleep_timer == SleepTimer::EndOfTrack {
+            // "Stop at end of track": do not advance the queue; stop mpv and
+            // keep the current entry selected for a manual replay.
+            self.sleep_timer = SleepTimer::Off;
+            self.stop_playback_internal();
+            return;
+        }
         self.mark_session_dirty();
         match self.queue.peek_next(true) {
             PeekNext::ReplayCurrent => {
@@ -9487,6 +9574,10 @@ impl App {
 
     fn stop_at_failure_cap(&mut self) {
         self.radio_confirm_attempt = None;
+        // A terminal stop cancels "stop at end of track"; a countdown stays armed.
+        if self.sleep_timer == SleepTimer::EndOfTrack {
+            self.sleep_timer = SleepTimer::Off;
+        }
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
@@ -9569,6 +9660,11 @@ impl App {
     /// the queue has no current entry.
     fn stop_playback_internal(&mut self) {
         self.radio_confirm_attempt = None;
+        // A manual stop cannot leave "stop at end of track" dangling; a
+        // countdown stays armed until its deadline or explicit cancel.
+        if self.sleep_timer == SleepTimer::EndOfTrack {
+            self.sleep_timer = SleepTimer::Off;
+        }
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
@@ -11212,6 +11308,9 @@ impl App {
         self.drain_api_events();
         self.poll_download_events();
         self.poll_media_events();
+        // Runtime sleep timer: expires here even while the root window is
+        // hidden, because eframe keeps calling `background_tick` via `App::logic`.
+        self.poll_sleep_timer_at(Instant::now());
         self.poll_updater_events(ctx);
         self.poll_persistence();
         self.poll_login_persistence();
@@ -11243,6 +11342,14 @@ impl App {
         // Busy session-load retry wakeup.
         if let Some(retry_at) = self.session_restore_retry_at {
             let delay = retry_at
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            ctx.request_repaint_after(delay);
+        }
+        // Sleep-timer countdown wakeup: the pause fires even with the window
+        // minimized/occluded because `background_tick` runs from `App::logic`.
+        if let SleepTimer::Countdown { deadline, .. } = self.sleep_timer {
+            let delay = deadline
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1));
             ctx.request_repaint_after(delay);
@@ -11391,6 +11498,7 @@ mod tests {
             lyrics_request: None,
             player,
             player_rx,
+            sleep_timer: SleepTimer::Off,
             session_dirty: false,
             session_empty_save_pending: false,
             last_session_save: Instant::now(),
@@ -14336,6 +14444,247 @@ mod tests {
         env.app.background_tick(&ctx);
         assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
         assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
+    }
+
+    #[test]
+    fn sleep_timer_end_of_track_clears_and_restores_prefetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_live_playback(&mut env, &tracks, 0);
+        // `Started` requested the next stream; resolving it queues track 2 in
+        // mpv through `SetNext`.
+        let (prefetch_req, prefetch_id) = env
+            .app
+            .playback
+            .prefetch_request
+            .expect("Started must request the next stream");
+        assert_eq!(prefetch_id, 2);
+        respond_stream(&mut env, prefetch_req, sample_stream(StreamCodec::Aac));
+        assert!(env.app.playback.prefetched.is_some());
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetNext { track_id: 2, .. }]),
+            "{cmds:?}"
+        );
+
+        // Arming EndOfTrack drops the queued next entry and mpv's next append.
+        env.app.set_sleep_timer(SleepTimer::EndOfTrack);
+        assert_eq!(env.app.sleep_timer, SleepTimer::EndOfTrack);
+        assert_eq!(env.app.playback.prefetched, None);
+        assert_eq!(env.app.playback.prefetch_request, None);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+
+        // Shuffle/repeat toggles and any prefetch refresh must not queue a next
+        // entry again while EndOfTrack is armed.
+        env.app.toggle_shuffle_pref();
+        env.app.cycle_repeat_pref();
+        env.app.update_prefetch();
+        assert!(env.app.playback.prefetched.is_none());
+        assert!(env.app.playback.prefetch_request.is_none());
+        assert!(
+            drain_api_requests(&mut env.api_cmds).is_empty(),
+            "EndOfTrack must not resolve the next stream"
+        );
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "EndOfTrack must not queue another mpv next entry"
+        );
+
+        // Cancelling restores the normal gapless prefetch for track 2.
+        env.app.cancel_sleep_timer();
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+        let (restored_req, restored_id) = env
+            .app
+            .playback
+            .prefetch_request
+            .expect("cancelling EndOfTrack must restore the prefetch");
+        assert_eq!(restored_id, 2);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests.iter().any(|(id, req)| *id == restored_req
+                && matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })),
+            "{requests:?}"
+        );
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn sleep_timer_end_of_track_stops_at_natural_eof_without_advancing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_live_playback(&mut env, &tracks, 0);
+        env.app.set_sleep_timer(SleepTimer::EndOfTrack);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert_eq!(
+            env.app.playback.track.as_ref().map(|t| t.id),
+            Some(1),
+            "the current entry stays selected for a manual replay"
+        );
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Stop, PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+        assert!(
+            drain_api_requests(&mut env.api_cmds).is_empty(),
+            "EOF must not resolve or start track 2"
+        );
+    }
+
+    #[test]
+    fn sleep_timer_manual_stop_clears_end_of_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_live_playback(&mut env, &tracks, 0);
+
+        // A manual stop cannot leave "stop at end of track" dangling.
+        env.app.set_sleep_timer(SleepTimer::EndOfTrack);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_media_event(MediaControlEvent::Stop);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+
+        // The media-error failure cap is an equivalent terminal stop.
+        env.app.set_sleep_timer(SleepTimer::EndOfTrack);
+        env.app.stop_at_failure_cap();
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+
+        // A countdown stays armed across stops: it is still pending.
+        let deadline = Instant::now() + Duration::from_secs(600);
+        env.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline,
+            minutes: 10,
+        });
+        env.app.stop_playback_internal();
+        assert_eq!(
+            env.app.sleep_timer,
+            SleepTimer::Countdown {
+                deadline,
+                minutes: 10
+            }
+        );
+        env.app.stop_at_failure_cap();
+        assert_eq!(
+            env.app.sleep_timer,
+            SleepTimer::Countdown {
+                deadline,
+                minutes: 10
+            }
+        );
+    }
+
+    #[test]
+    fn sleep_timer_countdown_pauses_only_at_deadline_via_background_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_live_playback(&mut env, &tracks, 0);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(env.app.playback.current_source.is_some());
+
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(240);
+        env.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline,
+            minutes: 15,
+        });
+        assert_eq!(
+            env.app.sleep_timer,
+            SleepTimer::Countdown {
+                deadline,
+                minutes: 15
+            }
+        );
+
+        // One second before the deadline: no pause, the countdown stays armed.
+        assert!(!env.app.poll_sleep_timer_at(now + Duration::from_secs(239)));
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+        assert_eq!(
+            env.app.sleep_timer,
+            SleepTimer::Countdown {
+                deadline,
+                minutes: 15
+            }
+        );
+
+        // At the deadline: same absolute pause as the media-controls Pause path.
+        assert!(env.app.poll_sleep_timer_at(now + Duration::from_secs(240)));
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetPaused(true)]),
+            "{cmds:?}"
+        );
+
+        // `background_tick` runs from `App::logic` (also while the window is
+        // hidden) and expires an already-reached deadline without any UI pass.
+        env.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline: Instant::now(),
+            minutes: 30,
+        });
+        let ctx = egui::Context::default();
+        env.app.background_tick(&ctx);
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetPaused(true)]),
+            "{cmds:?}"
+        );
+
+        // Still Loading (stream resolving, no Started yet): expiring only
+        // records the pause intent for the first Started.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.play_now(&tracks, 0, false);
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Loading);
+        env2.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline: Instant::now(),
+            minutes: 15,
+        });
+        assert!(env2.app.poll_sleep_timer_at(Instant::now()));
+        assert_eq!(env2.app.sleep_timer, SleepTimer::Off);
+        assert!(env2.app.playback.pause_pending);
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Loading);
+        assert!(drain_player_cmds(&mut env2.player_cmds).is_empty());
+
+        // `arm_sleep_countdown` arms the chosen preset with a future deadline.
+        let before = Instant::now();
+        env.app.arm_sleep_countdown(60);
+        match env.app.sleep_timer {
+            SleepTimer::Countdown { deadline, minutes } => {
+                assert_eq!(minutes, 60);
+                assert!(deadline >= before + Duration::from_secs(60 * 60));
+                assert!(deadline <= Instant::now() + Duration::from_secs(60 * 60));
+            }
+            other => panic!("expected a 60-minute countdown, got {other:?}"),
+        }
+
+        // The timer is App runtime state only: it is never persisted in config.
+        let config = serde_json::to_string(&Config::default()).unwrap();
+        let prefs = serde_json::to_string(&Config::default().prefs).unwrap();
+        for serialized in [config, prefs] {
+            let lower = serialized.to_ascii_lowercase();
+            assert!(!lower.contains("sleep"), "{serialized}");
+            assert!(!lower.contains("timer"), "{serialized}");
+        }
     }
 
     #[test]
