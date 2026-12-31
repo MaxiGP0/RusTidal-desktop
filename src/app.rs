@@ -8738,7 +8738,6 @@ impl App {
     }
 
     /// Arms a countdown that pauses playback once `minutes` elapse.
-    #[allow(dead_code)] // Wired by the Task 5 Settings UI.
     pub fn arm_sleep_countdown(&mut self, minutes: u16) {
         self.set_sleep_timer(SleepTimer::Countdown {
             deadline: Instant::now() + Duration::from_secs(u64::from(minutes) * 60),
@@ -8747,7 +8746,6 @@ impl App {
     }
 
     /// Cancels any armed sleep timer (countdown or end of track).
-    #[allow(dead_code)] // Wired by the Task 5 Settings UI.
     pub fn cancel_sleep_timer(&mut self) {
         self.set_sleep_timer(SleepTimer::Off);
     }

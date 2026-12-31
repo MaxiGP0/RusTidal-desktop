@@ -271,6 +271,12 @@ pub struct Strings {
     pub quality_high: &'static str,
     pub settings_gapless: &'static str,
     pub settings_always_on: &'static str,
+    pub settings_sleep_timer: &'static str,
+    pub sleep_timer_note: &'static str,
+    pub sleep_timer_minutes: &'static str,
+    pub sleep_timer_end_of_track: &'static str,
+    pub sleep_timer_pause_in: &'static str,
+    pub sleep_timer_end_of_track_active: &'static str,
     pub settings_download_dir: &'static str,
     pub settings_change_folder: &'static str,
     pub settings_folder_note: &'static str,
@@ -700,6 +706,12 @@ pub static STRINGS_ES: Strings = Strings {
     quality_high: "Alta eficiencia (AAC 320)",
     settings_gapless: "Reproducción sin pausas (gapless)",
     settings_always_on: "Siempre activo",
+    settings_sleep_timer: "Temporizador de apagado",
+    sleep_timer_note: "No se guarda al cerrar la app.",
+    sleep_timer_minutes: "{minutes} min",
+    sleep_timer_end_of_track: "Al finalizar la pista",
+    sleep_timer_pause_in: "Se pausará en {time}",
+    sleep_timer_end_of_track_active: "Se detendrá al finalizar la pista actual",
     settings_download_dir: "Carpeta de descargas",
     settings_change_folder: "Cambiar carpeta…",
     settings_folder_note: "Las descargas existentes conservan su ubicación.",
@@ -1092,6 +1104,12 @@ pub static STRINGS_EN: Strings = Strings {
     quality_high: "High efficiency (AAC 320)",
     settings_gapless: "Gapless playback",
     settings_always_on: "Always on",
+    settings_sleep_timer: "Sleep timer",
+    sleep_timer_note: "Not saved when the app closes.",
+    sleep_timer_minutes: "{minutes} min",
+    sleep_timer_end_of_track: "End of track",
+    sleep_timer_pause_in: "Pause in {time}",
+    sleep_timer_end_of_track_active: "Playback will stop at the end of the current track",
     settings_download_dir: "Downloads folder",
     settings_change_folder: "Change folder…",
     settings_folder_note: "Existing downloads keep their location.",
@@ -1517,6 +1535,12 @@ mod tests {
             quality_high,
             settings_gapless,
             settings_always_on,
+            settings_sleep_timer,
+            sleep_timer_note,
+            sleep_timer_minutes,
+            sleep_timer_end_of_track,
+            sleep_timer_pause_in,
+            sleep_timer_end_of_track_active,
             settings_download_dir,
             settings_change_folder,
             settings_folder_note,
@@ -1923,6 +1947,15 @@ mod tests {
             ("quality_high", quality_high),
             ("settings_gapless", settings_gapless),
             ("settings_always_on", settings_always_on),
+            ("settings_sleep_timer", settings_sleep_timer),
+            ("sleep_timer_note", sleep_timer_note),
+            ("sleep_timer_minutes", sleep_timer_minutes),
+            ("sleep_timer_end_of_track", sleep_timer_end_of_track),
+            ("sleep_timer_pause_in", sleep_timer_pause_in),
+            (
+                "sleep_timer_end_of_track_active",
+                sleep_timer_end_of_track_active,
+            ),
             ("settings_download_dir", settings_download_dir),
             ("settings_change_folder", settings_change_folder),
             ("settings_folder_note", settings_folder_note),
@@ -2080,7 +2113,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 389, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 395, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {
@@ -2116,6 +2149,7 @@ mod tests {
             "island_y",
             "island_color",
             "island_weight_regular",
+            "sleep_timer_minutes",
         ];
         for (field, es_value) in &es {
             if shared.contains(field) {
