@@ -15126,6 +15126,10 @@ mod tests {
         env.app.handle_player_event(PlayerEvent::Started {
             token: env.app.playback.attempt,
         });
+        // Confirming playback records the recent track through the ordered
+        // config writer; settle that write so the nonblocking session save
+        // below does not race its profile lock.
+        env.app.flush_config().unwrap();
         env.app.handle_player_event(PlayerEvent::Position(12.0));
         assert!(env.app.session_dirty);
         config::save_config(&env.app.paths, &env.app.config).unwrap();
@@ -15461,6 +15465,10 @@ mod tests {
         let mut env = test_playback_env(&dir, signed_in_config());
         let tracks = [sample_track(1, 180), sample_track(2, 190)];
         start_playing(&mut env, &tracks, 0);
+        // Confirming playback records the recent track through the ordered
+        // config writer; settle that write so the nonblocking session save
+        // below does not race its profile lock.
+        env.app.flush_config().unwrap();
         let _ = drain_player_cmds(&mut env.player_cmds);
         let (prefetch_req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, prefetch_req, sample_stream(StreamCodec::Aac));
