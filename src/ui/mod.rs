@@ -42,6 +42,7 @@ pub fn show(ui: &mut eframe::egui::Ui, app: &mut App) {
     playlist_picker::show(ui.ctx(), app);
     playlists::show_dialogs(ui.ctx(), app);
     menus::show_remove_download_confirm(ui.ctx(), app);
+    home::show_recent_clear_confirm(ui.ctx(), app);
     settings::show_sign_out_confirm(ui.ctx(), app);
     shortcuts_help::show(ui.ctx(), app);
     toast::show(ui.ctx(), app);

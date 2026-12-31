@@ -64,6 +64,11 @@ pub struct Strings {
     pub home_new_releases: &'static str,
     pub home_section_empty: &'static str,
     pub home_load_failed: &'static str,
+    pub home_recent: &'static str,
+    pub home_recent_clear: &'static str,
+    pub home_recent_clear_title: &'static str,
+    pub home_recent_clear_confirm: &'static str,
+    pub home_recent_clear_yes: &'static str,
     pub settings_title: &'static str,
     pub settings_language: &'static str,
     pub language_system: &'static str,
@@ -488,6 +493,11 @@ pub static STRINGS_ES: Strings = Strings {
     home_new_releases: "Novedades",
     home_section_empty: "No hay mixes disponibles.",
     home_load_failed: "No se pudieron cargar los mixes.",
+    home_recent: "Recientes",
+    home_recent_clear: "Limpiar",
+    home_recent_clear_title: "¿Limpiar recientes?",
+    home_recent_clear_confirm: "Se borrará el historial local de pistas reproducidas en este dispositivo. Esta acción no se puede deshacer.",
+    home_recent_clear_yes: "Sí, limpiar",
     settings_title: "Ajustes",
     settings_language: "Idioma",
     language_system: "Sistema",
@@ -875,6 +885,11 @@ pub static STRINGS_EN: Strings = Strings {
     home_new_releases: "New Releases",
     home_section_empty: "No mixes available.",
     home_load_failed: "Could not load the mixes.",
+    home_recent: "Recent",
+    home_recent_clear: "Clear",
+    home_recent_clear_title: "Clear recent tracks?",
+    home_recent_clear_confirm: "This will erase the local history of tracks played on this device. This action can't be undone.",
+    home_recent_clear_yes: "Yes, clear",
     settings_title: "Settings",
     settings_language: "Language",
     language_system: "System",
@@ -1295,6 +1310,11 @@ mod tests {
             home_new_releases,
             home_section_empty,
             home_load_failed,
+            home_recent,
+            home_recent_clear,
+            home_recent_clear_title,
+            home_recent_clear_confirm,
+            home_recent_clear_yes,
             settings_title,
             settings_language,
             language_system,
@@ -1681,6 +1701,11 @@ mod tests {
             ("home_new_releases", home_new_releases),
             ("home_section_empty", home_section_empty),
             ("home_load_failed", home_load_failed),
+            ("home_recent", home_recent),
+            ("home_recent_clear", home_recent_clear),
+            ("home_recent_clear_title", home_recent_clear_title),
+            ("home_recent_clear_confirm", home_recent_clear_confirm),
+            ("home_recent_clear_yes", home_recent_clear_yes),
             ("settings_title", settings_title),
             ("settings_language", settings_language),
             ("language_system", language_system),
@@ -2055,7 +2080,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 384, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 389, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

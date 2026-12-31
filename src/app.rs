@@ -122,6 +122,7 @@ pub struct HomeState {
     pub daily: LoadState<Vec<Playlist>>,
     pub discovery: LoadState<Vec<Playlist>>,
     pub new_releases: LoadState<Vec<Playlist>>,
+    pub recent_clear_confirm: bool,
 }
 
 /// Loaded favorites/follows and per-tab load bookkeeping for the Library view.
@@ -2366,7 +2367,6 @@ impl App {
     /// Plays a recent track immediately as a single-track queue, replacing the
     /// current queue. Clears any pending radio intent and starts the track (or
     /// stops playback when the queue refuses the entry).
-    #[allow(dead_code)] // Wired by the Home Recents UI.
     pub fn play_recent_track(&mut self, track: &QueueTrack) {
         self.invalidate_pending_radio();
         match self.queue.play_now(std::slice::from_ref(track), 0) {
@@ -2396,7 +2396,6 @@ impl App {
     }
 
     /// Clears the local recent history and persists preferences.
-    #[allow(dead_code)] // Wired by the Home Recents clear-confirm modal.
     pub fn clear_recent_tracks(&mut self) {
         self.config.prefs.recent_tracks.clear();
         self.persist_prefs();
@@ -10913,13 +10912,17 @@ impl App {
     }
 
     /// Escape while no text input is focused: closes the topmost modal/confirm
-    /// in overlay order (shortcuts help, sign-out confirm, download removal
-    /// confirm, playlist delete/rename/create dialogs, add-to-playlist picker),
-    /// else clears a pending Search focus request. Returns true when something
-    /// was closed.
+    /// in overlay order (shortcuts help, recent-history clear confirm,
+    /// sign-out confirm, download removal confirm, playlist delete/rename/create
+    /// dialogs, add-to-playlist picker), else clears a pending Search focus
+    /// request. Returns true when something was closed.
     pub fn handle_escape(&mut self) -> bool {
         if self.settings.shortcuts_help_open {
             self.settings.shortcuts_help_open = false;
+            return true;
+        }
+        if self.home.recent_clear_confirm {
+            self.home.recent_clear_confirm = false;
             return true;
         }
         if self.settings.confirm_sign_out {
@@ -20008,6 +20011,7 @@ mod tests {
                 loading: false,
                 error: None,
             },
+            ..HomeState::default()
         };
     }
 

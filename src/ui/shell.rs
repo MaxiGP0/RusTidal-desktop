@@ -1049,6 +1049,7 @@ mod tests {
             daily: loaded(),
             discovery: loaded(),
             new_releases: loaded(),
+            ..crate::app::HomeState::default()
         };
         app.view = View::Home;
 

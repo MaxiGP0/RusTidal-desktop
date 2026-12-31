@@ -1,5 +1,6 @@
-//! Home view: greeting header and the three horizontal mix carousels (Daily
-//! Mixes, Discovery Mixes, New Releases).
+//! Home view: greeting header, the local recent-tracks carousel (only when
+//! history is non-empty) and the three horizontal mix carousels (Daily Mixes,
+//! Discovery Mixes, New Releases).
 //!
 //! Every visible label comes from [`crate::i18n::strings`]; this module never
 //! hardcodes user-facing copy.
@@ -10,6 +11,8 @@ use crate::api::{Playlist, PlaylistKind};
 use crate::app::{App, HomeSection, View};
 use crate::covers::CoverSize;
 use crate::i18n::{self, Strings};
+use crate::queue::QueueTrack;
+use crate::ui::controls::{self, ButtonVariant};
 use crate::ui::theme;
 use crate::ui::widgets;
 
@@ -25,6 +28,11 @@ pub(crate) fn mix_card_id(section: HomeSection, uuid: &str) -> egui::Id {
     egui::Id::unique(("home_mix_card", section.index(), uuid))
 }
 
+/// Stable egui id of a recent-track card widget (also used by UI tests).
+pub(crate) fn recent_card_id(track_id: u64) -> egui::Id {
+    egui::Id::unique(("home_recent_card", track_id))
+}
+
 /// Paints the Home view for the signed-in shell.
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     // Covers startup with a stored session and recovery from reconnect; a
@@ -38,6 +46,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         .id_salt("home_sections")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            recent_section(ui, app, s);
             for section in HomeSection::ALL {
                 home_section(ui, app, section, s);
             }
@@ -149,8 +158,8 @@ fn open_mix(app: &mut App, playlist: &Playlist) {
 }
 
 /// Paints one mix card (160×160 cover, truncated title and subtitle) whose
-/// whole surface is clickable and keyboard-activatable (Enter/Space when
-/// focused). Returns the card response.
+/// whole surface is clickable and keyboard-activatable (Enter when focused).
+/// Returns the card response.
 fn mix_card(
     ui: &mut egui::Ui,
     app: &mut App,
@@ -160,6 +169,32 @@ fn mix_card(
 ) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(CARD_WIDTH, CARD_HEIGHT), Sense::hover());
     let response = ui.interact(rect, mix_card_id(section, &playlist.uuid), Sense::click());
+    paint_card_surface(ui, rect, &response);
+    card_content(
+        ui,
+        app,
+        rect,
+        (
+            "home_mix_card_content",
+            section.index(),
+            playlist.uuid.as_str(),
+        ),
+        playlist.cover.as_deref(),
+        &playlist.title,
+        subtitle,
+    );
+    // Keyboard focus (Tab traversal) can land on cards clipped outside the
+    // horizontal carousel viewport; egui ScrollAreas do not scroll to focused
+    // widgets on their own, so reveal the newly focused card.
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    response
+}
+
+/// Paints the shared card surface (fill, hairline/focus border, pointer cursor
+/// and pressed/hover/focus treatment) behind mix and recent cards.
+fn paint_card_surface(ui: &mut egui::Ui, rect: egui::Rect, response: &egui::Response) {
     // The cover and labels sit on top of the card surface (hover-only, never
     // click-sensing), so hover styling follows `contains_pointer`.
     let hovered = response.hovered() || response.contains_pointer();
@@ -189,23 +224,31 @@ fn mix_card(
         },
         egui::StrokeKind::Inside,
     );
+}
 
+/// Lays out the shared card content: 160×160 cover, single-line title and
+/// optional single-line subtitle.
+fn card_content(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    rect: egui::Rect,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    cover: Option<&str>,
+    title: &str,
+    subtitle: &str,
+) {
     let inner = rect.shrink(CARD_PADDING);
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(inner)
             .layout(Layout::top_down(Align::Min))
-            .id_salt((
-                "home_mix_card_content",
-                section.index(),
-                playlist.uuid.as_str(),
-            )),
+            .id_salt(id_salt),
     );
     child.spacing_mut().item_spacing.y = CARD_TEXT_GAP;
     widgets::show_cover(
         &mut child,
         app,
-        playlist.cover.as_deref(),
+        cover,
         CoverSize::Thumb,
         HOME_COVER_PX,
         f32::from(theme::RADIUS_LG),
@@ -213,7 +256,7 @@ fn mix_card(
     child.add_sized(
         [HOME_COVER_PX, 18.0],
         egui::Label::new(
-            RichText::new(&playlist.title)
+            RichText::new(title)
                 .font(theme::semibold(14.0))
                 .color(theme::TEXT),
         )
@@ -232,9 +275,69 @@ fn mix_card(
             .selectable(false),
         );
     }
-    // Keyboard focus (Tab traversal) can land on cards clipped outside the
-    // horizontal carousel viewport; egui ScrollAreas do not scroll to focused
-    // widgets on their own, so reveal the newly focused card.
+}
+
+/// Renders the local recent-history carousel when there is at least one entry.
+/// With empty history nothing is painted so Home stays unchanged.
+fn recent_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    // Clone before iterating so playing/clearing while rendering never holds a
+    // borrow of `app.config.prefs`.
+    let tracks = app.config.prefs.recent_tracks.clone();
+    if tracks.is_empty() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(s.home_recent)
+                .font(theme::semibold(19.0))
+                .color(theme::TEXT),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if controls::small_button(ui, s.home_recent_clear, ButtonVariant::Secondary, true)
+                .clicked()
+            {
+                app.home.recent_clear_confirm = true;
+            }
+        });
+    });
+    ui.add_space(10.0);
+    egui::ScrollArea::horizontal()
+        .id_salt("home_recent_carousel")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(CARD_GAP, 0.0);
+                for track in &tracks {
+                    let response = recent_card(ui, app, track);
+                    if response.clicked() {
+                        app.play_recent_track(track);
+                    }
+                }
+            });
+        });
+    ui.add_space(20.0);
+}
+
+/// Paints one recent-track card reusing the mix-card styling, layout and
+/// 160×160 cover. Clicking or pressing Enter while focused plays the track.
+fn recent_card(ui: &mut egui::Ui, app: &mut App, track: &QueueTrack) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(CARD_WIDTH, CARD_HEIGHT), Sense::hover());
+    let response = ui.interact(rect, recent_card_id(track.id), Sense::click());
+    paint_card_surface(ui, rect, &response);
+    let subtitle = if track.artists.trim().is_empty() {
+        track.artist.as_str()
+    } else {
+        track.artists.as_str()
+    };
+    card_content(
+        ui,
+        app,
+        rect,
+        ("home_recent_card_content", track.id),
+        track.cover.as_deref(),
+        &track.title,
+        subtitle,
+    );
     if response.gained_focus() {
         response.scroll_to_me(None);
     }
@@ -320,6 +423,56 @@ fn inline_error(
     });
 }
 
+/// Renders the recent-history clear confirmation modal when open. Called once
+/// per frame from `ui::show`. Confirming empties and persists the local
+/// history; Cancel, Escape and outside clicks dismiss it without deleting.
+pub fn show_recent_clear_confirm(ctx: &egui::Context, app: &mut App) {
+    if !app.home.recent_clear_confirm {
+        return;
+    }
+    let s = i18n::strings(app.lang);
+    let mut confirm = false;
+    let mut cancel = false;
+    let modal = egui::Modal::new(egui::Id::unique("home_recent_clear_confirm_modal"))
+        .frame(widgets::modal_frame())
+        .backdrop_color(theme::SCRIM)
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(
+                RichText::new(s.home_recent_clear_title)
+                    .font(theme::semibold(19.0))
+                    .color(theme::TEXT),
+            );
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(s.home_recent_clear_confirm)
+                        .font(theme::regular(13.5))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .wrap(),
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if controls::button(ui, s.home_recent_clear_yes, ButtonVariant::Danger, true)
+                    .clicked()
+                {
+                    confirm = true;
+                }
+                if controls::button(ui, s.common_cancel, ButtonVariant::Secondary, true).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if confirm {
+        app.clear_recent_tracks();
+        app.home.recent_clear_confirm = false;
+    } else if cancel || modal.should_close() {
+        app.home.recent_clear_confirm = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,9 +480,10 @@ mod tests {
 
     use crate::api::worker::{ApiRequest, WorkerCmd};
     use crate::api::{ApiError, ApiEvent, ApiHandle, ApiPayload, LOGIN_CANCELLED_CODE};
-    use crate::app::{HomeState, LoadState, LoginUiState};
-    use crate::config::{APP_DIR, Config, ConfigWriter, Paths};
+    use crate::app::{HomeState, LoadState, LoginUiState, PlaybackStatus};
+    use crate::config::{self, APP_DIR, Config, ConfigWriter, Paths};
     use crate::i18n::Language;
+    use crate::queue::QueueTrack;
 
     struct HomeEnv {
         app: App,
@@ -466,6 +620,7 @@ mod tests {
                 ..mix("discovery-1", "Discovery Mix 1")
             }]),
             new_releases: loaded(vec![]),
+            ..HomeState::default()
         };
 
         let ctx = egui::Context::default();
@@ -539,6 +694,7 @@ mod tests {
                 loading: false,
                 error: Some(message.clone()),
             },
+            ..HomeState::default()
         };
 
         let ctx = egui::Context::default();
@@ -605,6 +761,7 @@ mod tests {
             },
             discovery: loaded(vec![]),
             new_releases: loaded(vec![]),
+            ..HomeState::default()
         };
 
         let ctx = egui::Context::default();
@@ -648,6 +805,7 @@ mod tests {
             },
             discovery: loaded(vec![]),
             new_releases: loaded(vec![]),
+            ..HomeState::default()
         };
 
         // Daily loads cached data; then a forced reload is in flight.
@@ -735,6 +893,7 @@ mod tests {
             daily: loaded(vec![mix("mix-1", "Daily Mix 1")]),
             discovery: loaded(vec![]),
             new_releases: loaded(vec![]),
+            ..HomeState::default()
         };
 
         let ctx = egui::Context::default();
@@ -797,6 +956,7 @@ mod tests {
             daily: loaded(cards),
             discovery: loaded(vec![]),
             new_releases: loaded(vec![]),
+            ..HomeState::default()
         };
 
         let ctx = egui::Context::default();
@@ -925,6 +1085,7 @@ mod tests {
             ]),
             discovery: loaded(vec![]),
             new_releases: loaded(vec![]),
+            ..HomeState::default()
         };
 
         let ctx = egui::Context::default();
@@ -974,5 +1135,253 @@ mod tests {
         // remaining sections without panicking.
         assert!(has(&texts, "Discovery Mixes"), "{texts:?}");
         assert!(has(&texts, "New Releases"), "{texts:?}");
+    }
+
+    fn empty_home() -> HomeState {
+        HomeState {
+            daily: loaded(vec![]),
+            discovery: loaded(vec![]),
+            new_releases: loaded(vec![]),
+            ..HomeState::default()
+        }
+    }
+
+    fn recent_track(id: u64, title: &str, artists: &str, artist: &str) -> QueueTrack {
+        QueueTrack {
+            id,
+            title: title.to_owned(),
+            artists: artists.to_owned(),
+            artist: artist.to_owned(),
+            album: "Recent Album".to_owned(),
+            duration: 200,
+            ..QueueTrack::default()
+        }
+    }
+
+    fn drain_requests(
+        cmds: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
+    ) -> Vec<ApiRequest> {
+        let mut requests = Vec::new();
+        while let Ok(WorkerCmd::Request { req, .. }) = cmds.try_recv() {
+            requests.push(req);
+        }
+        requests
+    }
+
+    /// Renders Home plus the overlay modals that `ui::show` draws on top.
+    fn run_modal_frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        input: egui::RawInput,
+    ) -> egui::FullOutput {
+        ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| show(ui, app));
+            show_recent_clear_confirm(ui.ctx(), app);
+        })
+    }
+
+    fn click_point(
+        ctx: &egui::Context,
+        app: &mut App,
+        pos: Pos2,
+        with_modal: bool,
+    ) -> egui::FullOutput {
+        let frame = |ctx: &egui::Context, app: &mut App, input| {
+            if with_modal {
+                run_modal_frame(ctx, app, input)
+            } else {
+                run_frame(ctx, app, input)
+            }
+        };
+        let press = frame(ctx, app, point_input(pos, true));
+        press.drop_without_applying_deltas();
+        frame(ctx, app, point_input(pos, false))
+    }
+
+    #[test]
+    fn home_recent_section_renders_cards_and_plays_on_click_and_enter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_app(&dir);
+        env.app.home = empty_home();
+        let ctx = egui::Context::default();
+
+        // Empty recents leaves Home unchanged: no section header or clear button.
+        let output = run_frame(&ctx, &mut env.app, screen_input());
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(!has(&texts, "Recent"), "{texts:?}");
+        assert!(!has(&texts, "Clear"), "{texts:?}");
+
+        let first = recent_track(101, "Recent One", "Artist A", "Artist A");
+        let second = recent_track(102, "Recent Two", "   ", "Artist B");
+        env.app.config.prefs.recent_tracks = vec![first, second];
+
+        let output = run_frame(&ctx, &mut env.app, screen_input());
+        let texts = rendered_texts(&output);
+        let first_pos = text_center(&output, "Recent One");
+        output.drop_without_applying_deltas();
+        let first_pos = first_pos.expect("recent card title must be rendered");
+        for expected in [
+            "Recent",
+            "Clear",
+            "Recent One",
+            "Artist A",
+            "Recent Two",
+            "Artist B",
+        ] {
+            assert!(has(&texts, expected), "missing {expected:?}: {texts:?}");
+        }
+        let pos = |needle: &str| texts.iter().position(|t| t == needle).unwrap();
+        assert!(pos("Welcome back") < pos("Recent"));
+        assert!(pos("Recent") < pos("Recent One"));
+        assert!(pos("Recent One") < pos("Daily Mixes"));
+        assert!(pos("Recent Two") < pos("Daily Mixes"));
+
+        // Pointer press + release over the card plays that recent track alone.
+        let press = run_frame(&ctx, &mut env.app, point_input(first_pos, true));
+        press.drop_without_applying_deltas();
+        assert_eq!(
+            env.app.queue.current().map(|t| t.id),
+            None,
+            "press alone must not start playback"
+        );
+        let release = run_frame(&ctx, &mut env.app, point_input(first_pos, false));
+        release.drop_without_applying_deltas();
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(101));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        let requests = drain_requests(&mut env.cmds);
+        assert!(
+            requests
+                .iter()
+                .any(|req| matches!(req, ApiRequest::ResolveStream { track_id: 101, .. })),
+            "clicking a recent card must request its stream: {requests:?}"
+        );
+
+        // Keyboard activation (Enter on the focused card) does the same.
+        let card_id = recent_card_id(102);
+        ctx.memory_mut(|memory| memory.request_focus(card_id));
+        let output = run_frame(&ctx, &mut env.app, screen_input());
+        output.drop_without_applying_deltas();
+        let mut enter = screen_input();
+        enter.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        let output = run_frame(&ctx, &mut env.app, enter);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            env.app.queue.current().map(|t| t.id),
+            Some(102),
+            "Enter on the focused recent card must play it"
+        );
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        let requests = drain_requests(&mut env.cmds);
+        assert!(
+            requests
+                .iter()
+                .any(|req| matches!(req, ApiRequest::ResolveStream { track_id: 102, .. })),
+            "Enter on a recent card must request its stream: {requests:?}"
+        );
+
+        // Clearing recents hides the section again.
+        env.app.config.prefs.recent_tracks.clear();
+        let output = run_frame(&ctx, &mut env.app, screen_input());
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(!has(&texts, "Recent"), "{texts:?}");
+        assert!(!has(&texts, "Clear"), "{texts:?}");
+    }
+
+    #[test]
+    fn home_recent_clear_requires_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_app(&dir);
+        env.app.home = empty_home();
+        env.app.config.prefs.recent_tracks = vec![
+            recent_track(201, "Kept One", "Artist A", "Artist A"),
+            recent_track(202, "Kept Two", "Artist B", "Artist B"),
+        ];
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+        let ctx = egui::Context::default();
+
+        // Clicking "Clear" opens the confirmation without deleting anything.
+        let output = run_frame(&ctx, &mut env.app, screen_input());
+        let clear_pos = text_center(&output, "Clear");
+        output.drop_without_applying_deltas();
+        let clear_pos = clear_pos.expect("clear button must be rendered");
+        let output = click_point(&ctx, &mut env.app, clear_pos, false);
+        output.drop_without_applying_deltas();
+        assert!(env.app.home.recent_clear_confirm);
+        assert_eq!(env.app.config.prefs.recent_tracks.len(), 2);
+
+        // A newly created modal Area is invisible on its first frame: prime it.
+        run_modal_frame(&ctx, &mut env.app, screen_input()).drop_without_applying_deltas();
+        let output = run_modal_frame(&ctx, &mut env.app, screen_input());
+        let texts = rendered_texts(&output);
+        let cancel_pos = text_center(&output, "Cancel");
+        output.drop_without_applying_deltas();
+        let cancel_pos = cancel_pos
+            .unwrap_or_else(|| panic!("cancel button must be rendered in the modal: {texts:?}"));
+        for expected in [
+            "Clear recent tracks?",
+            i18n::strings(Language::En).home_recent_clear_confirm,
+            "Yes, clear",
+            "Cancel",
+        ] {
+            assert!(
+                has(&texts, expected),
+                "missing modal copy {expected:?}: {texts:?}"
+            );
+        }
+
+        // Cancel closes the modal and keeps the history.
+        let output = click_point(&ctx, &mut env.app, cancel_pos, true);
+        output.drop_without_applying_deltas();
+        assert!(!env.app.home.recent_clear_confirm);
+        assert_eq!(env.app.config.prefs.recent_tracks.len(), 2);
+
+        // Reopen, then Escape (handle_escape) also keeps the history.
+        let output = run_frame(&ctx, &mut env.app, screen_input());
+        let clear_pos = text_center(&output, "Clear");
+        output.drop_without_applying_deltas();
+        let clear_pos = clear_pos.expect("clear button must be rendered");
+        let output = click_point(&ctx, &mut env.app, clear_pos, false);
+        output.drop_without_applying_deltas();
+        assert!(env.app.home.recent_clear_confirm);
+        assert!(env.app.handle_escape());
+        assert!(!env.app.home.recent_clear_confirm);
+        assert_eq!(env.app.config.prefs.recent_tracks.len(), 2);
+
+        // Reopen and confirm: history is emptied, modal closes and persists.
+        let output = run_frame(&ctx, &mut env.app, screen_input());
+        let clear_pos = text_center(&output, "Clear");
+        output.drop_without_applying_deltas();
+        let clear_pos = clear_pos.expect("clear button must be rendered");
+        let output = click_point(&ctx, &mut env.app, clear_pos, false);
+        output.drop_without_applying_deltas();
+        assert!(env.app.home.recent_clear_confirm);
+
+        run_modal_frame(&ctx, &mut env.app, screen_input()).drop_without_applying_deltas();
+        let output = run_modal_frame(&ctx, &mut env.app, screen_input());
+        let yes_pos = text_center(&output, "Yes, clear");
+        output.drop_without_applying_deltas();
+        let yes_pos = yes_pos.expect("confirm button must be rendered in the modal");
+        let output = click_point(&ctx, &mut env.app, yes_pos, true);
+        output.drop_without_applying_deltas();
+        assert!(env.app.config.prefs.recent_tracks.is_empty());
+        assert!(!env.app.home.recent_clear_confirm);
+        env.app.flush_config().unwrap();
+        let disk = config::load_config(&env.app.paths);
+        assert!(disk.prefs.recent_tracks.is_empty());
+
+        let output = run_modal_frame(&ctx, &mut env.app, screen_input());
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(!has(&texts, "Clear recent tracks?"), "{texts:?}");
+        assert!(!has(&texts, "Recent"), "{texts:?}");
+        assert!(!has(&texts, "Clear"), "{texts:?}");
     }
 }
