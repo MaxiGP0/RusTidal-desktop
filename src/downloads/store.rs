@@ -2731,9 +2731,13 @@ mod tests {
             .unwrap();
 
         // Simulate another process replacing the reserved staging pathname.
+        // Allocate the foreign file while the reserved part still exists so
+        // its OS identity is guaranteed different from the journaled identity
+        // (remove+create could reuse the freed inode on Unix filesystems).
+        let foreign = base.join("foreign-replacement.tmp");
+        std::fs::write(&foreign, b"foreign replacement bytes").unwrap();
         std::fs::remove_file(&replaced_part).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        std::fs::write(&replaced_part, b"foreign replacement bytes").unwrap();
+        std::fs::rename(&foreign, &replaced_part).unwrap();
 
         let removed = lock.cleanup_orphan_parts();
         assert_eq!(removed, vec![healthy_part.clone()]);
