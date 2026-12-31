@@ -404,6 +404,10 @@ pub struct DownloadRemovalConfirm {
 #[derive(Default)]
 pub struct SettingsUiState {
     pub confirm_sign_out: bool,
+    /// Whether the keyboard-shortcuts help modal is open. Toggled by `?`/`F1`
+    /// or the About section button; closed by Escape, its close button or an
+    /// outside click.
+    pub shortcuts_help_open: bool,
     /// Last computed cover-cache size in bytes, shown by the Almacenamiento
     /// section. Recomputed once when entering `View::Settings`
     /// ([`App::refresh_cover_cache_size`]) and after [`App::clear_cover_cache`];
@@ -920,6 +924,24 @@ pub enum ShortcutAction {
     Quit,
     /// `Esc`: dismiss the topmost modal, else clear the pending Search focus.
     Escape,
+    /// `Shift+Left`: seek backward 10 s.
+    SeekBackward,
+    /// `Shift+Right`: seek forward 10 s.
+    SeekForward,
+    /// `Ctrl+Up`: raise volume by 5 (clamped to 100).
+    VolumeUp,
+    /// `Ctrl+Down`: lower volume by 5 (clamped to 0).
+    VolumeDown,
+    /// `M`: mute/unmute.
+    ToggleMute,
+    /// `S`: toggle shuffle.
+    ToggleShuffle,
+    /// `R`: cycle repeat Off -> Queue -> Track.
+    CycleRepeat,
+    /// `L`: like/unlike the current track.
+    ToggleLikeCurrent,
+    /// `?` or `F1`: open/close the keyboard-shortcuts help modal.
+    ShowShortcutsHelp,
 }
 
 impl ShortcutAction {
@@ -8648,6 +8670,14 @@ impl App {
         self.persist_prefs();
     }
 
+    /// Adds `delta` to the current volume, clamps to `0..=100`, applies it and
+    /// persists the preference (Ctrl+Up/Down shortcuts).
+    pub fn adjust_volume(&mut self, delta: i16) {
+        let next = (i16::from(self.playback.volume) + delta).clamp(0, 100) as u8;
+        self.set_volume(next);
+        self.persist_prefs();
+    }
+
     /// Persists the latest configuration through the ordered conditional
     /// writer (same path as language changes).
     ///
@@ -10623,12 +10653,15 @@ impl App {
 
     /// Maps a pressed key + modifiers to the shortcut it triggers. Ctrl (or
     /// egui's logical `command`, which equals Ctrl on Windows) selects the
-    /// global chords; plain keys only match Space/Escape without Alt.
+    /// global chords and volume; Alt is never a shortcut; Shift selects the
+    /// seek keys and `?`; plain keys match the remaining single-key actions.
     fn shortcut_for_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<ShortcutAction> {
         if modifiers.ctrl || modifiers.command {
             return match key {
                 egui::Key::ArrowLeft => Some(ShortcutAction::Previous),
                 egui::Key::ArrowRight => Some(ShortcutAction::Next),
+                egui::Key::ArrowUp => Some(ShortcutAction::VolumeUp),
+                egui::Key::ArrowDown => Some(ShortcutAction::VolumeDown),
                 egui::Key::F => Some(ShortcutAction::OpenSearch),
                 egui::Key::Q => Some(ShortcutAction::Quit),
                 _ => None,
@@ -10637,9 +10670,23 @@ impl App {
         if modifiers.alt {
             return None;
         }
+        if modifiers.shift {
+            return match key {
+                egui::Key::ArrowLeft => Some(ShortcutAction::SeekBackward),
+                egui::Key::ArrowRight => Some(ShortcutAction::SeekForward),
+                egui::Key::Questionmark => Some(ShortcutAction::ShowShortcutsHelp),
+                _ => None,
+            };
+        }
         match key {
             egui::Key::Space => Some(ShortcutAction::TogglePlayPause),
             egui::Key::Escape => Some(ShortcutAction::Escape),
+            egui::Key::F1 => Some(ShortcutAction::ShowShortcutsHelp),
+            egui::Key::Questionmark => Some(ShortcutAction::ShowShortcutsHelp),
+            egui::Key::M => Some(ShortcutAction::ToggleMute),
+            egui::Key::S => Some(ShortcutAction::ToggleShuffle),
+            egui::Key::R => Some(ShortcutAction::CycleRepeat),
+            egui::Key::L => Some(ShortcutAction::ToggleLikeCurrent),
             _ => None,
         }
     }
@@ -10667,6 +10714,42 @@ impl App {
     /// confirm, picker or pending Search focus); otherwise it stays in
     /// `input.events` and reaches egui.
     pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // While the shortcuts help modal is open, every mapped shortcut event
+        // is consumed without firing an action (including global chords);
+        // Escape, F1 and ? close the modal.
+        if self.settings.shortcuts_help_open {
+            let mut close = false;
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        repeat,
+                        ..
+                    } = event
+                    else {
+                        return true;
+                    };
+                    let Some(action) = Self::shortcut_for_key(*key, *modifiers) else {
+                        return true;
+                    };
+                    if !*repeat
+                        && matches!(
+                            action,
+                            ShortcutAction::Escape | ShortcutAction::ShowShortcutsHelp
+                        )
+                    {
+                        close = true;
+                    }
+                    false
+                });
+            });
+            if close {
+                self.settings.shortcuts_help_open = false;
+            }
+            return;
+        }
         let text_focused = ctx.egui_wants_keyboard_input() || self.text_focused_last_frame;
         let mut hits: Vec<(ShortcutAction, bool)> = Vec::new();
         ctx.input_mut(|input| {
@@ -10713,6 +10796,41 @@ impl App {
         if triggered(ShortcutAction::TogglePlayPause) && self.has_media_target() {
             self.toggle_play_pause();
         }
+        if triggered(ShortcutAction::SeekBackward) && self.has_media_target() {
+            let duration = self.playback.duration;
+            if duration.is_finite() && duration > 0.0 {
+                let target = (self.current_position() - 10.0).max(0.0);
+                self.seek_to(target);
+            }
+        }
+        if triggered(ShortcutAction::SeekForward) && self.has_media_target() {
+            let duration = self.playback.duration;
+            if duration.is_finite() && duration > 0.0 {
+                let target = (self.current_position() + 10.0).max(0.0);
+                self.seek_to(target);
+            }
+        }
+        if triggered(ShortcutAction::VolumeUp) {
+            self.adjust_volume(5);
+        }
+        if triggered(ShortcutAction::VolumeDown) {
+            self.adjust_volume(-5);
+        }
+        if triggered(ShortcutAction::ToggleMute) {
+            self.toggle_mute();
+        }
+        if triggered(ShortcutAction::ToggleShuffle) && self.has_media_target() {
+            self.toggle_shuffle_pref();
+        }
+        if triggered(ShortcutAction::CycleRepeat) && self.has_media_target() {
+            self.cycle_repeat_pref();
+        }
+        if triggered(ShortcutAction::ToggleLikeCurrent) {
+            self.toggle_current_track_favorite();
+        }
+        if triggered(ShortcutAction::ShowShortcutsHelp) {
+            self.settings.shortcuts_help_open = !self.settings.shortcuts_help_open;
+        }
         if triggered(ShortcutAction::Escape) && self.handle_escape() {
             // An app modal/confirm/picker or pending Search focus consumed
             // Escape: remove the press from the stream so egui popups and
@@ -10736,11 +10854,30 @@ impl App {
         // `input.events` so egui menus/popups/editing widgets close themselves.
     }
 
+    /// Toggles the favorite state of the current playback track when the
+    /// favorite membership is known (`library.loaded[Tracks]`, same gating as
+    /// the row heart button); otherwise a no-op.
+    fn toggle_current_track_favorite(&mut self) {
+        if !self.library.loaded[LibraryTab::Tracks.index()] {
+            return;
+        }
+        let Some(track_id) = self.current_playback_track_id() else {
+            return;
+        };
+        let favorite = !self.is_track_favorite(track_id);
+        self.set_track_favorite(track_id, favorite);
+    }
+
     /// Escape while no text input is focused: closes the topmost modal/confirm
-    /// in overlay order (sign-out confirm, download removal confirm, playlist
-    /// delete/rename/create dialogs, add-to-playlist picker), else clears a
-    /// pending Search focus request. Returns true when something was closed.
+    /// in overlay order (shortcuts help, sign-out confirm, download removal
+    /// confirm, playlist delete/rename/create dialogs, add-to-playlist picker),
+    /// else clears a pending Search focus request. Returns true when something
+    /// was closed.
     pub fn handle_escape(&mut self) -> bool {
+        if self.settings.shortcuts_help_open {
+            self.settings.shortcuts_help_open = false;
+            return true;
+        }
         if self.settings.confirm_sign_out {
             self.settings.confirm_sign_out = false;
             return true;
@@ -31103,6 +31240,16 @@ mod tests {
         }
     }
 
+    fn key_release(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers,
+        }
+    }
+
     fn viewport_input(size: Option<(f32, f32)>, maximized: Option<bool>) -> egui::RawInput {
         let info = egui::ViewportInfo {
             inner_rect: size
@@ -31147,30 +31294,493 @@ mod tests {
         let _ = drain_api_requests(&mut env.api_cmds);
     }
 
+    /// Presses (and releases) one shortcut key in a headless pass and reports
+    /// whether the press was consumed plus any viewport commands emitted. The
+    /// release keeps egui from marking a later press of the same key as a
+    /// key-repeat.
+    fn press_shortcut(
+        app: &mut App,
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) -> (bool, Vec<egui::ViewportCommand>) {
+        let mut consumed = false;
+        let commands = run_pass(
+            ctx,
+            key_input(vec![key_event(key, modifiers), key_release(key, modifiers)]),
+            |ui| {
+                app.handle_shortcuts(ui.ctx());
+                consumed = !ui.ctx().input(|i| i.key_pressed(key));
+            },
+        );
+        (consumed, commands)
+    }
+
     #[test]
     fn shortcuts_are_ignored_while_typing() {
-        const ALL_ACTIONS: [ShortcutAction; 6] = [
+        const ALL_ACTIONS: [ShortcutAction; 15] = [
             ShortcutAction::TogglePlayPause,
             ShortcutAction::Previous,
             ShortcutAction::Next,
             ShortcutAction::OpenSearch,
             ShortcutAction::Quit,
             ShortcutAction::Escape,
+            ShortcutAction::SeekBackward,
+            ShortcutAction::SeekForward,
+            ShortcutAction::VolumeUp,
+            ShortcutAction::VolumeDown,
+            ShortcutAction::ToggleMute,
+            ShortcutAction::ToggleShuffle,
+            ShortcutAction::CycleRepeat,
+            ShortcutAction::ToggleLikeCurrent,
+            ShortcutAction::ShowShortcutsHelp,
         ];
         for action in ALL_ACTIONS {
             assert!(
                 shortcut_allowed(false, action),
                 "{action:?} must work when no text input is focused"
             );
+            let expected_global = matches!(
+                action,
+                ShortcutAction::Previous
+                    | ShortcutAction::Next
+                    | ShortcutAction::OpenSearch
+                    | ShortcutAction::Quit
+            );
+            assert_eq!(
+                action.is_global(),
+                expected_global,
+                "{action:?} global flag must stay as before"
+            );
+            assert_eq!(
+                shortcut_allowed(true, action),
+                expected_global,
+                "{action:?} must only be allowed while typing when global"
+            );
         }
-        // Typing in Search or any text field keeps text-affecting keys.
-        assert!(!shortcut_allowed(true, ShortcutAction::TogglePlayPause));
-        assert!(!shortcut_allowed(true, ShortcutAction::Escape));
-        // Global Ctrl combos still work while typing.
-        assert!(shortcut_allowed(true, ShortcutAction::Previous));
-        assert!(shortcut_allowed(true, ShortcutAction::Next));
-        assert!(shortcut_allowed(true, ShortcutAction::OpenSearch));
-        assert!(shortcut_allowed(true, ShortcutAction::Quit));
+    }
+
+    #[test]
+    fn shortcut_mapping_covers_new_keys() {
+        use egui::{Key, Modifiers};
+        let none = Modifiers::NONE;
+        let shift = Modifiers::SHIFT;
+        let ctrl = Modifiers::CTRL;
+
+        // New seek, volume, mode, like and help keys.
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowLeft, shift),
+            Some(ShortcutAction::SeekBackward)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowRight, shift),
+            Some(ShortcutAction::SeekForward)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::Questionmark, shift),
+            Some(ShortcutAction::ShowShortcutsHelp)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowUp, ctrl),
+            Some(ShortcutAction::VolumeUp)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowDown, ctrl),
+            Some(ShortcutAction::VolumeDown)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::M, none),
+            Some(ShortcutAction::ToggleMute)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::S, none),
+            Some(ShortcutAction::ToggleShuffle)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::R, none),
+            Some(ShortcutAction::CycleRepeat)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::L, none),
+            Some(ShortcutAction::ToggleLikeCurrent)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::F1, none),
+            Some(ShortcutAction::ShowShortcutsHelp)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::Questionmark, none),
+            Some(ShortcutAction::ShowShortcutsHelp)
+        );
+
+        // Ctrl takes precedence over Shift (existing global chords unchanged).
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowLeft, ctrl | shift),
+            Some(ShortcutAction::Previous)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowRight, ctrl | shift),
+            Some(ShortcutAction::Next)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowLeft, ctrl),
+            Some(ShortcutAction::Previous)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowRight, ctrl),
+            Some(ShortcutAction::Next)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::F, ctrl),
+            Some(ShortcutAction::OpenSearch)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::Q, ctrl),
+            Some(ShortcutAction::Quit)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::Space, none),
+            Some(ShortcutAction::TogglePlayPause)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::Escape, none),
+            Some(ShortcutAction::Escape)
+        );
+
+        // Alt chords are never shortcuts.
+        for key in [
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::M,
+            Key::S,
+            Key::R,
+            Key::L,
+            Key::F1,
+            Key::Questionmark,
+            Key::Space,
+        ] {
+            assert_eq!(
+                App::shortcut_for_key(key, Modifiers::ALT),
+                None,
+                "Alt+{key:?} must not map to a shortcut"
+            );
+        }
+        // Shift only adds the seek keys and '?'.
+        for key in [Key::M, Key::S, Key::R, Key::L, Key::Space, Key::F1, Key::F] {
+            assert_eq!(
+                App::shortcut_for_key(key, shift),
+                None,
+                "Shift+{key:?} must not map to a shortcut"
+            );
+        }
+    }
+
+    #[test]
+    fn shortcut_seek_volume_and_modes_work_without_typing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        start_live_playback(&mut env, &[sample_track(1, 180)], 0);
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers::SHIFT;
+        let ctrl = egui::Modifiers::CTRL;
+        env.app.playback.position_base = 50.0;
+        env.app.playback.position_at = Some(Instant::now());
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // Shift+Right seeks forward 10 s and sends Seek.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowRight, shift);
+        assert!(consumed, "Shift+Right must be consumed");
+        assert!(
+            (env.app.playback.position_base - 60.0).abs() < 0.5,
+            "position_base={}",
+            env.app.playback.position_base
+        );
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Seek(v)] if (*v - 60.0).abs() < 0.5),
+            "expected Seek(60), got {cmds:?}"
+        );
+
+        // Shift+Left seeks back 10 s.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowLeft, shift);
+        assert!(consumed, "Shift+Left must be consumed");
+        assert!(
+            (env.app.playback.position_base - 50.0).abs() < 0.5,
+            "position_base={}",
+            env.app.playback.position_base
+        );
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Seek(v)] if (*v - 50.0).abs() < 0.5),
+            "expected Seek(50), got {cmds:?}"
+        );
+
+        // No valid duration: seek shortcuts are inert and send no Seek.
+        env.app.playback.duration = 0.0;
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowRight, shift);
+        assert!(consumed);
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "no Seek must be sent without a valid duration"
+        );
+        env.app.playback.duration = 180.0;
+
+        // Ctrl+Up/Down adjust volume by 5, clamp to 0..=100 and persist prefs.
+        env.app.set_volume(98);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowUp, ctrl);
+        assert!(consumed, "Ctrl+Up must be consumed");
+        assert_eq!(env.app.playback.volume, 100);
+        assert_eq!(env.app.config.prefs.volume, 100);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetVolume(100)]),
+            "expected SetVolume(100), got {cmds:?}"
+        );
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowUp, ctrl);
+        assert!(consumed);
+        assert_eq!(env.app.playback.volume, 100);
+        assert_eq!(env.app.config.prefs.volume, 100);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        env.app.set_volume(2);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowDown, ctrl);
+        assert!(consumed, "Ctrl+Down must be consumed");
+        assert_eq!(env.app.playback.volume, 0);
+        assert_eq!(env.app.config.prefs.volume, 0);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetVolume(0)]),
+            "expected SetVolume(0), got {cmds:?}"
+        );
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowDown, ctrl);
+        assert!(consumed);
+        assert_eq!(env.app.playback.volume, 0);
+        assert_eq!(env.app.config.prefs.volume, 0);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // M mutes and restores the previous non-zero volume.
+        env.app.set_volume(60);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::M, none);
+        assert!(consumed, "M must be consumed");
+        assert_eq!(env.app.playback.volume, 0);
+        assert_eq!(env.app.config.prefs.volume, 0);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetVolume(0)]),
+            "expected SetVolume(0), got {cmds:?}"
+        );
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::M, none);
+        assert!(consumed);
+        assert_eq!(env.app.playback.volume, 60);
+        assert_eq!(env.app.config.prefs.volume, 60);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetVolume(60)]),
+            "expected SetVolume(60), got {cmds:?}"
+        );
+
+        // S toggles shuffle and persists the preference.
+        assert!(!env.app.queue.shuffle_enabled());
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::S, none);
+        assert!(consumed, "S must be consumed");
+        assert!(env.app.queue.shuffle_enabled());
+        assert!(env.app.config.prefs.shuffle);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::S, none);
+        assert!(consumed);
+        assert!(!env.app.queue.shuffle_enabled());
+        assert!(!env.app.config.prefs.shuffle);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // R cycles repeat Off -> Queue -> Track -> Off.
+        assert_eq!(env.app.queue.repeat_mode(), RepeatMode::Off);
+        for expected in [RepeatMode::Queue, RepeatMode::Track, RepeatMode::Off] {
+            let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::R, none);
+            assert!(consumed, "R must be consumed");
+            assert_eq!(env.app.queue.repeat_mode(), expected);
+            assert_eq!(env.app.config.prefs.repeat, expected);
+            let _ = drain_player_cmds(&mut env.player_cmds);
+        }
+
+        // Without a media target, S and R are inert (consumed but no changes).
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut empty_env = test_playback_env(&dir2, signed_in_config());
+        let empty_ctx = egui::Context::default();
+        assert!(!empty_env.app.has_media_target());
+        let _ = drain_player_cmds(&mut empty_env.player_cmds);
+        let (consumed, _) = press_shortcut(&mut empty_env.app, &empty_ctx, egui::Key::S, none);
+        assert!(consumed);
+        let (consumed, _) = press_shortcut(&mut empty_env.app, &empty_ctx, egui::Key::R, none);
+        assert!(consumed);
+        assert!(!empty_env.app.queue.shuffle_enabled());
+        assert_eq!(empty_env.app.queue.repeat_mode(), RepeatMode::Off);
+        assert!(!empty_env.app.config.prefs.shuffle);
+        assert_eq!(empty_env.app.config.prefs.repeat, RepeatMode::Off);
+        assert!(drain_player_cmds(&mut empty_env.player_cmds).is_empty());
+    }
+
+    #[test]
+    fn shortcut_like_current_only_with_known_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        start_live_playback(&mut env, &[sample_track(1, 180)], 0);
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        let _ = drain_api_requests(&mut env.api_cmds);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert!(!env.app.is_track_favorite(1));
+
+        // Unknown favorite membership: L is consumed but does nothing.
+        env.app.library.loaded[LibraryTab::Tracks.index()] = false;
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::L, none);
+        assert!(consumed, "L must be consumed");
+        assert!(!env.app.is_track_favorite(1));
+        assert!(
+            drain_api_requests(&mut env.api_cmds).is_empty(),
+            "unknown membership must not request a favorite mutation"
+        );
+
+        // Known membership: L favorites the current track and dispatches the mutation.
+        env.app.library.loaded[LibraryTab::Tracks.index()] = true;
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::L, none);
+        assert!(consumed, "L must be consumed");
+        assert!(env.app.is_track_favorite(1));
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests.iter().any(|(_, req)| matches!(
+                req,
+                ApiRequest::SetFavoriteTrack {
+                    track_id: 1,
+                    favorite: true
+                }
+            )),
+            "expected favorite mutation request, got {requests:?}"
+        );
+
+        // Second L reverts the optimistic favorite.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::L, none);
+        assert!(consumed);
+        assert!(
+            !env.app.is_track_favorite(1),
+            "second L must revert the optimistic favorite"
+        );
+    }
+
+    #[test]
+    fn shortcuts_help_opens_blocks_actions_and_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 180)];
+        start_live_playback(&mut env, &tracks, 0);
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers::CTRL;
+        env.app.set_volume(60);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+
+        // F1 opens; Escape closes.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::F1, none);
+        assert!(consumed);
+        assert!(env.app.settings.shortcuts_help_open);
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::Escape, none);
+        assert!(consumed);
+        assert!(!env.app.settings.shortcuts_help_open);
+
+        // Questionmark opens; F1 closes.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::Questionmark, none);
+        assert!(consumed);
+        assert!(env.app.settings.shortcuts_help_open);
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::F1, none);
+        assert!(consumed);
+        assert!(!env.app.settings.shortcuts_help_open);
+
+        // Reopen: no shortcut fires while the modal is open (including globals),
+        // and every mapped key event is consumed.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::F1, none);
+        assert!(consumed);
+        assert!(env.app.settings.shortcuts_help_open);
+        let view_before = env.app.view.clone();
+        let current_before = env.app.queue.current().map(|t| t.id);
+        let blocked = [
+            (egui::Key::Space, none),
+            (egui::Key::M, none),
+            (egui::Key::S, none),
+            (egui::Key::R, none),
+            (egui::Key::ArrowRight, egui::Modifiers::SHIFT),
+            (egui::Key::ArrowUp, ctrl),
+            (egui::Key::Q, ctrl),
+            (egui::Key::F, ctrl),
+            (egui::Key::ArrowLeft, ctrl),
+            (egui::Key::ArrowRight, ctrl),
+        ];
+        for (key, modifiers) in blocked {
+            let (consumed, commands) = press_shortcut(&mut env.app, &ctx, key, modifiers);
+            assert!(
+                consumed,
+                "{key:?} with {modifiers:?} must be consumed while help is open"
+            );
+            assert!(
+                !commands.contains(&egui::ViewportCommand::Close),
+                "shortcuts must not emit Close while help is open"
+            );
+        }
+        assert!(env.app.settings.shortcuts_help_open);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(env.app.playback.volume, 60);
+        assert_eq!(env.app.config.prefs.volume, 60);
+        assert!(!env.app.queue.shuffle_enabled());
+        assert_eq!(env.app.queue.repeat_mode(), RepeatMode::Off);
+        assert_eq!(env.app.queue.current().map(|t| t.id), current_before);
+        assert_eq!(env.app.view, view_before);
+        assert!(!env.app.search.focused);
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "no shortcut action may reach mpv while help is open"
+        );
+        assert!(
+            drain_api_requests(&mut env.api_cmds).is_empty(),
+            "no shortcut action may dispatch requests while help is open"
+        );
+
+        // Escape closes the open help modal.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::Escape, none);
+        assert!(consumed);
+        assert!(!env.app.settings.shortcuts_help_open);
+
+        // '?' with a focused text field must not open the help or be consumed.
+        let text_id = egui::Id::unique("shortcuts-help-text");
+        let mut text = String::new();
+        let _ = run_pass(&ctx, egui::RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
+            ui.memory_mut(|memory| memory.request_focus(text_id));
+            env.app.remember_text_focus(ui.ctx());
+        });
+        assert!(ctx.egui_wants_keyboard_input());
+        let mut question_reached_field = false;
+        let _ = run_pass(
+            &ctx,
+            key_input(vec![key_event(egui::Key::Questionmark, none)]),
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+                question_reached_field = ui.ctx().input(|i| i.key_pressed(egui::Key::Questionmark));
+                ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
+            },
+        );
+        assert!(
+            question_reached_field,
+            "'?' while typing must remain in the event stream"
+        );
+        assert!(
+            !env.app.settings.shortcuts_help_open,
+            "'?' while typing must not open the shortcuts help"
+        );
     }
 
     #[test]
@@ -31404,6 +32014,23 @@ mod tests {
             env.app.settings.confirm_sign_out,
             "shortcut layer must not close modals while a text input owns Escape"
         );
+    }
+
+    #[test]
+    fn handle_escape_closes_shortcuts_help_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.settings.confirm_sign_out = true;
+        env.app.settings.shortcuts_help_open = true;
+        assert!(env.app.handle_escape());
+        assert!(!env.app.settings.shortcuts_help_open);
+        assert!(
+            env.app.settings.confirm_sign_out,
+            "help is the topmost surface and must close before the sign-out confirm"
+        );
+        assert!(env.app.handle_escape());
+        assert!(!env.app.settings.confirm_sign_out);
+        assert!(!env.app.handle_escape(), "nothing left to close");
     }
 
     /// Locates a painted text label and returns its center (headless click

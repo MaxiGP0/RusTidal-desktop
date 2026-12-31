@@ -391,6 +391,22 @@ pub struct Strings {
     pub island_preset_empty_list: &'static str,
     pub island_select_element: &'static str,
     pub island_show: &'static str,
+    pub shortcuts_help_title: &'static str,
+    pub shortcuts_help_button: &'static str,
+    pub shortcuts_help_close: &'static str,
+    pub shortcuts_help_note: &'static str,
+    pub shortcut_play_pause: &'static str,
+    pub shortcut_previous_next: &'static str,
+    pub shortcut_seek: &'static str,
+    pub shortcut_volume: &'static str,
+    pub shortcut_mute: &'static str,
+    pub shortcut_shuffle: &'static str,
+    pub shortcut_repeat: &'static str,
+    pub shortcut_like: &'static str,
+    pub shortcut_help: &'static str,
+    pub shortcut_search: &'static str,
+    pub shortcut_quit: &'static str,
+    pub shortcut_escape: &'static str,
 }
 
 /// Resolves the UI language: an explicit preference always wins; `System`
@@ -799,6 +815,22 @@ pub static STRINGS_ES: Strings = Strings {
     island_preset_empty_list: "Todavía no guardaste ningún preajuste.",
     island_select_element: "Elegí un elemento para editar",
     island_show: "Mostrar",
+    shortcuts_help_title: "Atajos de teclado",
+    shortcuts_help_button: "Ver atajos de teclado",
+    shortcuts_help_close: "Cerrar",
+    shortcuts_help_note: "Los atajos de una letra solo funcionan cuando no hay un campo de texto enfocado.",
+    shortcut_play_pause: "Reproducir / pausar",
+    shortcut_previous_next: "Pista anterior / siguiente",
+    shortcut_seek: "Retroceder / avanzar 10 s",
+    shortcut_volume: "Volumen +5 / −5",
+    shortcut_mute: "Silenciar / reactivar",
+    shortcut_shuffle: "Alternar aleatorio",
+    shortcut_repeat: "Cambiar repetición (desactivada → cola → pista)",
+    shortcut_like: "Me gusta / quitar me gusta de la pista actual",
+    shortcut_help: "Abrir / cerrar esta ayuda",
+    shortcut_search: "Buscar (enfocar el campo)",
+    shortcut_quit: "Salir",
+    shortcut_escape: "Cerrar modal, confirmación o menú, o limpiar la búsqueda",
 };
 
 pub static STRINGS_EN: Strings = Strings {
@@ -1170,6 +1202,22 @@ pub static STRINGS_EN: Strings = Strings {
     island_preset_empty_list: "No presets saved yet.",
     island_select_element: "Select an element to edit",
     island_show: "Show",
+    shortcuts_help_title: "Keyboard shortcuts",
+    shortcuts_help_button: "View keyboard shortcuts",
+    shortcuts_help_close: "Close",
+    shortcuts_help_note: "Single-key shortcuts only work when no text field is focused.",
+    shortcut_play_pause: "Play / pause",
+    shortcut_previous_next: "Previous / next track",
+    shortcut_seek: "Seek backward / forward 10 s",
+    shortcut_volume: "Volume +5 / −5",
+    shortcut_mute: "Mute / unmute",
+    shortcut_shuffle: "Toggle shuffle",
+    shortcut_repeat: "Cycle repeat (off → queue → track)",
+    shortcut_like: "Like / unlike the current track",
+    shortcut_help: "Open / close this help",
+    shortcut_search: "Search (focus the field)",
+    shortcut_quit: "Quit",
+    shortcut_escape: "Close modal, confirmation or menu, or clear search focus",
 };
 
 #[cfg(test)]
@@ -1574,6 +1622,22 @@ mod tests {
             island_preset_empty_list,
             island_select_element,
             island_show,
+            shortcuts_help_title,
+            shortcuts_help_button,
+            shortcuts_help_close,
+            shortcuts_help_note,
+            shortcut_play_pause,
+            shortcut_previous_next,
+            shortcut_seek,
+            shortcut_volume,
+            shortcut_mute,
+            shortcut_shuffle,
+            shortcut_repeat,
+            shortcut_like,
+            shortcut_help,
+            shortcut_search,
+            shortcut_quit,
+            shortcut_escape,
         } = *s;
         BTreeMap::from([
             ("app_name", app_name),
@@ -1968,6 +2032,22 @@ mod tests {
             ("island_preset_empty_list", island_preset_empty_list),
             ("island_select_element", island_select_element),
             ("island_show", island_show),
+            ("shortcuts_help_title", shortcuts_help_title),
+            ("shortcuts_help_button", shortcuts_help_button),
+            ("shortcuts_help_close", shortcuts_help_close),
+            ("shortcuts_help_note", shortcuts_help_note),
+            ("shortcut_play_pause", shortcut_play_pause),
+            ("shortcut_previous_next", shortcut_previous_next),
+            ("shortcut_seek", shortcut_seek),
+            ("shortcut_volume", shortcut_volume),
+            ("shortcut_mute", shortcut_mute),
+            ("shortcut_shuffle", shortcut_shuffle),
+            ("shortcut_repeat", shortcut_repeat),
+            ("shortcut_like", shortcut_like),
+            ("shortcut_help", shortcut_help),
+            ("shortcut_search", shortcut_search),
+            ("shortcut_quit", shortcut_quit),
+            ("shortcut_escape", shortcut_escape),
         ])
     }
 
@@ -1975,7 +2055,7 @@ mod tests {
     fn both_languages_are_complete_and_distinct() {
         let es = field_values(strings(Language::Es));
         let en = field_values(strings(Language::En));
-        assert_eq!(es.len(), 368, "Strings table is missing fields in the test");
+        assert_eq!(es.len(), 384, "Strings table is missing fields in the test");
         assert_eq!(es.len(), en.len());
 
         for (lang, table) in [(Language::Es, &es), (Language::En, &en)] {

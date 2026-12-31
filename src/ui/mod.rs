@@ -20,6 +20,7 @@ pub mod queue_panel;
 pub mod search;
 pub mod settings;
 pub mod shell;
+pub mod shortcuts_help;
 pub mod theme;
 pub mod toast;
 pub mod track;
@@ -42,6 +43,7 @@ pub fn show(ui: &mut eframe::egui::Ui, app: &mut App) {
     playlists::show_dialogs(ui.ctx(), app);
     menus::show_remove_download_confirm(ui.ctx(), app);
     settings::show_sign_out_confirm(ui.ctx(), app);
+    shortcuts_help::show(ui.ctx(), app);
     toast::show(ui.ctx(), app);
 }
 
@@ -431,5 +433,60 @@ mod tests {
             y > 0.0 && y < height / 2.0,
             "track 2 must not inherit track 1 offset, y={y}"
         );
+    }
+
+    #[test]
+    fn shortcuts_help_modal_renders_title_and_rows_and_about_button_opens_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let ctx = egui::Context::default();
+        let s = strings(Language::En);
+        app.view = View::Settings;
+
+        // The About section button opens the modal.
+        let output = run_shell(&ctx, &mut app, 1280.0, 5000.0);
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(
+            texts.iter().any(|text| text == s.shortcuts_help_button),
+            "About section must render the shortcuts help button: {texts:?}"
+        );
+        click_text(&ctx, &mut app, s.shortcuts_help_button, 1280.0, 5000.0);
+        assert!(app.settings.shortcuts_help_open);
+
+        // The open modal renders its title, rows and close button.
+        let output = run_shell(&ctx, &mut app, 1280.0, 5000.0);
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(
+            texts.iter().any(|text| text == s.shortcuts_help_title),
+            "modal must render its title: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == s.shortcut_like),
+            "modal must render the like shortcut row: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == s.shortcuts_help_note),
+            "modal must render its note: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == s.shortcuts_help_close),
+            "modal must render the close button: {texts:?}"
+        );
+
+        // The close button dismisses the modal.
+        click_text(&ctx, &mut app, s.shortcuts_help_close, 1280.0, 5000.0);
+        assert!(!app.settings.shortcuts_help_open);
+
+        // Reopening by state renders it, and handle_escape clears it.
+        app.settings.shortcuts_help_open = true;
+        let output = run_shell(&ctx, &mut app, 1280.0, 5000.0);
+        let texts = rendered_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(texts.iter().any(|text| text == s.shortcuts_help_title));
+        assert!(texts.iter().any(|text| text == s.shortcut_like));
+        assert!(app.handle_escape());
+        assert!(!app.settings.shortcuts_help_open);
     }
 }

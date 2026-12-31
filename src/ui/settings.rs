@@ -54,7 +54,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             island_settings::show_section(ui, app, s);
             storage_section(ui, app, s);
             updates_section(ui, app, s);
-            about_section(ui, s);
+            about_section(ui, app, s);
         });
 }
 
@@ -345,7 +345,7 @@ fn updates_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     });
 }
 
-fn about_section(ui: &mut egui::Ui, s: &'static Strings) {
+fn about_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     section(ui, s.settings_about, |ui| {
         info_row(ui, s.settings_version, env!("CARGO_PKG_VERSION"));
         info_row(ui, s.settings_license, "GPL-3.0");
@@ -355,7 +355,11 @@ fn about_section(ui: &mut egui::Ui, s: &'static Strings) {
                 .font(theme::regular(13.5))
                 .color(theme::TEXT),
         );
-        ui.add_space(6.0);
+        ui.add_space(8.0);
+        if controls::button(ui, s.shortcuts_help_button, ButtonVariant::Secondary, true).clicked() {
+            app.settings.shortcuts_help_open = true;
+        }
+        ui.add_space(8.0);
         note(ui, s.about_unofficial);
         ui.add_space(4.0);
         note(ui, s.about_personal_use);
