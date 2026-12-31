@@ -31185,6 +31185,58 @@ mod tests {
     }
 
     #[test]
+    fn recovery_started_after_error_records_adopted_track_in_recents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_playing(&mut env, &tracks, 0);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (prefetch_req, _) = expect_api_request(&mut env.api_cmds);
+        let stream_b = sample_stream(StreamCodec::Aac);
+        respond_stream(&mut env, prefetch_req, stream_b.clone());
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert_eq!(env.app.playback.prefetched, Some((2, stream_b)));
+        assert_eq!(
+            env.app
+                .config
+                .prefs
+                .recent_tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "prefetching the next track must not record it"
+        );
+
+        // Track 1 fails after it started; mpv auto-advances to the prefetched
+        // track 2 and emits its Started (attempt + 1), confirming the adoption.
+        env.app
+            .handle_player_event(PlayerEvent::Error("decode failed".to_owned()));
+        assert!(matches!(env.app.playback.status, PlaybackStatus::Error(_)));
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt.wrapping_add(1),
+        });
+
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
+        assert_eq!(
+            env.app
+                .config
+                .prefs
+                .recent_tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![2, 1],
+            "the recovery Started records the adopted prefetched track"
+        );
+        assert_eq!(
+            env.app.config.prefs.recent_tracks[0],
+            QueueTrack::from(&tracks[1])
+        );
+    }
+
+    #[test]
     fn play_recent_track_replaces_queue_and_starts() {
         let dir = tempfile::tempdir().unwrap();
         let mut env = test_playback_env(&dir, signed_in_config());

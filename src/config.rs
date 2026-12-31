@@ -265,12 +265,15 @@ impl Default for Prefs {
 }
 
 /// Keeps only valid recent tracks (`id != 0` and non-blank title), deduplicates
-/// by `id` keeping the first (most recent) occurrence and truncates to
-/// [`RECENT_TRACKS_MAX`].
+/// by `id` keeping the first (most recent) occurrence, normalizes
+/// `playlist_item_id` to `None` and truncates to [`RECENT_TRACKS_MAX`].
 fn sanitize_recent_tracks(tracks: &mut Vec<QueueTrack>) {
     let mut seen = HashSet::new();
     tracks.retain(|track| track.id != 0 && !track.title.trim().is_empty() && seen.insert(track.id));
     tracks.truncate(RECENT_TRACKS_MAX);
+    for track in tracks.iter_mut() {
+        track.playlist_item_id = None;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1993,13 +1996,16 @@ mod tests {
     #[test]
     fn recent_tracks_sanitize_dedupes_and_caps() {
         // Invalid entries (id 0, blank title) are dropped; duplicate ids keep
-        // the first (most recent) occurrence.
+        // the first (most recent) occurrence and playlist_item_id is normalized
+        // to None.
+        let mut cuarta = recent_track(4, "cuarta");
+        cuarta.playlist_item_id = Some("pl-4".to_owned());
         let mut tracks = vec![
             recent_track(0, "sin id"),
             recent_track(1, "   "),
             recent_track(2, ""),
             recent_track(3, "primera"),
-            recent_track(4, "cuarta"),
+            cuarta,
             recent_track(3, "repetida"),
         ];
         sanitize_recent_tracks(&mut tracks);
@@ -2024,14 +2030,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = temp_paths(&dir);
         let mut dirty = Config::default();
+        let mut persisted_cinco = recent_track(5, "cinco");
+        persisted_cinco.playlist_item_id = Some("pl-5".to_owned());
         dirty.prefs.recent_tracks = vec![
             recent_track(0, "sin id"),
             recent_track(7, "   "),
-            recent_track(5, "cinco"),
+            persisted_cinco,
             recent_track(5, "repetida"),
         ];
         save_config(&paths, &dirty).unwrap();
+        let raw = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(
+            raw.contains("pl-5"),
+            "fixture must persist a non-normalized playlist_item_id"
+        );
         let loaded = load_config(&paths);
-        assert_eq!(loaded.prefs.recent_tracks, vec![recent_track(5, "cinco")]);
+        let expected = recent_track(5, "cinco");
+        assert_eq!(expected.playlist_item_id, None);
+        assert_eq!(loaded.prefs.recent_tracks, vec![expected]);
     }
 }
