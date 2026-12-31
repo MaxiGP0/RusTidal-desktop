@@ -4591,9 +4591,14 @@ mod tests {
         drop(lock);
         let journal_before = read_test_journal(&journal_path);
         drop(journal_before);
+        // Create the foreign file while the original part still exists so its
+        // OS identity (dev+inode on Unix) is guaranteed different from the
+        // reserved part's identity even if the filesystem would reuse the
+        // inode of a removed file at the same path.
+        let foreign = base.join("foreign-replacement.tmp");
+        write_file(&foreign, b"foreign replacement bytes");
         std::fs::remove_file(&part).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        write_file(&part, b"foreign replacement bytes");
+        std::fs::rename(&foreign, &part).unwrap();
         assert!(all_files_under(&root).len() == 1);
         let lock = test_downloads_lock(&index_path);
         assert!(lock.cleanup_orphan_parts().is_empty());
