@@ -8673,7 +8673,7 @@ impl App {
     /// Adds `delta` to the current volume, clamps to `0..=100`, applies it and
     /// persists the preference (Ctrl+Up/Down shortcuts).
     pub fn adjust_volume(&mut self, delta: i16) {
-        let next = (i16::from(self.playback.volume) + delta).clamp(0, 100) as u8;
+        let next = (i32::from(self.playback.volume) + i32::from(delta)).clamp(0, 100) as u8;
         self.set_volume(next);
         self.persist_prefs();
     }
@@ -31559,6 +31559,41 @@ mod tests {
         );
         let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowDown, ctrl);
         assert!(consumed);
+        assert_eq!(env.app.playback.volume, 0);
+        assert_eq!(env.app.config.prefs.volume, 0);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // Extreme deltas clamp safely to 0..=100 without i16 overflow and
+        // persist the clamped preference.
+        env.app.set_volume(50);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.adjust_volume(i16::MAX);
+        assert_eq!(env.app.playback.volume, 100);
+        assert_eq!(env.app.config.prefs.volume, 100);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetVolume(100)]),
+            "expected SetVolume(100), got {cmds:?}"
+        );
+        env.app.set_volume(50);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.adjust_volume(i16::MIN);
+        assert_eq!(env.app.playback.volume, 0);
+        assert_eq!(env.app.config.prefs.volume, 0);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetVolume(0)]),
+            "expected SetVolume(0), got {cmds:?}"
+        );
+        env.app.set_volume(0);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.adjust_volume(i16::MAX);
+        assert_eq!(env.app.playback.volume, 100);
+        assert_eq!(env.app.config.prefs.volume, 100);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.set_volume(100);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.adjust_volume(i16::MIN);
         assert_eq!(env.app.playback.volume, 0);
         assert_eq!(env.app.config.prefs.volume, 0);
         let _ = drain_player_cmds(&mut env.player_cmds);
