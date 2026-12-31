@@ -345,7 +345,7 @@ fn show_progress(
     ui: &mut egui::Ui,
     app: &mut App,
     prefs: &IslandPrefs,
-    _track: Option<&QueueTrack>,
+    track: Option<&QueueTrack>,
 ) {
     let el = &prefs.elements.progress;
     if !el.visible {
@@ -356,8 +356,28 @@ fn show_progress(
         return;
     }
 
-    let duration = app.playback.duration;
-    let fraction = progress_fraction(app.current_position(), duration);
+    // Same fallback as the time element: until mpv reports its duration, use
+    // the known track metadata so the bar is not inert for the first moments.
+    let playback_duration = app.playback.duration;
+    let duration = if playback_duration.is_finite() && playback_duration > 0.0 {
+        playback_duration
+    } else {
+        track.map_or(0.0, |t| f64::from(t.duration))
+    };
+    // Compute the raw position against the fallback duration too: App's
+    // current_position() clamps to playback.duration, which is still 0 until
+    // mpv reports it, so the bar would remain empty for those first frames.
+    let elapsed = if app.playback.status == PlaybackStatus::Playing {
+        let since = app
+            .playback
+            .position_at
+            .map(|at| at.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        app.playback.position_base + since
+    } else {
+        app.playback.position_base
+    };
+    let fraction = progress_fraction(elapsed, duration);
     let radius = el.radius.clamp(0.0, rect.height() * 0.5);
     ui.painter()
         .rect_filled(rect, radius, color32(el.track_color));
@@ -377,14 +397,14 @@ fn show_progress(
             egui::Sense::click_and_drag(),
         );
         if (response.clicked() || response.dragged())
-            && duration.is_finite()
-            && duration > 0.0
+            && playback_duration.is_finite()
+            && playback_duration > 0.0
             && let Some(pos) = response
                 .interact_pointer_pos()
                 .or_else(|| ui.input(|i| i.pointer.interact_pos()))
         {
             let local = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            app.seek_to(seek_target(local, duration));
+            app.seek_to(seek_target(local, playback_duration));
         }
     }
 }
@@ -395,8 +415,15 @@ fn show_lyrics(ui: &mut egui::Ui, app: &mut App, prefs: &IslandPrefs, track: Opt
 
     // Request before borrowing `app.lyrics` for rendering; the request moves
     // the state to `Loading` (and `request_lyrics_for_current` also dedups by
-    // track id), so subsequent frames never re-send the same request.
-    if el.visible && track.is_some() && matches!(app.lyrics, LyricsState::Empty) {
+    // track id), so subsequent frames never re-send the same request. Gate on
+    // the queue too: when the queue is empty (e.g. only `playback.track` left
+    // from a cleared queue) the callee only clears lyrics state, which would
+    // otherwise re-run every frame.
+    if el.visible
+        && track.is_some()
+        && app.queue.current().is_some()
+        && matches!(app.lyrics, LyricsState::Empty)
+    {
         app.request_lyrics_for_current();
     }
 
@@ -802,13 +829,15 @@ fn show_edit_overlay(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
                     | IslandElementKind::Lyrics
             );
             if !already_labeled {
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    element_label(kind, s),
-                    theme::regular(11.0),
-                    theme::TEXT_MUTED,
-                );
+                with_element_rect(ui, island.elements.rect(kind), |ui| {
+                    ui.painter().text(
+                        ui.max_rect().center(),
+                        Align2::CENTER_CENTER,
+                        element_label(kind, s),
+                        theme::regular(11.0),
+                        theme::TEXT_MUTED,
+                    );
+                });
             }
         }
     }
@@ -878,11 +907,11 @@ const EDIT_HANDLE_SIZE: f32 = 8.0;
 const CANVAS_RESIZE_HANDLE_SIZE: f32 = 10.0;
 
 fn canvas_resize_handle_rect(canvas: [f32; 2]) -> IslandRect {
-    corner_handles(
-        IslandRect::new(0.0, 0.0, canvas[0].max(0.0), canvas[1].max(0.0)),
-        CANVAS_RESIZE_HANDLE_SIZE,
-    )[3]
-    .1
+    let w = canvas[0].max(0.0);
+    let h = canvas[1].max(0.0);
+    let handle_w = CANVAS_RESIZE_HANDLE_SIZE.min(w);
+    let handle_h = CANVAS_RESIZE_HANDLE_SIZE.min(h);
+    IslandRect::new(w - handle_w, h - handle_h, handle_w, handle_h)
 }
 
 fn start_canvas_resize(app: &mut App, pointer_pos: [f32; 2]) {
@@ -1203,7 +1232,6 @@ pub(crate) fn sync_viewport_commands(
         return commands;
     }
 
-    let effective_editing = editing && prefs.enabled;
     let inner_size = [prefs.canvas[0], prefs.canvas[1]];
     if state.last_inner_size != Some(inner_size) {
         commands.push(egui::ViewportCommand::InnerSize(egui::vec2(
@@ -1213,7 +1241,7 @@ pub(crate) fn sync_viewport_commands(
         state.last_inner_size = Some(inner_size);
     }
 
-    let mouse_passthrough = edited_click_through(prefs, effective_editing);
+    let mouse_passthrough = edited_click_through(prefs, editing);
     if state.last_mouse_passthrough != Some(mouse_passthrough) {
         commands.push(egui::ViewportCommand::MousePassthrough(mouse_passthrough));
         state.last_mouse_passthrough = Some(mouse_passthrough);
@@ -1241,7 +1269,7 @@ pub(crate) fn show_window(ctx: &egui::Context, app: &mut App) {
         return;
     }
 
-    let editing = app.island_ui.editing && prefs.enabled;
+    let editing = app.island_ui.editing;
     #[cfg(target_os = "windows")]
     let position = {
         // Native shim positions the window directly in physical pixels below.
@@ -1273,13 +1301,12 @@ pub(crate) fn show_window(ctx: &egui::Context, app: &mut App) {
     // Re-read prefs after `show_ui` so in-canvas edits (canvas resize, etc.) are
     // not overwritten by the pre-frame snapshot.
     let current_prefs = app.config.prefs.island.clone();
-    let current_editing = app.island_ui.editing && current_prefs.enabled;
+    let current_editing = app.island_ui.editing;
     #[cfg(target_os = "windows")]
     sync_native_window(ctx, app);
     for cmd in sync_viewport_commands(&current_prefs, current_editing, &mut app.island_ui) {
         ctx.send_viewport_cmd_to(id, cmd);
     }
-    app.island_ui.viewport_open = true;
 }
 
 /// Resolves/caches the island HWND, applies Win32 overlay styles on first find,
@@ -1444,31 +1471,23 @@ mod tests {
         out
     }
 
-    fn collect_text_bounds(
-        shapes: &[egui::epaint::ClippedShape],
-        intersect_clip: bool,
-        out: &mut Vec<Rect>,
-    ) {
-        fn walk(shape: &Shape, clip: Rect, intersect_clip: bool, out: &mut Vec<Rect>) {
+    fn collect_text_shapes(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(Rect, Rect)>) {
+        fn walk(shape: &Shape, clip: Rect, out: &mut Vec<(Rect, Rect)>) {
             match shape {
                 Shape::Text(text) => {
                     let galley_rect = text.galley.rect.translate(text.pos.to_vec2());
-                    out.push(if intersect_clip {
-                        galley_rect.intersect(clip)
-                    } else {
-                        galley_rect
-                    });
+                    out.push((galley_rect, clip));
                 }
                 Shape::Vec(shapes) => {
                     for shape in shapes {
-                        walk(shape, clip, intersect_clip, out);
+                        walk(shape, clip, out);
                     }
                 }
                 _ => {}
             }
         }
         for clipped in shapes {
-            walk(&clipped.shape, clipped.clip_rect, intersect_clip, out);
+            walk(&clipped.shape, clipped.clip_rect, out);
         }
     }
 
@@ -1650,30 +1669,43 @@ mod tests {
             app.config.prefs.island.elements.title.wrap = wrap;
             app.config.prefs.island.elements.artist.wrap = wrap;
             let (_texts, output) = render_island(&mut app, [280.0, 400.0]);
-            let mut bounds = Vec::new();
-            collect_text_bounds(&output.shapes, wrap, &mut bounds);
+            let mut shapes = Vec::new();
+            collect_text_shapes(&output.shapes, &mut shapes);
             assert!(
-                bounds.len() >= 4,
-                "expected text shapes (wrap={wrap}): {bounds:?}"
+                shapes.len() >= 4,
+                "expected text shapes (wrap={wrap}): {shapes:?}"
             );
             let canvas_bounds =
                 Rect::from_min_size(Pos2::ZERO, egui::vec2(280.0, 400.0)).expand(2.0);
-            for rect in &bounds {
+            for (raw, clip) in &shapes {
+                let clipped = raw.intersect(*clip);
                 assert!(
-                    canvas_bounds.contains_rect(*rect),
-                    "text bounds {rect:?} outside canvas (wrap={wrap})"
+                    canvas_bounds.contains_rect(clipped),
+                    "clipped text {clipped:?} outside canvas (wrap={wrap}, raw={raw:?}, clip={clip:?})"
+                );
+                // Non-tautological containment: the clip itself must belong to
+                // an element rect (a whole-canvas clip would let long text
+                // spill visually), and the visible clipped galley must stay in
+                // that same element area too.
+                assert!(
+                    element_bounds.iter().any(|eb| eb.contains_rect(*clip)),
+                    "text clip {clip:?} outside all element rects + 2px (wrap={wrap}): {element_bounds:?}"
+                );
+                assert!(
+                    element_bounds.iter().any(|eb| eb.contains_rect(clipped)),
+                    "clipped text {clipped:?} outside all element rects + 2px (wrap={wrap}): {element_bounds:?}"
                 );
             }
-            if !wrap {
-                for rect in &bounds {
-                    assert!(
-                        element_bounds.iter().any(|eb| eb.contains_rect(*rect)),
-                        "text bounds {rect:?} outside all element rects + 2px: {element_bounds:?}"
-                    );
-                }
-                assert!(bounds.iter().any(|r| title_bounds.contains_rect(*r)));
-                assert!(bounds.iter().any(|r| artist_bounds.contains_rect(*r)));
-            }
+            assert!(
+                shapes
+                    .iter()
+                    .any(|(_, clip)| title_bounds.contains_rect(*clip))
+            );
+            assert!(
+                shapes
+                    .iter()
+                    .any(|(_, clip)| artist_bounds.contains_rect(*clip))
+            );
             output.drop_without_applying_deltas();
         }
     }
@@ -1894,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn island_progress_click_ignores_zero_or_unknown_duration() {
+    fn island_progress_uses_track_duration_fallback_and_ignores_unknown_duration() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(&dir);
         app.config.prefs.island.elements.progress.visible = true;
@@ -1908,11 +1940,57 @@ mod tests {
         let size = app.config.prefs.island.canvas;
         let center = rect_center(app.config.prefs.island.elements.progress.rect);
         let ctx = egui::Context::default();
-        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
 
+        // Before mpv reports playback.duration, track metadata drives the fill.
+        app.playback.duration = 0.0;
+        let (_, out) = render_island(&mut app, size);
+        let fill = super::color32(app.config.prefs.island.elements.progress.fill_color);
+        let progress_rect = super::egui_rect(app.config.prefs.island.elements.progress.rect);
+        fn walk(shape: &Shape, fill: Color32, out: &mut Vec<Rect>) {
+            match shape {
+                Shape::Rect(r) if r.fill == fill => out.push(r.rect),
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, fill, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut fills = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, fill, &mut fills);
+        }
+        out.drop_without_applying_deltas();
+        let bar_fill = fills
+            .into_iter()
+            .find(|r| progress_rect.contains_rect(*r) && r.width() < progress_rect.width() - 0.5)
+            .expect("progress fill rect from track-duration fallback");
+        let expected_width = progress_rect.width() * 25.0 / 200.0;
+        assert!(
+            (bar_fill.width() - expected_width).abs() <= 0.6,
+            "fallback fill width {} vs expected {expected_width}",
+            bar_fill.width()
+        );
+
+        // Seeks stay gated on the authoritative playback duration: clicking
+        // before mpv reports it must not reset the position to 0.
+        click_at(&ctx, &mut app, size, center);
+        assert_eq!(app.playback.position_base, 25.0);
+        assert!(
+            !drain_player_cmds(&mut player_rx)
+                .iter()
+                .any(|cmd| matches!(cmd, PlayerCmd::Seek(_)))
+        );
+
+        // Unknown duration: neither playback nor track metadata has a duration.
+        app.queue = Queue::new(false, RepeatMode::Off);
+        app.playback.track = None;
         for duration in [0.0, f64::NAN] {
             app.playback.duration = duration;
             app.playback.position_base = 25.0;
+            app.playback.position_at = None;
+            app.playback.resume_at = None;
             click_at(&ctx, &mut app, size, center);
             assert_eq!(
                 app.playback.position_base, 25.0,
@@ -2139,6 +2217,29 @@ mod tests {
         run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
         assert!(drain_lyrics_requests(&mut cmd_rx).is_empty());
         assert!(matches!(app.lyrics, LyricsState::Empty));
+    }
+
+    #[test]
+    fn island_lyrics_ignores_empty_queue_even_with_playback_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut cmd_rx) = test_app_with_rx(&dir);
+        let track = seed_track(&mut app, "Song", "Artist", "Album", 180, None);
+        app.lyrics = LyricsState::Empty;
+        app.request_lyrics_for_current();
+        assert_eq!(app.pending_lyrics_request_track(), Some(track.id));
+        assert_eq!(drain_lyrics_requests(&mut cmd_rx), vec![track.id]);
+        app.queue = Queue::new(false, RepeatMode::Off);
+        app.lyrics = LyricsState::Empty;
+        let ctx = egui::Context::default();
+        let size = app.config.prefs.island.canvas;
+        run_island_frame(&ctx, &mut app, size, Vec::new()).drop_without_applying_deltas();
+        assert_eq!(
+            app.pending_lyrics_request_track(),
+            Some(track.id),
+            "empty queue must not clear lyrics state every frame"
+        );
+        assert!(matches!(app.lyrics, LyricsState::Empty));
+        assert!(drain_lyrics_requests(&mut cmd_rx).is_empty());
     }
 
     #[test]
@@ -2413,11 +2514,12 @@ mod tests {
             .unwrap();
         assert_eq!(maxed, ISLAND_MAX_CANVAS);
 
-        // Edit mode draws the 10x10 accent canvas resize handle at bottom-right.
+        // Edit mode draws the 10x10 accent canvas resize handle flush inside
+        // the bottom-right corner so it is fully visible and clickable.
         app.island_ui.prefs_dirty_since = None;
         let canvas = app.config.prefs.island.canvas;
         let (_texts, out) = render_island(&mut app, canvas);
-        let expected_handle = Pos2::new((canvas[0] - 5.0).max(0.0), (canvas[1] - 5.0).max(0.0));
+        let expected_handle = Pos2::new((canvas[0] - 10.0).max(0.0), (canvas[1] - 10.0).max(0.0));
         fn is_handle(s: &Shape, min: Pos2) -> bool {
             match s {
                 Shape::Rect(r) => {
@@ -2437,6 +2539,34 @@ mod tests {
             "expected 10x10 accent handle near {expected_handle:?}"
         );
         out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn canvas_resize_handle_is_flush_inside_bottom_right_and_press_starts_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.config.prefs.island.enabled = true;
+        app.island_ui.editing = true;
+        let canvas = app.config.prefs.island.canvas;
+        let handle = super::canvas_resize_handle_rect(canvas);
+        assert_eq!(
+            handle,
+            IslandRect::new(canvas[0] - 10.0, canvas[1] - 10.0, 10.0, 10.0)
+        );
+        assert_eq!(handle.x + handle.w, canvas[0]);
+        assert_eq!(handle.y + handle.h, canvas[1]);
+
+        // A point inside the flush inset handle but outside the old
+        // half-clipped handle (centered on the corner) must start a resize.
+        let ctx = egui::Context::default();
+        let pos = Pos2::new(canvas[0] - 8.0, canvas[1] - 8.0);
+        pointer_press(&ctx, &mut app, canvas, pos);
+        assert!(
+            app.island_ui.canvas_resize.is_some(),
+            "pressing the flush canvas handle must start a canvas resize"
+        );
+        pointer_release(&ctx, &mut app, canvas, pos);
+        assert!(app.island_ui.canvas_resize.is_none());
     }
 
     #[test]
@@ -2602,6 +2732,48 @@ mod tests {
             "expected additional element outline strokes in edit mode"
         );
         edit_out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn edit_mode_clips_hidden_progress_ghost_label_to_its_element_rect() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.config.prefs.island.enabled = true;
+        let progress = app.config.prefs.island.elements.progress.rect;
+        app.config.prefs.island.elements.progress.visible = false;
+        app.island_ui.editing = true;
+        let s = strings(app.lang);
+        let canvas = app.config.prefs.island.canvas;
+        let (_texts, out) = render_island(&mut app, canvas);
+        fn walk(shape: &Shape, clip: Rect, needle: &str, out: &mut Vec<Rect>) {
+            match shape {
+                Shape::Text(text) if text.galley.text() == needle => out.push(clip),
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, clip, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut clips = Vec::new();
+        for clipped in &out.shapes {
+            walk(
+                &clipped.shape,
+                clipped.clip_rect,
+                s.island_element_progress,
+                &mut clips,
+            );
+        }
+        assert!(!clips.is_empty(), "hidden progress ghost label missing");
+        let bounds = super::egui_rect(progress).expand(0.5);
+        for clip in clips {
+            assert!(
+                bounds.contains_rect(clip),
+                "progress ghost clip {clip:?} escapes {bounds:?}"
+            );
+        }
+        out.drop_without_applying_deltas();
     }
 
     #[test]
