@@ -2363,6 +2363,45 @@ impl App {
         }
     }
 
+    /// Plays a recent track immediately as a single-track queue, replacing the
+    /// current queue. Clears any pending radio intent and starts the track (or
+    /// stops playback when the queue refuses the entry).
+    #[allow(dead_code)] // Wired by the Home Recents UI.
+    pub fn play_recent_track(&mut self, track: &QueueTrack) {
+        self.invalidate_pending_radio();
+        match self.queue.play_now(std::slice::from_ref(track), 0) {
+            Some(track) => self.start_track(track),
+            None => self.stop_playback_internal(),
+        }
+    }
+
+    /// Records `track` at the front of the local recent history (deduplicated
+    /// by id, capped to [`config::RECENT_TRACKS_MAX`]) and persists preferences
+    /// when the list changed. Invalid tracks (`id == 0` or blank title) and a
+    /// track already equal to the first entry are ignored without persisting.
+    pub fn record_recent_track(&mut self, track: &QueueTrack) {
+        if track.id == 0 || track.title.trim().is_empty() {
+            return;
+        }
+        let mut entry = track.clone();
+        entry.playlist_item_id = None;
+        let tracks = &mut self.config.prefs.recent_tracks;
+        if tracks.first() == Some(&entry) {
+            return;
+        }
+        tracks.retain(|existing| existing.id != entry.id);
+        tracks.insert(0, entry);
+        tracks.truncate(config::RECENT_TRACKS_MAX);
+        self.persist_prefs();
+    }
+
+    /// Clears the local recent history and persists preferences.
+    #[allow(dead_code)] // Wired by the Home Recents clear-confirm modal.
+    pub fn clear_recent_tracks(&mut self) {
+        self.config.prefs.recent_tracks.clear();
+        self.persist_prefs();
+    }
+
     /// Drains all currently queued worker events and detects a disconnected
     /// event channel (worker thread exited without a terminal event).
     pub fn drain_api_events(&mut self) {
@@ -9196,6 +9235,9 @@ impl App {
             self.playback.position_at = Some(Instant::now());
             self.playback.consecutive_failures = 0;
             self.mark_session_dirty();
+            if let Some(track) = self.playback.track.clone() {
+                self.record_recent_track(&track);
+            }
             if let Some(pos) = self.playback.resume_at.take() {
                 self.playback.position_base = pos;
                 self.send_player(PlayerCmd::Seek(pos));
@@ -9237,7 +9279,9 @@ impl App {
             && id == track.id
         {
             let _ = self.queue.advance(true);
+            let recent = track.clone();
             self.adopt_prefetched_track(track, stream, true);
+            self.record_recent_track(&recent);
         }
     }
 
@@ -15411,6 +15455,10 @@ mod tests {
         env.app.handle_player_event(PlayerEvent::Started {
             token: env.app.playback.attempt,
         });
+        // Confirming playback records the recent track through the ordered
+        // config writer; settle that write so the nonblocking autosave below
+        // does not race its profile lock.
+        env.app.flush_config().unwrap();
         assert_eq!(env.app.playback.resume_at, None);
         assert_eq!(env.app.playback.position_base, 42.0);
         env.app.handle_player_event(PlayerEvent::Position(50.0));
@@ -30992,6 +31040,197 @@ mod tests {
                 .any(|t| t.text == i18n::strings(Language::En).download_file_missing),
             "signed-in fallback must not show the signed-out missing-file toast"
         );
+    }
+
+    fn recent_test_track(id: u64, title: &str) -> QueueTrack {
+        QueueTrack {
+            id,
+            title: title.to_owned(),
+            artists: "Artista".to_owned(),
+            artist: "Artista".to_owned(),
+            album: "Álbum".to_owned(),
+            duration: 180,
+            ..QueueTrack::default()
+        }
+    }
+
+    #[test]
+    fn record_recent_track_dedupes_moves_front_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(&dir);
+
+        // Invalid tracks are ignored.
+        app.record_recent_track(&recent_test_track(0, "sin id"));
+        app.record_recent_track(&recent_test_track(5, "   "));
+        assert!(app.config.prefs.recent_tracks.is_empty());
+
+        // playlist_item_id is normalized to None.
+        let mut with_item = recent_test_track(1, "Uno");
+        with_item.playlist_item_id = Some("pl-item-9".to_owned());
+        app.record_recent_track(&with_item);
+        assert_eq!(app.config.prefs.recent_tracks.len(), 1);
+        assert_eq!(app.config.prefs.recent_tracks[0].id, 1);
+        assert_eq!(app.config.prefs.recent_tracks[0].playlist_item_id, None);
+
+        app.record_recent_track(&recent_test_track(2, "Dos"));
+        app.record_recent_track(&recent_test_track(3, "Tres"));
+        assert_eq!(
+            app.config
+                .prefs
+                .recent_tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+
+        // A repeated id moves to the front with the new metadata.
+        app.record_recent_track(&recent_test_track(1, "Uno actualizado"));
+        assert_eq!(
+            app.config
+                .prefs
+                .recent_tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+        assert_eq!(app.config.prefs.recent_tracks[0].title, "Uno actualizado");
+
+        // Re-recording an already-first identical track is a no-op.
+        app.record_recent_track(&recent_test_track(1, "Uno actualizado"));
+        assert_eq!(
+            app.config
+                .prefs
+                .recent_tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+
+        // More than RECENT_TRACKS_MAX (20) entries are capped.
+        for id in 100..130 {
+            app.record_recent_track(&recent_test_track(id, "Pista"));
+        }
+        assert_eq!(
+            app.config.prefs.recent_tracks.len(),
+            config::RECENT_TRACKS_MAX
+        );
+        assert_eq!(app.config.prefs.recent_tracks[0].id, 129);
+        assert_eq!(app.config.prefs.recent_tracks[19].id, 110);
+    }
+
+    #[test]
+    fn player_started_records_recent_track_only_on_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+
+        let track = QueueTrack::from(&sample_track(2, 180));
+
+        env.app.start_track(track.clone());
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert!(
+            env.app.config.prefs.recent_tracks.is_empty(),
+            "starting/resolving must not record a recent track"
+        );
+        let (play_req, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 2, .. }
+        ));
+        respond_stream(&mut env, play_req, sample_stream(StreamCodec::Flac));
+        assert!(env.app.playback.awaiting_start);
+        assert!(
+            env.app.config.prefs.recent_tracks.is_empty(),
+            "dispatch_play must not record a recent track"
+        );
+
+        // A stale token neither confirms nor records.
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt.wrapping_add(9),
+        });
+        assert!(env.app.playback.awaiting_start);
+        assert!(env.app.config.prefs.recent_tracks.is_empty());
+
+        // Confirmed Started records the track exactly once.
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(env.app.config.prefs.recent_tracks, vec![track.clone()]);
+
+        // Playing the same track again keeps a single entry.
+        env.app.start_track(track.clone());
+        let (play_req, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 2, .. }
+        ));
+        respond_stream(&mut env, play_req, sample_stream(StreamCodec::Flac));
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.config.prefs.recent_tracks, vec![track.clone()]);
+
+        // Signing out keeps the local recent history in memory and on disk.
+        env.app.flush_config().unwrap();
+        env.app.sign_out();
+        assert_eq!(env.app.config.prefs.recent_tracks, vec![track.clone()]);
+        env.app.flush_config().unwrap();
+        let disk = config::load_config(&env.app.paths);
+        assert_eq!(disk.prefs.recent_tracks, vec![track.clone()]);
+        assert!(disk.access_token.is_none());
+    }
+
+    #[test]
+    fn play_recent_track_replaces_queue_and_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app
+            .play_now(&[sample_track(1, 180), sample_track(2, 200)], 0, false);
+        assert_eq!(env.app.queue.len(), 2);
+        drain_api_requests(&mut env.api_cmds);
+        drain_player_cmds(&mut env.player_cmds);
+        env.app.radio_intent = Some(77);
+        env.app.radio_confirm_attempt = Some(3);
+
+        let recent = recent_test_track(42, "Pista reciente");
+        env.app.play_recent_track(&recent);
+
+        assert_eq!(env.app.queue.len(), 1, "queue holds only the recent track");
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(42));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(42));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env.app.radio_intent, None);
+        assert_eq!(env.app.radio_confirm_attempt, None);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 42, .. })),
+            "play_recent_track must request the stream: {requests:?}"
+        );
+        assert!(
+            env.app.config.prefs.recent_tracks.is_empty(),
+            "playing a recent track does not record it before mpv confirms"
+        );
+    }
+
+    #[test]
+    fn clear_recent_tracks_empties_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app_with_config(&dir, signed_in_config());
+        app.config.prefs.recent_tracks =
+            vec![recent_test_track(1, "Uno"), recent_test_track(2, "Dos")];
+        config::save_config(&app.paths, &app.config).unwrap();
+
+        app.clear_recent_tracks();
+        assert!(app.config.prefs.recent_tracks.is_empty());
+        app.flush_config().unwrap();
+        let disk = config::load_config(&app.paths);
+        assert!(disk.prefs.recent_tracks.is_empty());
     }
 
     #[test]
