@@ -10,7 +10,7 @@ use std::ops::RangeInclusive;
 use eframe::egui::{self, RichText};
 
 use crate::app::App;
-use crate::i18n::{Language, Strings, strings};
+use crate::i18n::Strings;
 use crate::island::{
     ISLAND_MAX_CANVAS, ISLAND_MIN_CANVAS, IslandElementKind, IslandPrefs, IslandRect, PresetError,
     TextAlign, TextElement, TextWeight, TimeFormat,
@@ -18,12 +18,6 @@ use crate::island::{
 use crate::ui::controls::{self, ButtonVariant};
 use crate::ui::island::PresetConfirm;
 use crate::ui::{settings, theme, widgets};
-
-/// Context temp-data key holding the language active when the section renders,
-/// so helpers with fixed `(ui, prefs, kind)` signatures can resolve `Strings`.
-fn lang_id() -> egui::Id {
-    egui::Id::unique("island_settings_lang")
-}
 
 const FONT_SIZE_RANGE: RangeInclusive<f32> = 8.0..=72.0;
 const RADIUS_RANGE: RangeInclusive<f32> = 0.0..=200.0;
@@ -96,12 +90,8 @@ pub(crate) fn element_rect_fields(
     ui: &mut egui::Ui,
     prefs: &mut IslandPrefs,
     kind: IslandElementKind,
+    s: &Strings,
 ) -> bool {
-    let lang = ui
-        .ctx()
-        .data(|d| d.get_temp::<Language>(lang_id()))
-        .unwrap_or(Language::Es);
-    let s = strings(lang);
     let canvas = prefs.canvas;
     let min = kind.min_size();
     let mut rect = prefs.elements.rect(kind);
@@ -229,7 +219,7 @@ fn element_inspector(ui: &mut egui::Ui, app: &mut App, s: &Strings) {
     ui.add_space(4.0);
 
     let prefs = &mut app.config.prefs.island;
-    let mut changed = element_rect_fields(ui, prefs, kind);
+    let mut changed = element_rect_fields(ui, prefs, kind, s);
     let mut style_changed = false;
     match kind {
         IslandElementKind::Cover => {
@@ -452,7 +442,6 @@ fn show_preset_confirm(ctx: &egui::Context, app: &mut App, s: &Strings) {
 
 /// Renders the «Isla dinámica» section inside Ajustes.
 pub fn show_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
-    ui.ctx().data_mut(|d| d.insert_temp(lang_id(), app.lang));
     settings::section(ui, s.settings_island, |ui| {
         let mut enabled = app.config.prefs.island.enabled;
         if controls::checkbox(ui, &mut enabled, s.island_enabled).changed() {
@@ -1011,7 +1000,9 @@ mod tests {
         let output = click_text(&ctx, &mut app, s.island_preset_delete_confirm_yes);
         output.drop_without_applying_deltas();
         assert!(app.config.prefs.island.presets.is_empty());
-        assert!(!rendered_texts(&render(&ctx, &mut app)).is_empty());
+        let texts = rendered_texts(&render(&ctx, &mut app));
+        assert!(texts.iter().any(|t| t == s.island_preset_empty_list));
+        assert!(!texts.iter().any(|t| t == "Noche"));
 
         // Canvas size edits are sanitized/clamped through prefs sanitize.
         app.config.prefs.island.canvas = [10.0, 99999.0];
@@ -1316,6 +1307,7 @@ mod tests {
                 ui,
                 &mut standalone_prefs,
                 IslandElementKind::Cover,
+                s,
             ));
         })
         .drop_without_applying_deltas();

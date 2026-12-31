@@ -115,6 +115,12 @@ mod imp {
         }
     }
 
+    /// Test-only inspection of the in-process hook registry.
+    #[cfg(test)]
+    pub(crate) fn noactivate_hook_installed(hwnd: isize) -> bool {
+        lock_prev_procs().contains_key(&hwnd)
+    }
+
     fn work_area_of(monitor: HMONITOR) -> Option<[i32; 4]> {
         if monitor.is_invalid() {
             return None;
@@ -488,7 +494,7 @@ mod tests {
 
         // SAFETY: top-level hidden STATIC window owned by this process/thread,
         // with a title distinct from the real island viewport title.
-        let hwnd = unsafe {
+        let make_window = || unsafe {
             let instance = GetModuleHandleW(None).expect("module handle");
             let title: Vec<u16> = "RusTidal Hook Test"
                 .encode_utf16()
@@ -510,12 +516,14 @@ mod tests {
             )
             .expect("create hidden STATIC hook test window")
         };
+        let hwnd = make_window();
         let guard = TestWindow(hwnd);
         let raw = hwnd.0 as isize;
 
         // Twice to prove the hook is idempotent per HWND.
         apply_island_styles(raw);
         apply_island_styles(raw);
+        assert!(super::noactivate_hook_installed(raw));
 
         // SAFETY: `hwnd` is alive and owned by this thread, so `SendMessageW`
         // runs the subclassed wndproc synchronously.
@@ -527,6 +535,21 @@ mod tests {
         let null_result = unsafe { SendMessageW(hwnd, WM_NULL, Some(WPARAM(0)), Some(LPARAM(0))) };
         assert_eq!(null_result, LRESULT(0));
 
+        // Destroying the window must remove its map entry (WM_NCDESTROY), so a
+        // recreated HWND can be hooked cleanly again.
         drop(guard);
+        assert!(!super::noactivate_hook_installed(raw));
+
+        let hwnd2 = make_window();
+        let guard2 = TestWindow(hwnd2);
+        let raw2 = hwnd2.0 as isize;
+        apply_island_styles(raw2);
+        assert!(super::noactivate_hook_installed(raw2));
+        // SAFETY: `hwnd2` is alive and owned by this thread.
+        let mouse_activate2 =
+            unsafe { SendMessageW(hwnd2, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(mouse_activate2, LRESULT(MA_NOACTIVATE as isize));
+        drop(guard2);
+        assert!(!super::noactivate_hook_installed(raw2));
     }
 }

@@ -8141,6 +8141,12 @@ impl App {
         }
     }
 
+    /// Test-only: track id of the pending automatic lyrics request, if any.
+    #[cfg(test)]
+    pub(crate) fn pending_lyrics_request_track(&self) -> Option<u64> {
+        self.lyrics_request.map(|(_, track_id)| track_id)
+    }
+
     /// Applies a `Lyrics` response only when it belongs to the active request
     /// and the still-current track. Empty synced+plain payloads become
     /// `NotFound`; failures and unexpected payloads become a localized short

@@ -84,12 +84,12 @@ impl IslandRect {
     /// Translates the rectangle by `delta`, clamping its size to `min` and the
     /// canvas and its position so the whole rectangle stays inside `canvas`.
     pub fn moved(self, delta: [f32; 2], canvas: [f32; 2], min: [f32; 2]) -> Self {
-        let mut rect = Self::new(
-            self.x + finite_or(delta[0], 0.0),
-            self.y + finite_or(delta[1], 0.0),
-            self.w,
-            self.h,
-        );
+        // Translate in f64 so extreme finite f32 deltas cannot overflow to
+        // infinity before sanitization; clamp back into finite f32 range.
+        let x = f64::from(self.x) + f64::from(finite_or(delta[0], 0.0));
+        let y = f64::from(self.y) + f64::from(finite_or(delta[1], 0.0));
+        let to_f32 = |value: f64| value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+        let mut rect = Self::new(to_f32(x), to_f32(y), self.w, self.h);
         sanitize_rect(&mut rect, canvas, min);
         rect
     }
@@ -1442,6 +1442,14 @@ mod tests {
         assert_eq!(far, IslandRect::new(200.0, 160.0, 100.0, 40.0));
         assert_eq!(far.x + far.w, 300.0);
         assert_eq!(far.y + far.h, 200.0);
+
+        // Extreme finite deltas must not overflow to infinity and fall back to 0.
+        let huge = IslandRect::new(f32::MAX, f32::MAX, 100.0, 40.0).moved(
+            [f32::MAX, f32::MAX],
+            canvas,
+            min,
+        );
+        assert_eq!(huge, IslandRect::new(200.0, 160.0, 100.0, 40.0));
     }
 
     #[test]
