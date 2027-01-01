@@ -48,6 +48,7 @@
 //!   instance untouched and reports the skip distinctly. v1 assumes one active
 //!   app instance per profile.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::LanguagePref;
 use crate::island::IslandPrefs;
+use crate::queue::QueueTrack;
 
 pub const APP_DIR: &str = "tidal-desktop";
 
@@ -169,6 +171,9 @@ pub enum SortKey {
     Artist,
 }
 
+/// Maximum number of recently played tracks kept in `Prefs.recent_tracks`.
+pub const RECENT_TRACKS_MAX: usize = 20;
+
 /// Minimum persisted window inner size (logical points): 1024×680.
 pub const MIN_WINDOW_SIZE: [f32; 2] = [1024.0, 680.0];
 /// Window inner size used on first launch (no `prefs.window_size` yet).
@@ -222,6 +227,10 @@ pub struct Prefs {
     pub adaptive_art_background: bool,
     /// Floating dynamic island overlay preferences (disabled by default).
     pub island: IslandPrefs,
+    /// Recently played tracks, most recent first. Local device history: kept
+    /// across sign-out and never synchronized.
+    #[serde(default)]
+    pub recent_tracks: Vec<QueueTrack>,
 }
 
 impl Prefs {
@@ -250,7 +259,20 @@ impl Default for Prefs {
             auto_update: true,
             adaptive_art_background: true,
             island: IslandPrefs::default(),
+            recent_tracks: Vec::new(),
         }
+    }
+}
+
+/// Keeps only valid recent tracks (`id != 0` and non-blank title), deduplicates
+/// by `id` keeping the first (most recent) occurrence, normalizes
+/// `playlist_item_id` to `None` and truncates to [`RECENT_TRACKS_MAX`].
+fn sanitize_recent_tracks(tracks: &mut Vec<QueueTrack>) {
+    let mut seen = HashSet::new();
+    tracks.retain(|track| track.id != 0 && !track.title.trim().is_empty() && seen.insert(track.id));
+    tracks.truncate(RECENT_TRACKS_MAX);
+    for track in tracks.iter_mut() {
+        track.playlist_item_id = None;
     }
 }
 
@@ -445,6 +467,7 @@ pub fn load_config(paths: &Paths) -> Config {
         }
     }
     config.prefs.island.sanitize();
+    sanitize_recent_tracks(&mut config.prefs.recent_tracks);
     config
 }
 
@@ -1079,6 +1102,7 @@ mod tests {
         assert!(p.window_size.is_none());
         assert!(p.auto_update);
         assert!(p.adaptive_art_background);
+        assert!(p.recent_tracks.is_empty());
         assert_eq!(
             p.sorts,
             SortsPrefs {
@@ -1125,6 +1149,14 @@ mod tests {
         assert_eq!(loaded, cfg);
     }
 
+    fn recent_track(id: u64, title: &str) -> QueueTrack {
+        QueueTrack {
+            id,
+            title: title.to_owned(),
+            ..QueueTrack::default()
+        }
+    }
+
     fn sample_config() -> Config {
         Config {
             access_token: Some("access-token".into()),
@@ -1150,6 +1182,7 @@ mod tests {
                 auto_update: false,
                 adaptive_art_background: false,
                 island: IslandPrefs::default(),
+                recent_tracks: vec![recent_track(7, "Pista reciente")],
                 sorts: SortsPrefs {
                     tracks: SortKey::Date,
                     albums: SortKey::Artist,
@@ -1938,5 +1971,82 @@ mod tests {
         let rect = island.elements.title.rect;
         assert!(rect.x >= 0.0 && rect.x + rect.w <= island.canvas[0]);
         assert!(rect.y >= 0.0 && rect.y + rect.h <= island.canvas[1]);
+    }
+
+    #[test]
+    fn legacy_config_without_recent_tracks_loads_default_empty() {
+        let legacy: Config =
+            serde_json::from_str(r#"{"prefs":{"volume":42},"country_code":"AR"}"#).unwrap();
+        assert!(legacy.prefs.recent_tracks.is_empty());
+        assert_eq!(legacy.prefs.recent_tracks, Prefs::default().recent_tracks);
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            r#"{"prefs":{"volume":42,"language":"es"},"country_code":"AR"}"#,
+        )
+        .unwrap();
+        let loaded = load_config(&paths);
+        assert!(loaded.prefs.recent_tracks.is_empty());
+        assert_eq!(loaded.prefs.volume, 42);
+    }
+
+    #[test]
+    fn recent_tracks_sanitize_dedupes_and_caps() {
+        // Invalid entries (id 0, blank title) are dropped; duplicate ids keep
+        // the first (most recent) occurrence and playlist_item_id is normalized
+        // to None.
+        let mut cuarta = recent_track(4, "cuarta");
+        cuarta.playlist_item_id = Some("pl-4".to_owned());
+        let mut tracks = vec![
+            recent_track(0, "sin id"),
+            recent_track(1, "   "),
+            recent_track(2, ""),
+            recent_track(3, "primera"),
+            cuarta,
+            recent_track(3, "repetida"),
+        ];
+        sanitize_recent_tracks(&mut tracks);
+        assert_eq!(
+            tracks,
+            vec![recent_track(3, "primera"), recent_track(4, "cuarta")]
+        );
+
+        // 25 entries (one duplicate) are truncated to RECENT_TRACKS_MAX = 20.
+        let mut many: Vec<QueueTrack> = (1..=25)
+            .map(|id| recent_track(id, &format!("pista {id}")))
+            .collect();
+        many.insert(0, recent_track(25, "duplicada"));
+        sanitize_recent_tracks(&mut many);
+        assert_eq!(RECENT_TRACKS_MAX, 20);
+        assert_eq!(many.len(), RECENT_TRACKS_MAX);
+        assert_eq!(many[0], recent_track(25, "duplicada"));
+        assert_eq!(many[1], recent_track(1, "pista 1"));
+        assert_eq!(many[19], recent_track(19, "pista 19"));
+
+        // load_config applies the same sanitization to persisted data.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&dir);
+        let mut dirty = Config::default();
+        let mut persisted_cinco = recent_track(5, "cinco");
+        persisted_cinco.playlist_item_id = Some("pl-5".to_owned());
+        dirty.prefs.recent_tracks = vec![
+            recent_track(0, "sin id"),
+            recent_track(7, "   "),
+            persisted_cinco,
+            recent_track(5, "repetida"),
+        ];
+        save_config(&paths, &dirty).unwrap();
+        let raw = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(
+            raw.contains("pl-5"),
+            "fixture must persist a non-normalized playlist_item_id"
+        );
+        let loaded = load_config(&paths);
+        let expected = recent_track(5, "cinco");
+        assert_eq!(expected.playlist_item_id, None);
+        assert_eq!(loaded.prefs.recent_tracks, vec![expected]);
     }
 }

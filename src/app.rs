@@ -122,6 +122,7 @@ pub struct HomeState {
     pub daily: LoadState<Vec<Playlist>>,
     pub discovery: LoadState<Vec<Playlist>>,
     pub new_releases: LoadState<Vec<Playlist>>,
+    pub recent_clear_confirm: bool,
 }
 
 /// Loaded favorites/follows and per-tab load bookkeeping for the Library view.
@@ -404,6 +405,10 @@ pub struct DownloadRemovalConfirm {
 #[derive(Default)]
 pub struct SettingsUiState {
     pub confirm_sign_out: bool,
+    /// Whether the keyboard-shortcuts help modal is open. Toggled by `?`/`F1`
+    /// or the About section button; closed by Escape, its close button or an
+    /// outside click.
+    pub shortcuts_help_open: bool,
     /// Last computed cover-cache size in bytes, shown by the Almacenamiento
     /// section. Recomputed once when entering `View::Settings`
     /// ([`App::refresh_cover_cache_size`]) and after [`App::clear_cover_cache`];
@@ -905,6 +910,22 @@ impl Default for PlaybackUi {
     }
 }
 
+/// Runtime-only playback sleep timer (Settings → Playback). Deliberately not
+/// persisted in [`Prefs`](crate::config::Prefs): a shutdown timer that survives
+/// closing the app adds no value and complicates the deadline semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SleepTimer {
+    /// No timer armed.
+    #[default]
+    Off,
+    /// Pauses playback once `deadline` is reached. `minutes` remembers the
+    /// chosen preset (15/30/60) so the Settings UI can keep that button active
+    /// while the remaining time no longer matches it.
+    Countdown { deadline: Instant, minutes: u16 },
+    /// Stops playback at the end of the current track instead of advancing.
+    EndOfTrack,
+}
+
 /// Keyboard shortcuts handled by the app before any UI is painted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortcutAction {
@@ -920,6 +941,24 @@ pub enum ShortcutAction {
     Quit,
     /// `Esc`: dismiss the topmost modal, else clear the pending Search focus.
     Escape,
+    /// `Shift+Left`: seek backward 10 s.
+    SeekBackward,
+    /// `Shift+Right`: seek forward 10 s.
+    SeekForward,
+    /// `Ctrl+Up`: raise volume by 5 (clamped to 100).
+    VolumeUp,
+    /// `Ctrl+Down`: lower volume by 5 (clamped to 0).
+    VolumeDown,
+    /// `M`: mute/unmute.
+    ToggleMute,
+    /// `S`: toggle shuffle.
+    ToggleShuffle,
+    /// `R`: cycle repeat Off -> Queue -> Track.
+    CycleRepeat,
+    /// `L`: like/unlike the current track.
+    ToggleLikeCurrent,
+    /// `?` or `F1`: open/close the keyboard-shortcuts help modal.
+    ShowShortcutsHelp,
 }
 
 impl ShortcutAction {
@@ -1165,6 +1204,9 @@ pub struct App {
     lyrics_request: Option<(RequestId, u64)>,
     player: PlayerHandle,
     player_rx: tokio::sync::mpsc::UnboundedReceiver<PlayerEvent>,
+    /// Runtime-only sleep timer (countdown pause or stop at end of track).
+    /// Never persisted: it is dropped with the app.
+    pub sleep_timer: SleepTimer,
     /// True when queue/playback changed since the last session autosave.
     session_dirty: bool,
     /// Set by a deliberate removal that empties the playback queue: an empty
@@ -1587,6 +1629,7 @@ impl App {
             lyrics_request: None,
             player,
             player_rx,
+            sleep_timer: SleepTimer::Off,
             session_dirty: false,
             session_empty_save_pending: false,
             last_session_save: Instant::now(),
@@ -1751,6 +1794,7 @@ impl App {
             lyrics_request: None,
             player,
             player_rx,
+            sleep_timer: SleepTimer::Off,
             session_dirty: false,
             session_empty_save_pending: false,
             last_session_save: Instant::now(),
@@ -2339,6 +2383,43 @@ impl App {
             Some(track) => self.start_track(track),
             None => self.stop_playback_internal(),
         }
+    }
+
+    /// Plays a recent track immediately as a single-track queue, replacing the
+    /// current queue. Clears any pending radio intent and starts the track (or
+    /// stops playback when the queue refuses the entry).
+    pub fn play_recent_track(&mut self, track: &QueueTrack) {
+        self.invalidate_pending_radio();
+        match self.queue.play_now(std::slice::from_ref(track), 0) {
+            Some(track) => self.start_track(track),
+            None => self.stop_playback_internal(),
+        }
+    }
+
+    /// Records `track` at the front of the local recent history (deduplicated
+    /// by id, capped to [`config::RECENT_TRACKS_MAX`]) and persists preferences
+    /// when the list changed. Invalid tracks (`id == 0` or blank title) and a
+    /// track already equal to the first entry are ignored without persisting.
+    pub fn record_recent_track(&mut self, track: &QueueTrack) {
+        if track.id == 0 || track.title.trim().is_empty() {
+            return;
+        }
+        let mut entry = track.clone();
+        entry.playlist_item_id = None;
+        let tracks = &mut self.config.prefs.recent_tracks;
+        if tracks.first() == Some(&entry) {
+            return;
+        }
+        tracks.retain(|existing| existing.id != entry.id);
+        tracks.insert(0, entry);
+        tracks.truncate(config::RECENT_TRACKS_MAX);
+        self.persist_prefs();
+    }
+
+    /// Clears the local recent history and persists preferences.
+    pub fn clear_recent_tracks(&mut self) {
+        self.config.prefs.recent_tracks.clear();
+        self.persist_prefs();
     }
 
     /// Drains all currently queued worker events and detects a disconnected
@@ -7932,6 +8013,12 @@ impl App {
     fn withdraw_playback_for_session_end(&mut self) {
         self.radio_intent = None;
         self.radio_confirm_attempt = None;
+        // Session withdrawal cancels "stop at end of track" (playback authority
+        // is revoked); a countdown stays armed until its deadline or explicit
+        // cancel, like any other manual/terminal stop.
+        if self.sleep_timer == SleepTimer::EndOfTrack {
+            self.sleep_timer = SleepTimer::Off;
+        }
         self.covers.cancel_pending();
         // Retire every non-terminal download job so no surviving job can be
         // resolved with a successor login; completed index/files are kept.
@@ -8550,6 +8637,15 @@ impl App {
     /// `SetNext` and resolves the new next track, and ReplayCurrent/Stop clear
     /// the queued next entry.
     pub fn update_prefetch(&mut self) {
+        // "Stop at end of track": mpv must never hold (or resolve) a queued
+        // next entry, otherwise it would gaplessly start it instead of stopping.
+        if self.sleep_timer == SleepTimer::EndOfTrack {
+            if self.playback.prefetched.is_some() || self.playback.prefetch_request.is_some() {
+                self.send_player(PlayerCmd::ClearNext);
+                self.clear_prefetch();
+            }
+            return;
+        }
         if matches!(
             self.playback.status,
             PlaybackStatus::Stopped | PlaybackStatus::Error(_)
@@ -8623,6 +8719,60 @@ impl App {
         }
     }
 
+    /// Arms, replaces or cancels the runtime sleep timer. Entering `EndOfTrack`
+    /// drops the prefetched/in-flight next entry and mpv's queued next append so
+    /// it cannot gaplessly start; leaving it restores the normal prefetch.
+    pub fn set_sleep_timer(&mut self, timer: SleepTimer) {
+        let was_end = self.sleep_timer == SleepTimer::EndOfTrack;
+        let is_end = timer == SleepTimer::EndOfTrack;
+        if self.sleep_timer == timer {
+            return;
+        }
+        self.sleep_timer = timer;
+        if is_end && !was_end {
+            self.clear_prefetch();
+            self.send_player(PlayerCmd::ClearNext);
+        } else if was_end && !is_end {
+            self.update_prefetch();
+        }
+    }
+
+    /// Arms a countdown that pauses playback once `minutes` elapse.
+    pub fn arm_sleep_countdown(&mut self, minutes: u16) {
+        self.set_sleep_timer(SleepTimer::Countdown {
+            deadline: Instant::now() + Duration::from_secs(u64::from(minutes) * 60),
+            minutes,
+        });
+    }
+
+    /// Cancels any armed sleep timer (countdown or end of track).
+    pub fn cancel_sleep_timer(&mut self) {
+        self.set_sleep_timer(SleepTimer::Off);
+    }
+
+    /// Expires a due countdown by applying the media-controls `Pause` semantics
+    /// (absolute pause for a live mpv session, `pause_pending` while loading,
+    /// a no-op when there is nothing to pause) and clears the timer. An already
+    /// `Paused` playback is a true no-op: no redundant `SetPaused(true)` is
+    /// sent. Called from `background_tick`, so it also runs while the window is
+    /// minimized or occluded. Returns true when it expired.
+    pub fn poll_sleep_timer_at(&mut self, now: Instant) -> bool {
+        let SleepTimer::Countdown { deadline, .. } = self.sleep_timer else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        self.set_sleep_timer(SleepTimer::Off);
+        // Already paused: the countdown expired and is cleared, but there is
+        // nothing to pause. Skip `Pause` so a live paused session does not
+        // receive an unnecessary absolute `SetPaused(true)`.
+        if self.playback.status != PlaybackStatus::Paused {
+            self.handle_media_event(MediaControlEvent::Pause);
+        }
+        true
+    }
+
     /// Updates volume (0-100) in prefs and mpv, remembering the last non-zero
     /// level for mute/unmute. Volume is a preference, not session playback
     /// state, so it never dirties `session.json`.
@@ -8645,6 +8795,14 @@ impl App {
             0
         };
         self.set_volume(target);
+        self.persist_prefs();
+    }
+
+    /// Adds `delta` to the current volume, clamps to `0..=100`, applies it and
+    /// persists the preference (Ctrl+Up/Down shortcuts).
+    pub fn adjust_volume(&mut self, delta: i16) {
+        let next = (i32::from(self.playback.volume) + i32::from(delta)).clamp(0, 100) as u8;
+        self.set_volume(next);
         self.persist_prefs();
     }
 
@@ -8963,6 +9121,11 @@ impl App {
     fn fail_awaiting_start_watchdog(&mut self) {
         tracing::warn!("watchdog de Started agotado; se requiere reintento manual");
         self.radio_confirm_attempt = None;
+        // A terminal error cancels "stop at end of track" (it must not suppress
+        // prefetch on a later manual retry); a countdown stays armed.
+        if self.sleep_timer == SleepTimer::EndOfTrack {
+            self.sleep_timer = SleepTimer::Off;
+        }
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
@@ -9166,6 +9329,9 @@ impl App {
             self.playback.position_at = Some(Instant::now());
             self.playback.consecutive_failures = 0;
             self.mark_session_dirty();
+            if let Some(track) = self.playback.track.clone() {
+                self.record_recent_track(&track);
+            }
             if let Some(pos) = self.playback.resume_at.take() {
                 self.playback.position_base = pos;
                 self.send_player(PlayerCmd::Seek(pos));
@@ -9207,7 +9373,9 @@ impl App {
             && id == track.id
         {
             let _ = self.queue.advance(true);
+            let recent = track.clone();
             self.adopt_prefetched_track(track, stream, true);
+            self.record_recent_track(&recent);
         }
     }
 
@@ -9216,6 +9384,13 @@ impl App {
         // EOFs from a replaced selection (Loading) or a gapless attempt still
         // awaiting `Started` must never advance or stop the queue.
         if self.playback.status != PlaybackStatus::Playing || self.playback.awaiting_start {
+            return;
+        }
+        if self.sleep_timer == SleepTimer::EndOfTrack {
+            // "Stop at end of track": do not advance the queue; stop mpv and
+            // keep the current entry selected for a manual replay.
+            self.sleep_timer = SleepTimer::Off;
+            self.stop_playback_internal();
             return;
         }
         self.mark_session_dirty();
@@ -9414,6 +9589,10 @@ impl App {
 
     fn stop_at_failure_cap(&mut self) {
         self.radio_confirm_attempt = None;
+        // A terminal stop cancels "stop at end of track"; a countdown stays armed.
+        if self.sleep_timer == SleepTimer::EndOfTrack {
+            self.sleep_timer = SleepTimer::Off;
+        }
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
@@ -9496,6 +9675,11 @@ impl App {
     /// the queue has no current entry.
     fn stop_playback_internal(&mut self) {
         self.radio_confirm_attempt = None;
+        // A manual stop cannot leave "stop at end of track" dangling; a
+        // countdown stays armed until its deadline or explicit cancel.
+        if self.sleep_timer == SleepTimer::EndOfTrack {
+            self.sleep_timer = SleepTimer::Off;
+        }
         self.send_player(PlayerCmd::Stop);
         self.send_player(PlayerCmd::ClearNext);
         self.playback.attempt = self.playback.attempt.wrapping_add(1);
@@ -10623,12 +10807,15 @@ impl App {
 
     /// Maps a pressed key + modifiers to the shortcut it triggers. Ctrl (or
     /// egui's logical `command`, which equals Ctrl on Windows) selects the
-    /// global chords; plain keys only match Space/Escape without Alt.
+    /// global chords and volume; Alt is never a shortcut; Shift selects the
+    /// seek keys and `?`; plain keys match the remaining single-key actions.
     fn shortcut_for_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<ShortcutAction> {
         if modifiers.ctrl || modifiers.command {
             return match key {
                 egui::Key::ArrowLeft => Some(ShortcutAction::Previous),
                 egui::Key::ArrowRight => Some(ShortcutAction::Next),
+                egui::Key::ArrowUp => Some(ShortcutAction::VolumeUp),
+                egui::Key::ArrowDown => Some(ShortcutAction::VolumeDown),
                 egui::Key::F => Some(ShortcutAction::OpenSearch),
                 egui::Key::Q => Some(ShortcutAction::Quit),
                 _ => None,
@@ -10637,9 +10824,23 @@ impl App {
         if modifiers.alt {
             return None;
         }
+        if modifiers.shift {
+            return match key {
+                egui::Key::ArrowLeft => Some(ShortcutAction::SeekBackward),
+                egui::Key::ArrowRight => Some(ShortcutAction::SeekForward),
+                egui::Key::Questionmark => Some(ShortcutAction::ShowShortcutsHelp),
+                _ => None,
+            };
+        }
         match key {
             egui::Key::Space => Some(ShortcutAction::TogglePlayPause),
             egui::Key::Escape => Some(ShortcutAction::Escape),
+            egui::Key::F1 => Some(ShortcutAction::ShowShortcutsHelp),
+            egui::Key::Questionmark => Some(ShortcutAction::ShowShortcutsHelp),
+            egui::Key::M => Some(ShortcutAction::ToggleMute),
+            egui::Key::S => Some(ShortcutAction::ToggleShuffle),
+            egui::Key::R => Some(ShortcutAction::CycleRepeat),
+            egui::Key::L => Some(ShortcutAction::ToggleLikeCurrent),
             _ => None,
         }
     }
@@ -10667,6 +10868,42 @@ impl App {
     /// confirm, picker or pending Search focus); otherwise it stays in
     /// `input.events` and reaches egui.
     pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // While the shortcuts help modal is open, every mapped shortcut event
+        // is consumed without firing an action (including global chords);
+        // Escape, F1 and ? close the modal.
+        if self.settings.shortcuts_help_open {
+            let mut close = false;
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        repeat,
+                        ..
+                    } = event
+                    else {
+                        return true;
+                    };
+                    let Some(action) = Self::shortcut_for_key(*key, *modifiers) else {
+                        return true;
+                    };
+                    if !*repeat
+                        && matches!(
+                            action,
+                            ShortcutAction::Escape | ShortcutAction::ShowShortcutsHelp
+                        )
+                    {
+                        close = true;
+                    }
+                    false
+                });
+            });
+            if close {
+                self.settings.shortcuts_help_open = false;
+            }
+            return;
+        }
         let text_focused = ctx.egui_wants_keyboard_input() || self.text_focused_last_frame;
         let mut hits: Vec<(ShortcutAction, bool)> = Vec::new();
         ctx.input_mut(|input| {
@@ -10713,6 +10950,41 @@ impl App {
         if triggered(ShortcutAction::TogglePlayPause) && self.has_media_target() {
             self.toggle_play_pause();
         }
+        if triggered(ShortcutAction::SeekBackward) && self.has_media_target() {
+            let duration = self.playback.duration;
+            if duration.is_finite() && duration > 0.0 {
+                let target = (self.current_position() - 10.0).max(0.0);
+                self.seek_to(target);
+            }
+        }
+        if triggered(ShortcutAction::SeekForward) && self.has_media_target() {
+            let duration = self.playback.duration;
+            if duration.is_finite() && duration > 0.0 {
+                let target = (self.current_position() + 10.0).max(0.0);
+                self.seek_to(target);
+            }
+        }
+        if triggered(ShortcutAction::VolumeUp) {
+            self.adjust_volume(5);
+        }
+        if triggered(ShortcutAction::VolumeDown) {
+            self.adjust_volume(-5);
+        }
+        if triggered(ShortcutAction::ToggleMute) {
+            self.toggle_mute();
+        }
+        if triggered(ShortcutAction::ToggleShuffle) && self.has_media_target() {
+            self.toggle_shuffle_pref();
+        }
+        if triggered(ShortcutAction::CycleRepeat) && self.has_media_target() {
+            self.cycle_repeat_pref();
+        }
+        if triggered(ShortcutAction::ToggleLikeCurrent) {
+            self.toggle_current_track_favorite();
+        }
+        if triggered(ShortcutAction::ShowShortcutsHelp) {
+            self.settings.shortcuts_help_open = !self.settings.shortcuts_help_open;
+        }
         if triggered(ShortcutAction::Escape) && self.handle_escape() {
             // An app modal/confirm/picker or pending Search focus consumed
             // Escape: remove the press from the stream so egui popups and
@@ -10736,11 +11008,34 @@ impl App {
         // `input.events` so egui menus/popups/editing widgets close themselves.
     }
 
+    /// Toggles the favorite state of the current playback track when the
+    /// favorite membership is known (`library.loaded[Tracks]`, same gating as
+    /// the row heart button); otherwise a no-op.
+    fn toggle_current_track_favorite(&mut self) {
+        if !self.library.loaded[LibraryTab::Tracks.index()] {
+            return;
+        }
+        let Some(track_id) = self.current_playback_track_id() else {
+            return;
+        };
+        let favorite = !self.is_track_favorite(track_id);
+        self.set_track_favorite(track_id, favorite);
+    }
+
     /// Escape while no text input is focused: closes the topmost modal/confirm
-    /// in overlay order (sign-out confirm, download removal confirm, playlist
-    /// delete/rename/create dialogs, add-to-playlist picker), else clears a
-    /// pending Search focus request. Returns true when something was closed.
+    /// in overlay order (shortcuts help, recent-history clear confirm,
+    /// sign-out confirm, download removal confirm, playlist delete/rename/create
+    /// dialogs, add-to-playlist picker), else clears a pending Search focus
+    /// request. Returns true when something was closed.
     pub fn handle_escape(&mut self) -> bool {
+        if self.settings.shortcuts_help_open {
+            self.settings.shortcuts_help_open = false;
+            return true;
+        }
+        if self.home.recent_clear_confirm {
+            self.home.recent_clear_confirm = false;
+            return true;
+        }
         if self.settings.confirm_sign_out {
             self.settings.confirm_sign_out = false;
             return true;
@@ -11028,6 +11323,9 @@ impl App {
         self.drain_api_events();
         self.poll_download_events();
         self.poll_media_events();
+        // Runtime sleep timer: expires here even while the root window is
+        // hidden, because eframe keeps calling `background_tick` via `App::logic`.
+        self.poll_sleep_timer_at(Instant::now());
         self.poll_updater_events(ctx);
         self.poll_persistence();
         self.poll_login_persistence();
@@ -11059,6 +11357,14 @@ impl App {
         // Busy session-load retry wakeup.
         if let Some(retry_at) = self.session_restore_retry_at {
             let delay = retry_at
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            ctx.request_repaint_after(delay);
+        }
+        // Sleep-timer countdown wakeup: the pause fires even with the window
+        // minimized/occluded because `background_tick` runs from `App::logic`.
+        if let SleepTimer::Countdown { deadline, .. } = self.sleep_timer {
+            let delay = deadline
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1));
             ctx.request_repaint_after(delay);
@@ -11207,6 +11513,7 @@ mod tests {
             lyrics_request: None,
             player,
             player_rx,
+            sleep_timer: SleepTimer::Off,
             session_dirty: false,
             session_empty_save_pending: false,
             last_session_save: Instant::now(),
@@ -14155,6 +14462,333 @@ mod tests {
     }
 
     #[test]
+    fn sleep_timer_end_of_track_clears_and_restores_prefetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_live_playback(&mut env, &tracks, 0);
+        // `Started` requested the next stream; resolving it queues track 2 in
+        // mpv through `SetNext`.
+        let (prefetch_req, prefetch_id) = env
+            .app
+            .playback
+            .prefetch_request
+            .expect("Started must request the next stream");
+        assert_eq!(prefetch_id, 2);
+        respond_stream(&mut env, prefetch_req, sample_stream(StreamCodec::Aac));
+        assert!(env.app.playback.prefetched.is_some());
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetNext { track_id: 2, .. }]),
+            "{cmds:?}"
+        );
+
+        // Arming EndOfTrack drops the queued next entry and mpv's next append.
+        env.app.set_sleep_timer(SleepTimer::EndOfTrack);
+        assert_eq!(env.app.sleep_timer, SleepTimer::EndOfTrack);
+        assert_eq!(env.app.playback.prefetched, None);
+        assert_eq!(env.app.playback.prefetch_request, None);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+
+        // Shuffle/repeat toggles and any prefetch refresh must not queue a next
+        // entry again while EndOfTrack is armed.
+        env.app.toggle_shuffle_pref();
+        env.app.cycle_repeat_pref();
+        env.app.update_prefetch();
+        assert!(env.app.playback.prefetched.is_none());
+        assert!(env.app.playback.prefetch_request.is_none());
+        assert!(
+            drain_api_requests(&mut env.api_cmds).is_empty(),
+            "EndOfTrack must not resolve the next stream"
+        );
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "EndOfTrack must not queue another mpv next entry"
+        );
+
+        // Cancelling restores the normal gapless prefetch for track 2.
+        env.app.cancel_sleep_timer();
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+        let (restored_req, restored_id) = env
+            .app
+            .playback
+            .prefetch_request
+            .expect("cancelling EndOfTrack must restore the prefetch");
+        assert_eq!(restored_id, 2);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests.iter().any(|(id, req)| *id == restored_req
+                && matches!(req, ApiRequest::ResolveStream { track_id: 2, .. })),
+            "{requests:?}"
+        );
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn sleep_timer_end_of_track_stops_at_natural_eof_without_advancing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_live_playback(&mut env, &tracks, 0);
+        env.app.set_sleep_timer(SleepTimer::EndOfTrack);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+
+        env.app.handle_player_event(PlayerEvent::TrackEnded);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(1));
+        assert_eq!(
+            env.app.playback.track.as_ref().map(|t| t.id),
+            Some(1),
+            "the current entry stays selected for a manual replay"
+        );
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Stop, PlayerCmd::ClearNext]),
+            "{cmds:?}"
+        );
+        assert!(
+            drain_api_requests(&mut env.api_cmds).is_empty(),
+            "EOF must not resolve or start track 2"
+        );
+    }
+
+    #[test]
+    fn sleep_timer_manual_stop_clears_end_of_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_live_playback(&mut env, &tracks, 0);
+
+        // A manual stop cannot leave "stop at end of track" dangling.
+        env.app.set_sleep_timer(SleepTimer::EndOfTrack);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.handle_media_event(MediaControlEvent::Stop);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Stopped);
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+
+        // The media-error failure cap is an equivalent terminal stop.
+        env.app.set_sleep_timer(SleepTimer::EndOfTrack);
+        env.app.stop_at_failure_cap();
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+
+        // A countdown stays armed across stops: it is still pending.
+        let deadline = Instant::now() + Duration::from_secs(600);
+        env.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline,
+            minutes: 10,
+        });
+        env.app.stop_playback_internal();
+        assert_eq!(
+            env.app.sleep_timer,
+            SleepTimer::Countdown {
+                deadline,
+                minutes: 10
+            }
+        );
+        env.app.stop_at_failure_cap();
+        assert_eq!(
+            env.app.sleep_timer,
+            SleepTimer::Countdown {
+                deadline,
+                minutes: 10
+            }
+        );
+    }
+
+    #[test]
+    fn sleep_timer_countdown_pauses_only_at_deadline_via_background_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_live_playback(&mut env, &tracks, 0);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert!(env.app.playback.current_source.is_some());
+
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(240);
+        env.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline,
+            minutes: 15,
+        });
+        assert_eq!(
+            env.app.sleep_timer,
+            SleepTimer::Countdown {
+                deadline,
+                minutes: 15
+            }
+        );
+
+        // One second before the deadline: no pause, the countdown stays armed.
+        assert!(!env.app.poll_sleep_timer_at(now + Duration::from_secs(239)));
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+        assert_eq!(
+            env.app.sleep_timer,
+            SleepTimer::Countdown {
+                deadline,
+                minutes: 15
+            }
+        );
+
+        // At the deadline: same absolute pause as the media-controls Pause path.
+        assert!(env.app.poll_sleep_timer_at(now + Duration::from_secs(240)));
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetPaused(true)]),
+            "{cmds:?}"
+        );
+
+        // `background_tick` runs from `App::logic` (also while the window is
+        // hidden) and expires an already-reached deadline without any UI pass.
+        env.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline: Instant::now(),
+            minutes: 30,
+        });
+        let ctx = egui::Context::default();
+        env.app.background_tick(&ctx);
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetPaused(true)]),
+            "{cmds:?}"
+        );
+
+        // Still Loading (stream resolving, no Started yet): expiring only
+        // records the pause intent for the first Started.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        env2.app.play_now(&tracks, 0, false);
+        let _ = drain_player_cmds(&mut env2.player_cmds);
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Loading);
+        env2.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline: Instant::now(),
+            minutes: 15,
+        });
+        assert!(env2.app.poll_sleep_timer_at(Instant::now()));
+        assert_eq!(env2.app.sleep_timer, SleepTimer::Off);
+        assert!(env2.app.playback.pause_pending);
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Loading);
+        assert!(drain_player_cmds(&mut env2.player_cmds).is_empty());
+
+        // `arm_sleep_countdown` arms the chosen preset with a future deadline.
+        let before = Instant::now();
+        env.app.arm_sleep_countdown(60);
+        match env.app.sleep_timer {
+            SleepTimer::Countdown { deadline, minutes } => {
+                assert_eq!(minutes, 60);
+                assert!(deadline >= before + Duration::from_secs(60 * 60));
+                assert!(deadline <= Instant::now() + Duration::from_secs(60 * 60));
+            }
+            other => panic!("expected a 60-minute countdown, got {other:?}"),
+        }
+
+        // The timer is App runtime state only: it is never persisted in config.
+        let config = serde_json::to_string(&Config::default()).unwrap();
+        let prefs = serde_json::to_string(&Config::default().prefs).unwrap();
+        for serialized in [config, prefs] {
+            let lower = serialized.to_ascii_lowercase();
+            assert!(!lower.contains("sleep"), "{serialized}");
+            assert!(!lower.contains("timer"), "{serialized}");
+        }
+    }
+
+    #[test]
+    fn sleep_timer_end_of_track_cleared_on_terminal_watchdog_error_and_session_withdraw() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_live_playback(&mut env, &tracks, 0);
+
+        // Terminal watchdog error: "stop at end of track" must not survive it.
+        env.app.set_sleep_timer(SleepTimer::EndOfTrack);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.fail_awaiting_start_watchdog();
+        assert!(matches!(env.app.playback.status, PlaybackStatus::Error(_)));
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+
+        // The same terminal error leaves an armed countdown untouched.
+        let deadline = Instant::now() + Duration::from_secs(600);
+        env.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline,
+            minutes: 10,
+        });
+        env.app.fail_awaiting_start_watchdog();
+        assert_eq!(
+            env.app.sleep_timer,
+            SleepTimer::Countdown {
+                deadline,
+                minutes: 10
+            }
+        );
+
+        // Session withdrawal (sign-out/expiry) drops EndOfTrack too, even though
+        // the playback reset does not touch the App-level timer field.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut env2 = test_playback_env(&dir2, signed_in_config());
+        start_live_playback(&mut env2, &tracks, 0);
+        env2.app.set_sleep_timer(SleepTimer::EndOfTrack);
+        assert_eq!(env2.app.sleep_timer, SleepTimer::EndOfTrack);
+        env2.app.withdraw_playback_for_session_end();
+        assert_eq!(env2.app.sleep_timer, SleepTimer::Off);
+        assert_eq!(env2.app.playback.status, PlaybackStatus::Stopped);
+        assert!(env2.app.queue.is_empty());
+
+        // A countdown survives session withdrawal until its deadline/cancel.
+        let deadline2 = Instant::now() + Duration::from_secs(600);
+        env2.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline: deadline2,
+            minutes: 10,
+        });
+        env2.app.withdraw_playback_for_session_end();
+        assert_eq!(
+            env2.app.sleep_timer,
+            SleepTimer::Countdown {
+                deadline: deadline2,
+                minutes: 10
+            }
+        );
+    }
+
+    #[test]
+    fn sleep_timer_countdown_expiry_is_noop_when_already_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_live_playback(&mut env, &tracks, 0);
+        // Confirmed live mpv session that is already paused.
+        env.app.handle_player_event(PlayerEvent::Paused(true));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        assert!(env.app.playback.current_source.is_some());
+        assert!(drain_player_cmds(&mut env.player_cmds).is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        env.app.set_sleep_timer(SleepTimer::Countdown {
+            deadline,
+            minutes: 1,
+        });
+        assert!(
+            env.app.poll_sleep_timer_at(deadline),
+            "the timer still expires and is cleared"
+        );
+        assert_eq!(env.app.sleep_timer, SleepTimer::Off);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Paused);
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "expiry on an already paused session must not send SetPaused/toggle commands"
+        );
+    }
+
+    #[test]
     fn track_ended_replays_current_with_cached_source_under_repeat_track() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = signed_in_config();
@@ -14492,6 +15126,10 @@ mod tests {
         env.app.handle_player_event(PlayerEvent::Started {
             token: env.app.playback.attempt,
         });
+        // Confirming playback records the recent track through the ordered
+        // config writer; settle that write so the nonblocking session save
+        // below does not race its profile lock.
+        env.app.flush_config().unwrap();
         env.app.handle_player_event(PlayerEvent::Position(12.0));
         assert!(env.app.session_dirty);
         config::save_config(&env.app.paths, &env.app.config).unwrap();
@@ -14827,6 +15465,10 @@ mod tests {
         let mut env = test_playback_env(&dir, signed_in_config());
         let tracks = [sample_track(1, 180), sample_track(2, 190)];
         start_playing(&mut env, &tracks, 0);
+        // Confirming playback records the recent track through the ordered
+        // config writer; settle that write so the nonblocking session save
+        // below does not race its profile lock.
+        env.app.flush_config().unwrap();
         let _ = drain_player_cmds(&mut env.player_cmds);
         let (prefetch_req, _) = expect_api_request(&mut env.api_cmds);
         respond_stream(&mut env, prefetch_req, sample_stream(StreamCodec::Aac));
@@ -15274,6 +15916,10 @@ mod tests {
         env.app.handle_player_event(PlayerEvent::Started {
             token: env.app.playback.attempt,
         });
+        // Confirming playback records the recent track through the ordered
+        // config writer; settle that write so the nonblocking autosave below
+        // does not race its profile lock.
+        env.app.flush_config().unwrap();
         assert_eq!(env.app.playback.resume_at, None);
         assert_eq!(env.app.playback.position_base, 42.0);
         env.app.handle_player_event(PlayerEvent::Position(50.0));
@@ -19823,6 +20469,7 @@ mod tests {
                 loading: false,
                 error: None,
             },
+            ..HomeState::default()
         };
     }
 
@@ -30857,6 +31504,249 @@ mod tests {
         );
     }
 
+    fn recent_test_track(id: u64, title: &str) -> QueueTrack {
+        QueueTrack {
+            id,
+            title: title.to_owned(),
+            artists: "Artista".to_owned(),
+            artist: "Artista".to_owned(),
+            album: "Álbum".to_owned(),
+            duration: 180,
+            ..QueueTrack::default()
+        }
+    }
+
+    #[test]
+    fn record_recent_track_dedupes_moves_front_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(&dir);
+
+        // Invalid tracks are ignored.
+        app.record_recent_track(&recent_test_track(0, "sin id"));
+        app.record_recent_track(&recent_test_track(5, "   "));
+        assert!(app.config.prefs.recent_tracks.is_empty());
+
+        // playlist_item_id is normalized to None.
+        let mut with_item = recent_test_track(1, "Uno");
+        with_item.playlist_item_id = Some("pl-item-9".to_owned());
+        app.record_recent_track(&with_item);
+        assert_eq!(app.config.prefs.recent_tracks.len(), 1);
+        assert_eq!(app.config.prefs.recent_tracks[0].id, 1);
+        assert_eq!(app.config.prefs.recent_tracks[0].playlist_item_id, None);
+
+        app.record_recent_track(&recent_test_track(2, "Dos"));
+        app.record_recent_track(&recent_test_track(3, "Tres"));
+        assert_eq!(
+            app.config
+                .prefs
+                .recent_tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+
+        // A repeated id moves to the front with the new metadata.
+        app.record_recent_track(&recent_test_track(1, "Uno actualizado"));
+        assert_eq!(
+            app.config
+                .prefs
+                .recent_tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+        assert_eq!(app.config.prefs.recent_tracks[0].title, "Uno actualizado");
+
+        // Re-recording an already-first identical track is a no-op.
+        app.record_recent_track(&recent_test_track(1, "Uno actualizado"));
+        assert_eq!(
+            app.config
+                .prefs
+                .recent_tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+
+        // More than RECENT_TRACKS_MAX (20) entries are capped.
+        for id in 100..130 {
+            app.record_recent_track(&recent_test_track(id, "Pista"));
+        }
+        assert_eq!(
+            app.config.prefs.recent_tracks.len(),
+            config::RECENT_TRACKS_MAX
+        );
+        assert_eq!(app.config.prefs.recent_tracks[0].id, 129);
+        assert_eq!(app.config.prefs.recent_tracks[19].id, 110);
+    }
+
+    #[test]
+    fn player_started_records_recent_track_only_on_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        config::save_config(&env.app.paths, &env.app.config).unwrap();
+
+        let track = QueueTrack::from(&sample_track(2, 180));
+
+        env.app.start_track(track.clone());
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert!(
+            env.app.config.prefs.recent_tracks.is_empty(),
+            "starting/resolving must not record a recent track"
+        );
+        let (play_req, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 2, .. }
+        ));
+        respond_stream(&mut env, play_req, sample_stream(StreamCodec::Flac));
+        assert!(env.app.playback.awaiting_start);
+        assert!(
+            env.app.config.prefs.recent_tracks.is_empty(),
+            "dispatch_play must not record a recent track"
+        );
+
+        // A stale token neither confirms nor records.
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt.wrapping_add(9),
+        });
+        assert!(env.app.playback.awaiting_start);
+        assert!(env.app.config.prefs.recent_tracks.is_empty());
+
+        // Confirmed Started records the track exactly once.
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(env.app.config.prefs.recent_tracks, vec![track.clone()]);
+
+        // Playing the same track again keeps a single entry.
+        env.app.start_track(track.clone());
+        let (play_req, request) = expect_api_request(&mut env.api_cmds);
+        assert!(matches!(
+            request,
+            ApiRequest::ResolveStream { track_id: 2, .. }
+        ));
+        respond_stream(&mut env, play_req, sample_stream(StreamCodec::Flac));
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt,
+        });
+        assert_eq!(env.app.config.prefs.recent_tracks, vec![track.clone()]);
+
+        // Signing out keeps the local recent history in memory and on disk.
+        env.app.flush_config().unwrap();
+        env.app.sign_out();
+        assert_eq!(env.app.config.prefs.recent_tracks, vec![track.clone()]);
+        env.app.flush_config().unwrap();
+        let disk = config::load_config(&env.app.paths);
+        assert_eq!(disk.prefs.recent_tracks, vec![track.clone()]);
+        assert!(disk.access_token.is_none());
+    }
+
+    #[test]
+    fn recovery_started_after_error_records_adopted_track_in_recents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 190)];
+        start_playing(&mut env, &tracks, 0);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (prefetch_req, _) = expect_api_request(&mut env.api_cmds);
+        let stream_b = sample_stream(StreamCodec::Aac);
+        respond_stream(&mut env, prefetch_req, stream_b.clone());
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert_eq!(env.app.playback.prefetched, Some((2, stream_b)));
+        assert_eq!(
+            env.app
+                .config
+                .prefs
+                .recent_tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "prefetching the next track must not record it"
+        );
+
+        // Track 1 fails after it started; mpv auto-advances to the prefetched
+        // track 2 and emits its Started (attempt + 1), confirming the adoption.
+        env.app
+            .handle_player_event(PlayerEvent::Error("decode failed".to_owned()));
+        assert!(matches!(env.app.playback.status, PlaybackStatus::Error(_)));
+        env.app.handle_player_event(PlayerEvent::Started {
+            token: env.app.playback.attempt.wrapping_add(1),
+        });
+
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(2));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(2));
+        assert_eq!(
+            env.app
+                .config
+                .prefs
+                .recent_tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![2, 1],
+            "the recovery Started records the adopted prefetched track"
+        );
+        assert_eq!(
+            env.app.config.prefs.recent_tracks[0],
+            QueueTrack::from(&tracks[1])
+        );
+    }
+
+    #[test]
+    fn play_recent_track_replaces_queue_and_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app
+            .play_now(&[sample_track(1, 180), sample_track(2, 200)], 0, false);
+        assert_eq!(env.app.queue.len(), 2);
+        drain_api_requests(&mut env.api_cmds);
+        drain_player_cmds(&mut env.player_cmds);
+        env.app.radio_intent = Some(77);
+        env.app.radio_confirm_attempt = Some(3);
+
+        let recent = recent_test_track(42, "Pista reciente");
+        env.app.play_recent_track(&recent);
+
+        assert_eq!(env.app.queue.len(), 1, "queue holds only the recent track");
+        assert_eq!(env.app.queue.current().map(|t| t.id), Some(42));
+        assert_eq!(env.app.playback.track.as_ref().map(|t| t.id), Some(42));
+        assert_eq!(env.app.playback.status, PlaybackStatus::Loading);
+        assert_eq!(env.app.radio_intent, None);
+        assert_eq!(env.app.radio_confirm_attempt, None);
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests
+                .iter()
+                .any(|(_, req)| matches!(req, ApiRequest::ResolveStream { track_id: 42, .. })),
+            "play_recent_track must request the stream: {requests:?}"
+        );
+        assert!(
+            env.app.config.prefs.recent_tracks.is_empty(),
+            "playing a recent track does not record it before mpv confirms"
+        );
+    }
+
+    #[test]
+    fn clear_recent_tracks_empties_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app_with_config(&dir, signed_in_config());
+        app.config.prefs.recent_tracks =
+            vec![recent_test_track(1, "Uno"), recent_test_track(2, "Dos")];
+        config::save_config(&app.paths, &app.config).unwrap();
+
+        app.clear_recent_tracks();
+        assert!(app.config.prefs.recent_tracks.is_empty());
+        app.flush_config().unwrap();
+        let disk = config::load_config(&app.paths);
+        assert!(disk.prefs.recent_tracks.is_empty());
+    }
+
     #[test]
     fn api_worker_disconnect_settles_pending_play_request() {
         let dir = tempfile::tempdir().unwrap();
@@ -31103,6 +31993,16 @@ mod tests {
         }
     }
 
+    fn key_release(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers,
+        }
+    }
+
     fn viewport_input(size: Option<(f32, f32)>, maximized: Option<bool>) -> egui::RawInput {
         let info = egui::ViewportInfo {
             inner_rect: size
@@ -31147,30 +32047,528 @@ mod tests {
         let _ = drain_api_requests(&mut env.api_cmds);
     }
 
+    /// Presses (and releases) one shortcut key in a headless pass and reports
+    /// whether the press was consumed plus any viewport commands emitted. The
+    /// release keeps egui from marking a later press of the same key as a
+    /// key-repeat.
+    fn press_shortcut(
+        app: &mut App,
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) -> (bool, Vec<egui::ViewportCommand>) {
+        let mut consumed = false;
+        let commands = run_pass(
+            ctx,
+            key_input(vec![key_event(key, modifiers), key_release(key, modifiers)]),
+            |ui| {
+                app.handle_shortcuts(ui.ctx());
+                consumed = !ui.ctx().input(|i| i.key_pressed(key));
+            },
+        );
+        (consumed, commands)
+    }
+
     #[test]
     fn shortcuts_are_ignored_while_typing() {
-        const ALL_ACTIONS: [ShortcutAction; 6] = [
+        const ALL_ACTIONS: [ShortcutAction; 15] = [
             ShortcutAction::TogglePlayPause,
             ShortcutAction::Previous,
             ShortcutAction::Next,
             ShortcutAction::OpenSearch,
             ShortcutAction::Quit,
             ShortcutAction::Escape,
+            ShortcutAction::SeekBackward,
+            ShortcutAction::SeekForward,
+            ShortcutAction::VolumeUp,
+            ShortcutAction::VolumeDown,
+            ShortcutAction::ToggleMute,
+            ShortcutAction::ToggleShuffle,
+            ShortcutAction::CycleRepeat,
+            ShortcutAction::ToggleLikeCurrent,
+            ShortcutAction::ShowShortcutsHelp,
         ];
         for action in ALL_ACTIONS {
             assert!(
                 shortcut_allowed(false, action),
                 "{action:?} must work when no text input is focused"
             );
+            let expected_global = matches!(
+                action,
+                ShortcutAction::Previous
+                    | ShortcutAction::Next
+                    | ShortcutAction::OpenSearch
+                    | ShortcutAction::Quit
+            );
+            assert_eq!(
+                action.is_global(),
+                expected_global,
+                "{action:?} global flag must stay as before"
+            );
+            assert_eq!(
+                shortcut_allowed(true, action),
+                expected_global,
+                "{action:?} must only be allowed while typing when global"
+            );
         }
-        // Typing in Search or any text field keeps text-affecting keys.
-        assert!(!shortcut_allowed(true, ShortcutAction::TogglePlayPause));
-        assert!(!shortcut_allowed(true, ShortcutAction::Escape));
-        // Global Ctrl combos still work while typing.
-        assert!(shortcut_allowed(true, ShortcutAction::Previous));
-        assert!(shortcut_allowed(true, ShortcutAction::Next));
-        assert!(shortcut_allowed(true, ShortcutAction::OpenSearch));
-        assert!(shortcut_allowed(true, ShortcutAction::Quit));
+    }
+
+    #[test]
+    fn shortcut_mapping_covers_new_keys() {
+        use egui::{Key, Modifiers};
+        let none = Modifiers::NONE;
+        let shift = Modifiers::SHIFT;
+        let ctrl = Modifiers::CTRL;
+
+        // New seek, volume, mode, like and help keys.
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowLeft, shift),
+            Some(ShortcutAction::SeekBackward)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowRight, shift),
+            Some(ShortcutAction::SeekForward)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::Questionmark, shift),
+            Some(ShortcutAction::ShowShortcutsHelp)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowUp, ctrl),
+            Some(ShortcutAction::VolumeUp)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowDown, ctrl),
+            Some(ShortcutAction::VolumeDown)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::M, none),
+            Some(ShortcutAction::ToggleMute)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::S, none),
+            Some(ShortcutAction::ToggleShuffle)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::R, none),
+            Some(ShortcutAction::CycleRepeat)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::L, none),
+            Some(ShortcutAction::ToggleLikeCurrent)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::F1, none),
+            Some(ShortcutAction::ShowShortcutsHelp)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::Questionmark, none),
+            Some(ShortcutAction::ShowShortcutsHelp)
+        );
+
+        // Ctrl takes precedence over Shift (existing global chords unchanged).
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowLeft, ctrl | shift),
+            Some(ShortcutAction::Previous)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowRight, ctrl | shift),
+            Some(ShortcutAction::Next)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowLeft, ctrl),
+            Some(ShortcutAction::Previous)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::ArrowRight, ctrl),
+            Some(ShortcutAction::Next)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::F, ctrl),
+            Some(ShortcutAction::OpenSearch)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::Q, ctrl),
+            Some(ShortcutAction::Quit)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::Space, none),
+            Some(ShortcutAction::TogglePlayPause)
+        );
+        assert_eq!(
+            App::shortcut_for_key(Key::Escape, none),
+            Some(ShortcutAction::Escape)
+        );
+
+        // Alt chords are never shortcuts.
+        for key in [
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::M,
+            Key::S,
+            Key::R,
+            Key::L,
+            Key::F1,
+            Key::Questionmark,
+            Key::Space,
+        ] {
+            assert_eq!(
+                App::shortcut_for_key(key, Modifiers::ALT),
+                None,
+                "Alt+{key:?} must not map to a shortcut"
+            );
+        }
+        // Shift only adds the seek keys and '?'.
+        for key in [Key::M, Key::S, Key::R, Key::L, Key::Space, Key::F1, Key::F] {
+            assert_eq!(
+                App::shortcut_for_key(key, shift),
+                None,
+                "Shift+{key:?} must not map to a shortcut"
+            );
+        }
+    }
+
+    #[test]
+    fn shortcut_seek_volume_and_modes_work_without_typing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        start_live_playback(&mut env, &[sample_track(1, 180)], 0);
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers::SHIFT;
+        let ctrl = egui::Modifiers::CTRL;
+        env.app.playback.position_base = 50.0;
+        env.app.playback.position_at = Some(Instant::now());
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // Shift+Right seeks forward 10 s and sends Seek.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowRight, shift);
+        assert!(consumed, "Shift+Right must be consumed");
+        assert!(
+            (env.app.playback.position_base - 60.0).abs() < 0.5,
+            "position_base={}",
+            env.app.playback.position_base
+        );
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Seek(v)] if (*v - 60.0).abs() < 0.5),
+            "expected Seek(60), got {cmds:?}"
+        );
+
+        // Shift+Left seeks back 10 s.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowLeft, shift);
+        assert!(consumed, "Shift+Left must be consumed");
+        assert!(
+            (env.app.playback.position_base - 50.0).abs() < 0.5,
+            "position_base={}",
+            env.app.playback.position_base
+        );
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::Seek(v)] if (*v - 50.0).abs() < 0.5),
+            "expected Seek(50), got {cmds:?}"
+        );
+
+        // No valid duration: seek shortcuts are inert and send no Seek.
+        env.app.playback.duration = 0.0;
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowRight, shift);
+        assert!(consumed);
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "no Seek must be sent without a valid duration"
+        );
+        env.app.playback.duration = 180.0;
+
+        // Ctrl+Up/Down adjust volume by 5, clamp to 0..=100 and persist prefs.
+        env.app.set_volume(98);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowUp, ctrl);
+        assert!(consumed, "Ctrl+Up must be consumed");
+        assert_eq!(env.app.playback.volume, 100);
+        assert_eq!(env.app.config.prefs.volume, 100);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetVolume(100)]),
+            "expected SetVolume(100), got {cmds:?}"
+        );
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowUp, ctrl);
+        assert!(consumed);
+        assert_eq!(env.app.playback.volume, 100);
+        assert_eq!(env.app.config.prefs.volume, 100);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        env.app.set_volume(2);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowDown, ctrl);
+        assert!(consumed, "Ctrl+Down must be consumed");
+        assert_eq!(env.app.playback.volume, 0);
+        assert_eq!(env.app.config.prefs.volume, 0);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetVolume(0)]),
+            "expected SetVolume(0), got {cmds:?}"
+        );
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::ArrowDown, ctrl);
+        assert!(consumed);
+        assert_eq!(env.app.playback.volume, 0);
+        assert_eq!(env.app.config.prefs.volume, 0);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // Extreme deltas clamp safely to 0..=100 without i16 overflow and
+        // persist the clamped preference.
+        env.app.set_volume(50);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.adjust_volume(i16::MAX);
+        assert_eq!(env.app.playback.volume, 100);
+        assert_eq!(env.app.config.prefs.volume, 100);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetVolume(100)]),
+            "expected SetVolume(100), got {cmds:?}"
+        );
+        env.app.set_volume(50);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.adjust_volume(i16::MIN);
+        assert_eq!(env.app.playback.volume, 0);
+        assert_eq!(env.app.config.prefs.volume, 0);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetVolume(0)]),
+            "expected SetVolume(0), got {cmds:?}"
+        );
+        env.app.set_volume(0);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.adjust_volume(i16::MAX);
+        assert_eq!(env.app.playback.volume, 100);
+        assert_eq!(env.app.config.prefs.volume, 100);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.set_volume(100);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        env.app.adjust_volume(i16::MIN);
+        assert_eq!(env.app.playback.volume, 0);
+        assert_eq!(env.app.config.prefs.volume, 0);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // M mutes and restores the previous non-zero volume.
+        env.app.set_volume(60);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::M, none);
+        assert!(consumed, "M must be consumed");
+        assert_eq!(env.app.playback.volume, 0);
+        assert_eq!(env.app.config.prefs.volume, 0);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetVolume(0)]),
+            "expected SetVolume(0), got {cmds:?}"
+        );
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::M, none);
+        assert!(consumed);
+        assert_eq!(env.app.playback.volume, 60);
+        assert_eq!(env.app.config.prefs.volume, 60);
+        let cmds = drain_player_cmds(&mut env.player_cmds);
+        assert!(
+            matches!(cmds.as_slice(), [PlayerCmd::SetVolume(60)]),
+            "expected SetVolume(60), got {cmds:?}"
+        );
+
+        // S toggles shuffle and persists the preference.
+        assert!(!env.app.queue.shuffle_enabled());
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::S, none);
+        assert!(consumed, "S must be consumed");
+        assert!(env.app.queue.shuffle_enabled());
+        assert!(env.app.config.prefs.shuffle);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::S, none);
+        assert!(consumed);
+        assert!(!env.app.queue.shuffle_enabled());
+        assert!(!env.app.config.prefs.shuffle);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+
+        // R cycles repeat Off -> Queue -> Track -> Off.
+        assert_eq!(env.app.queue.repeat_mode(), RepeatMode::Off);
+        for expected in [RepeatMode::Queue, RepeatMode::Track, RepeatMode::Off] {
+            let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::R, none);
+            assert!(consumed, "R must be consumed");
+            assert_eq!(env.app.queue.repeat_mode(), expected);
+            assert_eq!(env.app.config.prefs.repeat, expected);
+            let _ = drain_player_cmds(&mut env.player_cmds);
+        }
+
+        // Without a media target, S and R are inert (consumed but no changes).
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut empty_env = test_playback_env(&dir2, signed_in_config());
+        let empty_ctx = egui::Context::default();
+        assert!(!empty_env.app.has_media_target());
+        let _ = drain_player_cmds(&mut empty_env.player_cmds);
+        let (consumed, _) = press_shortcut(&mut empty_env.app, &empty_ctx, egui::Key::S, none);
+        assert!(consumed);
+        let (consumed, _) = press_shortcut(&mut empty_env.app, &empty_ctx, egui::Key::R, none);
+        assert!(consumed);
+        assert!(!empty_env.app.queue.shuffle_enabled());
+        assert_eq!(empty_env.app.queue.repeat_mode(), RepeatMode::Off);
+        assert!(!empty_env.app.config.prefs.shuffle);
+        assert_eq!(empty_env.app.config.prefs.repeat, RepeatMode::Off);
+        assert!(drain_player_cmds(&mut empty_env.player_cmds).is_empty());
+    }
+
+    #[test]
+    fn shortcut_like_current_only_with_known_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        start_live_playback(&mut env, &[sample_track(1, 180)], 0);
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        let _ = drain_api_requests(&mut env.api_cmds);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        assert!(!env.app.is_track_favorite(1));
+
+        // Unknown favorite membership: L is consumed but does nothing.
+        env.app.library.loaded[LibraryTab::Tracks.index()] = false;
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::L, none);
+        assert!(consumed, "L must be consumed");
+        assert!(!env.app.is_track_favorite(1));
+        assert!(
+            drain_api_requests(&mut env.api_cmds).is_empty(),
+            "unknown membership must not request a favorite mutation"
+        );
+
+        // Known membership: L favorites the current track and dispatches the mutation.
+        env.app.library.loaded[LibraryTab::Tracks.index()] = true;
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::L, none);
+        assert!(consumed, "L must be consumed");
+        assert!(env.app.is_track_favorite(1));
+        let requests = drain_api_requests(&mut env.api_cmds);
+        assert!(
+            requests.iter().any(|(_, req)| matches!(
+                req,
+                ApiRequest::SetFavoriteTrack {
+                    track_id: 1,
+                    favorite: true
+                }
+            )),
+            "expected favorite mutation request, got {requests:?}"
+        );
+
+        // Second L reverts the optimistic favorite.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::L, none);
+        assert!(consumed);
+        assert!(
+            !env.app.is_track_favorite(1),
+            "second L must revert the optimistic favorite"
+        );
+    }
+
+    #[test]
+    fn shortcuts_help_opens_blocks_actions_and_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        let tracks = [sample_track(1, 180), sample_track(2, 180)];
+        start_live_playback(&mut env, &tracks, 0);
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers::CTRL;
+        env.app.set_volume(60);
+        let _ = drain_player_cmds(&mut env.player_cmds);
+        let _ = drain_api_requests(&mut env.api_cmds);
+
+        // F1 opens; Escape closes.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::F1, none);
+        assert!(consumed);
+        assert!(env.app.settings.shortcuts_help_open);
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::Escape, none);
+        assert!(consumed);
+        assert!(!env.app.settings.shortcuts_help_open);
+
+        // Questionmark opens; F1 closes.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::Questionmark, none);
+        assert!(consumed);
+        assert!(env.app.settings.shortcuts_help_open);
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::F1, none);
+        assert!(consumed);
+        assert!(!env.app.settings.shortcuts_help_open);
+
+        // Reopen: no shortcut fires while the modal is open (including globals),
+        // and every mapped key event is consumed.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::F1, none);
+        assert!(consumed);
+        assert!(env.app.settings.shortcuts_help_open);
+        let view_before = env.app.view.clone();
+        let current_before = env.app.queue.current().map(|t| t.id);
+        let blocked = [
+            (egui::Key::Space, none),
+            (egui::Key::M, none),
+            (egui::Key::S, none),
+            (egui::Key::R, none),
+            (egui::Key::ArrowRight, egui::Modifiers::SHIFT),
+            (egui::Key::ArrowUp, ctrl),
+            (egui::Key::Q, ctrl),
+            (egui::Key::F, ctrl),
+            (egui::Key::ArrowLeft, ctrl),
+            (egui::Key::ArrowRight, ctrl),
+        ];
+        for (key, modifiers) in blocked {
+            let (consumed, commands) = press_shortcut(&mut env.app, &ctx, key, modifiers);
+            assert!(
+                consumed,
+                "{key:?} with {modifiers:?} must be consumed while help is open"
+            );
+            assert!(
+                !commands.contains(&egui::ViewportCommand::Close),
+                "shortcuts must not emit Close while help is open"
+            );
+        }
+        assert!(env.app.settings.shortcuts_help_open);
+        assert_eq!(env.app.playback.status, PlaybackStatus::Playing);
+        assert_eq!(env.app.playback.volume, 60);
+        assert_eq!(env.app.config.prefs.volume, 60);
+        assert!(!env.app.queue.shuffle_enabled());
+        assert_eq!(env.app.queue.repeat_mode(), RepeatMode::Off);
+        assert_eq!(env.app.queue.current().map(|t| t.id), current_before);
+        assert_eq!(env.app.view, view_before);
+        assert!(!env.app.search.focused);
+        assert!(
+            drain_player_cmds(&mut env.player_cmds).is_empty(),
+            "no shortcut action may reach mpv while help is open"
+        );
+        assert!(
+            drain_api_requests(&mut env.api_cmds).is_empty(),
+            "no shortcut action may dispatch requests while help is open"
+        );
+
+        // Escape closes the open help modal.
+        let (consumed, _) = press_shortcut(&mut env.app, &ctx, egui::Key::Escape, none);
+        assert!(consumed);
+        assert!(!env.app.settings.shortcuts_help_open);
+
+        // '?' with a focused text field must not open the help or be consumed.
+        let text_id = egui::Id::unique("shortcuts-help-text");
+        let mut text = String::new();
+        let _ = run_pass(&ctx, egui::RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
+            ui.memory_mut(|memory| memory.request_focus(text_id));
+            env.app.remember_text_focus(ui.ctx());
+        });
+        assert!(ctx.egui_wants_keyboard_input());
+        let mut question_reached_field = false;
+        let _ = run_pass(
+            &ctx,
+            key_input(vec![key_event(egui::Key::Questionmark, none)]),
+            |ui| {
+                env.app.handle_shortcuts(ui.ctx());
+                question_reached_field = ui.ctx().input(|i| i.key_pressed(egui::Key::Questionmark));
+                ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
+            },
+        );
+        assert!(
+            question_reached_field,
+            "'?' while typing must remain in the event stream"
+        );
+        assert!(
+            !env.app.settings.shortcuts_help_open,
+            "'?' while typing must not open the shortcuts help"
+        );
     }
 
     #[test]
@@ -31404,6 +32802,23 @@ mod tests {
             env.app.settings.confirm_sign_out,
             "shortcut layer must not close modals while a text input owns Escape"
         );
+    }
+
+    #[test]
+    fn handle_escape_closes_shortcuts_help_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_playback_env(&dir, signed_in_config());
+        env.app.settings.confirm_sign_out = true;
+        env.app.settings.shortcuts_help_open = true;
+        assert!(env.app.handle_escape());
+        assert!(!env.app.settings.shortcuts_help_open);
+        assert!(
+            env.app.settings.confirm_sign_out,
+            "help is the topmost surface and must close before the sign-out confirm"
+        );
+        assert!(env.app.handle_escape());
+        assert!(!env.app.settings.confirm_sign_out);
+        assert!(!env.app.handle_escape(), "nothing left to close");
     }
 
     /// Locates a painted text label and returns its center (headless click

@@ -52,7 +52,7 @@ cargo build --release
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 # 5) Opcional: armar el instalador por usuario desde dist\tidal-desktop (requiere Inno Setup 6.3+).
-powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 0.5.2
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 0.6.0
 ```
 
 `scripts\build-installer.ps1 -Version X.Y.Z` necesita el `dist\tidal-desktop` de 12 archivos del paso 4 e Inno Setup 6.3+; genera `dist\RusTidal-Setup-X.Y.Z.exe`.
@@ -91,10 +91,10 @@ target/release/tidal-desktop
 GitHub Releases también publica `RusTidal-<versión>-linux-x86_64.tar.gz` con un checksum `.sha256` (compilado en `ubuntu-latest`). El archivo contiene `tidal-desktop`, `README.md`, `README.es.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` y un `THIRD_PARTY_LICENSES.txt` generado para `x86_64-unknown-linux-gnu` al empaquetar. `mpv` 0.41+ **no** se empaqueta en Linux: instalalo con el gestor de paquetes (ver Requisitos arriba), luego extraé y ejecutá:
 
 ```bash
-# Usá la versión que descargaste (0.5.2 para esta release):
-sha256sum -c RusTidal-0.5.2-linux-x86_64.tar.gz.sha256
-tar -xzf RusTidal-0.5.2-linux-x86_64.tar.gz
-./RusTidal-0.5.2-linux-x86_64/tidal-desktop
+# Usá la versión que descargaste (0.6.0 para esta release):
+sha256sum -c RusTidal-0.6.0-linux-x86_64.tar.gz.sha256
+tar -xzf RusTidal-0.6.0-linux-x86_64.tar.gz
+./RusTidal-0.6.0-linux-x86_64/tidal-desktop
 ```
 
 Las builds de Linux consultan el manifiesto firmado de actualizaciones pero no se autoinstalan: cuando hay una versión nueva ofrecen **Abrir página de versiones**.
@@ -159,7 +159,7 @@ La aplicación **nunca pide la contraseña de TIDAL**: sólo se escribe en el na
 
 ## Funciones
 
-- **Inicio:** saludo y carruseles con **Mixes diarios**, **Mixes de descubrimiento** y **Novedades**; abrí un mix o un álbum para reproducirlo.
+- **Inicio:** saludo y carruseles con **Mixes diarios**, **Mixes de descubrimiento** y **Novedades**; abrí un mix o un álbum para reproducirlo. El carrusel **Recientes** guarda las últimas 20 pistas reproducidas, registradas cuando se confirma la reproducción, sin duplicados y con la más reciente primero; hacé clic en una pista o presioná `Enter` para reproducirla. Es historial local del dispositivo que sobrevive cerrar sesión y no se sincroniza; **Limpiar** pide confirmación antes de borrarlo.
 - **Buscar:** campo con *debounce* de 350 ms (mínimo 2 caracteres), resultados en pestañas de pistas, álbumes, artistas y playlists con contador, y paginación con **Cargar más**. `Ctrl+F` abre la vista y enfoca el campo.
 - **Biblioteca:** pestañas de pistas, álbumes, artistas y playlists guardadas; en playlists, sub-pestañas **Tuyas / Guardadas / De Tidal**. Orden por nombre, fecha o artista. Me gusta / quitar me gusta y seguir / dejar de seguir artistas se reflejan en TIDAL.
 - **Álbumes y artistas:** vista de detalle con portada, metadatos, pistas y álbumes/EPs/singles; acciones de reproducción, cola, me gusta, seguir, radio, añadir a playlist, copiar enlace y navegación entre artista y álbum.
@@ -167,7 +167,7 @@ La aplicación **nunca pide la contraseña de TIDAL**: sólo se escribe en el na
 - **Cola y letras (panel derecho):** pestañas **Cola** y **Letras**. La cola muestra "Sonando ahora" y "A continuación", con subir/bajar, quitar, vaciar próximas y clic para saltar. Las letras sincronizadas (LRC) resaltan la línea activa y permiten clic para buscar esa posición; si sólo hay letra plana, se muestra seleccionable.
 - **Barra Now Playing:** muestra la portada actual y el título es clickeable para abrir la vista **Canción** (artistas, álbum, duración, calidad, fecha de lanzamiento y número de pista/disco, con acciones de reproducir, cola, descargar, favorito, añadir a playlist, radio y copiar enlace); el artista abre su página y el álbum abre el álbum. Incluye play/pausa, anterior/siguiente, aleatorio, repetir (desactivado / cola / pista), volumen con silencio, barra de progreso con seek y badge de calidad (`FLAC 16-bit · 44.1 kHz` o `AAC 320`). El *gapless* está siempre activo.
 - **Descargas:** descargar pistas, álbumes y playlists desde los menús; estados (en cola, resolviendo, descargando, etiquetando, fallida, cancelada), progreso y cancelación; filtro por título, artista o álbum; secciones **En curso** y **Descargadas**; reproducir, borrar con confirmación, abrir o cambiar la carpeta. Ver [Descargas y reproducción sin conexión](#descargas-y-reproducción-sin-conexión).
-- **Ajustes:** cuenta (ID, país, cerrar sesión con confirmación), reproducción (calidad preferida y estado de gapless: siempre activo, no configurable), descargas (carpeta y concurrencia 1–4), apariencia (idioma, tema oscuro e interruptor de fondo adaptativo según la portada, que tiñe sutilmente el fondo central, los encabezados de detalle y la barra Now Playing con la paleta de la portada, con respaldo estático), almacenamiento (tamaño de la caché de portadas y borrarla), actualizaciones (interruptor de búsqueda automática al iniciar, búsqueda manual, estado/progreso, acciones de instalar o abrir releases), isla dinámica (mostrar, editar, plantillas/preajustes, click-through) y acerca de (versión, licencia, atribución y avisos).
+- **Ajustes:** cuenta (ID, país, cerrar sesión con confirmación), reproducción (calidad preferida, estado de gapless: siempre activo, no configurable, y un temporizador de apagado: pausar en 15/30/60 min o detener al finalizar la pista actual; se puede reemplazar o cancelar, funciona con la ventana minimizada u oculta, y no se guarda al cerrar la app), descargas (carpeta y concurrencia 1–4), apariencia (idioma, tema oscuro e interruptor de fondo adaptativo según la portada, que tiñe sutilmente el fondo central, los encabezados de detalle y la barra Now Playing con la paleta de la portada, con respaldo estático), almacenamiento (tamaño de la caché de portadas y borrarla), actualizaciones (interruptor de búsqueda automática al iniciar, búsqueda manual, estado/progreso, acciones de instalar o abrir releases), isla dinámica (mostrar, editar, plantillas/preajustes, click-through) y acerca de (versión, licencia, atribución y avisos).
 - **Actualizaciones (build instalada de Windows):** verifica el manifiesto firmado de la release y el SHA-256 del instalador, descarga al iniciar si la búsqueda automática está activada e instala silenciosamente al reiniciar; la búsqueda manual ofrece **Reiniciar e instalar**; las builds portables y las que no son Windows ofrecen la página de versiones. Ver [Instalador de Windows y releases](#instalador-de-windows-y-releases).
 - **Integración con el sistema (controles multimedia):** controles multimedia SMTC de Windows (overlay de "Ahora suena" con título, artista, álbum y portada desde caché local) y teclas multimedia (play/pausa, siguiente, anterior, detener), en un hilo dedicado con ventana oculta y bucle de mensajes Win32 para recibir también los botones de auriculares aunque la ventana esté en segundo plano; MPRIS en Linux sobre el bus de sesión D-Bus (zbus en Rust puro mediante la feature `use_zbus` de souvlaki); controles multimedia en macOS mediante el backend de plataforma de souvlaki; avance/retroceso de 10 s cuando el sistema envía *seek*.
 - **Isla dinámica:** overlay flotante opcional (`Ajustes → Isla dinámica`, desactivada por defecto) que queda siempre encima de otras ventanas —incluso de juegos en pantalla completa en ventana (*borderless*)— con un lienzo transparente y sin bordes. Edición libre total: arrastrá y redimensioná cada elemento (portada, título, artista, álbum, tiempo, barra de progreso con clic para saltar, controles, letra y calidad), ajustá colores, borde, radio, opacidad, tamaño/peso/alineación de fuente y formatos de tiempo, o partí de las plantillas integradas **Horizontal**, **Vertical** y **Cuadrado**; guardá, cargá y eliminá tus propios presets. En modo normal, arrastrar desde cualquier zona no interactiva mueve la isla, anterior/play-pausa/siguiente controlan la reproducción, la letra sigue la línea sincronizada (o el texto plano) y el **click-through** opcional deja pasar los clics a la app de atrás (se desactiva automáticamente al editar). La posición y el tamaño del lienzo se recuerdan entre reinicios y se recuperan si quedan fuera de pantalla. No está garantizado sobre apps en pantalla completa exclusiva ni avisos de UAC/escritorio seguro (no compite con ellos); minimizar la ventana principal mantiene la isla visible, mientras que cerrarla termina la app y cierra la isla.
@@ -182,7 +182,18 @@ La aplicación **nunca pide la contraseña de TIDAL**: sólo se escribe en el na
 | `Ctrl+F` | Abrir **Buscar** y enfocar el campo (con sesión activa). |
 | `Ctrl+Q` | Cerrar la aplicación con cierre ordenado. |
 | `Espacio` | Reproducir / pausar cuando no hay un campo de texto enfocado. |
-| `Esc` | Cerrar el modal, confirmación o selector superior; si no hay ninguno, quitar el foco de la búsqueda. Si la app no lo maneja, egui lo recibe para cerrar menús y popups. |
+| `Shift+←` | Retroceder 10 s. |
+| `Shift+→` | Avanzar 10 s. |
+| `Ctrl+↑` | Subir el volumen 5%. |
+| `Ctrl+↓` | Bajar el volumen 5%. |
+| `M` | Silenciar / reactivar el sonido. |
+| `S` | Alternar aleatorio. |
+| `R` | Cambiar repetición: desactivada → cola → pista. |
+| `L` | Me gusta / quitar me gusta de la pista actual (cuando la pertenencia a favoritos está cargada). |
+| `?` / `F1` | Abrir / cerrar la ayuda de atajos de teclado. |
+| `Esc` | Cerrar el modal, confirmación o selector superior (incluida la ayuda de atajos); si no hay ninguno, quitar el foco de la búsqueda. Si la app no lo maneja, egui lo recibe para cerrar menús y popups. |
+
+`Espacio`, `Shift+←`/`Shift+→`, `Ctrl+↑`/`Ctrl+↓` y los atajos `M`, `S`, `R`, `L` y `?`/`F1` sólo actúan cuando no hay un campo de texto enfocado; `Ctrl+←`, `Ctrl+→`, `Ctrl+F` y `Ctrl+Q` funcionan también mientras escribís. La ayuda de atajos también está disponible en **Ajustes → Acerca de → Ver atajos de teclado**.
 
 ### Idiomas
 
@@ -226,6 +237,7 @@ En Linux, las rutas `~/.config`, `~/.cache` y `~/.local/share` mostradas arriba 
 - **Reproductor:** sin ecualizador, selector de dispositivo de salida, crossfade ni ReplayGain. El *gapless* está siempre activo y no se puede desactivar. El tema es sólo oscuro.
 - **Ventana:** tamaño mínimo **1024×680**; el tamaño inicial es 1280×800 y se recuerda el último tamaño usado. No hay multiventana ni bandeja del sistema.
 - **Cierre acotado:** si otro proceso retiene un lock del perfil, los cambios que no se puedan guardar dentro del plazo de cierre se registran en el log y pueden no persistirse (por ejemplo, los últimos ajustes de ventana).
+- **Recientes y temporizador:** el carrusel **Recientes** es historial local del dispositivo: no se sincroniza entre dispositivos ni cuentas y sólo se borra con **Limpiar** en Inicio o eliminando el perfil; el temporizador de apagado es sólo de sesión y no persiste entre reinicios.
 - **Pruebas:** no hay tests E2E automáticos contra los servidores de TIDAL; las pruebas son unitarias/de integración local con fixtures y `wiremock`, ejecutadas en CI en Linux, Windows y macOS. La verificación con cuenta real es manual.
 
 ## Solución de problemas

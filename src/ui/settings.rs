@@ -1,18 +1,23 @@
-//! Ajustes (Settings) view: account, playback quality, downloads folder and
+//! Ajustes (Settings) view: account, playback quality and sleep timer, downloads folder and
 //! concurrency, appearance/language, cover-cache storage, updater and about
 //! sections, plus the sign-out confirmation modal.
 //!
 //! Every visible label comes from [`crate::i18n::strings`]; this module never
 //! hardcodes user-facing copy.
 
+use std::time::{Duration, Instant};
+
 use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Vec2};
 
-use crate::app::{App, UpdaterStatus};
+use crate::app::{App, SleepTimer, UpdaterStatus};
 use crate::config::QualityPref;
 use crate::i18n::{self, LanguagePref, Strings};
 use crate::ui::controls::{self, ButtonVariant};
 use crate::ui::downloads::format_bytes;
-use crate::ui::{island_settings, theme, widgets};
+use crate::ui::{island_settings, now_playing, theme, widgets};
+
+/// Preset durations (minutes) offered by the sleep timer row.
+const SLEEP_TIMER_PRESETS: [u16; 3] = [15, 30, 60];
 
 /// Localized label of a preferred-quality option.
 pub fn quality_label(pref: QualityPref, s: &Strings) -> &'static str {
@@ -54,7 +59,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             island_settings::show_section(ui, app, s);
             storage_section(ui, app, s);
             updates_section(ui, app, s);
-            about_section(ui, s);
+            about_section(ui, app, s);
         });
 }
 
@@ -177,6 +182,85 @@ fn playback_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
                     .color(theme::TEXT_SECONDARY),
             );
         });
+        sleep_timer_controls(ui, app, s);
+    });
+}
+
+/// Sleep-timer block inside Playback: presets (15/30/60 min), end-of-track and
+/// the active status line with its Cancel button. The timer is runtime-only.
+fn sleep_timer_controls(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(s.settings_sleep_timer)
+            .font(theme::regular(13.5))
+            .color(theme::TEXT),
+    );
+    ui.add_space(4.0);
+    note(ui, s.sleep_timer_note);
+    ui.add_space(6.0);
+    let active_minutes = match app.sleep_timer {
+        SleepTimer::Countdown { minutes, .. } => Some(minutes),
+        _ => None,
+    };
+    let end_of_track_active = app.sleep_timer == SleepTimer::EndOfTrack;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for minutes in SLEEP_TIMER_PRESETS {
+            let label = s
+                .sleep_timer_minutes
+                .replace("{minutes}", &minutes.to_string());
+            let variant = if active_minutes == Some(minutes) {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
+            };
+            if controls::small_button(ui, &label, variant, true).clicked() {
+                app.arm_sleep_countdown(minutes);
+            }
+        }
+        let variant = if end_of_track_active {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        };
+        if controls::small_button(ui, s.sleep_timer_end_of_track, variant, true).clicked() {
+            app.set_sleep_timer(SleepTimer::EndOfTrack);
+        }
+    });
+    match app.sleep_timer {
+        SleepTimer::Countdown { deadline, .. } => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // Refresh the remaining time every second while the countdown shows.
+            ui.ctx().request_repaint_after(
+                remaining
+                    .min(Duration::from_secs(1))
+                    .max(Duration::from_millis(1)),
+            );
+            let status = s
+                .sleep_timer_pause_in
+                .replace("{time}", &now_playing::format_time(remaining.as_secs_f64()));
+            sleep_timer_status_row(ui, app, &status, s);
+        }
+        SleepTimer::EndOfTrack => {
+            sleep_timer_status_row(ui, app, s.sleep_timer_end_of_track_active, s);
+        }
+        SleepTimer::Off => {}
+    }
+}
+
+/// Active-timer line: localized status text plus the shared Cancel button.
+fn sleep_timer_status_row(ui: &mut egui::Ui, app: &mut App, status: &str, s: &'static Strings) {
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(
+            RichText::new(status)
+                .font(theme::regular(12.5))
+                .color(theme::TEXT_SECONDARY),
+        );
+        if controls::small_button(ui, s.common_cancel, ButtonVariant::Secondary, true).clicked() {
+            app.cancel_sleep_timer();
+        }
     });
 }
 
@@ -345,7 +429,7 @@ fn updates_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     });
 }
 
-fn about_section(ui: &mut egui::Ui, s: &'static Strings) {
+fn about_section(ui: &mut egui::Ui, app: &mut App, s: &'static Strings) {
     section(ui, s.settings_about, |ui| {
         info_row(ui, s.settings_version, env!("CARGO_PKG_VERSION"));
         info_row(ui, s.settings_license, "GPL-3.0");
@@ -355,7 +439,11 @@ fn about_section(ui: &mut egui::Ui, s: &'static Strings) {
                 .font(theme::regular(13.5))
                 .color(theme::TEXT),
         );
-        ui.add_space(6.0);
+        ui.add_space(8.0);
+        if controls::button(ui, s.shortcuts_help_button, ButtonVariant::Secondary, true).clicked() {
+            app.settings.shortcuts_help_open = true;
+        }
+        ui.add_space(8.0);
         note(ui, s.about_unofficial);
         ui.add_space(4.0);
         note(ui, s.about_personal_use);
@@ -625,7 +713,7 @@ mod tests {
         app.open_view(View::Settings);
         let en = strings(Language::En);
         let ctx = egui::Context::default();
-        let output = render(&ctx, &mut app, 1280.0, 2600.0);
+        let output = render(&ctx, &mut app, 1280.0, 2800.0);
         let texts = rendered_texts(&output);
         for expected in [
             "Settings",
@@ -642,6 +730,12 @@ mod tests {
             "High efficiency (AAC 320)",
             "Gapless playback",
             "Always on",
+            "Sleep timer",
+            en.sleep_timer_note,
+            "15 min",
+            "30 min",
+            "60 min",
+            "End of track",
             "Downloads",
             "Downloads folder",
             "Change folder…",
@@ -694,7 +788,7 @@ mod tests {
         let dir2 = tempfile::tempdir().unwrap();
         let (mut app2, _cmds2, _tx2) = test_app(&dir2, false, Language::En);
         let ctx2 = egui::Context::default();
-        let output = render(&ctx2, &mut app2, 1280.0, 2300.0);
+        let output = render(&ctx2, &mut app2, 1280.0, 2500.0);
         let texts = rendered_texts(&output);
         for expected in [
             "Settings",
@@ -744,7 +838,7 @@ mod tests {
         assert_eq!(app.lang, Language::En);
         let ctx = egui::Context::default();
 
-        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, "Spanish");
+        let output = click_text(&ctx, &mut app, 1280.0, 2500.0, "Spanish");
         assert_eq!(app.lang, Language::Es);
         assert_eq!(app.config.prefs.language, LanguagePref::Es);
         let texts = rendered_texts(&output);
@@ -1083,7 +1177,7 @@ mod tests {
         let ctx = egui::Context::default();
         let en = strings(Language::En);
 
-        let output = render(&ctx, &mut app, 1280.0, 2300.0);
+        let output = render(&ctx, &mut app, 1280.0, 2500.0);
         let texts = rendered_texts(&output);
         for expected in [
             "Updates",
@@ -1101,21 +1195,21 @@ mod tests {
         assert!(app.config.prefs.auto_update);
 
         // Toggle off through the checkbox and persist.
-        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, en.settings_auto_update);
+        let output = click_text(&ctx, &mut app, 1280.0, 2500.0, en.settings_auto_update);
         assert!(!app.config.prefs.auto_update);
         app.flush_config().unwrap();
         assert!(!config::load_config(&app.paths).prefs.auto_update);
         output.drop_without_applying_deltas();
 
         // Toggle back on.
-        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, en.settings_auto_update);
+        let output = click_text(&ctx, &mut app, 1280.0, 2500.0, en.settings_auto_update);
         assert!(app.config.prefs.auto_update);
         app.flush_config().unwrap();
         assert!(config::load_config(&app.paths).prefs.auto_update);
         output.drop_without_applying_deltas();
 
         // Manual Check sends a non-auto command and disables the button.
-        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, en.updater_check);
+        let output = click_text(&ctx, &mut app, 1280.0, 2500.0, en.updater_check);
         assert!(app.updater.manual_check_pending);
         assert_eq!(app.updater.status, UpdaterStatus::Checking);
         assert!(matches!(
@@ -1130,7 +1224,7 @@ mod tests {
         output.drop_without_applying_deltas();
 
         // The disabled Check button ignores clicks while a check is in flight.
-        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, en.updater_check);
+        let output = click_text(&ctx, &mut app, 1280.0, 2500.0, en.updater_check);
         output.drop_without_applying_deltas();
         assert!(up_cmds.try_recv().is_err());
 
@@ -1169,7 +1263,7 @@ mod tests {
             })
             .unwrap();
         app.poll_updater_events(&ctx);
-        let output = render(&ctx, &mut app, 1280.0, 2300.0);
+        let output = render(&ctx, &mut app, 1280.0, 2500.0);
         let texts = rendered_texts(&output);
         for expected in [
             "Update 0.2.0 available.",
@@ -1195,7 +1289,7 @@ mod tests {
             })
             .unwrap();
         app.poll_updater_events(&ctx);
-        let output = render(&ctx, &mut app, 1280.0, 2300.0);
+        let output = render(&ctx, &mut app, 1280.0, 2500.0);
         assert!(
             rendered_texts(&output)
                 .iter()
@@ -1203,7 +1297,7 @@ mod tests {
         );
         output.drop_without_applying_deltas();
         assert!(app.updater.is_busy());
-        let output = click_text(&ctx, &mut app, 1280.0, 2300.0, en.updater_check);
+        let output = click_text(&ctx, &mut app, 1280.0, 2500.0, en.updater_check);
         output.drop_without_applying_deltas();
         assert!(!app.updater.manual_check_pending);
         assert_eq!(
@@ -1231,7 +1325,7 @@ mod tests {
             app.toasts.items.last().map(|t| t.text.as_str()),
             Some("Update 0.2.0 ready to install.")
         );
-        let output = render(&ctx, &mut app, 1280.0, 2300.0);
+        let output = render(&ctx, &mut app, 1280.0, 2500.0);
         let texts = rendered_texts(&output);
         for expected in ["Update 0.2.0 ready to install.", "Restart and install"] {
             assert!(
@@ -1241,7 +1335,7 @@ mod tests {
         }
         let restart_pos = text_positions(&output, "Restart and install")[0];
         output.drop_without_applying_deltas();
-        click_at(&ctx, &mut app, restart_pos, 1280.0, 2300.0);
+        click_at(&ctx, &mut app, restart_pos, 1280.0, 2500.0);
         assert!(app.updater.launch_on_exit);
         assert_eq!(app.updater.take_installer_for_exit(), Some(installer));
         assert_eq!(app.updater.take_installer_for_exit(), None);
@@ -1403,5 +1497,137 @@ mod tests {
                 .prefs
                 .adaptive_art_background
         );
+    }
+
+    #[test]
+    fn sleep_timer_section_arms_replaces_and_cancels() {
+        use crate::app::SleepTimer;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _cmds, _tx) = test_app(&dir, true, Language::Es);
+        config::save_config(&app.paths, &app.config).unwrap();
+        let ctx = egui::Context::default();
+        let es = strings(Language::Es);
+        let (w, h) = (1280.0, 2300.0);
+        let pause_in_prefix = es
+            .sleep_timer_pause_in
+            .split("{time}")
+            .next()
+            .expect("pause-in template has a prefix");
+
+        // Idle: title, note and the four preset buttons render; no status line.
+        let output = render(&ctx, &mut app, w, h);
+        let texts = rendered_texts(&output);
+        for expected in [
+            es.settings_sleep_timer,
+            es.sleep_timer_note,
+            "15 min",
+            "30 min",
+            "60 min",
+            es.sleep_timer_end_of_track,
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        assert!(
+            !texts.iter().any(|text| text.starts_with(pause_in_prefix)),
+            "idle timer must not show a countdown status: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == es.sleep_timer_end_of_track_active)
+        );
+        output.drop_without_applying_deltas();
+        assert_eq!(app.sleep_timer, SleepTimer::Off);
+
+        // Clicking "15 min" arms a 15-minute countdown and shows the remaining time.
+        let output = click_text(&ctx, &mut app, w, h, "15 min");
+        match app.sleep_timer {
+            SleepTimer::Countdown { deadline, minutes } => {
+                assert_eq!(minutes, 15);
+                assert!(deadline > Instant::now(), "deadline must be in the future");
+            }
+            other => panic!("expected a 15-minute countdown, got {other:?}"),
+        }
+        let texts = rendered_texts(&output);
+        let status = texts
+            .iter()
+            .find(|text| text.starts_with(pause_in_prefix))
+            .unwrap_or_else(|| panic!("missing countdown status in {texts:?}"));
+        let rest = status
+            .strip_prefix(pause_in_prefix)
+            .expect("status starts with the pause-in prefix");
+        let (mins, secs) = rest
+            .rsplit_once(':')
+            .unwrap_or_else(|| panic!("remaining time must be m:ss, got {rest:?}"));
+        assert!(
+            mins == "14" || mins == "15",
+            "15-minute countdown must show ~15:00 remaining, got {rest:?}"
+        );
+        assert_eq!(secs.len(), 2, "seconds must be zero-padded: {rest:?}");
+        assert!(secs.chars().all(|c| c.is_ascii_digit()));
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == es.sleep_timer_end_of_track_active),
+            "countdown must not show the end-of-track status: {texts:?}"
+        );
+        output.drop_without_applying_deltas();
+
+        // The timer is runtime-only: flushing an armed timer must not persist it
+        // (Task 4 covers the config round-trip); flush still succeeds cleanly.
+        app.flush_config().unwrap();
+
+        // Choosing "60 min" replaces the running countdown.
+        let output = click_text(&ctx, &mut app, w, h, "60 min");
+        match app.sleep_timer {
+            SleepTimer::Countdown { minutes, .. } => assert_eq!(minutes, 60),
+            other => panic!("expected a 60-minute countdown, got {other:?}"),
+        }
+        let texts = rendered_texts(&output);
+        assert!(
+            texts.iter().any(|text| text.starts_with(pause_in_prefix)),
+            "replaced countdown must still show status: {texts:?}"
+        );
+        output.drop_without_applying_deltas();
+
+        // Cancel clears the countdown and its status line.
+        let output = click_text(&ctx, &mut app, w, h, es.common_cancel);
+        assert_eq!(app.sleep_timer, SleepTimer::Off);
+        let texts = rendered_texts(&output);
+        assert!(
+            !texts.iter().any(|text| text.starts_with(pause_in_prefix)),
+            "cancelled timer must hide the countdown status: {texts:?}"
+        );
+        output.drop_without_applying_deltas();
+
+        // End of track arms the stop-at-EOF mode and shows its own status line.
+        let output = click_text(&ctx, &mut app, w, h, es.sleep_timer_end_of_track);
+        assert_eq!(app.sleep_timer, SleepTimer::EndOfTrack);
+        let texts = rendered_texts(&output);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == es.sleep_timer_end_of_track_active),
+            "missing end-of-track status in {texts:?}"
+        );
+        assert!(!texts.iter().any(|text| text.starts_with(pause_in_prefix)));
+        output.drop_without_applying_deltas();
+
+        // Cancel clears end-of-track mode too.
+        let output = click_text(&ctx, &mut app, w, h, es.common_cancel);
+        assert_eq!(app.sleep_timer, SleepTimer::Off);
+        let texts = rendered_texts(&output);
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == es.sleep_timer_end_of_track_active),
+            "cancelled end-of-track timer must hide its status: {texts:?}"
+        );
+        output.drop_without_applying_deltas();
     }
 }
